@@ -6058,3 +6058,138 @@ python tools/measure_rmir_emit_baseline.py ./arkcc.exe
 The script walks all 95 TUs once and prints every number in 58.2; it uses
 `tests/run_chainfold_tests.py`'s `corpus_units()` / `is_insn()` / `insn()`, so it shares the gate's
 corpus and its definition of an instruction line.
+
+### 59 0.9.2 alpha-3 verdict: the one-to-one floor condemns it, withdrawn (not implemented)
+
+#### 59.1 Price the floor before writing code
+
+Section 58's second-reading threshold is **6,654**. Before writing an emitter, ask one question: if
+every RMIR instruction were mapped to the cheapest possible ARM instruction, could it reach 6,654?
+If not, every implementation is doomed and writing one is wasted work.
+
+`tools/measure_rmir_emit_floor.py` answers exactly that, with a model that **favours the emitter
+everywhere**:
+
+| favoured item | assumption |
+| --- | --- |
+| `MOVI` folding | single use consumed by `ALU` / `CMPBR` / `STORE` costs 0 (**no encodability check**) |
+| `LOADIDX` / `STOREIDX` | one instruction when the index is a single-use `MOVI` (scaled addressing, no scale check) |
+| `JMP` | 0 when the target is the next block in id order |
+| epilogue | 4 instructions per function, **not** per `RET` |
+| arguments | `GETARG` costs 1 and is assumed to arrive in r0..r3 |
+| spills | none (C5 allows up to four) |
+
+#### 59.2 The reading: floor 7,631
+
+The emitted set (the 206 functions section 58 routes) holds **11,806** RMIR instructions:
+
+| op | count | floor | note |
+| --- | ---: | ---: | --- |
+| `MOVI` | 3,845 | **190** | 96% assumed folded (the most generous assumption) |
+| `ALU` | 2,044 | 2,044 | one apiece, no slack |
+| `LABEL` | 1,107 | 0 | emits nothing |
+| `LOAD` | 1,019 | 1,019 | one read of a `PUSH_VAR` |
+| `LOADIDX` | 748 | 748 | scaled addressing |
+| `STOREIDX` | 504 | 561 | some indices do not fold |
+| `BR` | 478 | 478 | |
+| `JMP` | 464 | 82 | 86% fall through |
+| `TRUNC` | 360 | 360 | `UXTB` / `AND` |
+| `STORE` | 340 | 340 | |
+| `PEDGE` | 278 | 278 | phi edge stores |
+| `RET` | 274 | 274 | one `B` to a shared epilogue |
+| `GETARG` | 189 | 189 | |
+| `ALU1` | 116 | 116 | |
+| `LEA` family | 28+9+21+47 | 166 | `MOVW`/`MOVT` or `ADD` |
+| `DIV` | 12 | 72 | |
+| epilogue | -- | 824 | 206 x 4 |
+| **total** | **11,806** | **7,631** | |
+
+**7,631 > 6,654**, by **977**. And this is a floor with no spills, no encodability checks, free
+argument setup and a shared epilogue -- a real one-to-one emitter lands higher (9,000-10,000).
+
+Worse: 7,631 is **essentially equal to** the 7,654 instructions those 206 functions cost today. Even
+at its theoretical limit, one-to-one emission saves 0.3%: **the shape has no payoff.**
+
+#### 59.3 Verdict: withdrawn per the pre-registration
+
+Section 58.4's second rule says to withdraw if the second reading is still above 6,654. Since the
+**floor** already exceeds the threshold, no second reading can come in under it, so the verdict was
+settled before a single line of emitter code was written:
+
+- **alpha-3 (one-to-one RMIR emission) is `not_passed_as_frozen`; withdrawn, not implemented**;
+- no `ARKCC_FEATURE_RMIR_EMIT` was added, not one output byte changed, and the gate and the full
+  regression stay exactly where section 57 left them;
+- the data lives on in `tools/measure_rmir_emit_floor.py`, so anyone can recompute it.
+
+That is not a failure: the pre-registration spent an afternoon of measurement and saved days of
+implementation plus a guaranteed withdrawal.
+
+#### 59.4 Why this shape cannot win
+
+Where the floor's instructions go:
+
+| category | floor | share of 7,631 |
+| --- | ---: | ---: |
+| memory (`LOAD`/`LOADIDX`/`STOREIDX`/`STORE`/`PEDGE`) | **2,946** | 38.6% |
+| arithmetic (`ALU`/`ALU1`/`TRUNC`/`DIV`) | 2,592 | 34.0% |
+| control (`BR`/`JMP`/`RET`/epilogue) | 1,658 | 21.7% |
+| address and arguments (`LEA` family/`GETARG`) | 355 | 4.7% |
+| constants | 190 | 2.5% |
+
+RMIR reads memory **per use**: one `PUSH_VAR` read is one `LOAD`. The only way to cut that is to keep
+locals in registers -- and the current convention says "one slot is one value with one live range for
+the whole function", an interval that is guaranteed to spill, so not one `LOAD`/`STORE` can go away.
+
+`-fopt-alloc`'s strict slot census gives that direction its ceiling over the whole 95 TU corpus: of
+354 slots, only **39 are promotable, worth 120 operations**. Against 2,946 memory instructions that
+is a rounding error.
+
+#### 59.5 Re-pricing: the next cut has to land on the IR's shape
+
+For alpha-3' to earn a fresh pre-registration, two things must both hold:
+
+1. **rename slot definitions (SSA)**: a `STORE` defines a new value, so repeated reads of one local
+   after an assignment share a register, and a cross-block merge uses section 57's phi slot -- the
+   machinery alpha-2b already built. Without this, `LOAD`/`STORE` never disappear and the floor stays
+   locked at 7,6xx;
+2. **folding and addressing-mode selection with encodability checks**: immediates judged against
+   ARM's `imm8/imm12+rotate`, indices against `LSL #0..#3`, writeback for array walks -- the items
+   the floor model calls "free" have to actually become free.
+
+From the 59.4 split, step 1 removes more than half of the 2,946 memory instructions (about -1,600),
+and step 2 takes another ~700 out of the constant and addressing residue. Together they pull the
+floor from 7,631 to **5,300-5,700** -- which is where armcc (5,619) stands.
+
+**Conclusion**: the cut after alpha-3 is "SSA slot renaming plus phi-slot reuse", an extension of
+alpha-1/alpha-2b rather than an emitter; the emitter only deserves another pre-registration after
+that lands.
+
+#### 59.6 Reproducing it
+
+```
+python tools/measure_rmir_emit_floor.py ./arkcc.exe
+```
+
+---
+
+### 60 0.9.2 alpha-3' pre-registration: SSA slot renaming (frozen before implementation)
+
+Per 59.5 the next cut is not the emitter but the convention change: "one slot is one value" becomes
+"every `STORE` defines a new value", with cross-block merges continuing to use section 57's phi
+slots. The criterion is frozen first, as always:
+
+| # | criterion | how it is counted |
+| --- | --- | --- |
+| D1 | **OFF IS OFF**: switch off, the 95 TUs are byte-identical to `d7f919f` (9,588 insns / 354,989 B) | per TU |
+| D2 | the translatable set after renaming must not shrink below alpha-2b's 207 functions; `verify_bad = 0` | counts |
+| D3 | **`LOAD` count** (emitted set) drops from 1,019 to **<= 420**; `STORE` stays 340 (a write still goes to memory unless the whole function never takes the slot's address) | counts |
+| D4 | **phi slot growth**: at most 120 new merge positions (matching 59.4's 120 promotable operations) | counts |
+| D5 | the floor (`measure_rmir_emit_floor.py`) drops from **7,631 to <= 6,900** | floor |
+| D6 | gate: `make test-rmir` green plus three SSA-renaming fixtures (two assignments in one block, a diamond merge, a loop-carried value) | gate |
+
+D3/D5 are the point of this slice: **no new emitting code at all**, only a shape that costs less. If
+D5 only reaches 7,4xx, renaming did not land on the memory hot spots and the slice is withdrawn per
+pre-registration rather than pushed further.
+
+(This section freezes only, it implements nothing. The next session starts by re-checking D1's
+baseline.)
