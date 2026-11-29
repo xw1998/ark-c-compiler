@@ -7821,3 +7821,103 @@ into immediate fields and addressing modes, falling back per function to the
 existing stack machine wherever it cannot prove the result, **switch off by
 default**, and accepted against the same table: `mov`, `mem` and `addsub` must
 all fall while no other class rises.
+
+## 73. S73: the function-level liveness dropped a branch edge, and M8 deleted a definition that was still read (2026-11-29)
+
+### 73.1 Symptom: a register with no definition anywhere in the function
+
+Across the 95-TU corpus, `HAL_RCC_OscConfig` under the best arm (`H.BASE`, all 33
+switches, plus `-fopt-chainfold -fopt-pushpop -fopt-remat`, which includes
+`-fopt-cmat`) disassembles to `LDR r0,[r10,#0]` and `ADD r5,r10,#4` while the
+whole function writes `r10` nowhere.  This is not "reads a stale value and gets
+lucky": the moment the function is called, `r10` holds whatever the caller left
+there and the `LDR` walks off into an arbitrary address.
+
+### 73.2 Root cause: the CBZ/CBNZ target name kept the leading space
+
+`ark_cmat_function()` first cuts a function's instruction table into basic blocks
+and builds the CFG in `cm_bsucc[][]`; M8's cross-block liveness runs over that
+graph.  For a fused compare-and-branch (`CBZ`/`CBNZ`) it has to add one extra edge
+to the target label, which is the operand after the comma:
+
+```c
+const char *p = strchr(u->ops, ',');   /* ops == "r0, .L_HAL_RCC_OscConfig_0" */
+if (p) { if (p[1] == ' ') p++; tg = cm_label_block(nb, p); }   /* old code */
+```
+
+`p` stops on the comma, `p[1]` is the space, and after `p++` the pointer **lands on
+that space**, so `cm_label_block` receives `" .L_x"` instead of `".L_x"`.
+`cm_streq` compares character by character, the leading space makes it never
+equal, it returns -1, and the edge is never created.
+
+The consequence chains: the target block therefore has **no predecessor**, its
+live-in is empty, its reads of `r10` never enter any predecessor's live-out, the
+`MOV r10, r0` looks dead, and M8 deletes it -- while the fifteen blocks after the
+target still read `r10`.
+
+The diagnosis came from a dump guarded by `ARKCC_CMAT_DBG`, which showed
+`blk 1: [1..7] 'PUSH' succ= 2` where three successors were expected: the missing
+one was exactly the CBNZ edge.  That was faster and more certain than reading the
+code and reasoning about it; the debug code has been removed after the fix
+(`grep ARKCC_CMAT_DBG` yields nothing).
+
+### 73.3 Fix
+
+```c
+if (p) { p++; while (*p == ' ') p++; tg = cm_label_block(nb, p); }
+else tg = -1;
+```
+
+Step over the comma and skip **every** space that follows it.
+
+### 73.4 Why this defect deserved its own gate
+
+It does not make any instruction or byte comparison worse -- quite the opposite,
+deleting a `MOV` makes the numbers look better.  It only makes the program crash
+on real hardware.  In the S72 census table `HAL_RCC_OscConfig` is the single
+largest gap on our side (+615 instructions), so anyone "optimising" against the
+census numbers could easily take this kind of deletion for a win.  **There has to
+be one correctness line that has nothing to do with the counts.**
+
+### 73.5 `tests/regdef.py`: a read-before-definition check over the text
+
+A forward definite-assignment data flow over the emitted ARM text:
+
+- `IN[b] = intersection of OUT[pred]`, with `r0-r3` seeded at block 0 (AAPCS
+  argument registers);
+- `OUT[b] = IN[b] union (unconditional defs in the block)`;
+- inside an IT block (instruction name suffixed `\x01`) execution is conditional,
+  so it does not define anything;
+- `PUSH/STM` storing `r4-r11` is not a "read" (save, not consume), while `r0-r3`
+  still count;
+- a block with no predecessor that is not block 0 (the dead code M6 leaves after
+  folding `BNE` into `B`) is skipped rather than reported.
+
+`scan_text()` splits functions on "a label at column 0 that is not `.L`" and runs
+per function.
+
+### 73.6 The `test-regdef` gate
+
+`tests/run_regdef_tests.py` has three groups and ten checks:
+
+1. **Self-proof**: a hand-written clean snippet is not reported; a hand-written
+   snippet whose definition was deleted must report `r10` -- this stops a checker
+   that never looks at anything from passing silently.
+2. **The S73 shape fixture**: `rdef_guard` has a guard plus three field reads;
+   compiled with every switch on it must scan clean, contain at least one
+   `CBZ/CBNZ` (so the fixture really exercises the fused branch), and return 21
+   under unicorn.
+3. **Five real HAL drivers** (rcc/dma/gpio/flash/pwr_ex) must scan clean with
+   every switch on.
+
+Extra cross-validation: the same `tests/regdef.py` reports seven undefined `r10`
+reads in the **pre-fix** assembly `_d_post.s` and **zero** across all 95 TUs
+after the fix.
+
+### 73.7 Relation to this round's main line
+
+This is the S73 defect fix, not a performance slice.  S72 already localised "where"
+the gap is to `mem`, `mov` and `addsub`; the next step is still the register-machine
+emitter of 72.7.  This round pins down the "a lost liveness edge destroys
+correctness" line first, so that optimising against the numbers later does not
+shoot ourselves in the foot.
