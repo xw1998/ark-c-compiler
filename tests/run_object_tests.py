@@ -35,16 +35,19 @@ import run_chainfold_tests as H        # the shared corpus harness
 
 STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 
-# Code-section bytes per unit, `H.BASE` + STACK, as measured in S70.  The
-# units not listed emit no code at all.
+# Code-section bytes per unit, `H.BASE` + STACK, as measured in S70 and
+# re-pinned after S73.  S73 fixed -fopt-cmat losing a CBZ/CBNZ branch edge
+# and therefore deleting a live definition; keeping that definition costs
+# exactly 4 bytes in stm32f4xx_hal_dma.c and stm32f4xx_ll_utils.c (+8 total).
+# The units not listed emit no code at all.
 WANT_BYTES = {
     'stm32f4xx_hal_rcc.c': 4452,
     'stm32f4xx_hal_dma_ex.c': 3822,
-    'stm32f4xx_hal_dma.c': 3718,
+    'stm32f4xx_hal_dma.c': 3722,
     'stm32f4xx_hal_rcc_ex.c': 1940,
     'stm32f4xx_hal_flash.c': 1848,
     'stm32f4xx_hal_flash_ex.c': 1796,
-    'stm32f4xx_ll_utils.c': 1588,
+    'stm32f4xx_ll_utils.c': 1592,
     'stm32f4xx_hal_gpio.c': 1536,
     'stm32f4xx_hal_cortex.c': 1526,
     'stm32f4xx_hal_exti.c': 1164,
