@@ -20,17 +20,18 @@ machine, and the corpus numbers below say so.  This gate pins five things:
      and that text is pinned at 9,597 instructions / 355,102 bytes -- the S17
      stack the whole alpha series measured on to.  If the wiring ever leaks,
      this is where it shows.
-  2. THE SWITCH IS WIRED -- AND STILL A LOSS.  The same line with
-     -fopt-rmemit is 9,836 instructions / 359,518 bytes: +239, because the
-     emitter's coverage on this corpus is 22 of 212 functions, and inside
-     those it writes an unoptimised prologue (eight-register push, frame
-     pointer, parameter spills) where the stack machine's text passes have
-     already folded things away.  Pinned, so the number cannot drift silently
-     and so the next slice starts from the real baseline.  The count is not a
-     claim of success: the slice is withdrawn from the default chain.
+  2. THE SWITCH IS WIRED -- AND STILL A SMALL LOSS IN COUNT.  The same line
+     with -fopt-rmemit is 9,648 instructions / 354,707 bytes: +51
+     instructions, but 395 bytes *fewer* than the stack machine (the register
+     form trades count for width).  Coverage on this corpus is 23 of 212
+     functions; inside those the emitter now folds constants into immediates,
+     fuses a compare straight into its branch, and pushes only the registers
+     the allocation used.  Pinned so the number cannot drift silently and the
+     next slice starts from the real baseline.  Not a claim of success: the
+     slice is still withdrawn from the default chain.
   3. THE EMITTER ACCOUNTS FOR ITSELF.  ARKCC_RMEMIT_STATS=1 must print one
-     line per function, and the corpus totals are pinned at 22 taken / 190
-     left / 212 seen / 17,540 IR / 152 RMIR instructions.  taken + left ==
+     line per function, and the corpus totals are pinned at 23 taken / 189
+     left / 212 seen / 17,540 IR / 158 RMIR instructions.  taken + left ==
      seen, so a silent routing change fails here rather than in a diff.
   4. SEMANTICS DO NOT MOVE.  Seventeen fixtures -- leaf arithmetic, nested
      binary, a four-way switch, a bit-field, multi-exit early returns, array
@@ -72,15 +73,15 @@ WANT_OFF_INSNS = 9597
 WANT_OFF_BYTES = 355102
 
 # 2. the switch given: the pinned (worse) measurement.
-WANT_ON_INSNS = 9836
-WANT_ON_BYTES = 359518
+WANT_ON_INSNS = 9648
+WANT_ON_BYTES = 354707
 
 # 3. the emitter's own accounting over the corpus.
-WANT_TAKEN = 22
-WANT_LEFT = 190
+WANT_TAKEN = 23
+WANT_LEFT = 189
 WANT_SEEN = 212
 WANT_IR = 17540
-WANT_RMIR = 152
+WANT_RMIR = 158
 
 REFUSED_RE = re.compile(r'C3900U: (\S+) is not compiled into this build')
 
@@ -313,7 +314,7 @@ def main():
         insns_on, bytes_on = count(on)
         check((insns_on, bytes_on) == (WANT_ON_INSNS, WANT_ON_BYTES),
               'with -fopt-rmemit the corpus is the pinned measurement '
-              '(%+d insns: coverage is 22 of 212 functions)'
+              '(%+d insns: coverage is 23 of 212 functions)'
               % (WANT_ON_INSNS - WANT_OFF_INSNS),
               '%d insns / %d bytes (want %d / %d)'
               % (insns_on, bytes_on, WANT_ON_INSNS, WANT_ON_BYTES))

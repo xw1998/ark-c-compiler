@@ -8058,3 +8058,70 @@ Only after all three is it worth re-running the 72.6 criterion.
 6. **Cropped out is refused**: a build with `-DARKCC_FEATURE_RM_EMIT=0` refuses
    `-fopt-rmemit` by name (`C3900U`) and writes the same fixture text as the
    full build.
+
+## 75. S75: emitter quality -- from +239 to +51, and bytes now beat the stack machine (2026-11-30, recorded after the run; `-fopt-rmemit`)
+
+### 75.1 What this slice is for
+
+The `-fopt-rmemit` left by section 74 ran, but the 22 functions it took were 239
+instructions above the stack machine.  This slice is **quality only**, not
+coverage: make the functions already taken stop losing before prying open the
+admission gates.  Quality first because 60% of the corpus' instructions sit in a
+handful of large functions that none of which are taken yet -- widening coverage
+while the emitter still loses would only make the number worse.
+
+### 75.2 Four things
+
+1. **A liveness bug (real)**.  The backwards in-block scan recorded both use and
+   def but never cleared an already-recorded use from `uu`: any value used
+   anywhere in a block looked live-in, so every live range swelled to the whole
+   block and straight-line functions spilled completely.  Fixed by killing the
+   use first, then setting the def (`rme_liveness`).  `UTILS_GetPLLOutputFrequency`
+   went from 95 to 41 instructions.
+2. **Light frame, no frame pointer**.  Nothing moves sp inside a body, so
+   `[r6,#off]` and `[sp,#off]` are the same: the frame pointer and its
+   `MOV r6,sp`/`MOV sp,r6` are gone, the prologue pushes only the pool registers
+   the allocation actually used (an odd list is padded with a spare pool register,
+   which is free), and the pool grew from 6 to 7 (`r4-r10`).
+3. **MOVI immediate folding + compare-into-branch**.  RMIR materialises every
+   literal with a `MOVI` and then an ALU op, so `x + 4` costs two instructions.
+   Folding takes only a single-definition, single-use `MOVI` and pushes the
+   constant into the reader's immediate (the imm forms of
+   `ADD/SUB/AND/ORR/EOR/LSL/LSR/ASR`, a comparison's `CMP #imm`, a literal
+   index's `LDR [base,#off]`, and the value of `RET/STORE/PEDGE`); the `MOVI`
+   line then disappears whole.  A comparison whose only reader is the adjacent
+   branch is emitted as `CMP / Bcc` directly -- no 0/1 value, no result register
+   (`rme_constprep`'s fusion branch).
+4. **Local/global `volatile` admitted**.  The emitter emits in IR order and never
+   reorders or drops a load, so `volatile` on `RM_LOAD`/`RM_STORE` holds by
+   construction; only slot-style volatile is admitted -- **indexed** volatile
+   (`LOADIDX/STOREIDX`) stays refused, which is why coverage rose only 22 -> 23.
+
+### 75.3 Readings (same 95-TU corpus)
+
+- Stack machine (off): 9,597 insns / 355,102 bytes (unchanged).
+- `-fopt-rmemit` (on): **9,648 insns / 354,707 bytes**.
+- Against the stack machine: **+51 insns** (was +239), **-395 bytes** -- for the
+  first time a few more instructions but *fewer* bytes, because the register form
+  trades count for wider 32-bit encodings.
+- Per-function delta (+239 -> +51): `HAL_FLASHEx_AdvOBProgram` +78->+10,
+  `UTILS_GetPLLOutputFrequency` +73->+8, `main` +16->+6; the rest are the fixed
+  prologue cost of tiny functions at +1~+2.
+
+### 75.4 Verdict
+
+Still **not_passed_as_frozen** against the criterion frozen in section 72.6
+(5,100-5,900 insns): +51 is not parity with the stack machine, let alone armcc's
+5,740.  But **bytes already beat the stack machine**, and the three systematic
+sources of the loss (the liveness bug, the heavy prologue, unfolded constants)
+are gone, leaving the right base for the next step of widening coverage.
+`-fopt-rmemit` stays off by default.
+
+### 75.5 Gate `test-rmemit` (re-pinned)
+
+77 checks, all green.  The five pinned readings become: on 9,648 / 354,707;
+census 23 taken / 189 left / 212 seen / 17,540 IR / 158 RMIR.  The 17 semantic
+fixtures still return the same results and RAM snapshots in both arms, the
+comparator still rejects a wrong expectation, and the refused shapes (including
+**indexed volatile**) still have byte-identical function bodies.  The crop gate
+`test-crop` is green too.
