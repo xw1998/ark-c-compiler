@@ -544,6 +544,14 @@ test-isel2: $(ARKCC)
 # retry 0, byte-identical output, and the floor 7,776 -> 6,833, so D5 is met
 # and section 66.5 does not withdraw.  Section 11 of the gate pins the
 # arithmetic of the 943 saved ops; nothing is emitted yet.
+# Section 68 reads part B's material before writing it: a block-move fusion
+# (66.3 B1) could absorb only 7 instructions of the shipped text emitter --
+# 383 PUSH / 386 POP instructions remain, but only 167 / 74 are single-register
+# and the adjacent runs are already eaten by -fopt-pushpop / -fopt-pair /
+# -fopt-vstack.  Section 66.5's second clause fires (7 < 300), so B1, B2 and
+# B3 are withdrawn and D6's 633 gap has to come from alpha-4 steps 2-4 (the
+# emitter), not from instruction selection.  tools/measure_block_move.py is
+# the reading; gate section 12 pins it.
 test-rmir: $(ARKCC)
 	$(PYTHON) tests/run_rmir_tests.py ./$(ARKCC)
 

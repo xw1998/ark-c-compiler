@@ -72,6 +72,16 @@ This gate pins that set, and pins the two properties the whole line rests on:
      removes book-keep exactly as LOAD -385, STORE -259, PEDGE -278,
      GETARG -189, STOREIDX -27, plus the 195 MOVI the phi and edge values
      now cost.  The slice is a reading that clears its gate, not an emitter.
+  12. THE BLOCK MOVE HAS NO MATERIAL.  Section 66.3's B1 proposed fusing
+     consecutive single-register PUSH/POP into multi-register moves, priced at
+     318 instructions, and 66.5's second clause says withdraw B1 if the fusion
+     cannot save 300.  Reading the shipped text emitter (tools/
+     measure_block_move.py), the corpus carries 383 PUSH and 386 POP
+     instructions, of which only 167 and 74 are single-register, and adjacent
+     runs inside one basic block are worth 7 instructions in three functions.
+     The premise (1,169 single-register PUSH/POP) is stale because
+     -fopt-pushpop/-fopt-pair/-fopt-vstack already ate the adjacent patterns:
+     what remains is data-dependent.  B1 is withdrawn, and with it B2/B3.
   8. ALPHA-3' IS PINNED AS A MEASUREMENT, NOT AS A WIN.  ARKCC_RMIR_SSA
      renames a frame slot's definition stream into values (a block with
      one predecessor inherits the map; a parameter starts as its GETARG
@@ -205,6 +215,15 @@ WANT_VAL_UNNAMED_STORE = 80
 WANT_VAL_FLOOR = {'LOAD': 634, 'floor': 6833, 'ops': 10972}
 # Section 66.4 D5: the whole-corpus mixed-form floor must reach 6,900.
 WANT_VAL_D5 = 6900
+# Section 68: what a block-move fusion (66.3 step B1) could still absorb from
+# the shipped text emitter.  The premise of 66.3 ("1,169 single-register
+# PUSH/POP") is stale: -fopt-pushpop/-fopt-pair/-fopt-vstack already consume
+# the adjacent patterns, so the single-register forms that remain are
+# data-dependent (a value pushed, a MOV, another push) and no block move can
+# touch them.  The pinned reading is the answer to 66.5's second clause.
+WANT_BM = {'functions': 216, 'push': 383, 'push_single': 167,
+           'pop': 386, 'pop_single': 74, 'runs': 3, 'saved': 7}
+WANT_BM_CLAUSE = 300        # 66.5 clause 2: below this, B1 is withdrawn
 # The fixture: a diamond over two locals, one phi value, two parameters.
 # alpha-4b mask census (docs/EXPR_MODEL.md 64.4 / 65).  Two readings over the
 # same 95 units: the strict mask (four-byte cells only) and the mask the width
@@ -1240,6 +1259,37 @@ def main():
         check(WANT_VAL_FLOOR['floor'] <= WANT_VAL_D5 and WANT_VAL_FNS >= 180,
               'D5 is met (%d <= %d) and coverage clears its floor (%d >= 180)'
               % (WANT_VAL_FLOOR['floor'], WANT_VAL_D5, WANT_VAL_FNS), '')
+
+        # --- 12. the block move has no material (S68) ----------------------
+        # Section 66.3's B1 would fuse consecutive single-register PUSH/POP
+        # into one multi-register move; 66.5's second clause withdraws it
+        # below 300 saved instructions.  The tool reads the shipped emitter,
+        # not a model, and the answer is what closes the B segment.
+        bm_py = os.path.join(ROOT, 'tools', 'measure_block_move.py')
+        rc, log = run_env([sys.executable, bm_py, ARKCC], work, {})
+        bm = {}
+        pat = {'functions': r'^functions\s+(\d+)',
+               'push_single': r'^PUSH instructions\s+\d+ \((\d+)',
+               'pop_single': r'^POP instructions\s+\d+ \((\d+)',
+               'push': r'^PUSH instructions\s+(\d+)',
+               'pop': r'^POP instructions\s+(\d+)',
+               'runs': r'^functions with a run\s+(\d+)',
+               'saved': r'^block-move saving\s+(\d+)'}
+        for k, rx in pat.items():
+            m = re.search(rx, log, re.M)
+            if m:
+                bm[k] = int(m.group(1))
+        bad = ['%s=%s want %d' % (k, bm.get(k), v)
+               for k, v in sorted(WANT_BM.items()) if bm.get(k) != v]
+        check(not bad,
+              'the text emitter leaves %d PUSH / %d POP instructions, only %d '
+              'and %d single-register, worth %d to a block move'
+              % (WANT_BM['push'], WANT_BM['pop'], WANT_BM['push_single'],
+                 WANT_BM['pop_single'], WANT_BM['saved']), bad)
+        check(bm.get('saved', 0) < WANT_BM_CLAUSE,
+              '66.5 clause 2 fires: %d < %d, so B1 is withdrawn before it is '
+              'written and B2/B3 with it' % (WANT_BM['saved'], WANT_BM_CLAUSE),
+              '%s' % bm.get('saved'))
 
         # --- 5. the crop matrix compiles ----------------------------------
         bad = flag_matrix(work)
