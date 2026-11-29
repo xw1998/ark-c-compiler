@@ -700,6 +700,21 @@ int main(int argc, char **argv) {
             return 1;
         }
 #endif
+#if !ARKCC_FEATURE_RM_EMIT
+        else if (strcmp(a, "-fopt-rmemit") == 0) {
+# if ARKCC_FEATURE_RMIR
+            fprintf(stderr,
+                    "Fatal error: C3900U: -fopt-rmemit is not compiled into "
+                    "this build (rebuild with -DARKCC_FEATURE_RM_EMIT=1)\n");
+# else
+            fprintf(stderr,
+                    "Fatal error: C3900U: -fopt-rmemit is not compiled into "
+                    "this build (rebuild with -DARKCC_FEATURE_RM_EMIT=1 and "
+                    "-DARKCC_FEATURE_RMIR=1; it emits the RMIR form)\n");
+# endif
+            return 1;
+        }
+#endif
 #if !ARKCC_FEATURE_VREGEMIT
         else if (strcmp(a, "-fopt-vregemit") == 0) {
             fprintf(stderr,

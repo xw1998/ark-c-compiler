@@ -7921,3 +7921,140 @@ the gap is to `mem`, `mov` and `addsub`; the next step is still the register-mac
 emitter of 72.7.  This round pins down the "a lost liveness edge destroys
 correctness" line first, so that optimising against the numbers later does not
 shoot ourselves in the foot.
+
+## 74. S74: the alpha-5 register-machine emitter -- mechanism green, corpus +239, withdrawn per pre-registration (2026-11-29, recorded after the run; `-fopt-rmemit`)
+
+### 74.1 What this slice is for
+
+Section 72 turned "how far" into "where": armcc's 5,740 instructions against the
+stack machine's 9,597, with the gap concentrated in `mem` (1,691 vs 2,924), `mov`
+(603 vs 1,845) and `addsub` (302 vs 718).  Those three classes cannot be squeezed
+further out of the text layer -- the stack machine pushes and pops every IR value,
+so the `MOV`s and the memory traffic *are* its emission shape.  Section 72.6 put
+the paper lower bound at 5,100-5,900 instructions, on the premise that **a real
+register-machine emitter exists**: liveness, linear-scan allocation, two-address
+emission.
+
+Alpha-5 is that emitter, behind `-fopt-rmemit` (off by default, croppable via
+`ARKCC_FEATURE_RM_EMIT`).  It consumes the RMIR built since section 55
+(`ark_rmir_build`) and touches neither the front end nor the text layer.
+
+### 74.2 The pipeline
+
+Inside `ark_rmemit_function()`:
+
+1. `mir_build` -- IR to MIR (blocks and edges).
+2. `ark_rmir_plan` / `ark_rmir_build` -- MIR to the RMIR two-address stream
+   (the `--rmir-phi` form: PHIs materialised as slot definitions).
+3. `rme_eligible` -- the **all-or-nothing** admission test: varargs, `naked`,
+   `irq`, `asm`, `alias`, `global_reg`, `smc`, `param_count > 4`,
+   `value_in_regs`, struct or floating-point returns, `Reset_Handler`,
+   non-integer parameter types, **user labels**, **indirect calls**,
+   `nargs > 4`, `volatile` accesses, widths other than 1/2/4, `packed`
+   offsets past 0x400, `TRUNC` to a width other than 8/16/32, unary ALU ops
+   other than `MINUS`/`BNOT`/`NOT`.  Any hit leaves the whole function to the
+   stack machine and **writes not one byte**.
+4. `rme_slotize` -- renumber the negative slot ids of `LOAD`
+   (`-1 - (val >> 2)`) into snapshot vregs: mapped per block, reset at block
+   heads, and a whole-function refusal when out of range or read before
+   written.  The stack machine's `PUSH` *is* a snapshot; this step makes the
+   RMIR slot semantics agree with it.
+5. Block boundaries, targets, **layout**, liveness, allocation.
+6. Frame = `(local_size + 4 * nspill + 7) & ~7`; above 4,000 the function is
+   refused.
+7. Emission into a temporary `AsmBuffer tb`, and `asmbuf_puts(b, tb.buf)`
+   **only on success**.  Prologue `PUSH {r4-r10, lr}` / `SUB sp, #frame` /
+   `MOV r6, sp` / parameter home; an epilogue is appended when the function
+   has no trailing `RET`.
+
+### 74.3 Three traps that are not on paper
+
+**(a) The RMIR instruction array order is not the layout order.**
+`ark_rmir_build` walks the CFG with a worklist (BFS) from block 0, so "adjacent
+in the array" does not mean "adjacent in execution".  The first version emitted
+in array order and `if (a > b) then else` produced `CBZ r5, .L_g_0` jumping into
+the *then* block, with `f`'s loop body landing after its `return` --
+unreachable.  The fix: insertion-sort the blocks by `m.blk[].start` (the IR
+start) into `lay[]`, verify those ranges are a **contiguous cover** of
+`[0, code_count)` (refuse otherwise), and derive `ftsucc[]` from "IR start ==
+this block's end".  Liveness and emission both use the layout order.
+The lesson: **the RMIR array order is a traversal order, not a linearisation**;
+any "next block" assumption has to be rebuilt from the IR ranges.
+
+**(b) `CBZ`/`CBNZ` cannot encode a far forward branch.**  The assembler's 16-bit
+`CBZ` only takes `r0-r7` and only reaches 62 bytes forward.  The forward
+distance is unknown at emission time, so `CBZ target` fails with "out of the
+16-bit forward range" and then "size pass disagrees with emit pass".  Changed
+to always `CMP rX, #0` + `BEQ`/`BNE`: one extra instruction per branch, in
+exchange for range independence.
+
+**(c) `MLS` needs `--asm-extra`.**  The first remainder was `SDIV` + `MLS`; the
+default assembler rejects `MLS` (`unknown mnemonic "MLS" ... (--asm-extra is
+off)`).  Changed to `SDIV` / `MUL` / `SUB`.
+
+### 74.4 Measurement
+
+The same 95-TU corpus, `H.BASE` (33 switches) plus
+`-fopt-chainfold -fopt-pushpop -fopt-remat`:
+
+| arm | instructions | bytes |
+| --- | ---: | ---: |
+| switch absent (the S73 baseline) | 9,597 | 355,102 |
+| `-fno-opt-rmemit` | 9,597 | 355,102 |
+| `-fopt-rmemit` | **9,836** | **359,518** |
+
+`+239` instructions.  Coverage is 22 of 212 functions: **17,540 RMIR
+instructions in total, 152 of them emitted**.  The delta has two sources: the
+~10% coverage (most functions fall out of the 74.2 admission test -- the HAL
+under `-D STM32F401xE` is full of varargs and struct returns), and, inside the
+ones taken, an **unoptimised** prologue (eight-register push, frame pointer,
+parameter home) where the stack machine's text has already been folded.
+
+### 74.5 Verdict
+
+Against the criterion frozen in 72.6 (the corpus has to reach 5,900
+instructions to pass), 9,836 is far short, so
+**`not_passed_as_frozen`**: the switch stays **off by default** and does not
+enter the default chain.  This is not a failure -- the product of the slice is
+the **mechanism**: a complete loop on RMIR, from admission through slot
+renumbering, layout, liveness, linear scan, two-address emission, the frame and
+the fallback, with 22 functions semantically identical across the two arms and
+with identical RAM snapshots.
+
+### 74.6 Next
+
+To move 9,836 to 5,900 or even 5,740 there are two missing pieces -- **coverage**
+and **emission quality**:
+
+1. **Immediate folding**: `MOVI` is 33% of RMIR; folding it into the consumer's
+   immediate field (cost 0) is the largest single item.
+2. **`LOAD`/`STORE` slots into registers**: RMIR still addresses `LOAD` by slot;
+   turning that into register operands is the direct source of the `mem` drop.
+3. **Widen the admission test**: varargs, struct returns and indirect calls are
+   the three shapes the HAL uses most.
+
+Only after all three is it worth re-running the 72.6 criterion.
+
+### 74.7 The `test-rmemit` gate
+
+`tests/run_rmemit_tests.py`, 77 checks, six groups:
+
+1. **Off is off**: the corpus with no switch and with `-fno-opt-rmemit` is byte
+   for byte identical, pinned at 9,597 / 355,102.
+2. **The wiring is visible**: `-fopt-rmemit` is pinned at 9,836 / 359,518 (the
+   `+239` is the reason it stays off), and some unit really changes.
+3. **It accounts for itself**: `ARKCC_RMEMIT_STATS=1` prints one line per
+   function; the corpus totals are pinned at 22 taken / 190 left / 212 seen /
+   17,540 IR / 152 RMIR, `taken + left == seen`, and the report is per TU, not
+   cumulative (the same fixture run twice gives the same numbers).
+4. **Semantics do not move**: 17 fixtures return the C-level value in both arms
+   and leave the same RAM; the comparator is self-checked with a **wrong**
+   expectation that must fail.
+5. **What it does not model is untouched**: seven refused shapes -- more than
+   four parameters, varargs, a `volatile` dereference, floating point, a struct
+   return, a user label, an indirect call -- have their **function body**
+   byte-identical in both arms; a shape that *is* taken serves as the positive
+   control and must differ, so "emit nothing at all" cannot pass.
+6. **Cropped out is refused**: a build with `-DARKCC_FEATURE_RM_EMIT=0` refuses
+   `-fopt-rmemit` by name (`C3900U`) and writes the same fixture text as the
+   full build.

@@ -94,6 +94,8 @@ CROPS = [
     ('live+spill', ['-DARKCC_FEATURE_OPT_LIVE=0',
                     '-DARKCC_FEATURE_OPT_SPILL=0'],
      ['-fopt-live', '-fopt-spill', '-fopt-coalesce']),
+    ('rmemit',     ['-DARKCC_FEATURE_RM_EMIT=0'],
+     ['-fopt-rmemit']),
 ]
 
 

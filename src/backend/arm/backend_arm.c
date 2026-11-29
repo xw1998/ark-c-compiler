@@ -5894,6 +5894,938 @@ static void ark_rmir_report(void) {
 }
 #endif /* ARKCC_FEATURE_RMIR */
 
+#if ARKCC_FEATURE_RM_EMIT
+/* Defined further down, in the text emitter: the frame adjust and the
+ * two-word global address load are the only two helpers this emitter
+ * needs from there. */
+static void emit_sp_adjust(AsmBuffer *b, int amount, int is_sub);
+static void emit_gvar_addr32(AsmBuffer *b, int rd, const char *name);
+
+/* ============ 0.9.3 alpha-5: the register-machine emitter (-fopt-rmemit) ==
+ *
+ * Sections 55-72 measured the problem and priced the answer: the stack machine
+ * spends most of its 1.67x against armcc on values that are not in a register
+ * (`mem` +1,233, `mov` +1,235, `addsub` +416 -- 75% of the gap).  This slice
+ * writes the emitter those measurements asked for: RMIR in, register code out.
+ *
+ * Shape
+ * -----
+ *   1. build the value form of RMIR (ark_rmir_build with the phi plan); it
+ *      already refuses anything that is not one machine word;
+ *   2. renumber every slot read ("a load of frame slot s") into a fresh
+ *      virtual register, which is exactly the snapshot the stack machine's
+ *      PUSH produces -- a later store to s cannot change the value already
+ *      pushed.  A slot id that reaches a block without being loaded there
+ *      (i.e. a 4-byte slot live across a join) is left to the stack machine;
+ *   3. liveness over the RMIR blocks (bitset dataflow, one bit per value);
+ *   4. linear scan over conservative live ranges: pool r4,r5,r7-r10 (all
+ *      callee-saved, r6 stays the frame pointer), everything that does not
+ *      fit is spilled to a word past the C locals;
+ *   5. two-address emission, r0-r3 as scratch.
+ *
+ * Refusal
+ * -------
+ * A function is taken whole or not at all: anything the emitter does not
+ * model (float, 64-bit, bitfields, variadic, sret, user labels, indirect
+ * calls, more than four call arguments) leaves the function to the existing
+ * stack machine and the text is byte-identical to a build without the switch.
+ * With the switch off this function is not even called.
+ *
+ * Frame
+ * -----
+ *   PUSH {r4,r5,r6,r7,r8,r9,r10,lr}   (8 words: sp stays 8-byte aligned)
+ *   SUB  sp, sp, #frame               (frame = align8(local + 4 * spills))
+ *   MOV  r6, sp
+ * C locals keep their IR offsets ([r6,#off]); spill words sit past them.
+ * ------------------------------------------------------------------------- */
+
+/* One line per function on stderr when ARKCC_RMEMIT_STATS asks; the gate
+ * reads the lines, and a build that never sets it pays one getenv(). */
+static int g_rme_stats = -1;
+static void rme_stats_init(void) {
+    const char *e = getenv("ARKCC_RMEMIT_STATS");
+    g_rme_stats = (e && *e && *e != '0') ? 1 : 0;
+}
+
+#define RME_NREG 6
+static const int rme_pool[RME_NREG] = { 4, 5, 7, 8, 9, 10 };
+
+#define RME_BSET(p, i) ((p)[(unsigned)(i) >> 6] |= (1ULL << ((unsigned)(i) & 63u)))
+#define RME_BGET(p, i) ((int)(((p)[(unsigned)(i) >> 6] >> ((unsigned)(i) & 63u)) & 1ULL))
+
+typedef struct RmeFn {
+    const RInst *ins;
+    int n, nv;
+    int nblk, W;
+    int *tgt;            /* n: branch target instruction index, or -1       */
+    int *bstart, *bend;  /* per block: [start, end) in instruction space    */
+    int *bof;            /* n: block index of the instruction              */
+    int *defpos, *lastuse;   /* per value                                */
+    int *reg, *spill;    /* per value: pool index (-1 none), or frame off  */
+    int *lay;            /* nblk: block ids in source (IR) layout order    */
+    int *laypos;         /* nblk: position of a block in lay               */
+    int *ftsucc;         /* nblk: the block whose IR range starts where
+                          * this one ends: the fall-through successor, or
+                          * -1 when this block is the last in the source   */
+    int nspill;
+    int frame;
+} RmeFn;
+
+/* --- emitting helpers ---------------------------------------------------- */
+
+static void rme_ldr_off(AsmBuffer *b, const char *mn, int rd, int off) {
+    char t[64];
+    snprintf(t, sizeof t, "    %s r%d, [r6, #%d]\n", mn, rd, off);
+    asmbuf_puts(b, t);
+}
+static void rme_str_off(AsmBuffer *b, const char *mn, int rs, int off) {
+    char t[64];
+    snprintf(t, sizeof t, "    %s r%d, [r6, #%d]\n", mn, rs, off);
+    asmbuf_puts(b, t);
+}
+static const char *rme_ld_mn(int w, int uns) {
+    if (w == 1) return uns ? "LDRB" : "LDRSB";
+    if (w == 2) return uns ? "LDRH" : "LDRSH";
+    return "LDR";
+}
+static const char *rme_st_mn(int w) {
+    if (w == 1) return "STRB";
+    if (w == 2) return "STRH";
+    return "STR";
+}
+/* The complement of a condition, for the `MOV<cc> #1 / MOV<!cc> #0` pair. */
+static const char *rme_cc_of(int tok, int uns) {
+    switch (tok) {
+    case (int)TOK_EQ: return "EQ";
+    case (int)TOK_NE: return "NE";
+    case (int)TOK_LT: return uns ? "LO" : "LT";
+    case (int)TOK_GT: return uns ? "HI" : "GT";
+    case (int)TOK_LE: return uns ? "LS" : "LE";
+    case (int)TOK_GE: return uns ? "HS" : "GE";
+    }
+    return 0;
+}
+static const char *rme_cc_not(const char *cc) {
+    if (!cc) return 0;
+    if (!strcmp(cc, "EQ")) return "NE";
+    if (!strcmp(cc, "NE")) return "EQ";
+    if (!strcmp(cc, "LT")) return "GE";
+    if (!strcmp(cc, "GE")) return "LT";
+    if (!strcmp(cc, "GT")) return "LE";
+    if (!strcmp(cc, "LE")) return "GT";
+    if (!strcmp(cc, "LO")) return "HS";
+    if (!strcmp(cc, "HS")) return "LO";
+    if (!strcmp(cc, "HI")) return "LS";
+    if (!strcmp(cc, "LS")) return "HI";
+    return 0;
+}
+
+/* Register that a definition of `v` should be written into: its own pool
+ * register, or r2 when the value is spilled (the caller then stores r2). */
+static int rme_def_reg(RmeFn *F, int v) {
+    if (v >= 0 && v < F->nv && F->reg[v] >= 0) return rme_pool[F->reg[v]];
+    return 2;
+}
+static void rme_store_dst(RmeFn *F, AsmBuffer *b, int v, int rd) {
+    if (v < 0 || v >= F->nv) return;
+    if (F->reg[v] < 0 && F->spill[v] >= 0) rme_str_off(b, "STR", rd, F->spill[v]);
+}
+/* Register holding `v`; a spilled value is loaded into `scratch`.  `v` must be
+ * a live value (a negative id never reaches here after rme_slotize). */
+static int rme_use_reg(RmeFn *F, AsmBuffer *b, int v, int scratch) {
+    if (v < 0 || v >= F->nv) return -1;
+    if (F->reg[v] >= 0) return rme_pool[F->reg[v]];
+    if (F->spill[v] < 0) return -1;
+    rme_ldr_off(b, "LDR", scratch, F->spill[v]);
+    return scratch;
+}
+
+/* `d = a <op> c`.  Every shape here is a real three-operand Thumb-2 form, so
+ * d == a and d == c need no temp except for MOD, which uses r3. */
+static void rme_alu(AsmBuffer *b, int tok, int uns, int d, int a, int c) {
+    char t[128];
+    switch (tok) {
+    case (int)TOK_PLUS:  snprintf(t, sizeof t, "    ADD r%d, r%d, r%d\n", d, a, c); break;
+    case (int)TOK_MINUS: snprintf(t, sizeof t, "    SUB r%d, r%d, r%d\n", d, a, c); break;
+    case (int)TOK_BAND:  snprintf(t, sizeof t, "    AND r%d, r%d, r%d\n", d, a, c); break;
+    case (int)TOK_BOR:   snprintf(t, sizeof t, "    ORR r%d, r%d, r%d\n", d, a, c); break;
+    case (int)TOK_BXOR:  snprintf(t, sizeof t, "    EOR r%d, r%d, r%d\n", d, a, c); break;
+    case (int)TOK_MUL:   snprintf(t, sizeof t, "    MUL r%d, r%d, r%d\n", d, a, c); break;
+    case (int)TOK_DIV:
+        snprintf(t, sizeof t, "    %s r%d, r%d, r%d\n", uns ? "UDIV" : "SDIV", d, a, c);
+        break;
+    case (int)TOK_MOD:
+        /* q = a / c; d = a - q * c.  MLS would fuse the last two, but the
+         * assembler keeps it behind --asm-extra, and a remainder is not
+         * worth a build variant. */
+        snprintf(t, sizeof t,
+                 "    %s r3, r%d, r%d\n    MUL r3, r3, r%d\n"
+                 "    SUB r%d, r%d, r3\n",
+                 uns ? "UDIV" : "SDIV", a, c, c, d, a);
+        break;
+    case (int)TOK_SHL:   snprintf(t, sizeof t, "    LSL r%d, r%d, r%d\n", d, a, c); break;
+    case (int)TOK_SHR:
+        snprintf(t, sizeof t, "    %s r%d, r%d, r%d\n", uns ? "LSR" : "ASR", d, a, c);
+        break;
+    default: {
+        const char *cc = rme_cc_of(tok, uns);
+        const char *cn = rme_cc_not(cc);
+        if (!cc) { snprintf(t, sizeof t, "    ; unknown binary op %d\n", tok); break; }
+        snprintf(t, sizeof t,
+                 "    CMP r%d, r%d\n    ITE %s\n    MOV%s r%d, #1\n    MOV%s r%d, #0\n",
+                 a, c, cc, cc, d, cn, d);
+        break;
+    }
+    }
+    asmbuf_puts(b, t);
+}
+
+/* 1 when `v` can be materialised in one modified immediate (ADD Rd, Rn, #v). */
+static int rme_imm8(unsigned v) { return v <= 255u; }
+
+/* --- admission ----------------------------------------------------------- */
+
+static int rme_ok_width(int w) { return w == 1 || w == 2 || w == 4; }
+
+static int rme_eligible(const IrFunc *f, const RInst *ins, int n) {
+    int i, j;
+    if (f->is_variadic || f->is_naked || f->is_irq || f->is_asm_func) return 0;
+    if (f->alias_target || f->global_reg >= 0 || f->smc_num > 0) return 0;
+    if (f->param_count > 4) return 0;
+    if (f->is_value_in_regs) return 0;
+    if (f->ret_type && (f->ret_type->kind == TYPE_STRUCT ||
+                        f->ret_type->kind == TYPE_UNION ||
+                        f->ret_type->kind == TYPE_FLOAT ||
+                        f->ret_type->kind == TYPE_DOUBLE)) return 0;
+    if (f->name && ark_streq(f->name, "Reset_Handler")) return 0;
+    for (i = 0; i < f->param_count; i++) {
+        const Type *t = f->param_types ? f->param_types[i] : 0;
+        if (!t) return 0;
+        switch (t->kind) {
+        case TYPE_CHAR: case TYPE_SHORT: case TYPE_INT: case TYPE_LONG:
+        case TYPE_ENUM: case TYPE_PTR:
+            break;
+        default:
+            return 0;                 /* float, 64-bit, aggregate: not modelled */
+        }
+    }
+    for (i = 0; i < n; i++) {
+        const RInst *r = &ins[i];
+        switch (r->op) {
+        case RM_NOP: case RM_MOVI: case RM_LOAD: case RM_STORE: case RM_LEA:
+        case RM_LOADSYM: case RM_LEASYMBOL: case RM_LEAFUNC: case RM_LEASTR:
+        case RM_ALU: case RM_ALU1: case RM_TRUNC: case RM_LOADIDX:
+        case RM_STOREIDX: case RM_CALL: case RM_RET: case RM_BR:
+        case RM_CMPBR: case RM_JMP: case RM_LABEL: case RM_GETARG:
+        case RM_DIV: case RM_MOD: case RM_PEDGE: case RM_PHI: case RM_PARAM:
+            break;
+        default:
+            return 0;                 /* BFLDL/BFLDS: no emission yet */
+        }
+        if ((r->op == RM_LABEL || r->op == RM_JMP) && r->name != 0)
+            return 0;                 /* user labels are not numbered */
+        if (r->op == RM_CALL) {
+            if (r->name == 0 || r->name[0] == '?') return 0;   /* indirect */
+            if (r->nargs > 4) return 0;
+            for (j = 0; j < r->nargs; j++)
+                if (r->args == 0 || r->args[j] < 0) return 0;
+        }
+        if (r->op == RM_LOAD || r->op == RM_STORE) {
+            int w = (int)(r->aux & 0xFF);
+            if (r->aux & IR_AUX_VOLATILE) return 0;
+            if (w == 0) w = 4;
+            if (!rme_ok_width(w)) return 0;
+            if (r->op == RM_STORE && r->src[0] < 0) return 0;
+        }
+        if (r->op == RM_LOADIDX || r->op == RM_STOREIDX) {
+            if (r->aux & (IR_AUX_VOLATILE | 0x400)) return 0;  /* packed */
+            if (r->val != 1 && r->val != 2 && r->val != 4) return 0;
+            if (r->src[0] < 0 || r->src[1] < 0) return 0;
+        }
+        if (r->op == RM_PARAM || r->op == RM_GETARG) {
+            int w = (int)((r->aux >> 8) & 0xFF);
+            if (w == 0) w = 4;
+            if (!rme_ok_width(w)) return 0;
+            if ((int)(r->aux & 0xFF) > 3) return 0;
+        }
+        if (r->op == RM_TRUNC && r->val != 8 && r->val != 16 && r->val != 32)
+            return 0;
+        if (r->op == RM_ALU1 &&
+            (r->aux & ~0x100) != (int)TOK_MINUS &&
+            (r->aux & ~0x100) != (int)TOK_BNOT &&
+            (r->aux & ~0x100) != (int)TOK_NOT) return 0;
+    }
+    return 1;
+}
+
+/* Renumber slot reads.  A `RM_LOAD` whose dst is a slot id (-1 - slot) is the
+ * snapshot the stack machine's PUSH would have made, so it gets a private
+ * virtual register and every later read of that slot in the same block is
+ * redirected to it.  A slot id read in a block that did not load it means the
+ * slot's value crosses a join as a value, which the emitter does not model:
+ * the whole function is left to the stack machine.  Returns 0 on success. */
+static int rme_slotize(RInst *ins, int n, int *nv_io, int local_size) {
+    int nsl = local_size / 4 + 8;
+    int *map, i;
+    if (nsl < 8) nsl = 8;
+    map = (int *)malloc((size_t)nsl * sizeof(int));
+    if (!map) return -1;
+    for (i = 0; i < nsl; i++) map[i] = -1;
+    for (i = 0; i < n; i++) {
+        RInst *r = &ins[i];
+        if (i > 0 && r->blk != ins[i - 1].blk) {
+            int k;
+            for (k = 0; k < nsl; k++) map[k] = -1;
+        }
+        if ((r->op == RM_LOAD || r->op == RM_STORE) && (r->aux & IR_AUX_VOLATILE)) {
+            free(map); return -1;
+        }
+        if (r->op == RM_LOAD && r->defs_dst && r->dst < 0) {
+            int si = -1 - r->dst;
+            if (si < 0 || si >= nsl) { free(map); return -1; }
+            r->dst = (*nv_io)++;
+            map[si] = r->dst;
+        }
+        {   /* rewrite every source that names a slot */
+            int j;
+            for (j = 0; j < r->nsrc && j < 2; j++) {
+                if (r->src[j] < 0) {
+                    int si = -1 - r->src[j];
+                    if (si < 0 || si >= nsl || map[si] < 0) { free(map); return -1; }
+                    r->src[j] = map[si];
+                }
+            }
+            if (r->op == RM_CALL && r->args) {
+                for (j = 0; j < r->nargs; j++) {
+                    if (r->args[j] < 0) {
+                        int si = -1 - r->args[j];
+                        if (si < 0 || si >= nsl || map[si] < 0) { free(map); return -1; }
+                        r->args[j] = map[si];
+                    }
+                }
+            }
+            if (r->op == RM_PHI && r->args) {
+                for (j = 0; j < r->nargs; j++) {
+                    if (r->args[j] < 0) {
+                        int si = -1 - r->args[j];
+                        if (si < 0 || si >= nsl || map[si] < 0) { free(map); return -1; }
+                        r->args[j] = map[si];
+                    }
+                }
+            }
+        }
+    }
+    free(map);
+    return 0;
+}
+
+static int rme_labpos(const RInst *ins, int n, long long v) {
+    int i;
+    for (i = 0; i < n; i++)
+        if (ins[i].op == RM_LABEL && ins[i].val == v) return i;
+    return -1;
+}
+
+/* Conservative live ranges.  A value's range must cover every block where it is
+ * live in or live out, plus every definition and use, because the linear scan
+ * has no notion of layout: a phi's edge copy can sit in a block laid out after
+ * the block that reads the phi.  Extending to block bounds is conservative
+ * (pressure), never wrong. */
+static int rme_liveness(RmeFn *F) {
+    const RInst *ins = F->ins;
+    int n = F->n, nv = F->nv, nblk = F->nblk, W = F->W;
+    unsigned long long *lin = 0, *lout = 0, *luse = 0, *ldef = 0;
+    int i, j, k, b, changed, guard;
+
+    if (nv <= 0) return 0;
+    lin  = (unsigned long long *)calloc((size_t)nblk * W, sizeof(unsigned long long));
+    lout = (unsigned long long *)calloc((size_t)nblk * W, sizeof(unsigned long long));
+    luse = (unsigned long long *)calloc((size_t)nblk * W, sizeof(unsigned long long));
+    ldef = (unsigned long long *)calloc((size_t)nblk * W, sizeof(unsigned long long));
+    if (!lin || !lout || !luse || !ldef) {
+        free(lin); free(lout); free(luse); free(ldef);
+        return -1;
+    }
+    for (b = 0; b < nblk; b++) {
+        unsigned long long *uu = luse + (size_t)b * W;
+        unsigned long long *dd = ldef + (size_t)b * W;
+        for (i = F->bend[b] - 1; i >= F->bstart[b]; i--) {
+            const RInst *r = &ins[i];
+            int uses[8], nuse = 0;
+            if (r->op != RM_PHI) {          /* a phi is defined by its edges */
+                for (j = 0; j < r->nsrc && j < 2; j++)
+                    if (r->src[j] >= 0 && nuse < 8) uses[nuse++] = r->src[j];
+                if (r->op == RM_CALL && r->args)
+                    for (j = 0; j < r->nargs && nuse < 8; j++)
+                        if (r->args[j] >= 0) uses[nuse++] = r->args[j];
+            }
+            if (r->op == RM_PHI && r->args) {   /* args are edge uses too */
+                for (j = 0; j < r->nargs && nuse < 8; j++)
+                    if (r->args[j] >= 0) uses[nuse++] = r->args[j];
+            }
+            for (j = 0; j < nuse; j++)
+                if (!RME_BGET(dd, uses[j])) RME_BSET(uu, uses[j]);
+            if (r->defs_dst && r->dst >= 0 && r->dst < nv && r->op != RM_PHI)
+                RME_BSET(dd, r->dst);
+        }
+    }
+    /* out[b] = union in[succ]; in[b] = use[b] | (out[b] & ~def[b]) */
+    guard = nblk * 8 + 16;
+    do {
+        changed = 0;
+        for (b = nblk - 1; b >= 0; b--) {
+            unsigned long long *oo = lout + (size_t)b * W;
+            unsigned long long *ii = lin + (size_t)b * W;
+            int succ[2], ns = 0, t;
+            const RInst *term = &ins[F->bend[b] - 1];
+            if (F->tgt[F->bend[b] - 1] >= 0 &&
+                (term->op == RM_JMP || term->op == RM_BR || term->op == RM_CMPBR))
+                succ[ns++] = F->bof[F->tgt[F->bend[b] - 1]];
+            /* The RMIR stream is laid out in the order the builder walks
+             * the CFG (a worklist from block 0), so the block after `b`
+             * in that stream is *not* the fall-through.  The fall-through
+             * is the block whose source range starts where `b` ends. */
+            if (term->op != RM_JMP && term->op != RM_RET) {
+                int fs = F->ftsucc[b];
+                if (fs >= 0 && ns < 2) succ[ns++] = fs;
+            }
+            for (t = 0; t < W; t++) {
+                unsigned long long v = 0;
+                for (k = 0; k < ns; k++) v |= lin[(size_t)succ[k] * W + t];
+                if (v != oo[t]) { oo[t] = v; changed = 1; }
+            }
+            for (t = 0; t < W; t++) {
+                unsigned long long v = luse[(size_t)b * W + t] |
+                    (oo[t] & ~ldef[(size_t)b * W + t]);
+                if (v != ii[t]) { ii[t] = v; changed = 1; }
+            }
+        }
+    } while (changed && --guard > 0);
+    if (guard <= 0) {
+        free(lin); free(lout); free(luse); free(ldef);
+        return -1;
+    }
+    /* intervals */
+    for (i = 0; i < nv; i++) { F->defpos[i] = -1; F->lastuse[i] = -1; }
+    for (i = 0; i < n; i++) {
+        const RInst *r = &ins[i];
+        if (r->defs_dst && r->op != RM_PHI && r->dst >= 0 && r->dst < nv) {
+            if (F->defpos[r->dst] < 0) F->defpos[r->dst] = i;
+        }
+        for (j = 0; j < r->nsrc && j < 2; j++)
+            if (r->src[j] >= 0 && r->src[j] < nv) F->lastuse[r->src[j]] = i;
+        if (r->args)
+            for (j = 0; j < r->nargs; j++)
+                if (r->args[j] >= 0 && r->args[j] < nv) F->lastuse[r->args[j]] = i;
+    }
+    for (b = 0; b < nblk; b++) {
+        for (i = 0; i < nv; i++) {
+            if (RME_BGET(lin + (size_t)b * W, i) ||
+                RME_BGET(lout + (size_t)b * W, i)) {
+                if (F->lastuse[i] < F->bend[b] - 1) F->lastuse[i] = F->bend[b] - 1;
+                if (F->defpos[i] < 0 || F->bstart[b] < F->defpos[i])
+                    F->defpos[i] = F->bstart[b];
+            }
+        }
+    }
+    for (i = 0; i < nv; i++) {
+        if (F->defpos[i] < 0 && F->lastuse[i] < 0) continue;   /* dead */
+        if (F->defpos[i] < 0) F->defpos[i] = 0;
+        if (F->lastuse[i] < F->defpos[i]) F->lastuse[i] = F->defpos[i];
+    }
+    free(lin); free(lout); free(luse); free(ldef);
+    return 0;
+}
+
+/* Linear scan, no splitting: values that do not fit are spilled to the words
+ * past the C locals.  A value whose range is longer than the one holding a
+ * register is the one spilled (the standard choice); the number of spill loads
+ * is then bounded by the number of uses, not by the function size. */
+static int rme_alloc(RmeFn *F, int local_size) {
+    int *order = 0, *active = 0;
+    int nv = F->nv, i, j, na = 0;
+    int used[RME_NREG];
+    if (nv <= 0) return 0;
+    order = (int *)malloc((size_t)(nv > 0 ? nv : 1) * sizeof(int));
+    active = (int *)malloc((size_t)(nv + 1) * sizeof(int));
+    if (!order || !active) { free(order); free(active); return -1; }
+    for (i = 0; i < nv; i++) { F->reg[i] = -1; F->spill[i] = -1; }
+    F->nspill = 0;
+    {
+        int m = 0;
+        for (i = 0; i < nv; i++)
+            if (F->defpos[i] >= 0 && F->lastuse[i] >= 0) order[m++] = i;
+        nv = m;
+    }
+    for (i = 1; i < nv; i++) {          /* insertion sort by first definition */
+        int v = order[i], k = i - 1;
+        while (k >= 0 && F->defpos[order[k]] > F->defpos[v]) {
+            order[k + 1] = order[k];
+            k--;
+        }
+        order[k + 1] = v;
+    }
+    for (i = 0; i < nv; i++) {
+        int v = order[i], pick = -1;
+        for (j = 0; j < RME_NREG; j++) used[j] = 0;
+        {
+            int w = 0;
+            for (j = 0; j < na; j++) {
+                int u = active[j];
+                if (F->lastuse[u] < F->defpos[v]) continue;      /* expired */
+                if (F->reg[u] >= 0) used[F->reg[u]] = 1;
+                active[w++] = u;
+            }
+            na = w;
+        }
+        for (j = 0; j < RME_NREG; j++) if (!used[j]) { pick = j; break; }
+        if (pick < 0) {
+            int victim = -1;
+            for (j = 0; j < na; j++)
+                if (victim < 0 || F->lastuse[active[j]] > F->lastuse[victim])
+                    victim = j;
+            if (victim >= 0 && F->lastuse[active[victim]] > F->lastuse[v]) {
+                int u = active[victim];
+                F->spill[u] = local_size + 4 * F->nspill++;
+                F->reg[u] = -1;
+                active[victim] = -1;
+                {
+                    int w = 0;
+                    for (j = 0; j < na; j++) {
+                        int uu = active[j];
+                        if (uu < 0) continue;
+                        if (F->reg[uu] >= 0) used[F->reg[uu]] = 1;
+                        active[w++] = uu;
+                    }
+                    na = w;
+                }
+                for (j = 0; j < RME_NREG; j++) used[j] = 0;
+                for (j = 0; j < na; j++)
+                    if (F->reg[active[j]] >= 0) used[F->reg[active[j]]] = 1;
+                for (j = 0; j < RME_NREG; j++) if (!used[j]) { pick = j; break; }
+            }
+            if (pick < 0) {
+                F->spill[v] = local_size + 4 * F->nspill++;
+                continue;
+            }
+        }
+        F->reg[v] = pick;
+        active[na++] = v;
+    }
+    free(order); free(active);
+    return F->nspill;
+}
+
+/* Emit one function in register-machine form into `b`.  Returns 1 when the
+ * function was taken, 0 when it was left to the stack machine (nothing is
+ * written in that case). */
+static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg) {
+    MirFunc m;
+    RmPhiPlan plan;
+    RInst *ins = 0;
+    RmeFn F;
+    AsmBuffer tb;
+    int n = 0, nv = 0, rc, i, j, cap, taken = 0, nspill;
+    memset(&m, 0, sizeof m);
+    memset(&plan, 0, sizeof plan);
+    memset(&F, 0, sizeof F);
+    if (g_rme_stats < 0) rme_stats_init();
+    if (f == 0 || f->code_count <= 0) return 0;
+    if (local_size < 0 || local_size > 4000) return 0;
+    if (mir_build(f, &m) != 0 || m.blk_count <= 0) goto done;
+    if (ark_rmir_plan(f, &m, &plan, 1) != 0) goto done;
+    cap = (int)f->code_count * 2 + 16 + plan.nstores;
+    ins = (RInst *)calloc((size_t)cap, sizeof(RInst));
+    if (ins == 0) goto done;
+    rc = ark_rmir_build(f, &m, ins, cap, &n, &nv, &plan, 1);
+    if (rc != RM_OK || n <= 0) goto done;
+    if (!rme_eligible(f, ins, n)) goto done;
+    if (rme_slotize(ins, n, &nv, local_size) != 0) goto done;
+    if (nv > 8192 || n > 20000) goto done;
+
+    F.ins = ins; F.n = n; F.nv = nv;
+    F.bof = (int *)calloc((size_t)n, sizeof(int));
+    F.tgt = (int *)malloc((size_t)n * sizeof(int));
+    F.bstart = (int *)malloc((size_t)(m.blk_count + 1) * sizeof(int));
+    F.bend = (int *)malloc((size_t)(m.blk_count + 1) * sizeof(int));
+    F.defpos = (int *)calloc((size_t)(nv > 0 ? nv : 1), sizeof(int));
+    F.lastuse = (int *)calloc((size_t)(nv > 0 ? nv : 1), sizeof(int));
+    F.reg = (int *)calloc((size_t)(nv > 0 ? nv : 1), sizeof(int));
+    F.spill = (int *)calloc((size_t)(nv > 0 ? nv : 1), sizeof(int));
+    if (!F.bof || !F.tgt || !F.bstart || !F.bend || !F.defpos ||
+        !F.lastuse || !F.reg || !F.spill) goto done;
+    F.nblk = m.blk_count;
+    for (i = 0; i < F.nblk; i++) { F.bstart[i] = n; F.bend[i] = -1; }
+    for (i = 0; i < n; i++) {
+        int bl = ins[i].blk;
+        if (bl < 0 || bl >= F.nblk) goto done;
+        F.bof[i] = bl;
+        if (i < F.bstart[bl]) F.bstart[bl] = i;
+        if (i > F.bend[bl]) F.bend[bl] = i;
+    }
+    for (i = 0; i < F.nblk; i++) {
+        if (F.bend[i] < 0) { F.bstart[i] = F.bend[i] = 0; continue; }
+        F.bend[i] += 1;
+    }
+    /* Layout order.  The RMIR stream is a worklist walk of the CFG, so its
+     * order is not a valid linearisation: the block after a conditional
+     * branch is not necessarily its fall-through.  The source order is
+     * one, and it is the one the stack machine emits in: sort the blocks
+     * by where they start in the source, refuse anything whose blocks are
+     * not a contiguous cover of it, and emit in that order.  Every
+     * conditional branch then falls through to the block that really
+     * follows it. */
+    F.lay = (int *)malloc((size_t)(F.nblk > 0 ? F.nblk : 1) * sizeof(int));
+    F.laypos = (int *)malloc((size_t)(F.nblk > 0 ? F.nblk : 1) * sizeof(int));
+    F.ftsucc = (int *)malloc((size_t)(F.nblk > 0 ? F.nblk : 1) * sizeof(int));
+    if (!F.lay || !F.laypos || !F.ftsucc) goto done;
+    for (i = 0; i < F.nblk; i++) { F.lay[i] = i; F.laypos[i] = i; }
+    for (i = 1; i < F.nblk; i++) {          /* insertion sort by IR start */
+        int v = F.lay[i], k = i - 1;
+        while (k >= 0 && m.blk[F.lay[k]].start > m.blk[v].start) {
+            F.lay[k + 1] = F.lay[k];
+            k--;
+        }
+        F.lay[k + 1] = v;
+    }
+    for (i = 0; i < F.nblk; i++) F.laypos[F.lay[i]] = i;
+    for (i = 0; i < F.nblk; i++) {
+        const MirBlock *B = &m.blk[F.lay[i]];
+        if (B->start != (i == 0 ? 0 : m.blk[F.lay[i - 1]].end)) goto done;
+    }
+    for (i = 0; i < F.nblk; i++) {
+        int c, fs = -1;
+        for (c = 0; c < F.nblk; c++)
+            if (c != i && m.blk[c].start == m.blk[i].end) { fs = c; break; }
+        F.ftsucc[i] = fs;
+    }
+    for (i = 0; i < F.nblk; i++) {
+        int t = F.bend[i] - 1;
+        if (F.bend[i] <= F.bstart[i]) continue;
+        if ((ins[t].op == RM_BR || ins[t].op == RM_CMPBR) && F.ftsucc[i] < 0)
+            goto done;      /* a conditional branch with nowhere to fall */
+    }
+    for (i = 0; i < n; i++) {
+        const RInst *r = &ins[i];
+        F.tgt[i] = -1;
+        if (r->op == RM_JMP || r->op == RM_BR || r->op == RM_CMPBR) {
+            F.tgt[i] = rme_labpos(ins, n, r->val);
+            if (F.tgt[i] < 0) goto done;
+        }
+    }
+    F.W = (nv + 63) / 64;
+    if (F.W < 1) F.W = 1;
+    if (rme_liveness(&F) != 0) goto done;
+    nspill = rme_alloc(&F, local_size);
+    if (nspill < 0) goto done;
+    F.nspill = nspill;
+    F.frame = (local_size + 4 * nspill + 7) & ~7;
+    if (F.frame > 4000) goto done;
+
+    /* ----------------------------- emission ----------------------------- */
+    asmbuf_init(&tb);
+    asmbuf_puts(&tb, f->name);
+    asmbuf_puts(&tb, ":\n");
+    if (dbg) asmbuf_puts(&tb, "    .cfi_startproc\n");
+    asmbuf_puts(&tb, "    PUSH {r4, r5, r6, r7, r8, r9, r10, lr}\n");
+    if (F.frame > 0) emit_sp_adjust(&tb, F.frame, 1);
+    asmbuf_puts(&tb, "    MOV r6, sp\n");
+    /* home the incoming argument registers before anything reads them */
+    for (i = 0; i < n; i++) {
+        const RInst *r = &ins[i];
+        int w, aren;
+        char t[64];
+        if ((r->op != RM_PARAM && r->op != RM_GETARG) || !r->defs_dst) continue;
+        w = (int)((r->aux >> 8) & 0xFF);
+        if (w == 0) w = 4;
+        aren = (int)(r->aux & 0xFF);
+        if (r->op == RM_PARAM && r->dst >= 0 && F.reg[r->dst] >= 0) {
+            snprintf(t, sizeof t, "    MOV r%d, r%d\n", rme_pool[F.reg[r->dst]], aren);
+            asmbuf_puts(&tb, t);
+        } else if (r->op == RM_PARAM) {
+            if (r->dst >= 0 && F.spill[r->dst] >= 0)
+                rme_str_off(&tb, rme_st_mn(w), aren, F.spill[r->dst]);
+        } else if (r->val >= 0 && r->val <= 4095) {
+            rme_str_off(&tb, rme_st_mn(w), aren, (int)r->val);
+        }
+    }
+    {
+    int li;
+    for (li = 0; li < F.nblk; li++) {        /* layout order, not stream */
+        int lb = F.lay[li];
+        for (i = F.bstart[lb]; i < F.bend[lb]; i++) {
+        const RInst *r = &ins[i];
+        int d, a, c, w, uns;
+        char t[192];
+        switch (r->op) {
+        case RM_NOP:
+            break;
+        case RM_LABEL:
+            emit_label(&tb, f->name, (int)r->val);
+            break;
+        case RM_MOVI:
+            d = rme_def_reg(&F, r->dst);
+            emit_mov_imm(&tb, d, (int)r->val);
+            rme_store_dst(&F, &tb, r->dst, d);
+            break;
+        case RM_LEA:
+            d = rme_def_reg(&F, r->dst);
+            if (rme_imm8((unsigned)r->val)) {
+                snprintf(t, sizeof t, "    ADD r%d, r6, #%d\n", d, (int)r->val);
+                asmbuf_puts(&tb, t);
+            } else {
+                emit_mov_imm(&tb, d, (int)r->val);
+                snprintf(t, sizeof t, "    ADD r%d, r6, r%d\n", d, d);
+                asmbuf_puts(&tb, t);
+            }
+            rme_store_dst(&F, &tb, r->dst, d);
+            break;
+        case RM_LOAD: {
+            w = (int)(r->aux & 0xFF);
+            if (w == 0) w = 4;
+            uns = (r->aux & 0x100) != 0;
+            d = rme_def_reg(&F, r->dst);
+            rme_ldr_off(&tb, rme_ld_mn(w, uns), d, (int)r->val);
+            rme_store_dst(&F, &tb, r->dst, d);
+            break;
+        }
+        case RM_STORE:
+            w = (int)(r->aux & 0xFF);
+            if (w == 0) w = 4;
+            a = rme_use_reg(&F, &tb, r->src[0], 0);
+            if (a < 0) break;
+            if (r->name) {
+                emit_gvar_addr32(&tb, 1, r->name);
+                snprintf(t, sizeof t, "    %s r%d, [r1]\n", rme_st_mn(w), a);
+                asmbuf_puts(&tb, t);
+            } else {
+                rme_str_off(&tb, rme_st_mn(w), a, (int)r->val);
+            }
+            break;
+        case RM_LOADSYM:
+            emit_gvar_addr32(&tb, 0, r->name);
+            d = rme_def_reg(&F, r->dst);
+            snprintf(t, sizeof t, "    LDR r%d, [r0]\n", d);
+            asmbuf_puts(&tb, t);
+            rme_store_dst(&F, &tb, r->dst, d);
+            break;
+        case RM_LEASYMBOL:
+            d = rme_def_reg(&F, r->dst);
+            emit_gvar_addr32(&tb, d, r->name);
+            rme_store_dst(&F, &tb, r->dst, d);
+            break;
+        case RM_LEAFUNC:
+            d = rme_def_reg(&F, r->dst);
+            snprintf(t, sizeof t, "    LDR r%d, =%s\n", d, r->name);
+            asmbuf_puts(&tb, t);
+            rme_store_dst(&F, &tb, r->dst, d);
+            break;
+        case RM_LEASTR:
+            d = rme_def_reg(&F, r->dst);
+            snprintf(t, sizeof t, "    LDR r%d, =.L_str_%d\n", d, (int)r->val);
+            asmbuf_puts(&tb, t);
+            rme_store_dst(&F, &tb, r->dst, d);
+            break;
+        case RM_ALU:
+            d = rme_def_reg(&F, r->dst);
+            a = rme_use_reg(&F, &tb, r->src[0], 0);
+            c = rme_use_reg(&F, &tb, r->src[1], 1);
+            if (a < 0 || c < 0) break;
+            rme_alu(&tb, r->aux & ~0x100, (r->aux & 0x100) != 0, d, a, c);
+            rme_store_dst(&F, &tb, r->dst, d);
+            break;
+        case RM_DIV:
+            d = rme_def_reg(&F, r->dst);
+            a = rme_use_reg(&F, &tb, r->src[0], 0);
+            c = rme_use_reg(&F, &tb, r->src[1], 1);
+            if (a < 0 || c < 0) break;
+            snprintf(t, sizeof t, "    %s r%d, r%d, r%d\n",
+                     r->aux ? "UDIV" : "SDIV", d, a, c);
+            asmbuf_puts(&tb, t);
+            rme_store_dst(&F, &tb, r->dst, d);
+            break;
+        case RM_MOD:
+            d = rme_def_reg(&F, r->dst);
+            a = rme_use_reg(&F, &tb, r->src[0], 0);
+            c = rme_use_reg(&F, &tb, r->src[1], 1);
+            if (a < 0 || c < 0) break;
+            rme_alu(&tb, (int)TOK_MOD, r->aux != 0, d, a, c);
+            rme_store_dst(&F, &tb, r->dst, d);
+            break;
+        case RM_ALU1:
+            d = rme_def_reg(&F, r->dst);
+            a = rme_use_reg(&F, &tb, r->src[0], 0);
+            if (a < 0) break;
+            switch (r->aux & ~0x100) {
+            case (int)TOK_MINUS:
+                snprintf(t, sizeof t, "    RSB r%d, r%d, #0\n", d, a);
+                break;
+            case (int)TOK_BNOT:
+                snprintf(t, sizeof t, "    MVN r%d, r%d\n", d, a);
+                break;
+            default:            /* TOK_NOT */
+                snprintf(t, sizeof t,
+                         "    CMP r%d, #0\n    ITE EQ\n"
+                         "    MOVEQ r%d, #1\n    MOVNE r%d, #0\n", a, d, d);
+                break;
+            }
+            asmbuf_puts(&tb, t);
+            rme_store_dst(&F, &tb, r->dst, d);
+            break;
+        case RM_TRUNC:
+            d = rme_def_reg(&F, r->dst);
+            a = rme_use_reg(&F, &tb, r->src[0], 0);
+            if (a < 0) break;
+            if (r->val == 8)
+                snprintf(t, sizeof t, "    %s r%d, r%d\n",
+                         r->aux ? "UXTB" : "SXTB", d, a);
+            else if (r->val == 16)
+                snprintf(t, sizeof t, "    %s r%d, r%d\n",
+                         r->aux ? "UXTH" : "SXTH", d, a);
+            else
+                snprintf(t, sizeof t, "    MOV r%d, r%d\n", d, a);
+            asmbuf_puts(&tb, t);
+            rme_store_dst(&F, &tb, r->dst, d);
+            break;
+        case RM_LOADIDX:
+            w = (int)r->val;
+            d = rme_def_reg(&F, r->dst);
+            a = rme_use_reg(&F, &tb, r->src[0], 0);
+            c = rme_use_reg(&F, &tb, r->src[1], 1);
+            if (a < 0 || c < 0) break;
+            if (w == 4)
+                snprintf(t, sizeof t, "    LDR r%d, [r%d, r%d, LSL #2]\n", d, a, c);
+            else if (w == 2)
+                snprintf(t, sizeof t, "    LDRSH r%d, [r%d, r%d, LSL #1]\n", d, a, c);
+            else
+                snprintf(t, sizeof t, "    LDRB r%d, [r%d, r%d]\n", d, a, c);
+            asmbuf_puts(&tb, t);
+            rme_store_dst(&F, &tb, r->dst, d);
+            break;
+        case RM_STOREIDX:
+            w = (int)r->val;
+            a = rme_use_reg(&F, &tb, r->src[0], 0);   /* address */
+            c = rme_use_reg(&F, &tb, r->src[1], 1);   /* value   */
+            if (a < 0 || c < 0) break;
+            snprintf(t, sizeof t, "    %s r%d, [r%d]\n", rme_st_mn(w), c, a);
+            asmbuf_puts(&tb, t);
+            break;
+        case RM_CALL:
+            for (j = 0; j < r->nargs; j++) {
+                int v = r->args[j];
+                if (v >= 0 && v < nv && F.reg[v] >= 0)
+                    snprintf(t, sizeof t, "    MOV r%d, r%d\n", j, rme_pool[F.reg[v]]);
+                else if (v >= 0 && v < nv && F.spill[v] >= 0)
+                    snprintf(t, sizeof t, "    LDR r%d, [r6, #%d]\n", j, F.spill[v]);
+                else
+                    snprintf(t, sizeof t, "    MOV r%d, #0\n", j);
+                asmbuf_puts(&tb, t);
+            }
+            snprintf(t, sizeof t, "    BL %s\n", r->name);
+            asmbuf_puts(&tb, t);
+            if (r->defs_dst && r->dst >= 0) {
+                if (F.reg[r->dst] >= 0) {
+                    snprintf(t, sizeof t, "    MOV r%d, r0\n", rme_pool[F.reg[r->dst]]);
+                    asmbuf_puts(&tb, t);
+                } else if (F.spill[r->dst] >= 0) {
+                    rme_str_off(&tb, "STR", 0, F.spill[r->dst]);
+                }
+            }
+            break;
+        case RM_BR:
+            a = rme_use_reg(&F, &tb, r->src[0], 0);
+            if (a < 0) break;
+            /* CMP + B<cc>, never CBZ: CBZ reaches 62 bytes forward and
+             * nothing else, and the distance to a forward label is not
+             * known until every instruction after it is sized.  A
+             * two-instruction branch is always in range, and the
+             * assembler picks the wide form when it has to. */
+            snprintf(t, sizeof t, "    CMP r%d, #0\n    %s .L_%s_%d\n",
+                     a, r->aux ? "BNE" : "BEQ", f->name, (int)r->val);
+            asmbuf_puts(&tb, t);
+            break;
+        case RM_CMPBR:
+            a = rme_use_reg(&F, &tb, r->src[0], 0);
+            if (a < 0) break;
+            emit_mov_imm(&tb, 3, (int)r->val);
+            snprintf(t, sizeof t, "    CMP r%d, r3\n    BEQ .L_%s_%d\n",
+                     a, f->name, r->aux);
+            asmbuf_puts(&tb, t);
+            break;
+        case RM_JMP:
+            snprintf(t, sizeof t, "    B .L_%s_%d\n", f->name, (int)r->val);
+            asmbuf_puts(&tb, t);
+            break;
+        case RM_PHI:
+            break;                     /* the edge copies carry the value */
+        case RM_PEDGE:
+            d = rme_def_reg(&F, r->dst);
+            a = rme_use_reg(&F, &tb, r->src[0], 0);
+            if (a >= 0 && a != d) {
+                snprintf(t, sizeof t, "    MOV r%d, r%d\n", d, a);
+                asmbuf_puts(&tb, t);
+            }
+            rme_store_dst(&F, &tb, r->dst, d);
+            break;
+        case RM_RET:
+            if (r->nsrc > 0 && r->src[0] >= 0) {
+                a = rme_use_reg(&F, &tb, r->src[0], 0);
+                if (a >= 0 && a != 0) {
+                    snprintf(t, sizeof t, "    MOV r0, r%d\n", a);
+                    asmbuf_puts(&tb, t);
+                }
+            } else {
+                asmbuf_puts(&tb, "    MOV r0, #0\n");
+            }
+            asmbuf_puts(&tb, "    MOV sp, r6\n");
+            if (F.frame > 0) emit_sp_adjust(&tb, F.frame, 0);
+            asmbuf_puts(&tb, "    POP {r4, r5, r6, r7, r8, r9, r10, pc}\n");
+            break;
+        case RM_GETARG:
+        case RM_PARAM:
+            break;                     /* homed in the prologue */
+        default:
+            goto done_emit;
+        }
+        }
+    }
+    }
+    /* a function whose last block does not end in RET still needs an epilogue;
+     * when it does, this one is unreachable but harmless. */
+    if (ins[n - 1].op != RM_RET) {
+        asmbuf_puts(&tb, "    MOV r0, #0\n");
+        asmbuf_puts(&tb, "    MOV sp, r6\n");
+        if (F.frame > 0) emit_sp_adjust(&tb, F.frame, 0);
+        asmbuf_puts(&tb, "    POP {r4, r5, r6, r7, r8, r9, r10, pc}\n");
+    }
+    if (dbg) {
+        asmbuf_puts(&tb, "    .cfi_endproc\n");
+        asmbuf_puts(&tb, ".size ");
+        asmbuf_puts(&tb, f->name);
+        asmbuf_puts(&tb, ", .-");
+        asmbuf_puts(&tb, f->name);
+        asmbuf_putc(&tb, '\n');
+    }
+    asmbuf_puts(b, tb.buf);
+    taken = 1;
+
+done_emit:
+done:
+    if (g_rme_stats) {
+        fprintf(stderr, "rmemit %s %s ir=%d rmir=%d\n",
+                taken ? "taken" : "left", f && f->name ? f->name : "?",
+                f ? (int)f->code_count : 0, taken ? n : 0);
+    }
+    free(F.bof); free(F.tgt); free(F.bstart); free(F.bend);
+    free(F.defpos); free(F.lastuse); free(F.reg); free(F.spill);
+    free(F.lay); free(F.laypos); free(F.ftsucc);
+    free(ins);
+    rm_plan_free(&plan);
+    return taken;
+}
+#endif /* ARKCC_FEATURE_RM_EMIT */
+
+
 #if ARKCC_FEATURE_VREGEMIT
 
 /* ------------- V-5-a routing: which functions the vreg emitter may take ----
@@ -19498,6 +20430,18 @@ static char *codegen_arm(IrProgram *prog) {
         if (ark_rmir_wanted()) ark_rmir_census(f);
 #endif
         fstart = buf.len;
+#if ARKCC_FEATURE_RM_EMIT
+        /* 0.9.3 alpha-5: the register-machine emitter.  A function is
+         * taken whole or not at all: ark_rmemit_function refuses anything
+         * it does not model and writes nothing, so a refused function is
+         * byte-identical to a build without the switch.  A taken one emits
+         * its own prologue/epilogue, which is why the text passes are
+         * skipped right after. */
+        if (g_config.enable_opt_rmemit && !fn_user_asm) {
+            if (ark_rmemit_function(&buf, f, local_size, dbg))
+                goto arm_skip_text_opts;
+        }
+#endif
 #if ARKCC_FEATURE_OPT_VEMIT
         /* V-6 admission is decided before the prologue: a refused function
          * takes the generic path and is byte-identical to a build without

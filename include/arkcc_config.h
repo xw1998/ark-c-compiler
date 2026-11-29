@@ -818,6 +818,25 @@
 # endif
 #endif
 
+/* ARKCC_FEATURE_RM_EMIT: the 0.9.3 alpha-5 register-machine emitter
+ * (-fopt-rmemit, docs/EXPR_MODEL.md section 74).  Takes a whole function
+ * from the value form of RMIR and emits register code instead of the stack
+ * machine, which is where the 1.67x against armcc lives (75% of the gap is
+ * values that never sat in a register).  Off by default; a function it does
+ * not model is left to the stack machine and the text is byte-identical to a
+ * build without the switch.
+ *
+ * It reads RMIR, so a build without ARKCC_FEATURE_RMIR cannot carry it; the
+ * derived default is off whenever RMIR is off, on the same rule as the rest
+ * of the family above.  The board profile drops it as well. */
+#ifndef ARKCC_FEATURE_RM_EMIT
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_RMIR
+#   define ARKCC_FEATURE_RM_EMIT 0     /* 板上裁掉：只在宿主/交叉编译用 */
+# else
+#   define ARKCC_FEATURE_RM_EMIT 1
+# endif
+#endif
+
 /* ARKCC_FEATURE_IPO: --ipo / -flto, whole-program compilation (src/ipo.c).
  *
  * One front end run per input file inside one process, all units' IR
