@@ -6813,3 +6813,374 @@ make test-rmir
 
 (This section only freezes; it does not implement. The next work session starts at step 1 of 64.3,
 the eligibility mask, and must clear the ceiling gate of 64.5 first.)
+
+---
+
+### 65 0.9.2 alpha-4b per-slot value forming: judged not_passed_as_frozen on its upper bound, before implementation
+
+#### 65.1 Only step 1 of 64.3 was written
+
+Step 1 of 64.3 is the eligibility mask, and its rule 6 says diagnostics come before emission.
+That is all this slice did:
+
+- `ark_valslot_census()` (`src/backend/arm/backend_arm.c`): for every function and every frame
+  slot it computes `elig` and counts the IR reads/writes on each side. **Read-only** - the `.s`
+  does not change by a byte because of it.
+- Three counter lines: `rmir-valslot <name>: slots= mem= reads= writes= memreads= memwrites=`
+  (strict mask), `rmir-valslotw <name>: ...` (with the width model of 64.3 rule 4), and the
+  per-TU aggregates `rmir-valslot:` / `rmir-valslotw:`.
+
+Steps 2-5 (mixed form, widths, `volatile` segmentation, phi over valued slots only) are **not
+written**. The next three sections are why they are not worth writing.
+
+#### 65.2 The ceiling gate passes, and passes wide
+
+64.5's ceiling gate asks how many functions have a non-empty `elig`. The answer:
+
+| Set | Functions | `elig` non-empty |
+| --- | --- | --- |
+| whole corpus (95 TUs) | 212 | **212** |
+| the floor tool's priced set (`spills8 <= 4`) | 206 instances / 204 names | **204 / 204** |
+
+So the 180 gate is vacuous: **every function has at least one eligible slot**. That is exactly
+the sign that the gate asked the wrong question - "is there an eligible slot" was never the
+bottleneck; "how much traffic runs on those slots" is.
+
+#### 65.3 The removable traffic is 662, and 619 reads stay in memory
+
+Under the strict mask the priced set has 1,185 eligible slots and 134 ineligible ones, and the IR
+memory traffic splits like this:
+
+| | eligible (could be valued) | ineligible (stays in memory) |
+| --- | --- | --- |
+| reads (`PUSH_VAR`) | **396** | **619** |
+| writes (`STORE`) | **266** | 70 |
+
+In other words **61% of the slot reads are not on eligible slots at all**: the `__IO` locals, the
+address-taken struct fields, the 64-bit and wide slots are where the reads live. alpha-4b can
+delete 396 + 266 = 662 instructions, not the 1,256 that 63.7's linear extrapolation implied.
+
+#### 65.4 Upper-bound proof: even giving both extras away, it cannot reach 6,600
+
+The strict mask cannot say which `PEDGE` and `GETARG` go away, but both have hard ceilings:
+
+- `PEDGE` counts **278** (the priced set of 63.6). A stack position holding a memory slot still
+  needs its edge store, so 278 is the optimistic "all of them vanish" bound.
+- `GETARG` counts 189, of which **172** carry a width of four in `aux` - the value form turns a
+  four-byte parameter into `RM_PARAM` (cost 0), so at most 172 go.
+- The 396 / 266 for `LOAD` / `STORE` are exact: they are counted read by read, attributed to slots.
+
+The best case is therefore
+
+```
+7,776 - (396 + 266 + 172 + 278) = 7,776 - 1,112 = 6,664
+```
+
+**6,664 > 6,600** (64.5's D5). And that is an *upper* bound: `PEDGE` cannot all vanish, and the
+width model adds positive `TRUNC`/`SEXT` cost (65.5). So alpha-4b cannot meet its own frozen
+criterion, and that is decidable without writing steps 2-5.
+
+#### 65.5 The width model buys 29 reads
+
+Rule 4 of 64.3 folds 8/16-bit slots into the value model. The second reading of the same census
+(`rmir-valslotw`) says what that is worth:
+
+| Mask | eligible slots | ineligible | eligible reads | memory reads |
+| --- | --- | --- | --- | --- |
+| strict (four bytes) | 1,185 | 134 | 432 | 995 |
+| with the width model | 1,206 | 113 | 461 | 966 |
+
+**21 more slots, 29 more reads.** The corpus' 8/16-bit locals are mostly `volatile` or
+address-taken anyway, so width is not what disqualifies them. The width model costs more to build
+(`TRUNC`/`SEXT` signedness, `IR_STORE` width semantics, the fixture matrix) than it returns.
+
+#### 65.6 Verdict and disposition
+
+**`not_passed_as_frozen`**, on withdrawal term 2 of 64.5 (coverage met, D5 not), and decided
+**before implementation**: section 59 walked the same road for alpha-3 (bound 7,631 > 6,654,
+withdrawn unwritten), and this is stronger - it is not a measured bound that overshoots, it is the
+**upper** bound that does.
+
+Disposition:
+
+- Steps 2-5 are not implemented; `src/backend/arm/backend_arm.c` keeps only the read-only census
+  and the three counter lines.
+- Default behaviour is unchanged: with `ARKCC_RMIR_VAL` unset the `.s` is byte-identical
+  (9,588 insns / 354,989 B) and `verify_bad` stays 0.
+- Section 10 of `make test-rmir` pins every number of 65.2-65.4, including the inequality
+  `6,664 > 6,600` - the verdict itself is gated, so nobody can edit a number without editing the
+  conclusion.
+
+#### 65.7 Re-pricing: alpha-4b and alpha-5 have to be one slice
+
+Putting 63.7's two items side by side makes the arithmetic plain:
+
+| Item | Instructions | Source |
+| --- | --- | --- |
+| today's bound on the emission set | 7,776 | 63.6 |
+| alpha-4b ceiling (reads + writes on eligible slots) | -662 | 65.3 |
+| alpha-4b extras (`PEDGE` + four-byte `GETARG`) | -450 | 65.4 (upper bound) |
+| alpha-5 (`LDM`/`STM` fusion, `IT` blocks, 16-bit Thumb) | -318 to -600 | 62.4 / 63.7 |
+| D5 target | 6,200 | 62.5 |
+| armcc on the same corpus | 5,619 | 62.1 |
+
+- alpha-4b alone: 6,664 (upper bound) - not met.
+- alpha-4b plus alpha-5 at the low end: 6,664 - 318 = **6,346** - still not met.
+- alpha-4b plus alpha-5 at the high end: 6,664 - 600 = **6,064** - met, and still 445 above armcc.
+
+Conclusion: **the next cut has to be one cut** - per-slot value forming and instruction selection
+land together, still against 6,200 (the text criterion waits for the emitter). And alpha-5's 600
+is not a guess: 62.4 already counted `PUSH`/`POP` on this same corpus (armcc 156, ours 1,169), so
+the fusion has a physical counterpart. That slice needs its own pre-registration (section 66).
+
+#### 65.8 Reproduction
+
+```
+ARKCC_RMIR_COV=1 ARKCC_RMIR_PHI=1 ARKCC_RMIR_LS=1 ARKCC_RMIR_DUMP=1 \
+    ./arkcc.exe -S <unit>.c        # read rmir-valslot / rmir-valslotw and the aggregates
+python tools/measure_rmir_emit_floor.py ./arkcc.exe   # 7,776 and LOAD/STORE/PEDGE/GETARG
+make test-rmir                  # section 10: 212 / 204 / 396 / 266 / 172 / 6,664 > 6,600
+```
+
+---
+
+### 66 0.9.2 alpha-4b + alpha-5 as one slice: pre-registration (frozen before implementation)
+
+#### 66.1 Why one slice
+
+65.7's arithmetic is hard:
+
+| Item | Instructions |
+| --- | --- |
+| today's bound on the emission set | 7,776 |
+| alpha-4b ceiling (396 eligible reads + 266 writes) | -662 |
+| alpha-4b extras (`PEDGE` 278 + four-byte `GETARG` 172) | -450 |
+| alpha-4b ceiling, total | **6,664** |
+| alpha-5 low end (63.7) | -318 => 6,346 |
+| alpha-5 high end (63.7) | -600 => 6,064 |
+| criterion (62.5's D5) | **6,200** |
+
+alpha-4b alone cannot reach 6,600, and alpha-4b plus alpha-5 at the low end cannot reach 6,200.
+Only both at full delivery land inside the criterion. So **the cut has to be one cut**: per-slot
+value forming (steps 2-5 of 64.3) together with instruction selection (stage B below). The
+criterion stays 6,200 - **it is not relaxed because the slice got bigger**.
+
+#### 66.2 alpha-5 has a physical counterpart
+
+alpha-5 is not a guess. 62.4 counted on this same corpus:
+
+| Shape | armcc | ours | difference |
+| --- | --- | --- | --- |
+| `PUSH` / `POP` (single register) | 156 | 1,169 | 1,013 |
+| multi-register block move (`LDM`/`STM`) | plenty | 0 | - |
+
+1,013 single-register pushes and pops: fusing each ABI-contiguous run into `STM`/`LDM` saves at
+least one instruction per run, which is the most physical part of the 6,200 target. `IT` blocks
+and 16-bit Thumb encodings are the second part, priced at the 318 of 62.4.
+
+#### 66.3 Design (two stages, each independently decidable)
+
+**Stage A: per-slot value forming** (steps 2-5 of 64.3, not one word changed)
+
+1. Per-slot `elig` mask (already implemented as a read-only census).
+2. Mixed form: `elig` slots go through the value map, the rest keep the alpha-3' frame-slot
+   semantics; the two maps do not leak into each other.
+3. `RM_PHI` covers `elig` slots only; ineligible slots keep the phi frame slot (`PEDGE` + `LOAD`).
+4. Width model: `TRUNC` at the definition, `SEXT`/`ZEXT` at the read - **only for width 1 and 2
+   slots that are neither `volatile` nor address-taken**.
+5. `volatile` segmentation: the map is dropped at every barrier (`CALL`, global `STORE`, inline
+   `asm`) and the slot re-`LOAD`ed, segmented per basic block.
+
+**Stage B: instruction selection** (a new pass over the RMIR before emission, three switches)
+
+6. `B1` block-move fusion: a contiguous `PUSH`/`POP` run inside one block, on a contiguous
+   register range, with no control flow or label in between, becomes one `STM`/`LDM`; the `SP`
+   offsets must be contiguous and inside the encoding range, otherwise the whole run is left alone.
+7. `B2` `IT` blocks: a `CMPBR` whose arm is a single instruction becomes `IT` plus conditional
+   execution instead of `BR` plus a jump.
+8. `B3` 16-bit Thumb: small-immediate `MOVI`, two-operand `ALU`, small-offset `LOAD`/`STORE` take
+   the 16-bit encoding when it exists.
+
+All three are **OFF IS OFF**: with the switches off the `.s` is byte-identical to the text before
+this slice.
+
+#### 66.4 Criteria (frozen before implementation)
+
+| # | Criterion | Basis |
+| --- | --- | --- |
+| D1 | **OFF IS OFF**: with neither `ARKCC_RMIR_VAL` nor `ARKCC_RMIR_ISEL` set, the 95 TUs are byte-identical (9,588 / 354,989) | per TU |
+| D2 | threaded set >= 207, `verify_bad = 0`, refusals unchanged (`join` 1, `64-bit` 4) | counts |
+| D3 | **coverage**: functions with a `rmir-valf` line carrying `slots>0` are >= 180 of 206 (204 measured, so there is room to regress) | counts |
+| D4 | **per-slot soundness**: every slot counted by `rmir-valslot` has zero `LOAD`/`STORE` in the RMIR; `rmir-valmem` matches the ineligible slots one to one | counts |
+| D5 | **stage A bound**: `measure_rmir_emit_floor.py` (VAL arm) <= **6,900** (baseline 7,776; stage A ceiling 6,664) | bound |
+| D6 | **combined bound**: the same tool with `ARKCC_RMIR_ISEL=1` <= **6,200** (stage B covers the 464 left by D5) | bound |
+| D7 | gate: `make test-rmir` green + full regression `MAKE_EXIT=0` | gate |
+
+The text criterion (9,588 -> <= 5,619) is **not** in this section: the emitter (steps 2-4 of
+alpha-4) is not wired yet, and text is a conversation for after the bound is met.
+
+#### 66.5 Withdrawal terms (three; any one stops the slice, no re-measuring, no re-wording)
+
+1. **Stage A short**: a measured stage-A bound > 6,900 means the implementation did not land on
+   the memory traffic (the same class of mistake as 61.6 and 65.4). Stop; stage B is not written.
+2. **B1 has no physics**: if B1 saves fewer than 300 instructions (that is, fusion does not bring
+   the 1,169 `PUSH`/`POP` below 1,000), block moves are an ABI/allocator problem and not a
+   selection problem. Stop; B2/B3 are not written.
+3. **D6 not met**: if the bound is still > 6,200 with both stages in, the accumulated gap says the
+   `PEDGE`/`GETARG` ceilings do not hold. Withdraw on this pre-registration and recompute the
+   scale - without touching the criterion.
+
+#### 66.6 Risk disclosure
+
+- **The mixed form is the highest risk** (64.6 lists it): two maps advancing through the same
+  block, `RM_PHI` covering only one side. D4 audits per slot and is the gate for that risk.
+- **`volatile` segmentation risks barrier recognition**: one missed barrier (a variant of
+  `IR_STORE_GLOBAL`, or inline `asm`) makes a `volatile` variable read a stale value.
+  `tests/run_volmem_tests.py` and `run_voldmb_tests.py` already have fixtures; stage A must reuse
+  them and add an explicit "re-read after the barrier" assertion.
+- **B1 risks the `SP` offset**: fusion requires contiguity on the same base; fusing across an `SP`
+  adjustment misaligns the stack. B1's fixtures must include a "`SUB SP` in the middle" negative.
+- **B2/B3 risk the encoding**: a wrong 4-bit `IT` condition mask or a 16-bit Thumb encoding on a
+  register above `r7` does not make the assembler complain, it changes the meaning. Every encoding
+  choice needs a "disassemble and read back" self-check under `tools/`.
+
+#### 66.7 Reproduction (to be filled with the measured numbers)
+
+```
+ARKCC_RMIR_VAL=1 python tools/measure_rmir_emit_floor.py ./arkcc.exe
+ARKCC_RMIR_VAL=1 ARKCC_RMIR_ISEL=1 python tools/measure_rmir_emit_floor.py ./arkcc.exe
+make test-rmir
+```
+
+(This section only freezes; it does not implement. Stage A starts at step 2 of 64.3; B1 starts
+with a block-move counter under `tools/` that measures how many fusable `PUSH`/`POP` runs exist,
+before any emission is touched.)
+
+---
+
+### 67 0.9.2 alpha-4b mixed form: part A implemented, floor 7,776 -> 6,833, D5 met
+
+#### 67.1 What this section does
+
+Section 66.3 lists five steps for part A.  This section writes only steps 2 and 3
+(the mixed form, and `RM_PHI` built for qualified slots only), plus the two repairs
+those steps cannot do without (an edge load, and a dead edge argument).  Steps 4
+(the width model) and 5 (`volatile` segmentation) are not written; 67.6 says why.
+
+The mixed form means **two mappings advance side by side inside one function**.
+
+- A slot that passes the strict mask (four bytes, not `volatile`, no complex
+  addressing, not 64-bit, address never escapes) has each of its definitions
+  become a value, its reads become uses, and its join becomes an `RM_PHI`.
+- A slot that fails the mask keeps alpha-3's frame-slot semantics:
+  `RM_LOAD`/`RM_STORE` plus a phi frame slot.
+- Neither mapping clears the other's map.
+
+#### 67.2 Where the code lives (`src/backend/arm/backend_arm.c`)
+
+| Site | Content |
+| --- | --- |
+| `ark_rmir_slot_ok(f, ns)` | the strict mask: `IR_PUSH_ADDR` disqualifies `s` and `s+1`; a `IR_PUSH_VAR`/`IR_STORE` (width 0 read as 4)/`IR_GETARG` with `w != 4`, `IR_AUX_VOLATILE`, `IR_AUX_COMPLEX` or `IR_AUX_SLOT64` disqualifies the slot |
+| `RmPhiPlan.sok` | the plan carries the mask; `ark_rmir_plan` fills it with `ark_rmir_slot_ok` and folds it into "is the plan usable" |
+| `rm_plan_step(..., sok)` | the plan side uses the same predicate: `PUSH_VAR` needs `sok[si] && slot[si] > 0`, `STORE` needs `sok[si]`, `GETARG` needs `sok[si]` |
+| `ark_rmir_build` value gate | `allow_val && ark_rmir_val() && ssa && plan && plan->ns == ns && plan->sok`; the `ns` floor is aligned with the plan's 4 |
+| `RM_PUSH_VAR` | uses the value only when `val && si in nsv && plan->sok[si] && cur[si] >= 0`, else falls to `RM_LOAD` |
+| `RM_STORE` | writes the map only when `val && sok[si] && stk[d] >= 0`, else emits `RM_STORE` and sets the map to -1 |
+| `RM_GETARG` | sets `cur[si]` to the new value only when `sok[si]` |
+| `IR_CALL`/`IR_STORE_IDX`/`IR_STORE_FLD` | the map-clearing condition gains `&& !val`: a qualified slot's address never escaped, so the map survives the instruction |
+| a slot phi's edge | when `cur[z2] < 0` the edge gets a `RM_LOAD` first (lift the terminator, insert the load, put it back) and the argument is that fresh value; the whole function no longer falls back |
+| dead edge arguments at the end | count `RM_PHI_UNSET`; if any, one `RM_MOVI` is built in `ins[0]` (entry dominates the function) and every UNSET argument points at it |
+| `ark_rmir_census` | adds `rmir-valmem <name>: mem=<n>`, one line per value-formed function, matching `rmir-valslot ... mem=` -- the D4 observation |
+| `ARKCC_RMIR_VALDBG` | `rmir-vjoin`/`rmir-valretry`/`rmir-valno` diagnostics, off by default |
+
+#### 67.3 Readings (same corpus, `/d/tmp/arka` copy, re-checked)
+
+Translation converges:
+
+```
+rmir: functions=212 translated=207 refused=5 ir=17540 covered=16354 inst=15045 verify_bad=0
+rmir-refuse: join=1 64-bit=4
+rmir-val: functions=207 phi=577 param=194 read=400 retry=0
+```
+
+`rmir-valf` prints 207 lines, `rmir-valmem` prints 207 lines, and `rmir-valmem`
+equals `rmir-valslot ... mem=` for every function (0 disagreements) -- D4 holds.
+`PEDGE` is 0 across the covered set.
+
+Floor (`tools/measure_rmir_emit_floor.py`, `ARKCC_RMIR_VAL=1`, the priced set of
+206 functions):
+
+| op | OFF | VAL | cost delta |
+| --- | --- | --- | --- |
+| `LOAD` | 1,019 -> 1,019 | 634 -> 634 | -385 |
+| `STORE` | 353 -> 353 | 94 -> 94 | -259 |
+| `PEDGE` | 278 -> 278 | 0 | -278 |
+| `GETARG` | 189 -> 189 | 0 (`PARAM` 189 -> cost 0) | -189 |
+| `STOREIDX` | 504 -> 561 | 504 -> 534 | -27 |
+| `MOVI` | 3,845 -> 186 | 3,852 -> 381 | +195 |
+| **floor** | **7,776** | **6,833** | **-943** |
+
+-385 - 259 - 278 - 189 - 27 + 195 = -943, and 7,776 - 943 = 6,833: the
+bookkeeping matches the tool's reading op for op.
+
+`OFF IS OFF` still holds: with and without `ARKCC_RMIR_VAL` the 95 units are
+byte-identical (9,588 / 354,989).
+
+#### 67.4 The criteria of 66.4
+
+| # | Criterion | Reading | Result |
+| --- | --- | --- | --- |
+| D1 | OFF IS OFF, 95 units byte-identical | identical | pass |
+| D2 | translated >= 207, `verify_bad=0`, refusals join 1 / 64-bit 4 | 207 / 0 / 1 / 4 | pass |
+| D3 | `rmir-valf` functions >= 180 | 207 | pass |
+| D4 | `rmir-valmem` one-to-one with unqualified slots | 207 lines, 0 disagreements | pass |
+| D5 | VAL-arm floor <= 6,900 | **6,833** | pass |
+| D6 | `ARKCC_RMIR_ISEL=1` <= 6,200 | not wired | untested |
+
+D5 met means 66.5's first withdrawal clause does not fire: part A did land on the
+memory-traffic hotspots, the opposite of the mistake sections 61.6 and 65.4 made.
+
+#### 67.5 The gate
+
+`tests/run_rmir_tests.py`:
+
+- section 9 (alpha-4) rewritten for the mixed form: coverage 207/212, `PEDGE` and
+  `GETARG` at 0, the remaining `STORE`s being 80 unqualified slots plus 13
+  globals, the `val` counts (207/577/194/400/0), and `rmir-phi` 577 slots / 794
+  edge stores.
+- 9c: the floor tool's VAL arm at 6,833 / LOAD 634 / ops 10,972, plus an explicit
+  assertion that 6,833 <= D5 6,900.
+- a new D4 check: `rmir-valmem` lines = 207 and equal to `rmir-valslot ... mem=`
+  for every function.
+- a new section 11: the 943 is recomputed from the frozen constants (service ops
+  minus the `MOVI` the form adds must land on 6,833), so a drifting constant turns
+  the check red.
+- section 10 (the read-only alpha-4b upper bound) is kept: it records section 65's
+  pre-code ceiling reading, `6,664 > 6,600`.
+
+#### 67.6 Why steps 4 and 5 are not written yet
+
+- **Step 4 (width model)**: 65.6 already priced it -- 21 more slots and 29 more
+  reads.  D5 is met with the strict four-byte mask alone, so the width model is not
+  needed to pass, and it would drag in the `TRUNC`/`SEXT`/`ZEXT` value semantics
+  early.  It is reconsidered only if D6 needs it.
+- **Step 5 (`volatile` segmentation)**: the strict mask already excludes `volatile`
+  slots from value forming, so there is no correctness hole before D6; segmentation
+  exists to value `volatile` slots too, an optimisation orthogonal to part A
+  passing.
+
+#### 67.7 The D6 gap arithmetic
+
+6,833 - 6,200 = 633.  Part B of 66.3 has two pieces: B1 block moves (fusing the
+1,169 `PUSH`/`POP`, low end 318) and B2 `IT` / B3 16-bit Thumb (318).  318 + 318 =
+636, a margin of 3 -- part B has to land almost in full, and any discount drops out
+of the criterion.  So the next step is 66.5's second clause: count the fusible
+block moves with a `tools/` counter and see whether the material suffices before
+touching emission.
+
+#### 67.8 Reproduction
+
+```
+ARKCC_RMIR_VAL=1 python tools/measure_rmir_emit_floor.py ./arkcc.exe
+make test-rmir
+```
