@@ -7278,3 +7278,268 @@ gap.
 python tools/measure_block_move.py ./arkcc.exe --per-function
 make test-rmir
 ```
+## 69. S69: alpha-4's ceiling, and the textual branch sweep (-fopt-bnext)
+
+This section does two things: it first **proves alpha-4's "emit by value" route
+unreachable** and closes it under 66.5 clause 3, then opens a new slice -- a
+**textual branch sweep** -- with a frozen pre-registered criterion.
+
+### 69.1 alpha-4 steps 2-4 cannot move the RMIR op count
+
+`tools/measure_rmir_emit_floor.py` has two arms:
+
+- the **VAL arm** (`ARKCC_RMIR_VAL=1`): the world modelled by *value*, which is
+  the world alpha-4 wants;
+- the **OFF arm**: today's default build.
+
+The tool reports the RMIR op histogram and its **floor** (the fewest instructions
+each op can become under ideal instruction selection).  Measured this round on
+the 95-TU corpus:
+
+| op | VAL ops | VAL floor | OFF ops | OFF floor |
+| --- | --- | --- | --- | --- |
+| MOVI | 3,852 | 381 | -- | -- |
+| ALU | 2,044 | 2,044 | -- | -- |
+| ALU1 | 116 | 116 | -- | -- |
+| LABEL | 1,107 | 0 | -- | -- |
+| JMP | 464 | 82 | -- | -- |
+| BR | 478 | 478 | -- | -- |
+| LOAD | 634 | 634 | 1,019 | 1,019 |
+| LOADIDX | 748 | 748 | -- | -- |
+| LOADSYM | 21 | 42 | -- | -- |
+| STORE | 94 | 94 | 353 | 353 |
+| STOREIDX | 504 | 534 | -- | -- |
+| LEASYMBOL | 47 | 94 | -- | -- |
+| LEA | 28 | 56 | -- | -- |
+| TRUNC | 360 | 360 | -- | -- |
+| RET | 274 | 274 | -- | -- |
+| PARAM | 189 | 0 | -- | -- |
+| DIV | 12 | 72 | -- | -- |
+| PEDGE | -- | -- | 278 | 278 |
+| GETARG | -- | -- | 189 | 189 |
+| **total** | **10,972** | **6,833** | **11,887** | **7,776** |
+
+The floor tool **reads RMIR only**: it replaces each op with the fewest
+instructions that op can become and sums.  Alpha-4's steps 2-4 are
+**allocation** (slots to values), **parameters into `r0..r3`** and **emission by
+value** -- all three work *below* the op level and **change no op's count**.
+Since the counts do not move, the reading can only land above the 6,833 floor;
+it is **structurally impossible** to reach 6,200.
+
+### 69.2 Verdict: alpha-4 closed under 66.5 clause 3
+
+- 68.5 said "the 633 must come from alpha-4 steps 2-4"; that was a
+  **pre-registration error** -- those steps do not move the op counts, so they
+  cannot buy 633.
+- 66.5 clause 3's discipline is "keep the criterion, change the path".  This
+  path's ceiling (6,833) is already above D6 (6,200) and armcc (5,619), so the
+  problem is **not that the emitter is badly written, it is that the floor is not
+  low enough**.  An emitter can at most reach 8,767 (below), still 1.5x armcc's
+  5,619.
+- Therefore **alpha-4 steps 2-4 are not implemented**, judged
+  `not_passed_as_frozen` and closed under clause 3.
+
+One number worth recording: the emitting set's text is **7,654** against a floor
+of **6,833**, i.e. a perfect emitter saves at most **821** (9,588 -> 8,767 for
+the whole corpus).  "Text >= floor" is structural, not an estimate.
+
+### 69.3 New slice: textual branch sweep (-fopt-bnext)
+
+With "shape changes" (S9b / 50 / 53, all three measured and failed) and "emit by
+value" (alpha-4, floor unreachable) both off the table, the only route left is
+53.7's conclusion: **keep adding text peepholes on the existing stack-machine
+shape**.  This round picks the **branch sweep**, because it is pure deletion
+with no new encoding risk.
+
+Three rules over the **final text** (after the second `-fopt-addr`, before
+`-fopt-spill`):
+
+- **R1 delete**: when a branch's target label (`B`, conditional branch,
+  `CBZ`/`CBNZ`) appears after the branch and before the next executable
+  instruction, both paths converge immediately, so the branch is **deleted**.
+  Label lines, `.` directives, `.loc` and blank lines are transparent (they emit
+  no code bytes) but **labels are never deleted**.
+- **R2 redirect**: when some label `T` is followed by an unconditional `B U`
+  (`U` another local label), every branch targeting `T` has its target token
+  rewritten to `U`.  Only the token changes; **the line keeps its original
+  formatting**.
+- **R3 iterate**: R1/R2 run to a fixpoint (cap 8 rounds), because one deletion or
+  redirect can make another branch target its own fall-through.
+
+Hard boundaries (refuse outside them):
+
+- only local labels (target token starting with `.`); external symbols are never
+  touched, since link-time addresses cannot be redirected safely;
+- `BL`/`BLX` are calls, never treated as branches;
+- a `B` redirect where `U` is `T` itself (self loop) is skipped;
+- branches inside an `IT` block (`ITE`/`ITT` followed by conditional
+  instructions) are left alone -- changing a condition breaks the IT mask;
+- target parsing is shared with `-fopt-cbz`: for `CBZ rX, .L` the second operand
+  is the target.
+
+### 69.4 Potential measured before freezing
+
+Run on the text of `371e376` with this round's workspace classifier
+(`_branch.py`, fixpoint sense):
+
+```
+removable branches (fixpoint)      195
+chain-redirected branches          106
+```
+
+The two senses differ: 195 includes conditional branches and the second-order
+deletions that follow a redirect, 106 counts only what R2 alone changes.  Together
+roughly 200-300 instructions, 1.9%-3.0% of 10,106 -- the same order as S12-1
+(-1.15%) and S10 (-2.9%), a normal slice.  The implementation and the gate
+**always use the oracle's recomputation**, never these two numbers.
+
+### 69.5 Pre-registered criterion (frozen, not adjusted after the run)
+
+- **B1 OFF IS OFF**: without `-fopt-bnext` the 95-TU text is **byte-identical**
+  to `371e376`, still **10,106** instructions.
+- **B2 diff shape**: with `-fopt-bnext` every difference is either "a branch whose
+  target sits right after it is deleted" or "a branch's target token is rewritten
+  to another label"; no third kind of change is allowed.
+- **B3 strength**: deletions **>= 150** and the ON-arm total **< 10,106**.
+- **B4 semantics**: unicorn fixtures agree on `r0` and on the RAM snapshot.
+- **B5 compile**: the 5 fixtures plus the 95-TU corpus compile cleanly on both
+  arms.
+- **B6 trim**: a `-DARKCC_FEATURE_OPT_BNEXT=0` build links, and `-fopt-bnext` is
+  rejected by name (`C3900U`).
+- **B7 anti-false-pass**: at least **20 TUs** change text on the ON arm, and the
+  deletion count equals the oracle's independent recomputation **per TU** -- the
+  comparator must not be a rubber stamp.
+
+Not met => withdrawn under 66.5 clause 2, criterion unchanged.
+
+### 69.6 Reproduction
+
+```
+ARKCC_RMIR_VAL=1 python tools/measure_rmir_emit_floor.py ./arkcc.exe
+python tools/measure_rmir_emit_floor.py ./arkcc.exe
+```
+---
+
+### 70 0.9.2 bnext branch sweep: 179 instructions saved, B7 missed, withdrawn as pre-registered
+
+Section 69 froze the criterion for `-fopt-bnext` (B1-B7); this round implements it
+under that frozen criterion and measures.  Verdict first: **179 instructions
+saved (1.77%), B1/B2/B3 pass, B7 fails (14 TUs < 20), withdrawn under 69.5, the
+code does not enter the tree.**
+
+#### 70.1 Shape of the implementation (withdrawn, kept for the record)
+
+One text pass implementing 69.3's R1/R2/R3, hooked after the second `-fopt-addr`
+and before `-fopt-spill`:
+
+- line classes: blank / label / `.` directive / instruction.  `.loc`, `.cfi_*`,
+  `.align`, `.section`, `.text`, `.thumb_func`, `.global`, `.type`, `.size` are
+  **transparent**; every other `.` directive (`.word`, `.byte`, `.space`,
+  `.ltorg`, ...) is a **barrier** -- deleting a branch that jumps over a literal
+  pool would make the pool's bytes execute, so a barrier stops the walk;
+- instructions inside an `IT` block are marked and skipped wholesale (changing a
+  member's condition breaks the IT mask);
+- only local labels (target token starting with `.`) are considered; `BL`/`BLX`/
+  `BX` are not branches;
+- R2 resolves `label: B next` chains in one step (8-hop cap; a self loop, a cycle
+  or an external symbol stops the walk) and still rewrites only the trailing
+  target token, leaving indentation and other operands byte for byte;
+- the buffer is rebuilt only when something changed; otherwise the function text
+  is unchanged to the byte.
+
+#### 70.2 Readings (95 TUs, `H.BASE`, `arkcc.exe` built this round)
+
+With the pass absent the corpus is still **10,106** instructions (byte-identical
+to `371e376`, B1 holds); with `-fopt-bnext` it is **9,927**, a net **179**.
+
+| TU | off | on | saved |
+| --- | --- | --- | --- |
+| `stm32f4xx_hal_dma.c` | 1,437 | 1,391 | 46 |
+| `stm32f4xx_ll_utils.c` | 562 | 528 | 34 |
+| `stm32f4xx_hal_rcc.c` | 1,684 | 1,665 | 19 |
+| `stm32f4xx_hal_flash_ex.c` | 681 | 666 | 15 |
+| `stm32f4xx_hal_flash.c` | 664 | 651 | 13 |
+| `stm32f4xx_hal_exti.c` | 433 | 422 | 11 |
+| `stm32f4xx_hal_gpio.c` | 567 | 556 | 11 |
+| `stm32f4xx_hal_cortex.c` | 570 | 563 | 7 |
+| `stm32f4xx_hal_pwr.c` | 238 | 231 | 7 |
+| `stm32f4xx_hal_rcc_ex.c` | 694 | 687 | 7 |
+| `stm32f4xx_hal.c` | 294 | 288 | 6 |
+| `main.c` | 130 | 128 | 2 |
+| `stm32f4xx_hal_dma_ex.c` | 1,669 | 1,668 | 1 |
+| one more TU | -- | -- | 0 (redirect only: the text changed, the count did not) |
+
+#### 70.3 Clause by clause
+
+- **B1 OFF IS OFF: pass**.  The unflagged arm is 10,106, byte-identical to
+  `371e376`.
+- **B2 diff shape: pass**.  A line-by-line comparison shows only the two allowed
+  differences -- "a branch whose target sits right after it is deleted" and "a
+  branch's trailing target token is rewritten to another label".
+- **B3 strength: pass**.  179 >= 150 and the ON arm is 9,927 < 10,106.
+- **B7 anti-false-pass: fail**.  Only **14 TUs** change text; the criterion asked
+  for >= 20.
+- **B4/B5/B6: not run**.  Under 66.5's preamble ("any trigger stops it; no extra
+  measurements, no criterion change") the B7 failure ends the slice; the semantic
+  fixtures, the compile fixtures and the trimmed build were never run.
+
+#### 70.4 Verdict: withdrawn
+
+Two **independent** signals say the same thing -- the slice is weaker than what
+was pre-registered:
+
+1. B7 fails: 14 < 20 TUs.  The deletions are heavily concentrated (one file,
+   `hal_dma.c`, carries 46 of the 179); the rest of the HAL sub-files barely move;
+2. the strength lands **outside** the pre-registered band: 69.4 froze the
+   expectation at **1.9%-3.0%** of 10,106, and the measurement is **1.77%**,
+   below the lower edge.
+
+Per 69.5's closing sentence ("not met => withdrawn under 66.5 clause 2, criterion
+unchanged"), `-fopt-bnext` is judged `not_passed_as_frozen`: it is **not added to
+the default stack, and the code and its wiring are reverted out of the working
+tree** -- `include/arkcc_config.h`, `include/config.h`, `src/config.c`,
+`src/main.c` and `src/backend/arm/backend_arm.c` return to `371e376`.  This
+section keeps only the readings and the verdict.
+
+#### 70.5 Two errors in the pre-registration itself (recorded for the next slice)
+
+1. **The 20 in B7 was a guess.**  A sizeable part of the 95 TUs
+   (`stm32f4xx_hal_adc.c`, `_can.c`, `_cec.c`, ...) emit **0** instructions under
+   `H.BASE` -- conditionals empty the whole file.  Against the TUs that do emit
+   code, 14/55 = 25%, but the criterion said "20 TUs" without subtracting the
+   empty files.  Next time, count how many of the denominator's TUs emit
+   instructions before writing such a threshold.
+2. **69.4's 195 + 106 counts instructions, not files**, so the 1.9%-3.0% band
+   derived from them is an instruction-count band too.  The actual 179
+   instructions land on 14 TUs: this kind of branch cleanup is inherently "a pile
+   of small deletions in a few big functions", and "how many TUs changed" was
+   never the right way to describe it.
+
+#### 70.6 Next
+
+- This route (delete a branch whose target is right after it) is now **priced by
+  measurement**: the corpus-wide ceiling is 179 instructions (1.77%), and even
+  following R2's chains to the end does not reach 1.9%.  It is **not reopened**
+  unless the emitter's branch shape changes structurally (then `_branch.py`'s
+  numbers move).
+- The remaining text-layer candidates (priced in 68 and 69) do not fill a slice:
+  frame-slot reuse 79, immediate reuse with a theoretical ceiling of 925 but
+  limited by register pressure, conditional-inversion 9, redundant conditional
+  branches 0.
+- "Beating armcc" is therefore **at its ceiling on the text layer**: the default
+  stack is 9,588 against armcc's 5,619 (1.71x), and the gap comes from
+  instructions-per-op, not from any single deletable instruction.  69.1's floor
+  of 6,833 and 69.2's 8,767 write that ceiling down.  Only one route remains:
+  **replace the stack-machine emitter itself** (emit from RMIR directly), and its
+  floor of 6,833 is still above 5,619 -- so even a finished RMIR emitter would
+  not beat armcc.  That has to be reported to the user before any more is
+  invested in it.
+
+#### 70.7 Reproduction
+
+```
+ARKCC_BNEXT_STATS=1 arkcc -S -fopt-bnext ...
+```
+
+(`-fopt-bnext` is in no build; reproducing it means re-landing 69.3's rules.  The
+readings are 70.2.)
