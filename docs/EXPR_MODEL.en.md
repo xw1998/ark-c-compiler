@@ -6193,3 +6193,152 @@ pre-registration rather than pushed further.
 
 (This section freezes only, it implements nothing. The next session starts by re-checking D1's
 baseline.)
+---
+
+### 61 0.9.2 alpha-3' verdict: SSA slot renaming is implemented and withdrawn on its own pre-registration (D3 781 > 420, D5 7,387 > 6,900)
+
+#### 61.1 Re-checking the baseline first
+
+With `ARKCC_RMIR_SSA` off, `tools/measure_rmir_emit_floor.py` reproduces section 59
+item by item: 206 functions / 11,806 ops / LOAD 1,019 / STORE 340 / floor 7,631. The
+measuring chain has not drifted, so every difference below is attributable to the
+rename itself (the first half of D1 holds).
+
+#### 61.2 Implementation: six rules, not one emitted instruction
+
+The change lives entirely in the census path of `ark_rmir_build`; the emitter code is
+untouched and every `.s` is byte-identical.
+
+1. **Switch**: `ARKCC_RMIR_SSA`, off by default, OR-ed into `ark_rmir_wanted()` like the
+   other census switches.
+2. **Map**: `smap` is a `blk_count x ns` slot map (`ns = local_size/4 + 2`) and
+   `sready[b]` says whether a block's exit map is valid. When `ns > 4096` or
+   `blk_count*ns > 200000` the whole thing is abandoned: `free`, then `ssa = 0`, falling
+   back to the old reading -- "better to report, never to answer wrong".
+3. **Block entry**: `memcpy` the predecessor's map only when
+   `B->pred_count == 1 && sready[pred]`; everything else (if/else joins, loop headers,
+   the second entry of `&&`/`||`) is filled with `-1`. The BFS walks layer by layer so
+   the predecessor is always finished before it is inherited from.
+4. **`IR_PUSH_VAR`**: with `si = val>>2`, if `ssa && w == 4 && !VOLATILE && cur[si] >= 0`
+   the value is pushed directly and no `RM_LOAD` is emitted; counted as `g_ssa_subst`.
+5. **`IR_STORE`**: after `RM_STORE`, `cur[si] = (w == 4 && !VOLATILE) ? value : -1`. A
+   slot written at a width other than four, or a volatile slot, is invalidated -- a read
+   of a different width may not reuse the value.
+6. **`IR_GETARG` is the definition of its slot**: the ARM backend really does store the
+   incoming argument register into `frame[dst_off]`, so for a four-byte parameter the
+   GETARG value *is* the slot content; when `((aux>>8)&0xFFFFFF) == 4` we set
+   `cur[val>>2]` to the fresh value. This single rule turns the 631 parameter-slot reads
+   that are never stored in the IR into eliminable ones and is where most of the -238
+   comes from.
+
+Invalidation happens only when **the function takes the address of a local**: `f->code`
+is pre-scanned for `IR_PUSH_ADDR`, and only if it occurs once do `IR_STORE_IDX`,
+`IR_STORE_FLD` and `IR_CALL` clear the whole map. That is a provable
+conservatisation, not a guess -- a local's address can only come from `PUSH_ADDR`, and
+with no `PUSH_ADDR` in the function a pointer write or a call cannot touch a frame slot
+in C semantics. The whole 95-TU corpus has 28 `LEA`s.
+
+#### 61.3 Readings
+
+The emitted set (`measure_rmir_emit_floor.py`, both arms):
+
+| reading | alpha-3 (off) | alpha-3' (on) | frozen target (section 60) |
+| --- | --- | --- | --- |
+| RMIR ops | 11,806 | 11,568 | -- |
+| LOAD | 1,019 | **781** | **<= 420** (D3) |
+| STORE | 340 | 340 | unchanged |
+| floor | 7,631 | **7,387** | **<= 6,900** (D5) |
+
+Whole corpus (95 TUs aggregated, `ARKCC_RMIR_SSA=1`):
+`functions=212 translated=207 refused=5 ir=17540 covered=16354 inst=15668 verify_bad=0`
+and `rmir-ssa: functions=212 load_saved=239`. Alpha-2b read 15,906 instructions; this is
+15,668 (-238). D2 holds: the translatable set is still 207, `verify_bad` is still 0, and
+the refusal set is exactly alpha-2b's.
+
+All 95 units are **byte-identical either way (0 of 95 differ)** -- this is a pure counter
+change, the text output does not move.
+
+LOAD per function on the four fixtures:
+
+| | f1 two assignments in a straight block | f2 plain multiply | f3 diamond join | f4 loop-carried |
+| --- | --- | --- | --- | --- |
+| off | 3 | 2 | 4 | 7 |
+| on | 0 | 0 | 1 | 7 |
+
+The reads inside straight-line blocks go to zero; the one that survives is the read
+after the join (f3) and the seven are the reads after the loop header (f4) -- exactly the
+two CFG boundaries explained next. The off arm is measured with the same `-fopt-*` base
+stack the corpus uses (it already folds two of f1's and two of f3's reads before the
+rename); the same fixture without that base reads 5 / 2 / 6 / 9.
+
+#### 61.4 Why 420 is unreachable, and why 6,900 is unreachable too
+
+**What the 1,019 LOADs are made of** (classified by the definition point of the read; a
+read may fall in two classes, so the sum exceeds 1,019): 631 parameter-slot reads, 546
+reads after a barrier, 441 reads after a temporary value, 32 reads after a slot value.
+Rule 6 removes all 631; most of the remaining 781 sit after joins and barriers.
+
+**Joins need a phi with a value**: RMIR's phi slots are memory objects, so reading one
+still emits a `LOAD`. To make post-join slot reads disappear entirely one must add a
+phi op that carries a value (`phi rX <- rA, rB`); that is a different IR and needs its
+own pre-registration. **Ideal ceiling**: even ignoring the CFG completely (one map for
+the whole function) the count can only reach 546, because after a barrier the slot must
+be re-read -- the barrier may have been reached by a callee or by `asm`.
+
+**D5 was mispriced**: in this floor model every LOAD costs exactly 1 and the rest of the
+cost barely moves across the rename (7,631 - 1,019 = 6,612; 7,387 - 781 = 6,606). So
+**even if LOAD really reached 420 the floor would only be about 6,612 + 420 = 7,032,
+still above 6,900**. D3 and D5 are not two successive gates but two measurements of one
+thing: section 60 priced "rename the slot reads" as "lower the emission floor", and 6,900
+is unreachable under the original model.
+
+#### 61.5 Verdict
+
+D3 reads **781 > 420**, D5 reads **7,387 > 6,900**. Section 60 says, verbatim: "if D5 only
+reaches 7,4xx, renaming did not land on the memory hot spots and the slice is withdrawn
+per pre-registration rather than pushed further." 7,387 is exactly 7,4xx.
+
+=> **`not_passed_as_frozen`**, withdrawn per pre-registration, and **no phi-with-a-value
+work follows**.
+
+The code is kept as a default-off diagnostic counter: D1's byte-identical 95 units
+already prove it changes no compiled output, and the 781 / 7,387 it produces is the
+direct evidence for the repricing below.
+
+#### 61.6 Repricing: the RMIR value-stack line ends here
+
+RMIR as a **value stack machine** has an optimistic floor of **7,387**; on the same
+corpus armcc is **5,619**; gcc is still 2.11x. The gap is not 20%, it is 31%.
+
+Every op of a stack machine costs at least one machine instruction, and
+`PUSH_VAR`/`STORE` cost at least one memory access; getting below 5,619 does not need
+"fewer slot reads", it needs "turn the stack machine into a register machine" -- that is
+alpha-4 and beyond, and it needs its own pre-registration plus a prior answer to "why
+would a register machine beat armcc at all".
+
+So **both alpha-3 and alpha-3' close at pre-registration**: what they produced is a
+conclusion, not an artefact. Next slices, ordered by evidence:
+
+- **(a) Text level** (independent of RMIR): 9,588 instructions across the corpus, worst
+  three `dma_ex +944`, `rcc +933`, `dma +679`. That is peephole / immediate / addressing
+  mode material, unrelated to RMIR's shape, and it can be compared function by function
+  against armcc.
+- **(b) RPO linearisation** (the section 57.7 candidate): it moves already-pinned
+  readings, so it needs its own pre-registration.
+- **(c) Register machine (alpha-4)**: needs the "why better than armcc" argument before
+  any gate is written.
+
+#### 61.7 Reproduction
+
+```
+ARKCC_RMIR_SSA=0 python tools/measure_rmir_emit_floor.py ./arkcc.exe
+ARKCC_RMIR_SSA=1 python tools/measure_rmir_emit_floor.py ./arkcc.exe
+make test-rmir
+```
+
+Section 8 of `make test-rmir` pins all three tables above: the OFF-IS-OFF 11,806 /
+1,019 / 7,631, the on-arm 11,568 / 781 / 7,387, the corpus 212 / 207 / 15,668 /
+`verify_bad 0` / `load_saved 239`, the 95 byte-identical `.s` files, and the fixture
+counts 3/2/4/7 against 0/0/1/7. Those pins freeze the *measurement*; they claim no
+victory.
+

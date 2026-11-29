@@ -82,6 +82,8 @@ def main():
         env = dict(os.environ)
         env.update({'ARKCC_RMIR_COV': '1', 'ARKCC_RMIR_PHI': '1',
                     'ARKCC_RMIR_LS': '1', 'ARKCC_RMIR_DUMP': '1'})
+        if os.environ.get('ARKCC_RMIR_SSA'):
+            env['ARKCC_RMIR_SSA'] = os.environ['ARKCC_RMIR_SSA']
         log = subprocess.run(cmd, cwd=work, stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT,
                              env=env).stdout.decode('utf-8', 'replace')

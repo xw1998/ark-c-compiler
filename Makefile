@@ -491,6 +491,14 @@ test-isel2: $(ARKCC)
 # predecessor really left no value there).  The 27 alpha-2 join refusals
 # drop to that one; alpha-2's pinned numbers are untouched because the
 # switch is off by default.
+# alpha-3' (S61) renames slot reads with ARKCC_RMIR_SSA=1: parameters are
+# seeded from GETARG, a four-byte non-volatile STORE defines the slot, and a
+# single-predecessor block inherits the map (joins keep reading memory).  On
+# the emitted set the reads drop 1,019 -> 781 and the floor 7,631 -> 7,387,
+# which misses section 60's frozen 420 / 6,900, so the slice is withdrawn as
+# not_passed_as_frozen and the switch stays off by default.  Corpus: 207 of
+# 212 functions, 15,668 instructions (was 15,906), 239 reads elided, zero
+# verifier violations, and all 95 units byte-identical either way.
 test-rmir: $(ARKCC)
 	$(PYTHON) tests/run_rmir_tests.py ./$(ARKCC)
 

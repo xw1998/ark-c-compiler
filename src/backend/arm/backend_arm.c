@@ -3961,6 +3961,9 @@ static long g_ls_across_call;
 static int  g_ls_peak_max, g_ls_peak_sum, g_ls_peak_hist[16];
 /* alpha-2b (S57) counters: only move when ARKCC_RMIR_PHI asks. */
 static long g_phi_fn, g_phi_slots, g_phi_stores, g_phi_multi;
+/* alpha-3' (S61): frame-slot definitions renamed into values. */
+static long g_ssa_fn, g_ssa_subst;
+
 
 static int ark_rmir_wanted(void) {
     static int cached = -1;
@@ -3970,9 +3973,46 @@ static int ark_rmir_wanted(void) {
         const char *t = getenv("ARKCC_RMIR_SELFTEST");
         const char *l = getenv("ARKCC_RMIR_LS");
         const char *p = getenv("ARKCC_RMIR_PHI");
+        const char *s = getenv("ARKCC_RMIR_SSA");
         cached = ((e && *e && *e != '0') || (d && *d && *d != '0') ||
                   (t && *t && *t != '0') || (l && *l && *l != '0') ||
-                  (p && *p && *p != '0')) ? 1 : 0;
+                  (p && *p && *p != '0') || (s && *s && *s != '0')) ? 1 : 0;
+    }
+    return cached;
+}
+
+/* alpha-3' (S61): rename a frame slot's definition stream into values.
+ *
+ * The 0.9.2 line up to alpha-2b gives one slot exactly one live range for
+ * the whole function, which is why 354 slots spill: a slot that is written
+ * in two blocks is live across both.  The IR, however, writes a slot and
+ * reads it back a few instructions later far more often than not, so the
+ * cheap win is not a register allocator but a rename: after
+ *
+ *     PUSH_INT 7 ; STORE slot3      (or PUSH_VAR a ; STORE slot3)
+ *
+ * the *value* just stored is a vreg that is written once by construction,
+ * so every later `PUSH_VAR slot3` in the same block pushes that vreg and
+ * needs no RM_LOAD at all.  A block with exactly one predecessor inherits
+ * that predecessor's map, so the rename only crosses a dominance edge and
+ * no phi is needed; a join keeps every slot in memory, exactly as alpha-2b
+ * keeps it for the value stack.
+ *
+ * Four things stop the rename for a slot, each because memory and the map
+ * could then disagree: the width is not four bytes (a byte store leaves
+ * three bytes the map cannot name), the access is volatile (the cell is
+ * the observable object, not the value), the stored value is itself a
+ * frame slot (that slot may be overwritten before the read) or anything
+ * that is not a single-assignment vreg, and any write this IR cannot
+ * attribute to a slot -- a store through a pointer or a call -- clears
+ * the whole map, because such a write may reach any local whose address
+ * was taken.  Off by default: with ARKCC_RMIR_SSA unset the emitted
+ * instruction array is byte-identical to the alpha-2b one. */
+static int ark_rmir_ssa(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *s = getenv("ARKCC_RMIR_SSA");
+        cached = (s && *s && *s != '0') ? 1 : 0;
     }
     return cached;
 }
@@ -4254,6 +4294,9 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
     int *ent = 0, *dep = 0, *q = 0;
     unsigned char *queued = 0;
     int blk, n = 0, nv = 0, rc = RM_OK;
+    int *smap = 0;              /* alpha-3': blk x ns slot map       */
+    unsigned char *sready = 0;  /* block exit map is valid           */
+    int ssa = 0, ns = 0, anyaddr = 0;
 
     *n_out = 0;
     *nvreg_out = 0;
@@ -4265,6 +4308,28 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
     if (!ent || !dep || !q || !queued) { rc = RM_R_ROOM; goto done; }
     for (blk = 0; blk < m->blk_count; blk++) dep[blk] = -1;
 
+    if (ark_rmir_ssa()) {
+        ns = (int)(f->local_size / 4) + 2;
+        if (ns > 0 && ns <= 4096 &&
+            (long)m->blk_count * (long)ns <= 200000) {
+            smap = (int *)calloc((size_t)m->blk_count * (size_t)ns,
+                                 sizeof(int));
+            sready = (unsigned char *)calloc((size_t)m->blk_count, 1);
+            if (smap && sready) ssa = 1;
+        }
+        if (!ssa) {          /* too big to track: keep the alpha-2b text */
+            free(smap); smap = 0;
+            free(sready); sready = 0;
+            ns = 0;
+        }
+        if (ssa) g_ssa_fn++;
+    }
+    if (ssa) {                   /* does any frame slot's address escape? */
+        int k2;
+        for (k2 = 0; k2 < f->code_count; k2++)
+            if (f->code[k2].op == IR_PUSH_ADDR) { anyaddr = 1; break; }
+    }
+
     {
         int qh = 0, qt = 0;
         dep[0] = 0;
@@ -4274,7 +4339,7 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
             int b = q[qh++];
             const MirBlock *B = &m->blk[b];
             int stk[RMIR_MAX_STK];
-            int d, k, nb0;
+            int d, k, nb0, *cur = 0;
             memset(stk, 0, sizeof stk);
             memcpy(stk, ent + (size_t)b * RMIR_MAX_STK,
                    sizeof(int) * RMIR_MAX_STK);
@@ -4287,6 +4352,15 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
                     int ph = plan->phi[(size_t)b * RMIR_MAX_STK + p2];
                     if (ph != 0) stk[p2] = ph;
                 }
+            }
+            if (ssa) {
+                int *src = 0, z;
+                cur = smap + (size_t)b * ns;
+                if (B->pred_count == 1 && m->pred_list != 0 &&
+                    sready[m->pred_list[B->pred_start]])
+                    src = smap + (size_t)m->pred_list[B->pred_start] * ns;
+                if (src) memcpy(cur, src, (size_t)ns * sizeof(int));
+                else for (z = 0; z < ns; z++) cur[z] = -1;
             }
             nb0 = n;
             for (k = B->start; k < B->end && rc == RM_OK; k++) {
@@ -4321,10 +4395,20 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
 
                 case IR_PUSH_VAR: {
                     int w = I->aux & 0xFF;
-                    int slot;
+                    int slot, si;
                     if (I->aux & IR_AUX_COMPLEX) { rc = RM_R_FLOAT; break; }
                     if (w >= 8) { rc = RM_R_64; break; }
                     slot = -1 - (int)(I->val >> 2);
+                    si = (int)(I->val >> 2);
+                    if (ssa && cur != 0 && w == 4 &&
+                        !(I->aux & IR_AUX_VOLATILE) &&
+                        si >= 0 && si < ns && cur[si] >= 0) {
+                        /* the cell already holds this vreg: no LOAD */
+                        if (d >= RMIR_MAX_STK) { rc = RM_R_STACK; break; }
+                        stk[d++] = cur[si];
+                        g_ssa_subst++;
+                        break;
+                    }
                     if (rm_put(ins, &n, max, RM_LOAD, 1, slot, 0, 0,
                                I->val, 0, I->aux, I->line, b) != 0) rc = RM_R_ROOM;
                     if (d >= RMIR_MAX_STK) { rc = RM_R_STACK; break; }
@@ -4395,7 +4479,7 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
 
                 case IR_STORE: {
                     int sw = I->aux & ~(IR_AUX_VOLATILE);
-                    int slot;
+                    int slot, si;
                     if (I->aux & IR_AUX_COMPLEX) { rc = RM_R_FLOAT; break; }
                     if (sw == 0) sw = 4;
                     if (sw >= 8) { rc = RM_R_64; break; }
@@ -4404,6 +4488,13 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
                     slot = -1 - (int)(I->val >> 2);
                     if (rm_put(ins, &n, max, RM_STORE, 1, slot, stk[d], 0,
                                I->val, 0, I->aux, I->line, b) != 0) rc = RM_R_ROOM;
+                    if (ssa && cur != 0) {
+                        si = (int)(I->val >> 2);
+                        if (si >= 0 && si < ns)
+                            cur[si] = (sw == 4 && stk[d] >= 0 &&
+                                       !(I->aux & IR_AUX_VOLATILE))
+                                      ? stk[d] : -1;
+                    }
                     break;
                 }
 
@@ -4432,6 +4523,12 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
                     int v, ad;
                     if (I->val >= 8) { rc = RM_R_64; break; }
                     if (d < 2) { rc = RM_R_STACK; break; }
+                    if (ssa && cur != 0 && anyaddr) {
+                        int z;    /* a store through a pointer: the
+                                   * only pointers to a frame slot come
+                                   * from an address this function took */
+                        for (z = 0; z < ns; z++) cur[z] = -1;
+                    }
                     v = stk[d - 1]; ad = stk[d - 2];
                     d -= 1;
                     if (rm_put(ins, &n, max, RM_STOREIDX, 0, -1, ad, v,
@@ -4443,6 +4540,12 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
                 case IR_STORE_FLD: {
                     int v, ad;
                     if (d < 2) { rc = RM_R_STACK; break; }
+                    if (ssa && cur != 0 && anyaddr) {
+                        int z;    /* a store through a pointer: the
+                                   * only pointers to a frame slot come
+                                   * from an address this function took */
+                        for (z = 0; z < ns; z++) cur[z] = -1;
+                    }
                     v = stk[d - 1]; ad = stk[d - 2];
                     d -= 2;
                     if (rm_put(ins, &n, max, RM_BFLDS, 0, -1, ad, v,
@@ -4514,6 +4617,16 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
                     fresh = nv++;
                     if (rm_put(ins, &n, max, RM_GETARG, 1, fresh, 0, 0,
                                I->val, 0, I->aux, I->line, b) != 0) rc = RM_R_ROOM;
+                    /* alpha-3': IR_GETARG *is* the definition of its slot
+                     * (the emitter homes the incoming register there), so a
+                     * four-byte parameter starts life as this value and the
+                     * first read of it needs no LOAD.  A parameter of any
+                     * other width is two words or a pointer to a struct and
+                     * is refused above or left to memory. */
+                    if (ssa && cur != 0 && ((I->aux >> 8) & 0xFFFFFF) == 4) {
+                        int si = (int)(I->val >> 2);
+                        if (I->val >= 0 && si >= 0 && si < ns) cur[si] = fresh;
+                    }
                     if (d >= RMIR_MAX_STK) { rc = RM_R_STACK; break; }
                     stk[d++] = fresh;
                     break;
@@ -4521,6 +4634,12 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
                 case IR_CALL: {
                     int na = (int)(I->val & 0x1FFFFFFF);
                     int *av;
+                    if (ssa && cur != 0 && anyaddr) {
+                        int z;    /* the callee may write any slot whose
+                                   * address escaped, i.e. any address this
+                                   * function took */
+                        for (z = 0; z < ns; z++) cur[z] = -1;
+                    }
                     if ((I->val >> 32) & 1) { rc = RM_R_64; break; }
                     if ((I->val >> 34) & 3) { rc = RM_R_FLOAT; break; }
                     if ((I->val >> 36) & 1) { rc = RM_R_OP; break; }
@@ -4571,6 +4690,7 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
                 }
             }
             if (rc != RM_OK) break;
+            if (ssa) sready[b] = 1;
             if (plan != 0) {
                 /* S57: the edge stores go in front of the branch, and only the
                  * edge that is actually taken executes them (aux = successor
@@ -4663,6 +4783,7 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
     }
 done:
     free(ent); free(dep); free(q); free(queued);
+    free(smap); free(sready);
     if (rc != RM_OK) return rc;
     *n_out = n;
     *nvreg_out = nv;
@@ -5191,6 +5312,9 @@ static void ark_rmir_report(void) {
         fprintf(stderr, "rmir-phi: functions=%ld slots=%ld stores=%ld "
                         "multi=%ld\n",
                 g_phi_fn, g_phi_slots, g_phi_stores, g_phi_multi);
+    if (g_ssa_fn > 0)
+        fprintf(stderr, "rmir-ssa: functions=%ld load_saved=%ld\n",
+                g_ssa_fn, g_ssa_subst);
 }
 #endif /* ARKCC_FEATURE_RMIR */
 

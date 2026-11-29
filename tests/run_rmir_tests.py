@@ -41,6 +41,16 @@ This gate pins that set, and pins the two properties the whole line rests on:
      the MIR CFG, so a build that drops MIR must drop RMIR with it, and a
      configuration nobody builds is a configuration nobody catches.  Skipped
      only when no C compiler is on PATH.
+  8. ALPHA-3' IS PINNED AS A MEASUREMENT, NOT AS A WIN.  ARKCC_RMIR_SSA
+     renames a frame slot's definition stream into values (a block with
+     one predecessor inherits the map; a parameter starts as its GETARG
+     value; a write this IR cannot attribute to a slot clears the map
+     only when the function takes an address at all).  Over the corpus it
+     elides 239 reads and 238 RMIR instructions, but the frozen target of
+     section 60 (LOAD <= 420, floor <= 6,900) is not met -- the reading is
+     LOAD 781 / floor 7,387 -- so section 61 withdraws the slice.  Four
+     fixtures separate what the rename reaches from what it cannot: a
+     join keeps its one LOAD, because RMIR has no phi value.
   6. ALPHA-2 IS PINNED.  ARKCC_RMIR_LS computes conservative live intervals
      for every value (temporaries and frame slots) and runs a linear scan over
      them.  Over the 181 translated functions: 3,869 values, peak 8, 154
@@ -53,6 +63,7 @@ Usage: run_rmir_tests.py [path-to-arkcc]
 Exit 0 = every check passed, 1 = a check failed, 2 = setup problem.
 """
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -110,6 +121,30 @@ WANT_PHI_LS_SPILL8 = 161
 WANT_PHI_LS_SPILL8_FNS = 6
 WANT_PHI_LS_ACROSS_CALL = 111
 WANT_PHI_JOIN_REFUSED = {'HAL_DMA_IRQHandler'}
+# alpha-3' (S61): the slot rename.  The frozen target (docs/EXPR_MODEL.md
+# 60, D3/D5) was LOAD <= 420 and floor <= 6,900; the reading below is
+# LOAD 781 and floor 7,387, so the slice is withdrawn as not passed.
+# These pins hold the *measurement* still, not a claim that it wins.
+WANT_SSA_FUNCS = 212
+WANT_SSA_TRANSLATED = 207
+WANT_SSA_REFUSED = 5
+WANT_SSA_IR = 17540
+WANT_SSA_COVERED = 16354
+WANT_SSA_INST = 15668
+WANT_SSA_VERIFY_BAD = 0
+WANT_SSA_LOAD_SAVED = 239
+# The emitted set (206 functions, spills8 <= 4), read by
+# tools/measure_rmir_emit_floor.py in both arms.
+WANT_FLOOR_OFF = {'LOAD': 1019, 'floor': 7631, 'ops': 11806}
+WANT_FLOOR_ON = {'LOAD': 781, 'floor': 7387, 'ops': 11568}
+# The four fixtures of section 8, LOAD per function: the straight block
+# and the two parameters lose every read, the diamond keeps exactly the
+# one read a join forces, the loop keeps the reads it carries.  The off
+# arm is measured with the -fopt-* base stack the corpus also uses (it
+# folds three of f1's and two of f3's reads away before the rename);
+# the same fixture without BASE reads 5, 2, 6, 9.
+WANT_SSA_FIXTURE_OFF = {'f1': 3, 'f2': 2, 'f3': 4, 'f4': 7}
+WANT_SSA_FIXTURE_ON = {'f1': 0, 'f2': 0, 'f3': 1, 'f4': 7}
 
 check = H.check
 skip = H.skip
@@ -580,6 +615,155 @@ def main():
             body = [ln for ln in log2.splitlines() if ' RET ' in ln]
             check(bool(body), 'the join block returns the phi slot',
                   '; '.join(body[:1]))
+
+        # --- 8. alpha-3': the slot rename (S61) ---------------------------
+        # The rename is off by default and lives in the census only, so the
+        # first thing to prove is that it changes no byte of any unit; the
+        # second is that the numbers it moves are the ones section 60 froze.
+        ssa_agg = dict((k, 0) for k in ('functions', 'translated', 'refused',
+                                        'ir', 'covered', 'inst', 'verify_bad'))
+        ssa_ref, ssa_diff, ssa_errs = {}, [], []
+        ssa_saved = ssa_fns = 0
+        for src in corpus_units():
+            base = os.path.basename(src)
+            got, r, log = census_unit(ARKCC, work, src,
+                                      {'ARKCC_RMIR_COV': '1',
+                                       'ARKCC_RMIR_PHI': '1',
+                                       'ARKCC_RMIR_SSA': '1'})
+            if got is None:
+                ssa_errs.append('%s: %s' % (base, log))
+                continue
+            for k in ssa_agg:
+                ssa_agg[k] += got.get(k, 0)
+            for k, v in r.items():
+                ssa_ref[k] = ssa_ref.get(k, 0) + v
+            for ln in log.splitlines():
+                if ln.startswith('rmir-ssa: '):
+                    d = dict((k, int(v)) for k, v in
+                             (kv.split('=') for kv in
+                              ln[len('rmir-ssa: '):].split()))
+                    ssa_fns += d['functions']
+                    ssa_saved += d['load_saved']
+            cmd, out = unit_argv(ARKCC, work, src, STACK, 'ssa.s')
+            rc, l2 = run_env(cmd, work, {'ARKCC_RMIR_COV': '1',
+                                         'ARKCC_RMIR_PHI': '1',
+                                         'ARKCC_RMIR_SSA': '1'})
+            if rc != 0:
+                ssa_errs.append('%s: %s' % (base,
+                                            ' '.join(l2.splitlines()[:1])))
+            elif read_text(out) != off[base]:
+                ssa_diff.append(base)
+        check(not ssa_errs, 'every unit builds with ARKCC_RMIR_SSA',
+              ssa_errs[:1])
+        check(not ssa_diff,
+              'the slot rename changes no byte of the 95 units',
+              '%d of 95 differ' % len(ssa_diff))
+        want = {'functions': WANT_SSA_FUNCS,
+                'translated': WANT_SSA_TRANSLATED,
+                'refused': WANT_SSA_REFUSED, 'ir': WANT_SSA_IR,
+                'covered': WANT_SSA_COVERED, 'inst': WANT_SSA_INST}
+        bad = ['%s=%d want %d' % (k, ssa_agg[k], want[k])
+               for k in want if ssa_agg[k] != want[k]]
+        check(not bad,
+              'the rename translates %d of %d functions and drops %d RMIR '
+              'instructions' % (WANT_SSA_TRANSLATED, WANT_SSA_FUNCS,
+                                WANT_PHI_INST - WANT_SSA_INST), bad)
+        check(ssa_agg['verify_bad'] == WANT_SSA_VERIFY_BAD,
+              'the verifier still reports %d violations' % WANT_SSA_VERIFY_BAD,
+              '%d' % ssa_agg['verify_bad'])
+        check(ssa_fns == WANT_SSA_FUNCS
+              and ssa_saved == WANT_SSA_LOAD_SAVED,
+              'the rename elides %d reads over the %d functions it builds'
+              % (WANT_SSA_LOAD_SAVED, WANT_SSA_FUNCS),
+              'functions=%d saved=%d' % (ssa_fns, ssa_saved))
+        check(ssa_agg['translated'] == WANT_PHI_TRANSLATED
+              and ssa_agg['inst'] < WANT_PHI_INST,
+              'the rename keeps the translated set and shrinks it',
+              '%d vs %d functions, %d vs %d insns'
+              % (ssa_agg['translated'], WANT_PHI_TRANSLATED,
+                 ssa_agg['inst'], WANT_PHI_INST))
+        bad = ['%s=%d want %d' % (k, ssa_ref.get(k, 0), v)
+               for k, v in sorted(WANT_PHI_REFUSE.items())
+               if ssa_ref.get(k, 0) != v]
+        check(not bad, 'the rename refuses exactly what alpha-2b refused', bad)
+
+        # 8b. the emitted set, both arms, through the floor tool.  Its output
+        # is the reading section 60's D3/D5 were written against, so it is
+        # pinned here rather than trusted to a sheet of paper.
+        floor_py = os.path.join(ROOT, 'tools', 'measure_rmir_emit_floor.py')
+        arms = {}
+        for arm in ('off', 'on'):
+            env = {'ARKCC_RMIR_SSA': '1'} if arm == 'on' else {}
+            rc, log = run_env([sys.executable, floor_py, ARKCC], work, env)
+            d = {}
+            for ln in log.splitlines():
+                m = re.match(r'optimistic floor\s+(\d+)', ln.strip())
+                if m:
+                    d['floor'] = int(m.group(1))
+                    continue
+                m = re.match(r'RMIR ops\s+(\d+)', ln.strip())
+                if m:
+                    d['ops'] = int(m.group(1))
+                    continue
+                m = re.match(r'LOAD\s+(\d+) -> floor', ln.strip())
+                if m:
+                    d['LOAD'] = int(m.group(1))
+            arms[arm] = d
+        want = {'off': WANT_FLOOR_OFF, 'on': WANT_FLOOR_ON}
+        bad = []
+        for arm in ('off', 'on'):
+            for k, v in sorted(want[arm].items()):
+                if arms[arm].get(k) != v:
+                    bad.append('%s %s=%s want %d'
+                               % (arm, k, arms[arm].get(k), v))
+        check(not bad,
+              'the floor tool reads LOAD %d -> %d and floor %d -> %d'
+              % (WANT_FLOOR_OFF['LOAD'], WANT_FLOOR_ON['LOAD'],
+                 WANT_FLOOR_OFF['floor'], WANT_FLOOR_ON['floor']), bad)
+        check(arms['on'].get('LOAD', 0) < arms['off'].get('LOAD', 1)
+              and arms['on'].get('floor', 0) < arms['off'].get('floor', 1)
+              and arms['on'].get('ops', 0) < arms['off'].get('ops', 1),
+              'the switch moves the three numbers it claims to move',
+              'LOAD %s->%s ops %s->%s floor %s->%s'
+              % (arms['off'].get('LOAD'), arms['on'].get('LOAD'),
+                 arms['off'].get('ops'), arms['on'].get('ops'),
+                 arms['off'].get('floor'), arms['on'].get('floor')))
+
+        # 8c. the four fixtures: what the rename can and cannot reach.
+        sfix = os.path.join(work, 'ssa_fix.c')
+        with open(sfix, 'w', encoding='utf-8') as fh:
+            fh.write('int f1(int a) { int x; x = a + 1; x = x * 3; return x; }\n'
+                     'int f2(int a, int b) { return a * b; }\n'
+                     'int f3(int c, int a, int b) { int x; if (c) x = a + 1; '
+                     'else x = b * 2; return x; }\n'
+                     'int f4(int n) { int s = 0; int i; for (i = 0; i < n; i++) '
+                     's += i; return s; }\n')
+        counts = {}
+        for arm in ('off', 'on'):
+            env = {'ARKCC_RMIR_COV': '1', 'ARKCC_RMIR_PHI': '1',
+                   'ARKCC_RMIR_DUMP': '1'}
+            if arm == 'on':
+                env['ARKCC_RMIR_SSA'] = '1'
+            cmd, _o = unit_argv(ARKCC, work, sfix, STACK, 'fx_%s.s' % arm)
+            rc, log = run_env(cmd, work, env)
+            cur, per = None, {}
+            for ln in log.splitlines():
+                m = re.match(r'rmir (f\d) n=', ln.strip())
+                if m:
+                    cur = m.group(1)
+                    per.setdefault(cur, 0)
+                    continue
+                if cur and ' LOAD ' in ln:
+                    per[cur] += 1
+            counts[arm] = per
+        check(counts['off'] == WANT_SSA_FIXTURE_OFF,
+              'the fixtures read %s without the rename'
+              % ', '.join('%s=%d' % (k, WANT_SSA_FIXTURE_OFF[k])
+                          for k in sorted(WANT_SSA_FIXTURE_OFF)),
+              '; '.join('%s=%s' % kv for kv in sorted(counts['off'].items())))
+        check(counts['on'] == WANT_SSA_FIXTURE_ON,
+              'with the rename only the join read and the loop reads survive',
+              '; '.join('%s=%s' % kv for kv in sorted(counts['on'].items())))
 
         # --- 5. the crop matrix compiles ----------------------------------
         bad = flag_matrix(work)
