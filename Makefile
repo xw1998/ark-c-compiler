@@ -503,7 +503,7 @@ test-isel2: $(ARKCC)
 # definition the function can name into a value under ARKCC_RMIR_VAL=1, and a
 # join into RM_PHI -- a phi over values instead of a store to a phi slot --
 # with RM_PARAM for the incoming registers.  It still emits nothing.  The
-# coverage is the reading: 50 of 212 functions apply (37 more plan a value
+# coverage is the reading: 51 of 212 functions apply (37 more plan a value
 # form and fall back), so the emitted set still prices at a floor of 7,420
 # against section 62's D5 target of 6,200 and D3's 754/324/268/132 instead of
 # zero.  Section 63 withdraws the slice as not_passed_as_frozen and re-prices
@@ -513,6 +513,14 @@ test-isel2: $(ARKCC)
 # `aux=N`, so CALL lines (`[args]`) and named lines (`name=...`) were dropped;
 # with them counted the same corpus reads 11,887 ops / floor 7,776 (was
 # 11,806 / 7,631) and the register machine 6,334 / 5,937 (was 6,202 / 5,805).
+# Section 64 pre-registers alpha-4b before any code: one eligibility mask per
+# slot (four bytes, non-volatile, never address-taken) instead of one gate for
+# the whole function, a mixed form where valued and memory slots coexist, a
+# width model, and volatile segmentation per block.  Criteria frozen there:
+# coverage >= 180 of 206 with a read-only ceiling gate first (if fewer than
+# 180 functions have a non-empty mask the slice is withdrawn without writing
+# the emitter), the lower bound <= 6,600, and OFF IS OFF byte-identical both
+# with the switch off and with it on.
 test-rmir: $(ARKCC)
 	$(PYTHON) tests/run_rmir_tests.py ./$(ARKCC)
 

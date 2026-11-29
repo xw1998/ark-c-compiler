@@ -6689,3 +6689,127 @@ ops and 7776 / 7532 / 7420 floors, the corpus' 212 / 207 / 15,612 / `verify_bad 
 with all 3 remaining `STORE`s global, the 95 `.s` files byte-identical in all three arms, and
 the fixture's `phi=1 param=2 read=6 ir=25 inst=16`. Those pins hold the **measurement** still;
 they are not a claim that it wins.
+
+---
+
+### 64 0.9.2 alpha-4b pre-registration: per-slot value forming (frozen before implementation, the criterion is coverage 180/206)
+
+#### 64.1 Why this slice watches coverage, not text
+
+The verdict of §63 is `not_passed_as_frozen`, but the attribution is clean: the value form **is
+right inside the 51 functions it reaches** - there `LOAD`, `GETARG` and `PEDGE` are all 0, the only
+three `STORE`s are global, and not one of the 1,115 RMIR instructions touches a frame slot. The
+problem is not the algorithm, it is the **gate**: the pre-scan demands that *every* local of the
+function be four bytes wide, non-`volatile` and never address-taken, so a single `uint8_t` sends a
+60-line HAL function back to the old text (63.6).
+
+The price of that whole-function gate is arithmetic: the 51 functions carry 1,115 instructions out
+of the 11,583 the emission set carries - **9.6% of the traffic**. That is exactly why the lower
+bound moved 7,631 -> 7,387 -> 7,420 across alpha-3, alpha-3' and alpha-4 and the last step bought
+only 356 instructions.
+
+This section therefore freezes one thing: **turn "value the whole function" into "value each
+slot", and lift the coverage from 51/206 to >=180/206**. The text (emitter, register allocation,
+parameters in `r0..r3`) stays untouched - that is steps 2-4 of alpha-4, and it only makes sense to
+talk about it once the coverage is up (63.7).
+
+#### 64.2 Three classes of disqualified slots, wildly asymmetric in cost
+
+| Class | Size in the corpus | What we do today | What it deserves |
+| --- | --- | --- | --- |
+| address-taken (`IR_PUSH_ADDR`) | **28 `LEA` in the whole corpus** | one occurrence anywhere sends the whole function back | keep only the taken slot in memory |
+| `volatile` slots | a read is mandatory after a barrier (§61.4 counts these inside the 546) | one `volatile` local sends the whole function back | keep that slot in memory, value the rest of the function |
+| width != 4 (`char`/`short`/`uint8_t`) | almost every HAL function has one | one 8/16-bit local sends the whole function back | give the value model a width: `TRUNC` at the definition, extend at the read |
+
+The first row is the embarrassing one: the corpus contains **28 `LEA` instructions in total**,
+yet any single one disqualifies the function it sits in, and the three classes together disqualify
+155 of the 206 functions. That is not conservatism, it is a cost mismatch - one slot having its address taken
+says nothing about another local being unable to live in a register.
+
+#### 64.3 Design (frozen before implementation)
+
+1. **Per-slot eligibility mask.** The pre-scan changes from "one gate for the function" to an
+   `ns`-bit mask `elig[slot]`: `elig = (width == 4 || a width model is available) && !volatile &&
+   !address-taken`. A function enters the value form as soon as any bit of `elig` is set.
+2. **Mixed form.** Two kinds of slots coexist inside one function: `elig` slots take the §63 value
+   map (`PUSH_VAR` emits nothing, `STORE` only updates the map, joins become `RM_PHI`), while the
+   rest keep the alpha-3' frame-slot semantics (`LOAD`/`STORE`, phi slots). **The two do not leak
+   into each other**: the choice for one slot may not invalidate the map of another.
+3. **Phi only for `elig` slots.** `RM_PHI` still takes one argument per predecessor; non-`elig`
+   slots keep the §57 phi frame slot (`PEDGE` + `LOAD`), and those reads must survive unchanged.
+4. **Widths** (step b). The value model gains a `w` field (1/2/4): the definition emits `TRUNC`
+   (an existing op), the read emits `ALU1` (`SEXT`/`ZEXT`) according to the signedness of the slot.
+   An 8/16-bit slot becomes a read/write of a 4-byte scratch value followed by
+   `TRUNC`/`SEXT` - **still the value form**, because what is read is a value, not a slot.
+5. **`volatile` segmentation** (step c). The value map of a `volatile` slot is dropped at **every
+   barrier** (barrier = `CALL`, `STORE` to a global, inline `asm`) and re-`LOAD`ed afterwards.
+   Segmentation is per basic block: a block containing a barrier degrades the `volatile` slot to
+   frame-slot semantics inside the block, and the slot gets one `RM_PHI` at the exit.
+6. **Diagnostics before emission.** Step one of the implementation adds counters only (64.4) and
+   **does not touch the emitter**. The `.s` must stay byte-identical until D3 is met, and only then
+   do steps 2-4 of alpha-4 come back into play.
+
+#### 64.4 Measurement: read the ceiling first, argue coverage later
+
+Counters (stderr only, printed when `ARKCC_RMIR_DUMP=1`, `OFF IS OFF` unaffected):
+
+- `rmir-valf <name>: inst=N slots=K mem=M` - `K` is the number of `elig` slots, `M` the number left
+  in memory. A function counts once in `rmir-val: functions++` as soon as `K > 0`.
+- `rmir-valslot: reads=R writes=W` - the **elided** slot reads/writes, attributed per slot, not per
+  function.
+- `rmir-valmem: reads=R writes=W` - the reads/writes left in memory, i.e. the part that 64.2 says
+  is allowed to stay.
+
+Section 10 of `make test-rmir` pins these three counters and the coverage, and **pins no text**
+(this slice emits nothing).
+
+#### 64.5 Criteria (frozen before implementation)
+
+| # | Criterion | Basis |
+| --- | --- | --- |
+| D1 | **OFF IS OFF**: with `ARKCC_RMIR_VAL` unset the 95 TUs are byte-identical to `a41587d` (9,588 insns / 354,989 B); with it set, also byte-identical | per TU |
+| D2 | threaded set >= 207; `verify_bad = 0`; no new refusal class (`join` 1, `64-bit` 4) | counts |
+| D3 | **coverage**: among the 206 functions the floor tool prices, those with a `rmir-valf` line carrying `slots>0` are >= **180** (baseline 51) | counts |
+| D4 | **per-slot soundness**: every slot counted by `rmir-valslot` has zero `LOAD`/`STORE` in the RMIR; `rmir-valmem` corresponds one-to-one with the ineligible slots | counts |
+| D5 | **lower bound**: `python tools/measure_rmir_emit_floor.py` (VAL arm) <= **6,600** (baseline 7,420) | bound |
+| D6 | gate: `make test-rmir` green + full regression `MAKE_EXIT=0` | gate |
+
+The 180 in D3 is the number frozen in §63.7 and is not up for revision. The 6,600 in D5 comes from
+a **linear extrapolation with slack**: the 51 functions remove 356 instructions (7,776 -> 7,420),
+so scaling by coverage to 180 functions gives 356 x 180/51 ~ 1,256 and a bound of ~**6,520**.
+Asking for 6,600 means tolerating an extrapolation that delivers only 80% (1,176). Coming in above
+that means per-slot value forming did not land on the memory traffic.
+
+**Withdrawal terms (two, either one withdraws the slice; no re-measuring, no re-wording):**
+
+1. **Ceiling gate**: step 1 of 64.3 is read-only - implement the eligibility mask and the counters
+   first and measure how many functions have a non-empty `elig`. If that number is **< 180**, the
+   corpus' slots are broadly ineligible (a missing width model / missing segmentation, not a gate
+   problem), and **steps 2-5 of 64.3 are not implemented**: the slice is withdrawn on its own
+   pre-registration.
+2. **D5 gate**: if D3 is met (>= 180) but D5 is still > 6,600, the reads being removed are not
+   priced by the bound model - the same mistake as §61.6 - and the slice is withdrawn.
+
+#### 64.6 Risk disclosure
+
+- **The mixed form carries the highest correctness risk**: one slot valued, another in memory, two
+  maps advancing inside the same block, `RM_PHI` covering only the first and phi frame slots only
+  the second. D4 exists for exactly this - it audits per slot, not per function.
+- **The width model introduces new op combinations**: the width and signedness of `TRUNC`/`SEXT`
+  come from the `IR_STORE` aux and the declared slot type; getting the direction wrong does not
+  crash, it computes the wrong value. Hence D2's `verify_bad = 0` and the fixtures (8/16-bit
+  assignment, signed read-back) are hard gates.
+- **A bound is a bound**: meeting D5 does not mean the text will shrink. If D3 and D5 are both met,
+  steps 2-4 of alpha-4 (allocation, parameters, emission) re-enter the plan, and that step needs
+  its own pre-registered section.
+
+#### 64.7 Reproduction
+
+```
+ARKCC_RMIR_VAL=1 ARKCC_RMIR_DUMP=1 ./arkcc.exe -c <unit>.c     # read rmir-valf / rmir-valslot
+ARKCC_RMIR_VAL=1 python tools/measure_rmir_emit_floor.py ./arkcc.exe
+make test-rmir
+```
+
+(This section only freezes; it does not implement. The next work session starts at step 1 of 64.3,
+the eligibility mask, and must clear the ceiling gate of 64.5 first.)
