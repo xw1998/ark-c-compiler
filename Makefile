@@ -521,6 +521,29 @@ test-isel2: $(ARKCC)
 # 180 functions have a non-empty mask the slice is withdrawn without writing
 # the emitter), the lower bound <= 6,600, and OFF IS OFF byte-identical both
 # with the switch off and with it on.
+# Section 65 answers it before the code exists.  The read-only mask census
+# (ark_valslot_census, counters rmir-valslot / rmir-valslotw) finds an
+# eligible slot in every one of the 212 functions, so the 180 ceiling gate is
+# vacuous - and only 396 reads and 266 writes sit on those slots, while 619
+# reads stay on slots the form cannot take.  Counting every PEDGE (278) and
+# every four-byte GETARG (172) as free, the floor still lands at 6,664, above
+# the frozen 6,600, so alpha-4b is withdrawn before steps 2-5 are written.
+# The width model is priced in the same place: it buys 21 slots and 29 reads.
+# Section 10 of the gate pins the census, the priced-set split and the
+# inequality 6,664 > 6,600.  The next cut has to land per-slot value forming
+# and instruction selection (alpha-5) together: 6,664 - 318 is still 6,346.
+# Section 66 re-cuts the line as one slice -- alpha-4b as a *mixed* form (a
+# slot the strict mask qualifies becomes a value, every other slot keeps its
+# cell) plus alpha-5 -- and freezes D5 at "whole-corpus floor <= 6,900".
+# Section 67 writes the mixed form: ark_rmir_slot_ok builds the strict mask
+# (four bytes, not volatile, no complex addressing, no 64-bit, no escaped
+# address), the phi plan and the emitter agree on which slots are values, a
+# join whose slot has no value on some edge gets a RM_LOAD on that edge, and a
+# dead edge argument gets a single entry-block MOVI so the verifier's
+# dominance holds.  The reading: 207 of 212 functions value-formed, PEDGE 0,
+# retry 0, byte-identical output, and the floor 7,776 -> 6,833, so D5 is met
+# and section 66.5 does not withdraw.  Section 11 of the gate pins the
+# arithmetic of the 943 saved ops; nothing is emitted yet.
 test-rmir: $(ARKCC)
 	$(PYTHON) tests/run_rmir_tests.py ./$(ARKCC)
 

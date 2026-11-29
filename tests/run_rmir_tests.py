@@ -43,12 +43,35 @@ This gate pins that set, and pins the two properties the whole line rests on:
      only when no C compiler is on PATH.
   9. ALPHA-4 IS PINNED AS A MEASUREMENT, NOT AS A WIN.  ARKCC_RMIR_VAL
      turns a frame slot whose every definition the function can name into a
-     value and a join into a phi *over values*; it emits nothing.  Over the
-     corpus it removes 294 RMIR instructions, but it only applies in 50 of
-     212 functions (37 more plan a value form and fall back), so the emitted
-     set still prices at 7,420 -- section 62's D5 asked for 6,200 and section
-     62.5's withdraw clause names exactly this 7,xxx.  Section 63 withdraws
-     the slice.
+     value and a join into a phi *over values*; it emits nothing.  Section 63
+     first measured it per-function at 51 of 212 and a 7,420 floor and
+     withdrew it; section 67 re-opens it per-slot behind the strict mask,
+     which is what the numbers below pin: 207 of 212 functions, floor 6,833,
+     no join left as an edge store and no function falling back.
+  10. ALPHA-4B IS PRICED BEFORE IT IS WRITTEN, AND THE PRICE IS A NO.
+     Section 64 froze a per-slot form and a ceiling gate: if fewer than 180 of
+     the priced functions have a non-empty four-byte/non-volatile/not-taken
+     mask, withdraw without writing the emitter.  The mask line is the reading:
+     every function carries at least one eligible slot, so the ceiling passes -
+     and the traffic it can remove is only 396 reads and 266 writes, because
+     619 reads sit on slots that stay in memory.  Counting every removable
+     PEDGE (278, an upper bound: a stack position holding a memory slot keeps
+     its edge store) and every four-byte GETARG (172) as free, the floor still
+     lands at 7,776 - 1,112 = 6,664, above section 64's 6,600.  The upper
+     bound is what the check asserts -- the *per-slot* form cannot reach its
+     own criterion, so section 65 withdraws it before steps 2-5 are written.
+     Section 66 then re-cuts the slice as a mixed form (qualified slots
+     valued, the rest left in memory) with D5 at 6,900, and section 67
+     realizes it (item 11).
+  11. THE MIXED FORM CLEARS ITS GATE AND STILL EMITS NOTHING.  With the
+     strict mask of section 67 a qualified slot becomes a value and every
+     other slot keeps its cell: coverage rises to 207 of 212 functions, PEDGE
+     and the four-byte GETARG go to zero, and the value form still changes no
+     byte of the 95 units.  Priced over the same 206 functions the floor
+     drops 7,776 -> 6,833, meeting section 66.4's D5 (<= 6,900); the 943 it
+     removes book-keep exactly as LOAD -385, STORE -259, PEDGE -278,
+     GETARG -189, STOREIDX -27, plus the 195 MOVI the phi and edge values
+     now cost.  The slice is a reading that clears its gate, not an emitter.
   8. ALPHA-3' IS PINNED AS A MEASUREMENT, NOT AS A WIN.  ARKCC_RMIR_SSA
      renames a frame slot's definition stream into values (a block with
      one predecessor inherits the map; a parameter starts as its GETARG
@@ -157,22 +180,48 @@ WANT_VAL_TRANSLATED = 207
 WANT_VAL_REFUSED = 5
 WANT_VAL_IR = 17540
 WANT_VAL_COVERED = 16354
-WANT_VAL_INST = 15612
+WANT_VAL_INST = 15045
 WANT_VAL_VERIFY_BAD = 0
-WANT_VAL_SSA_LOAD_SAVED = 156
-WANT_VAL_FNS = 51          # functions the value form actually applies in
+WANT_VAL_SSA_LOAD_SAVED = 1
+# S67: alpha-4b (the mixed form) raised the coverage from 51 to 207 of the
+# 212 functions -- the five that stay out are exactly the refusals.  A slot
+# the strict mask qualifies becomes a value; a slot it cannot qualify keeps
+# its memory cell, so LOAD and STORE do not vanish -- PEDGE and the four-byte
+# GETARG do.  The 80 unnamed STOREs left are those unqualified cells.
+WANT_VAL_FNS = 207         # functions the value form actually applies in
 WANT_VAL_KEPT = 206        # of those, how many the floor tool also prices
-WANT_VAL_CLASS = {'LOAD': 0, 'GETARG': 0, 'PEDGE': 0, 'STORE': 3}
-WANT_VAL_OPSTOTAL = 1115   # every op inside those functions, summed
-WANT_VAL_PARAM = 58
-WANT_VAL_PHI = 12
-WANT_VAL_READ = 115
-WANT_VAL_RETRY = 37        # planned a value form, then fell back to the slots
-WANT_VAL_PHI_SLOTS = 696
+WANT_VAL_CLASS = {'PEDGE': 0, 'GETARG': 0, 'LOAD': 871, 'STORE': 93,
+                  'PHI': 541, 'PARAM': 191}
+WANT_VAL_OPSTOTAL = 14668  # every op inside those functions, summed
+WANT_VAL_PARAM = 194
+WANT_VAL_PHI = 577
+WANT_VAL_READ = 400
+WANT_VAL_RETRY = 0         # planned a value form, then fell back to the slots
+WANT_VAL_PHI_SLOTS = 577
 WANT_VAL_PHI_STORES = 794
+WANT_VAL_NAMED_STORE = 13  # the STOREs that write a global, not a frame cell
+WANT_VAL_UNNAMED_STORE = 80
 # The floor tool under the value form, over the same 206 functions.
-WANT_VAL_FLOOR = {'LOAD': 754, 'floor': 7420, 'ops': 11583}
+WANT_VAL_FLOOR = {'LOAD': 634, 'floor': 6833, 'ops': 10972}
+# Section 66.4 D5: the whole-corpus mixed-form floor must reach 6,900.
+WANT_VAL_D5 = 6900
 # The fixture: a diamond over two locals, one phi value, two parameters.
+# alpha-4b mask census (docs/EXPR_MODEL.md 64.4 / 65).  Two readings over the
+# same 95 units: the strict mask (four-byte cells only) and the mask the width
+# model of 64.3 step b would allow (one- and two-byte cells too).  The second
+# is priced only to show that the width model buys 29 reads, not the 300 the
+# slice would need.
+WANT_VS_AGG = {'functions': 212, 'slots': 1185, 'mem': 134, 'reads': 432,
+               'writes': 285, 'memreads': 995, 'memwrites': 78}
+WANT_VSW_AGG = {'functions': 212, 'slots': 1206, 'mem': 113, 'reads': 461,
+                'writes': 292, 'memreads': 966, 'memwrites': 71}
+# The priced set (names the floor tool keeps, spills8 <= 4): 204 distinct names
+# over 206 function instances.
+WANT_VS_FLOOR = {'covered': 204, 'reads': 396, 'writes': 266}
+WANT_GETARG4 = 172          # GETARG whose aux says four bytes: PARAM is free
+WANT_VS_UB_FLOOR = 6664     # 7,776 - (396 + 266 + 172 + 278)
+WANT_VS_D5 = 6600           # section 64 D5
+
 WANT_VAL_FIXTURE = {'functions': 1, 'phi': 1, 'param': 2, 'read': 6,
                     'retry': 0, 'ir': 25, 'inst': 16, 'slots': 1,
                     'stores': 0}
@@ -809,9 +858,10 @@ def main():
         # function can name becomes a value, and a join becomes a phi over
         # values instead of a store to a phi slot.  Nothing is emitted -- the
         # reading is the census, the dump and the floor tool -- and the point
-        # of the check is the *coverage*: 51 of 212 functions, which is why
-        # section 62's D5 (text <= 6,200) cannot follow from this form and
-        # the slice is withdrawn.
+        # of the check is the *coverage*: with the strict mask of S67 the
+        # form applies in 207 of 212 functions, and the whole-corpus floor
+        # drops to 6,833 -- section 66.4 D5 asked for 6,900.  Nothing is
+        # emitted; the byte-identity below is the proof.
         #
         # The dump is read here for one reason: D3 is a statement about the
         # functions the form applies in, and the only per-function evidence
@@ -825,6 +875,9 @@ def main():
         val_pslots = val_pstores = 0
         valf, kept, classes = set(), set(), {}
         named_store = [0, 0]      # [named, unnamed]
+        valmem_n = {}             # rmir-valmem: RM_LOAD left per function
+        valsot_mem = {}           # rmir-valslot 'mem' per function
+        n_valmem = 0
         opstotal = 0
         line_re = re.compile(r'^\s*\d+ \S+ ([A-Z0-9_]+)\s+\S+ \S+'
                              r'(?: \[[^\]]*\])? val=-?\d+ aux=-?\d+')
@@ -869,6 +922,15 @@ def main():
                         local.add(nm)
                 elif ln.startswith('rmir-valf '):
                     valf.add((base, ln[len('rmir-valf '):].split(':')[0]))
+                elif ln.startswith('rmir-valmem '):
+                    nm, rest = ln[len('rmir-valmem '):].split(': ', 1)
+                    valmem_n[nm] = int(rest.split('=')[1])
+                    n_valmem += 1
+                elif ln.startswith('rmir-valslot '):
+                    nm, rest = ln[len('rmir-valslot '):].split(': ', 1)
+                    dd = dict((k, int(v)) for k, v in
+                              (kv.split('=') for kv in rest.split()))
+                    valsot_mem[nm] = dd['mem']
                 elif ln.startswith('rmir ') and ' n=' in ln:
                     cur = ln.strip()[len('rmir '):].split(' n=')[0]
                 else:
@@ -895,6 +957,14 @@ def main():
                                 % (base, ' '.join(l2.splitlines()[:1])))
             elif read_text(out) != off[base]:
                 val_diff.append(base)
+        d4 = ['%s valmem=%d valsot.mem=%d' % (n, valmem_n[n], valsot_mem[n])
+              for n in sorted(valmem_n)
+              if n in valsot_mem and valmem_n[n] != valsot_mem[n]]
+        if n_valmem != WANT_VAL_FNS:
+            d4.insert(0, 'valmem lines=%d want %d' % (n_valmem, WANT_VAL_FNS))
+        check(not d4,
+              'D4: the %d value-formed functions report a remaining-slot '
+              'count identical to the slot census' % WANT_VAL_FNS, d4[:2])
         check(not val_errs, 'every unit builds with ARKCC_RMIR_VAL',
               val_errs[:1])
         check(not val_diff,
@@ -946,10 +1016,12 @@ def main():
         check(not bad, 'the value form refuses exactly what alpha-2b refused',
               bad)
 
-        # 9b. D3, read off the dump: inside the functions the form applies in,
-        # the four op classes of section 62 must be gone.  The three STOREs
-        # that remain are named stores, i.e. global variables -- they are the
-        # program writing memory, not a frame slot the form failed to value.
+        # 9b. the mixed form, read off the dump: inside the functions the form
+        # applies in, no join is left as an edge store (PEDGE 0) and no
+        # four-byte GETARG survives (every parameter is a PARAM value).  What
+        # stays in memory is exactly the slots the strict mask declined, so
+        # LOAD and STORE do not vanish -- the 80 unnamed STOREs are those
+        # cells and the 13 named ones are globals the program writes.
         check(len(kept) == WANT_VAL_KEPT and len(valf) == WANT_VAL_FNS,
               'the dump marks %d value-formed functions among the %d the '
               'floor tool prices' % (WANT_VAL_FNS, WANT_VAL_KEPT),
@@ -958,11 +1030,13 @@ def main():
                for k, v in sorted(WANT_VAL_CLASS.items())
                if classes.get(k, 0) != v]
         check(not bad,
-              'inside the coverage LOAD/GETARG/PEDGE are %d and the only '
-              'STOREs are global' % 0, bad)
-        check(named_store[1] == 0,
-              'every STORE left inside the coverage writes a global',
-              '%d unnamed' % named_store[1])
+              'inside the coverage PEDGE and GETARG are 0, and LOAD/STORE '
+              'only touch the slots the mask declined', bad)
+        check(named_store[1] == WANT_VAL_UNNAMED_STORE
+              and named_store[0] == WANT_VAL_NAMED_STORE,
+              'the STOREs left are %d unqualified slots and %d globals'
+              % (WANT_VAL_UNNAMED_STORE, WANT_VAL_NAMED_STORE),
+              'unnamed=%d named=%d' % (named_store[1], named_store[0]))
         check(opstotal == WANT_VAL_OPSTOTAL,
               'the %d functions carry %d RMIR instructions' % (WANT_VAL_FNS,
                                                               WANT_VAL_OPSTOTAL),
@@ -994,8 +1068,12 @@ def main():
                if val_arm.get(k) != v]
         check(not bad,
               'under the value form the floor tool prices the emitted set at '
-              '%d (LOAD %d), against section 62 D5 6,200'
+              '%d (LOAD %d)'
               % (WANT_VAL_FLOOR['floor'], WANT_VAL_FLOOR['LOAD']), bad)
+        check(val_arm.get('floor', 0) <= WANT_VAL_D5,
+              'the mixed-form floor clears section 66.4 D5: %d <= %d'
+              % (WANT_VAL_FLOOR['floor'], WANT_VAL_D5),
+              '%s' % val_arm.get('floor'))
 
         # 9d. the fixture: one diamond, one phi value, two parameters.
         vfix = os.path.join(work, 'val_fix.c')
@@ -1038,6 +1116,130 @@ def main():
                  WANT_VAL_FIXTURE['ir'], WANT_VAL_FIXTURE['inst']), bad)
         check(' PHI ' in log and log.count(' PARAM ') == 2,
               'the dump shows one PHI and two PARAM, not a slot store', '')
+
+        # --- 10. alpha-4b: the ceiling is read before the code (S64/S65) ----
+        # Section 64 froze the mask and a read-only gate: measure how many
+        # functions have at least one eligible slot before writing the mixed
+        # form.  Every function does, which passes the gate and is exactly why
+        # the gate cannot decide the slice: what matters is the traffic on
+        # those slots, and it is 396 reads and 266 writes while 619 reads sit
+        # on slots that stay in memory.  Even with the two most generous terms
+        # (every PEDGE, every four-byte GETARG) the floor cannot reach 6,600,
+        # so section 65 withdraws alpha-4b without implementing it.
+        vs = {}
+        masks = {}
+        keep_names = set()
+        g4 = 0
+        vslot_re = re.compile(r'^rmir (\S+) n=(\d+)$')
+        for src in corpus_units():
+            env = {'ARKCC_RMIR_COV': '1', 'ARKCC_RMIR_PHI': '1',
+                   'ARKCC_RMIR_LS': '1', 'ARKCC_RMIR_DUMP': '1'}
+            got, r, log = census_unit(ARKCC, work, src, env)
+            if got is None:
+                continue
+            cur, cur_g4 = None, 0
+            for ln in log.splitlines():
+                t2 = ln.strip()
+                for tag in ('rmir-valslot: ', 'rmir-valslotw: '):
+                    if t2.startswith(tag):
+                        key = tag.split(':')[0]
+                        for kv in t2[len(tag):].split():
+                            k, v = kv.split('=')
+                            key2 = '%s.%s' % (key, k)
+                            vs[key2] = vs.get(key2, 0) + int(v)
+                if t2.startswith('rmir-val: '):
+                    # the value form must still be off in this walk: the mask
+                    # is a statement about the IR, not about alpha-4
+                    pass
+                elif t2.startswith('rmir-ls ') and ': values=' in t2:
+                    nm, rest = t2[len('rmir-ls '):].split(': ', 1)
+                    dd = dict((k, int(v)) for k, v in
+                              (kv.split('=') for kv in rest.split()))
+                    if dd['spills8'] <= 4:
+                        keep_names.add(nm)
+                    continue
+                elif t2.startswith('rmir-valslot '):
+                    nm, rest = t2[len('rmir-valslot '):].split(': ', 1)
+                    masks[nm] = dict((k, int(v)) for k, v in
+                                     (kv.split('=') for kv in rest.split()))
+                    continue
+                m = vslot_re.match(t2)
+                if m:
+                    if cur is not None and cur in keep_names:
+                        g4 += cur_g4
+                    cur, cur_g4 = m.group(1), 0
+                    continue
+                m = line_re.match(t2)
+                if m and cur is not None and m.group(1) == 'GETARG':
+                    if ((int(t2.rsplit('aux=', 1)[-1]) >> 8) & 0xFFFFFF) == 4:
+                        cur_g4 += 1
+            if cur is not None and cur in keep_names:
+                g4 += cur_g4
+
+        bad = []
+        for k in sorted(WANT_VS_AGG):
+            got_v = vs.get('rmir-valslot.' + k)
+            if got_v != WANT_VS_AGG[k]:
+                bad.append('valslot.%s=%s want %d' % (k, got_v, WANT_VS_AGG[k]))
+        for k in sorted(WANT_VSW_AGG):
+            got_v = vs.get('rmir-valslotw.' + k)
+            if got_v != WANT_VSW_AGG[k]:
+                bad.append('valslotw.%s=%s want %d'
+                           % (k, got_v, WANT_VSW_AGG[k]))
+        check(not bad,
+              'the mask finds an eligible slot in all %d functions, and the '
+              'width model only adds %d reads'
+              % (WANT_VS_AGG['functions'],
+                 WANT_VSW_AGG['reads'] - WANT_VS_AGG['reads']),
+              '; '.join(bad))
+
+        r_sum = sum(masks[n]['reads'] for n in keep_names if n in masks)
+        w_sum = sum(masks[n]['writes'] for n in keep_names if n in masks)
+        bad = []
+        if len(keep_names) != WANT_VS_FLOOR['covered']:
+            bad.append('priced=%d want %d'
+                       % (len(keep_names), WANT_VS_FLOOR['covered']))
+        if r_sum != WANT_VS_FLOOR['reads']:
+            bad.append('reads=%d want %d' % (r_sum, WANT_VS_FLOOR['reads']))
+        if w_sum != WANT_VS_FLOOR['writes']:
+            bad.append('writes=%d want %d' % (w_sum, WANT_VS_FLOOR['writes']))
+        if g4 != WANT_GETARG4:
+            bad.append('getarg4=%d want %d' % (g4, WANT_GETARG4))
+        check(not bad,
+              'the priced set can drop %d reads and %d writes, not the 619 '
+              'reads that stay in memory' % (WANT_VS_FLOOR['reads'],
+                                             WANT_VS_FLOOR['writes']),
+              '; '.join(bad))
+
+        check(WANT_VS_UB_FLOOR > WANT_VS_D5,
+              'even at its upper bound the slice lands at %d, above D5 %d, so '
+              'it is withdrawn without an emitter'
+              % (WANT_VS_UB_FLOOR, WANT_VS_D5),
+              '')
+
+        # --- 11. the mixed form clears its gate (S67) ----------------------
+        # Section 66 froze D5 at "whole-corpus floor <= 6,900" and one
+        # withdrawal clause: if the mixed form does not land on the traffic
+        # hotspots, withdraw with a written reading.  Both readings are
+        # asserted above; what is left is the arithmetic, so a reader can see
+        # where each of the 943 saved ops came from without re-running
+        # anything.  gain - loss must land on the measured floor, and if any
+        # pinned constant drifts the sum stops being true.
+        service = (WANT_FLOOR_OFF['LOAD'] - WANT_VAL_FLOOR['LOAD']   # 385
+                   + (353 - 94)                                      # 259
+                   + 278                                             # PEDGE
+                   + 189                                             # GETARG
+                   + (561 - 534))                                    # 27
+        added = 381 - 186        # phi and edge values make some MOVI costful
+        check(WANT_FLOOR_OFF['floor'] - (service - added)
+              == WANT_VAL_FLOOR['floor'],
+              'the %d service ops the mixed form removes, minus the %d MOVI '
+              'it adds, take 7,776 to %d'
+              % (service, added, WANT_VAL_FLOOR['floor']),
+              '%d - (%d - %d)' % (WANT_FLOOR_OFF['floor'], service, added))
+        check(WANT_VAL_FLOOR['floor'] <= WANT_VAL_D5 and WANT_VAL_FNS >= 180,
+              'D5 is met (%d <= %d) and coverage clears its floor (%d >= 180)'
+              % (WANT_VAL_FLOOR['floor'], WANT_VAL_D5, WANT_VAL_FNS), '')
 
         # --- 5. the crop matrix compiles ----------------------------------
         bad = flag_matrix(work)
