@@ -7184,3 +7184,97 @@ touching emission.
 ARKCC_RMIR_VAL=1 python tools/measure_rmir_emit_floor.py ./arkcc.exe
 make test-rmir
 ```
+
+---
+
+### 68 0.9.2 B1 block moves: material is 7 instructions, the slice is withdrawn under 66.5 clause 2
+
+#### 68.1 One reading, nothing else
+
+66.3's B1 is "fuse consecutive single-register `PUSH`/`POP` inside one basic
+block into a multi-register move", priced at 318 instructions by 66.1 on the
+premise of the 1,169 single-register `PUSH`/`POP` that 62.4 counted.  66.5's
+second clause asks one question before any code is written: **is there enough
+material?**  If the fusion cannot save 300 instructions, the block move is an
+ABI/allocator problem, not an instruction-selection one; B1 stops and B2/B3 are
+not written.
+
+This section answers that question with the new `tools/measure_block_move.py`,
+which reads the **shipped text emitter's assembly**, not a model.
+
+#### 68.2 The tool's definition
+
+- a run is a group of **adjacent** `PUSH {rN}` (or `POP {rN}`) inside one basic
+  block with no other instruction between them;
+- a block ends at a label, at a branch (`B`/`BL`/`BX`/`CBZ`/`CBNZ`/conditional
+  branch...), at a `POP` that writes `pc`, and at the end of the function;
+  `.loc` is transparent (line info, not code);
+- a run of k (k >= 2) becomes one instruction and saves k - 1, because
+  `PUSH {a}; PUSH {b}` and `PUSH {a, b}` leave the stack identical;
+- this is an **upper bound**: it does not check whether the register set needs
+  an `IT`, nor whether the encoding fits.
+
+#### 68.3 The reading
+
+```
+functions                 216
+PUSH instructions         383 (167 single-register)
+POP instructions          386 (74 single-register)
+functions with a run      3
+block-move saving         7
+```
+
+Top three functions:
+
+| saving | function | PUSH | POP |
+| --- | --- | --- | --- |
+| 4 | `HAL_DMAEx_MultiBufferStart_IT` | 13 | 16 |
+| 2 | `HAL_NVIC_GetPriority` | 4 | 4 |
+| 1 | `HAL_DMA_IRQHandler` | 33 | 36 |
+
+#### 68.4 Why the 1,169 premise no longer holds
+
+The 1,169 that 62.4 counted is the shape **before the text-layer passes**.  The
+default stack already runs `-fopt-pushpop` (two adjacent pushes and the operator
+that reads them go straight into `r0`/`r1`), `-fopt-pair` and `-fopt-vstack`:
+**the adjacent push/pop patterns are already consumed**.  What is left -- 167 +
+74 single-register forms -- is **data-dependent**, for example:
+
+```
+PUSH {r0}          ; push the first operand
+MOV r0, #1         ; r0 is overwritten, the second PUSH must be the new value
+PUSH {r0}
+```
+
+A write to `r0` sits between the two `PUSH`es, so fusing them changes the
+program.  Fusing requires keeping the *value* in a **register** instead of on
+the stack -- that is alpha-4's steps 2-4 (allocation and emission), not
+instruction selection.  The block move therefore cannot take any part of the 633
+gap.
+
+#### 68.5 Verdict
+
+- measured saving **7** << 300 => **66.5 clause 2 fires**: B1 is withdrawn and no
+  emission code is written; B2 (`IT`) and B3 (16-bit Thumb) go with it.
+- D6 (<= 6,200)'s 633 gap **cannot** be closed by part B.  Under 66.5 clause 3's
+  discipline the criterion is not adjusted; the *path* is: the 633 has to come
+  from alpha-4 steps 2-4 (values into registers, parameters into `r0..r3`,
+  emission by value).  Alpha-4's **floor** of 6,833 already shows that ceiling is
+  low enough -- what is missing is the emitter itself.
+
+#### 68.6 Gate
+
+`tests/run_rmir_tests.py` gains section 12:
+
+- it calls `tools/measure_block_move.py` and pins `functions 216 / PUSH 383
+  (167 single) / POP 386 (74 single) / 3 functions with a run / saving 7`;
+- it asserts `saved = 7 < 300`, i.e. clause 2 holds.  The check earns its keep in
+  the *reverse* direction: if someone later changes the allocator so values stay
+  on the stack, this number grows and the clause-2 verdict has to be revisited.
+
+#### 68.7 Reproduction
+
+```
+python tools/measure_block_move.py ./arkcc.exe --per-function
+make test-rmir
+```
