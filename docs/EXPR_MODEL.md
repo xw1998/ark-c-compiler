@@ -6443,3 +6443,128 @@ ARKCC_BNEXT_STATS=1 arkcc -S -fopt-bnext ...
 ```
 
 （`-fopt-bnext` 已不在任何构建里；复现需要重新落 §69.3 的规则，读数见 70.2。）
+
+## 71. S70：按代码字节重定价，以及 pushpop 的向后字面量池缺陷（2026-11-29）
+
+### 71.1 为什么换口径
+
+§69 用两条独立下界证明「按指令条数比过 armcc」不可达：VAL 臂 6,833、OFF 臂 7,776
+（§69.1、§69.2），armcc 是 5,619。用户据此裁定先按**代码字节数**重定价。理由写在
+裁决时：armcc 的 5,619 条只占 13,920 字节（2.48 B/条），如果我方的 9,588 条里 32 位
+编码比例高得多，字节口径可能给出与指令数完全不同的距离——§66 的 B3（16 位 Thumb
+选编码）当时就是随 B1 一起撤掉的，正好可以借这次重新定价它。
+
+### 71.2 口径
+
+两侧同语料（95 个 HAL TU）、同宏（`-D STM32F401xE -D USE_HAL_DRIVER
+--reloc-data`）、`-O2`、`-mcpu Cortex-M4`：
+
+- **armcc 5.06u7**：13,920 字节。取自 `fromelf` 的 `SHF_EXECINSTR` 段长度，记录在
+  `docs/COMPARISON.md`（0.9.1 口径），本轮直接复用，不需要 license；
+- **arkc**：`-c` 生成对象，读 `ARKOBJ2` 头里 4 字节小端 code_len（`src/compiler.c`
+  写入的同一个数字，与 `COMPARISON.md` 里 arkc 一侧同源）。
+
+工具：`tools/measure_code_bytes.py`（95 个 TU × 两个臂，逐 TU 打印
+指令/字节/B-per-insn，末尾给两臂合计与对 armcc 的倍率）。
+
+### 71.3 读数
+
+| 臂 | 指令 | 字节 | B/条 | ×armcc 指令 | ×armcc 字节 |
+|----|------|------|------|-------------|-------------|
+| BASE（33 旗标） | 10,106 | 28,014 | 2.772 | 1.799× | 2.013× |
+| STACK（+chainfold+pushpop+remat） | 9,590 | 26,658 | 2.780 | 1.707× | 1.915× |
+| armcc -O2 | 5,619 | 13,920 | 2.477 | 1.000× | 1.000× |
+
+三条结论：
+
+1. **字节口径把差距放大，不是缩小**：默认栈 1.915×，指令口径是 1.707×。
+2. **宽度不是主体**：1.707 × (2.780/2.477) = 1.915。我方每条指令平均只比 armcc
+   宽 12%，指令条数差距 71% 才是全部差距的主项。裁决时的假设（「我方多为 32 位编码」）
+   只成立 12%，撑不起一条新路。
+3. 因此 §66 的 B3（把能 16 位编的指令真的编成 16 位）即便做满分，也只能拿回那
+   12%：1.915 × 0.88 ≈ 1.69×，仍是指令口径的 1.71×。**字节口径没有给出新的追赶
+   路径**，它只是把「指令数差 71%」换成「字节差 92%」的另一种说法。
+
+### 71.4 顺带发现的真实缺陷：整栈装不出 `stm32f4xx_hal_dma_ex.c`
+
+跑 STACK 臂的 `-c` 时，95 个 TU 中唯一失败的是最大的那个：
+
+```
+arkcc: Error: LDR literal-pool target ".Llit_2_0_15" is -96 bytes from the aligned PC;
+       the encoding covers 0..4095 bytes
+arkcc: Error: LDR literal-pool target ".Llit_2_1_14" is -80 bytes from the aligned PC;
+       the encoding covers 0..4095 bytes
+2 assembly error(s), no output written
+```
+
+- **只在 `-fopt-pushpop` 下复现**：`BASE`、`BASE+chainfold`、`BASE+remat` 都能汇编，
+  `BASE+pushpop` 单独加就失败。
+- **根因**：pushpop 的 `pp_def` 把 `LDR rX, .Llit_*` 当成可重物化的定义；该 pass 在
+  被延迟的 POP 站点重新发射同一条 `LDR`。而 `-fopt-litpool` 把池放在**首个使用块
+  之后**，POP 在更后面的块，于是重物化就是**向后**引用字面量池。Thumb-2 的
+  `LDR (literal)` 只编码从对齐 PC 起的**非负**偏移，向后引用编不出来。
+- **证据**（`-S` 文本）：`.Llit_2_0_15:` 在第 681 行，重物化引用在第 729 行；
+  `.Llit_2_1_14:` 在第 1197 行，引用在第 1241 行。
+- **为什么以前没抓到**：所有门禁都只比 `-S` 文本（`run_chainfold_tests.py` 的
+  `build_asm`），从来没有把语料再交给汇编器。文本是对的，错的是「这段文本汇编不过」。
+
+### 71.5 修复与代价
+
+在 `ark_pushpop_round()` 选择替换行的链条里，发射 `LDR` 之前先要求池字仍在 POP 之后：
+
+```c
+if (!strcmp(ld_iv[d].mn, "LDR")) {
+    int lp = ld_find_label(src);
+    if (lp < 0 || lp <= q) continue;
+}
+```
+
+代价（实测，`run_pushpop_tests.py` 重钉）：`stm32f4xx_hal_dma_ex.c` 少两个 remat
+站点，pushpop 臂从 10,059 条 / 371,354 B 变成 **10,061 条 / 371,358 B**，PUSH 计数
+202→169；整栈（STACK）从 9,588 条变成 **9,590 条**。§70.6 里写的 9,588 不回溯修改
+（那一节是 S69 的落档），差异就是这两个站点——它们改为保留原来的 PUSH/POP 对。
+
+之所以选择「修」而不是「记录后放着」：它直接让「完整 36 旗标栈能编译全部 95 个 HAL
+TU」这句话不成立，而用户的要求是「一个完整的真实可用的 C 编译器」。
+
+### 71.6 门禁改动
+
+- `tests/pp_oracle.py`：新增 `pool_behind` 规则（`sites()` 与 `explain()` 两处），
+  并把「`LDR (literal)` 只能前向」写进文件头规则清单；
+- `tests/run_pushpop_tests.py`：
+  - 重钉 `WANT_ON_INSNS/BYTES`、`WANT_SITES=33 / PAIR=12 / REMAT=21`、
+    `WANT_TU[dma_ex]=20`，`WANT_CENSUS` 增加 `pool_behind: 2`
+    （总数仍是 202 个单寄存器 PUSH）；
+  - `REMAT_TEXT` 夹具补上 POP 之后的池标签（它以前是个没有池的孤例，新旧规则下
+    行为不同，补上才符合真实文本）；
+  - 新增负控制 `POOL_TEXT`：同形状但池字在 POP 之前，必须报 `pool_behind`；
+  - **新增对象汇编段**：用 switch-on 臂把 95 个 TU 全部 `-c` 成对象，断言每个 TU 都
+    产出 `ARKOBJ2`，并且代码段合计等于钉住的 **27,962 字节 / 18 个有代码的单元**
+    （其余 77 个 TU 全是条件编译掏空的头文件级文件）。这一项在修复前的二进制上必然
+    失败（就是 71.4 的报错），而字节数又钉死，所以不是橡皮图章。
+- **连带重钉的既有门禁**（凡是钉住「含 pushpop 的文本口径」的）：全栈
+  `9,588 / 354,989` → **`9,590 / 354,993`**（`run_alloc_tests`、`run_isel2_tests`、
+  `run_remat_tests`、`run_rmir_tests`、`run_vemit_tests`、`run_vregemit_tests`）；
+  chainfold+pushpop 臂 `9,703 / 357,296` → **`9,705 / 357,300`**（`run_remat_tests`、
+  `run_addrfold_tests`），其叠加 `-fopt-addrfold` 的臂 `9,665 / 356,565` →
+  **`9,667 / 356,569`**（`run_addrfold_tests`）。`run_rstack_tests` 的 `--reg-top`
+  两臂实测**不变**（该臂在这两个站点上没有 pushpop 站点）。
+- 全量回归又抓出两处**只钉了开关打开臂总量**的门禁：`run_isel2_tests` 的
+  `-fopt-isel2` 臂 `9,440 / 353,037` → **`9,442 / 353,041`**，
+  `run_vemit_tests` 的 `-fopt-vemit` 臂 `10,450 / 367,644` → **`10,452 / 367,648`**；
+  两处增量都是同一个 TU（`stm32f4xx_hal_dma_ex.c`）里不再被重物化的两个站点带来的
+  `+2` 条 / `+4` 字节，与全栈 `+2 / +4` 完全一致，可互相印证。
+
+### 71.7 复现
+
+```
+python tools/measure_code_bytes.py ./arkcc.exe --threads=8
+python tests/run_pushpop_tests.py ./arkcc.exe
+```
+
+### 71.8 结论
+
+- 默认栈在**两个口径**上对 armcc 的距离：指令 1.71×、字节 1.92×。换口径没有换来新路；
+  「比过 armcc」依旧只能靠换掉栈机发射器，而它的下界（§69.1 的 6,833 条）仍高于 5,619。
+- 本轮净收益不是性能，而是**一个真实缺陷**：从今以后「文本能过」不再等于「能装」，
+  pushpop 门禁多了一道对象级反向检查。

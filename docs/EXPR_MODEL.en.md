@@ -7543,3 +7543,153 @@ ARKCC_BNEXT_STATS=1 arkcc -S -fopt-bnext ...
 
 (`-fopt-bnext` is in no build; reproducing it means re-landing 69.3's rules.  The
 readings are 70.2.)
+
+## 71. S70: re-pricing in code bytes, and pushpop's backward literal-pool defect (2026-11-29)
+
+### 71.1 Why the yardstick changed
+
+Section 69 proved with two independent floors that "beat armcc by instruction count"
+is unreachable: 6,833 (VAL arm) and 7,776 (OFF arm) against armcc's 5,619 (69.1,
+69.2).  On that basis the user chose to re-price in **code bytes** first.  The
+reasoning given at the time: armcc's 5,619 instructions occupy only 13,920 bytes
+(2.48 B/insn); if far more of our 9,588 were 32-bit encodings, the byte yardstick
+could show a distance quite different from the instruction one -- and 66's B3
+(choose 16-bit Thumb encodings), withdrawn together with B1, could be re-priced
+off this measurement.
+
+### 71.2 How both sides are measured
+
+Same corpus (95 HAL TUs), same defines (`-D STM32F401xE -D USE_HAL_DRIVER
+--reloc-data`), `-O2`, `-mcpu Cortex-M4`:
+
+- **armcc 5.06u7**: 13,920 bytes, the `SHF_EXECINSTR` length reported by
+  `fromelf`, recorded in `docs/COMPARISON.md` (0.9.1 measurement).  Reused here as
+  is; no licence needed.
+- **arkc**: compile to an object with `-c` and read the 4-byte little-endian
+  code_len out of the `ARKOBJ2` header (`src/compiler.c` fills in the same number
+  `COMPARISON.md` quotes for the arkc side).
+
+Tool: `tools/measure_code_bytes.py` (95 TUs x two arms, per-TU
+instructions/bytes/B-per-insn, then the two totals and the ratios to armcc).
+
+### 71.3 Readings
+
+| arm | insns | bytes | B/insn | x armcc insns | x armcc bytes |
+|-----|-------|-------|--------|---------------|---------------|
+| BASE (33 switches) | 10,106 | 28,014 | 2.772 | 1.799x | 2.013x |
+| STACK (+chainfold+pushpop+remat) | 9,590 | 26,658 | 2.780 | 1.707x | 1.915x |
+| armcc -O2 | 5,619 | 13,920 | 2.477 | 1.000x | 1.000x |
+
+Three conclusions:
+
+1. **The byte yardstick widens the gap, it does not narrow it**: 1.915x for the
+   default stack, against 1.707x in instructions.
+2. **Width is not the main term**: 1.707 x (2.780/2.477) = 1.915.  Our average
+   instruction is only 12% wider than armcc's; the 71% instruction-count gap is
+   the whole story.  The assumption behind the decision ("most of ours are 32-bit
+   encodings") holds for 12%, which cannot carry a new route.
+3. So 66's B3, even done perfectly, only recovers that 12%: 1.915 x 0.88 = 1.69x,
+   still the 1.71x of the instruction count.  **The byte yardstick gives no new
+   chase route**; it restates "71% more instructions" as "92% more bytes".
+
+### 71.4 A real defect found on the way: the full stack cannot assemble `stm32f4xx_hal_dma_ex.c`
+
+Building the STACK arm with `-c`, exactly one of the 95 TUs failed -- the largest:
+
+```
+arkcc: Error: LDR literal-pool target ".Llit_2_0_15" is -96 bytes from the aligned PC;
+       the encoding covers 0..4095 bytes
+arkcc: Error: LDR literal-pool target ".Llit_2_1_14" is -80 bytes from the aligned PC;
+       the encoding covers 0..4095 bytes
+2 assembly error(s), no output written
+```
+
+- **Reproduces only with `-fopt-pushpop`**: `BASE`, `BASE+chainfold` and
+  `BASE+remat` all assemble; adding `-fopt-pushpop` alone fails.
+- **Root cause**: pushpop's `pp_def` accepts `LDR rX, .Llit_*` as a re-buildable
+  definition, and the pass re-emits that same `LDR` at the deferred POP.
+  `-fopt-litpool` places the pool **after the first block that uses it**, and the
+  POP sits in a later block, so the re-materialisation is a **backward** reference
+  into the pool.  Thumb-2 `LDR (literal)` only encodes a **non-negative** offset
+  from the aligned PC, so a backward reference cannot be encoded.
+- **Evidence** (`-S` text): `.Llit_2_0_15:` at line 681, the re-materialised
+  reference at line 729; `.Llit_2_1_14:` at 1197, its reference at 1241.
+- **Why no gate caught it**: every gate compares `-S` text only
+  (`run_chainfold_tests.py`'s `build_asm`); the corpus was never handed to the
+  assembler.  The text is right; what is wrong is that the text does not assemble.
+
+### 71.5 The fix and its cost
+
+Inside `ark_pushpop_round()`'s replacement chain, an `LDR` may only be emitted
+when the pool word is still ahead of the POP:
+
+```c
+if (!strcmp(ld_iv[d].mn, "LDR")) {
+    int lp = ld_find_label(src);
+    if (lp < 0 || lp <= q) continue;
+}
+```
+
+Cost (measured, re-pinned in `run_pushpop_tests.py`): two fewer remat sites in
+`stm32f4xx_hal_dma_ex.c`; the pushpop arm moves from 10,059 instructions /
+371,354 B to **10,061 / 371,358 B**, and its single-register PUSH count from
+167 to 169; the full stack moves from 9,588 to **9,590** instructions.  The 9,588
+in 70.6 is not rewritten (that section is S69's record); the difference is exactly
+these two sites, which now keep their original PUSH/POP pair.
+
+It was fixed rather than merely recorded because it breaks the statement "the
+full 36-switch stack compiles all 95 HAL TUs", and the requirement is a
+**complete, genuinely usable C compiler**.
+
+### 71.6 Gate changes
+
+- `tests/pp_oracle.py`: new `pool_behind` rule in both `sites()` and
+  `explain()`, and the "`LDR (literal)` is forward-only" rule added to the header
+  list of rules;
+- `tests/run_pushpop_tests.py`:
+  - re-pinned `WANT_ON_INSNS/BYTES`, `WANT_SITES=33 / PAIR=12 / REMAT=21`,
+    `WANT_TU[dma_ex]=20`, and `WANT_CENSUS` gained `pool_behind: 2` (the total is
+    still 202 single-register PUSHes);
+  - `REMAT_TEXT` now carries a pool label after the POP -- it used to be an
+    isolated fixture with no pool, which the old and new rules treat differently;
+  - new negative control `POOL_TEXT`: the same shape with the pool word before
+    the POP, which must be reported as `pool_behind`;
+  - **new object-assembly section**: compile all 95 TUs with the switch-on arm,
+    assert each produces an `ARKOBJ2` object, and pin the code-section sum at
+    **27,962 bytes across 18 code-bearing units** (the other 77 TUs are
+    header-only files emptied by conditionals).  This section necessarily failed
+    on the pre-fix binary (71.4's error), and the byte total is pinned, so it is
+    not a rubber stamp.
+- **Existing gates re-pinned as a consequence** (every gate that quotes a text
+  line containing pushpop): the full stack `9,588 / 354,989` -> **`9,590 /
+  354,993`** (`run_alloc_tests`, `run_isel2_tests`, `run_remat_tests`,
+  `run_rmir_tests`, `run_vemit_tests`, `run_vregemit_tests`); the
+  chainfold+pushpop arm `9,703 / 357,296` -> **`9,705 / 357,300`**
+  (`run_remat_tests`, `run_addrfold_tests`), and its `-fopt-addrfold` overlay
+  `9,665 / 356,565` -> **`9,667 / 356,569`** (`run_addrfold_tests`).
+  `run_rstack_tests`' two `--reg-top` arms measure **unchanged** (that arm has
+  no pushpop site at those two places).
+- The full regression found two more gates that only pinned the **switch-on**
+  total: `run_isel2_tests`' `-fopt-isel2` arm `9,440 / 353,037` -> **`9,442 /
+  353,041`**, and `run_vemit_tests`' `-fopt-vemit` arm `10,450 / 367,644` ->
+  **`10,452 / 367,648`**.  Both deltas are the same `+2` instructions / `+4`
+  bytes, from the two sites in `stm32f4xx_hal_dma_ex.c` that are no longer
+  re-materialised -- the same delta the full stack shows, so the two readings
+  corroborate each other.
+
+### 71.7 Reproduction
+
+```
+python tools/measure_code_bytes.py ./arkcc.exe --threads=8
+python tests/run_pushpop_tests.py ./arkcc.exe
+```
+
+### 71.8 Conclusion
+
+- The default stack's distance to armcc in **both** yardsticks: 1.71x in
+  instructions, 1.92x in bytes.  Changing the yardstick bought no new route;
+  beating armcc still requires replacing the stack-machine emitter, whose floor
+  (6,833 in 69.1) is still above 5,619.
+- The payoff of this round is not speed but **a real defect**: "the text passes"
+  no longer stands in for "it assembles", and the pushpop gate now carries an
+  object-level counter-check.
