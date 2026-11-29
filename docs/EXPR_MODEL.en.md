@@ -7693,3 +7693,131 @@ python tests/run_pushpop_tests.py ./arkcc.exe
 - The payoff of this round is not speed but **a real defect**: "the text passes"
   no longer stands in for "it assembles", and the pushpop gate now carries an
   object-level counter-check.
+
+## 72. S72: from "how far" to "where" -- a per-class census against real armcc (2026-11-29)
+
+### 72.1 Why this question instead
+
+71 moved the yardstick from instructions to code bytes and the answer stayed
+"1.9x".  A total says how far we are, not **which class of instruction** carries
+the distance; tuning a total without a breakdown is tuning blind.  This section
+hands the same 95-TU corpus to **real armcc**
+(`D:/Keil_v5/ARM/ARMCC/bin/armcc.exe`, ARM Compiler 5.06u7 build 960, licensed on
+this machine) and to arkcc, then censuses both instruction streams by mnemonic
+class, splitting the 3,850-instruction gap across classes.
+
+This is the executable form of "read the reverse-engineering material": the
+5,613 lines under `c_compiler/` answer *how armcc is implemented*; the question
+here is *what armcc actually emits* -- and that can be compared one instruction
+at a time without first reproducing its optimiser.
+
+### 72.2 Method and reproduction
+
+```
+python tools/measure_census_vs_armcc.py ./arkcc.exe --threads=8
+```
+
+- armcc side: `--cpu Cortex-M4 --c99 -O2 -c` followed by `fromelf -c`.
+  **`--c99` is not optional**: the designated initialisers at
+  `stm32f4xx_hal_flash.c` line 104 (`.Sector = 0U`) make armcc's default C90
+  mode fail with `#29: expected an expression`; without it only 94 of 95 TUs
+  take part and the totals are not comparable.  With it, 95/95.
+- arkcc side: all 33 switches of `H.BASE` plus
+  `-fopt-chainfold -fopt-pushpop -fopt-remat`.
+- The class table lives in `CLASSES` in
+  `tools/measure_census_vs_armcc.py`; each class answers one question about why
+  the instructions are there, so later slices aim at a class, not a function.
+
+### 72.3 Reading (95 TUs, instructions and in-class bytes)
+
+| class | armcc | armcc B | arkcc | ark/arm | what it mostly buys |
+| --- | --- | --- | --- | --- | --- |
+| mem | 1,691 | 3,908 | 2,924 | **1.73** | loads/stores plus slot round trips |
+| mov | 603 | 1,374 | 1,838 | **3.05** | constant materialisation and copies |
+| branch | 916 | 1,832 | 1,356 | 1.48 | too many unconditional jumps |
+| logic | 415 | 1,412 | 732 | 1.76 | masks and boolean ops |
+| cmp | 458 | 944 | 606 | 1.32 | comparisons |
+| addsub | 302 | 812 | 718 | **2.38** | address arithmetic |
+| stack | 154 | 384 | 773 | **5.02** | frame traffic (armcc returns via BX, counted in call) |
+| call | 508 | 1,318 | 182 | 0.36 | armcc's `BX lr` lands here; add the two to compare |
+| shift | 309 | 810 | 212 | 0.69 | we use MUL where armcc uses LSL |
+| sat | 203 | 488 | 81 | 0.40 | sign/zero extension (SXTB/UXTH/...) |
+| other | 163 | 572 | 141 | 0.87 | |
+| **total** | **5,740** | **13,920** | **9,590** | **1.67** | |
+
+**Note the 5,619 / 13,920 in 71**: that run lacked `--c99`, so
+`stm32f4xx_hal_flash.c` was absent.  The byte total (13,920) is identical both
+times, so the difference is that one TU's 121 instructions.
+
+### 72.4 Conclusion: three classes carry 75%
+
+`mem +1,233`, `mov +1,235` and `addsub +416` add up to **2,884 of the 3,850**
+(75%).  They are three faces of one cause: **values do not live in registers**.
+
+- every intermediate value is stored to a slot and read back -> `LDR`/`STR` (mem);
+- a constant must be materialised into a register before use -> `MOV` (mov);
+- an address must be computed into a value before use -> `ADD` (addsub).
+
+Half of the 5.02x in `stack` is an artefact: armcc returns with `BX lr` (counted
+in call) while we return with `POP {..., pc}` (counted in stack).  The two
+classes together are 662 for armcc and 955 for us -- a net +293, not +619.
+
+### 72.5 The text layer is finished: a measurable proof
+
+"Values are not in registers" looks like one more text pass could still help:
+**reload elimination**.  If `STR rX,[sp,#n]` is followed by `LDR rY,[sp,#n]`
+without `rX` being written in between, the load can become `MOV rY, rX` or
+disappear.  Scanning all 95 TUs:
+
+```
+reload_removable = 1   (could be removed)
+reload_keep      = 203 (rX was already overwritten)
+```
+
+**One of 204 reloads can be removed.**  The reason is structural: the emitter
+uses `r0` as its accumulator, so any second operation writes `r0`, and the
+register that held the stored value is almost never still valid.  This is not a
+missing rule -- it is the inherent cost of the stack-machine model, which has no
+notion of "which register does this value live in".  No text pass can recover it.
+
+### 72.6 RMIR histogram: a third of the IR is constants
+
+Dumping the same corpus with `ARKCC_RMIR_DUMP=1` (181 functions, 5,942 ops):
+
+| op | count | share |
+| --- | --- | --- |
+| MOVI | 1,961 | **33.0%** |
+| ALU | 955 | 16.1% |
+| LOAD | 564 | 9.5% |
+| LABEL | 413 | 7.0% |
+| LOADIDX | 379 | 6.4% |
+| STOREIDX | 359 | 6.0% |
+| RET | 203 | 3.4% |
+| STORE | 192 | 3.2% |
+| JMP | 174 | 2.9% |
+| TRUNC | 172 | 2.9% |
+| BR | 166 | 2.8% |
+| GETARG | 150 | 2.5% |
+| CALL | 107 | 1.8% |
+| rest | 156 | 2.6% |
+
+A register machine's ideal emission of that table: most `MOVI` fold into a
+consumer's immediate field (cost 0), `LOAD`/`STORE` of a slot cost 0 when the
+slot lives in a register, and `ALU`/`LOADIDX`/`STOREIDX`/`BR`/`RET`/`CALL` cost
+one each, with `LABEL`/`JMP` costing 0 or 1 depending on layout.  That budget is
+**5,100-5,900** instructions; armcc is **5,740** -- **the same interval**.
+
+The 6,833 in 69.1 was computed by deleting only the LOAD/STORE service ops
+without changing the emission shape, so it is conservative: it folds neither
+`MOVI` into immediate fields nor address arithmetic into addressing modes.
+Counting those two in, "beat armcc" stops being arithmetically impossible and
+becomes **an emitter that has to be finished**.
+
+### 72.7 Next
+
+Turn "where" into "how": give RMIR a real register-machine emitter -- liveness,
+linear-scan assignment, two-address emission with constants and addresses folded
+into immediate fields and addressing modes, falling back per function to the
+existing stack machine wherever it cannot prove the result, **switch off by
+default**, and accepted against the same table: `mov`, `mem` and `addsub` must
+all fall while no other class rises.
