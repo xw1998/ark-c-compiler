@@ -13761,6 +13761,23 @@ static int ark_pushpop_round(AsmBuffer *b, int from) {
             if (pp_span_mentions(n, i, q, copy - 1)) continue;
             snprintf(rep, sizeof rep, "    MOV r%d, r%d", ry, copy - 1);
         } else {
+            /* A literal-pool load may only be re-materialised when the pool
+             * word is still *ahead* of the new site.  Thumb-2 `LDR (literal)`
+             * encodes a non-negative offset from the aligned PC, and the POP
+             * is at or after the PUSH -- -fopt-litpool places a pool after the
+             * block that first needs it, so a POP in a later block used to
+             * produce a backward reference the assembler cannot encode
+             * ("LDR literal-pool target ... is -96 bytes from the aligned PC").
+             * Declining here costs one PUSH/POP pair; emitting it would cost
+             * the whole translation unit.
+             *
+             * Measured: stm32f4xx_hal_dma_ex.c failed to assemble with the
+             * full 36-switch stack before this check and assembles after it
+             * (docs/EXPR_MODEL.md section 71). */
+            if (!strcmp(ld_iv[d].mn, "LDR")) {
+                int lp = ld_find_label(src);
+                if (lp < 0 || lp <= q) continue;
+            }
             snprintf(rep, sizeof rep, "    %s r%d, %s", ld_iv[d].mn, ry, src);
         }
 

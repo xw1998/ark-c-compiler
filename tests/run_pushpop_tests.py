@@ -25,30 +25,39 @@ What this gate pins:
   2. IT FIRES, AND ONLY BY THE RULE.  The switch-on text is compared against
      `tests/pp_oracle.py` -- a second implementation of the rule that shares
      no code and no constants with the compiler -- and comes out
-     byte-identical for all 95 units: 10,059 / 371,354, 35 sites, 12 of them
-     deleting both halves and 23 re-materialising the value at the `POP`.
+     byte-identical for all 95 units: 10,061 / 371,358, 33 sites, 12 of them
+     deleting both halves and 21 re-materialising the value at the `POP`.
   3. EVERY SITE IS RE-PROVED FROM THE SWITCH-ON TEXT.  Walking the two texts
      with a cursor: the definition line survives, the span between the
      `PUSH` and the `POP` is untouched, the `PUSH` line is gone, and the
      `POP` line is either gone (`rY == rX`, `rX` untouched) or reads exactly
      the definition again with the `POP`'s destination register -- same
      mnemonic, same operand text.  The sites are disjoint and ordered, and
-     exactly one single-register `PUSH` disappears per site (202 -> 167).
+     exactly one single-register `PUSH` disappears per site (202 -> 169).
   4. IT DECLINES WHEN IT MUST.  Every single-register `PUSH` in the corpus is
-     classified from the switch-off text (35 sites, 141 without a
+     classified from the switch-off text (33 sites, 141 without a
      re-buildable definition, 13 with a nested `PUSH` first, 8 with `sp`
-     named in the span, 5 with a call in the span) and the reasons are
-     pinned.  Four hand-written texts that each break one guard (definition
-     that cannot be rebuilt, a label inside the span that is entered from
-     outside, a `BL` inside the span, a `POP {pc}`) must produce no site at
-     all, and three more must produce exactly one site of the expected kind.
+     named in the span, 5 with a call in the span, 2 whose literal-pool word
+     sits at or before the `POP`) and the reasons are pinned.  Five
+     hand-written texts that each break one guard (definition that cannot be
+     rebuilt, a label inside the span that is entered from outside, a `BL`
+     inside the span, a `POP {pc}`, a pool word behind the `POP`) must
+     produce no site at all, and three more must produce exactly one site of
+     the expected kind.
   5. THE ANSWER DOES NOT CHANGE.  One emit-and-run fixture with two
      re-materialised sites (two different 32-bit peripheral addresses, so a
      lost or swapped constant changes the stored word) returns the same value
      in both arms over 12 inputs, leaves the same peripheral RAM snapshot,
      and matches an expectation computed in Python from the C source.  The
      switch-off arm really carries two sites and the switch-on arm none.
-  6. CROPPED OUT, REFUSED.  A build with -DARKCC_FEATURE_OPT_PUSHPOP=0
+  6. THE TEXT ASSEMBLES.  Every other gate in the project compares `-S`
+     text, which cannot see a line the assembler rejects.  S70 fixed one:
+     re-materialising an `LDR (literal)` behind its pool word produces an
+     unencodable backward reference (Thumb-2 `LDR (literal)` is forward
+     only), and `stm32f4xx_hal_dma_ex.c` failed to assemble under the full
+     stack.  This gate therefore also compiles the switch-on arm all the way
+     to objects and pins the code sections: 27,962 bytes in 18 units.
+  7. CROPPED OUT, REFUSED.  A build with -DARKCC_FEATURE_OPT_PUSHPOP=0
      refuses the flag by name (C3900U) and still compiles the same text
      without it.
 
@@ -57,9 +66,11 @@ Exit 0 = every check passed, 1 = a check failed, 2 = setup problem.
 """
 import os
 import struct
+import subprocess
 import sys
 import tempfile
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -81,21 +92,25 @@ NOFLAG = ['-fno-opt-pushpop']
 
 WANT_OFF_INSNS = 10106
 WANT_OFF_BYTES = 371771
-WANT_ON_INSNS = 10059
-WANT_ON_BYTES = 371354
+WANT_ON_INSNS = 10061
+WANT_ON_BYTES = 371358
 
-WANT_SITES = 35
+WANT_SITES = 33
 WANT_PAIR = 12
-WANT_REMAT = 23
+WANT_REMAT = 21
 WANT_REMOVED = 2 * WANT_PAIR + WANT_REMAT
 # Sites per translation unit.
-WANT_TU = {'stm32f4xx_hal_dma.c': 9, 'stm32f4xx_hal_dma_ex.c': 22,
+WANT_TU = {'stm32f4xx_hal_dma.c': 9, 'stm32f4xx_hal_dma_ex.c': 20,
            'stm32f4xx_hal_exti.c': 4}
 # Every single-register PUSH of the corpus, classified.
-WANT_CENSUS = {'site': 35, 'no_definition': 141, 'nested_push': 13,
-               'sp_in_span': 8, 'call_in_span': 5}
+WANT_CENSUS = {'site': 33, 'no_definition': 141, 'nested_push': 13,
+               'sp_in_span': 8, 'call_in_span': 5, 'pool_behind': 2}
 WANT_PUSHES = sum(WANT_CENSUS.values())
 WANT_PUSHES_ON = WANT_PUSHES - WANT_SITES
+
+# Code-section bytes of the switch-on arm, summed over the objects.
+WANT_OBJ_BYTES = 27962
+WANT_OBJ_UNITS = 18
 
 TU_DMA = 'stm32f4xx_hal_dma.c'
 
@@ -109,6 +124,38 @@ build_image = H.build_image
 build_arkcc = H.build_arkcc
 corpus_units = H.corpus_units
 corpus_build = H.corpus_build
+
+def obj_build(arkcc, work, flags, tag, units):
+    """Compile every unit all the way to an object.
+
+    `-S` only proves the backend wrote text.  A line the assembler rejects --
+    for instance a backward `LDR (literal)` -- is invisible to every text
+    gate, so this path builds the object too and reads the code-section
+    length out of the `ARKOBJ2` header the writer fills in.
+
+    Returns (rows, errors) where `rows` is [(base, code_len)] in text order.
+    """
+    def one(src):
+        base = os.path.basename(src)
+        out = os.path.join(work, '%s_%s.o' % (tag, base.replace('.', '_')))
+        cmd = [arkcc] + list(H.ASM_ARM) + list(H.COMMON) + ['-c', '-o', out, src]
+        for d in H.INC_DIRS:
+            cmd += ['-I', d]
+        cmd += list(H.BASE) + list(flags)
+        p = subprocess.run(cmd, cwd=work, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT)
+        if p.returncode != 0:
+            log = p.stdout.decode('utf-8', 'replace').strip().splitlines()
+            return base, None, (log or ['object build failed'])[0]
+        with open(out, 'rb') as fh:
+            head = fh.read(12)
+        if head[:8] != b'ARKOBJ2\n':
+            return base, None, 'not an ARKOBJ2 object'
+        return base, struct.unpack('<I', head[8:12])[0], None
+    with ThreadPoolExecutor(max_workers=H.WORKERS) as ex:
+        rows = list(ex.map(one, units))
+    return ([(b, n) for b, n, e in rows],
+            ['%s: %s' % (b, e) for b, n, e in rows if e])
 
 
 # --- 3. per-site re-proof --------------------------------------------------
@@ -269,6 +316,25 @@ REMAT_TEXT = """\
 f:
     LDR r0, .Llit_0
     PUSH {r0}
+    LDR r0, [r6, #24]
+    AND r1, r0, #3
+    POP {r0}
+    MUL r0, r1
+    POP {r4, pc}
+    .align 2
+.Llit_0:
+    .word 0x12345678
+"""
+# The same shape, but the pool word sits *behind* the POP: Thumb-2
+# `LDR (literal)` encodes a non-negative offset from the aligned PC, so the
+# re-materialised load would be unassemblable and the site must be refused.
+POOL_TEXT = """\
+f:
+    LDR r0, .Llit_0
+    PUSH {r0}
+    .align 2
+.Llit_0:
+    .word 0x12345678
     LDR r0, [r6, #24]
     AND r1, r0, #3
     POP {r0}
@@ -481,6 +547,21 @@ def main():
               '(%d -> %d)' % (WANT_PUSHES, WANT_PUSHES_ON),
               '%d -> %d' % (push_off, push_on))
 
+        # --- 3b. the switch-on text is also assemblable -------------------
+        obj_rows, obj_errs = obj_build(arkcc, work, FLAG, 'onobj', units)
+        obj_bytes = sum(n for _, n in obj_rows)
+        obj_units = sum(1 for _, n in obj_rows if n)
+        check(not obj_errs,
+              'the switch-on corpus also assembles: every unit builds an '
+              'ARKOBJ2 object', '; '.join(obj_errs[:3]) or '%d objects'
+              % len(units))
+        check(obj_units == WANT_OBJ_UNITS and obj_bytes == WANT_OBJ_BYTES,
+              'the switch-on objects total exactly %d bytes of code in %d '
+              'units (%d units are header-only)' % (WANT_OBJ_BYTES,
+                                                    WANT_OBJ_UNITS,
+                                                    len(units) - WANT_OBJ_UNITS),
+              '%d bytes / %d units' % (obj_bytes, obj_units))
+
         # --- 4. it declines when it must ---------------------------------
         check(census == WANT_CENSUS, 'every single-register PUSH is '
                                      'classified, and the reasons are pinned',
@@ -508,7 +589,8 @@ def main():
         for name, text in (('no_definition', NO_DEF_TEXT),
                            ('label_entered_from_outside', OUTSIDE_TEXT),
                            ('call_in_span', CALL_TEXT),
-                           ('pop_pc', PC_TEXT)):
+                           ('pop_pc', PC_TEXT),
+                           ('pool_behind', POOL_TEXT)):
             ss = pp_oracle.sites(text)
             check(not ss, 'the %s control produces no site' % name,
                   '%s' % [s['kind'] for s in ss])

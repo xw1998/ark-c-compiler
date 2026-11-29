@@ -52,7 +52,7 @@ $(ARKCC): $(SRC) $(wildcard include/*.h)
 # (stdlib / install / reloc-text / x86-64) execute code and memlint checks the
 # diagnostics the compiler prints; those are what actually say "this works",
 # the rest only say "this still compiles".
-test: test-arm test-c test-x86 test-riscv test-stdlib test-install test-reloc-text test-x86-64 test-memlint test-enumcheck test-pipeline test-unusedresult test-mir test-loop test-modern test-atomic test-ipo test-constglobal test-objir test-partiallink test-deadinline test-strinit test-layout test-complit test-knr test-bitfield test-dblprec test-floatlit test-softfloat test-arm-exec test-buffers test-tailmerge test-tailcall test-divconst test-xblock test-sizeweight test-inline test-vstack test-addr test-strength test-cbz test-branch test-imm test-peep test-cbranch test-copyprop test-cmat test-slotreg test-opalloc test-live test-spill test-ldhoist test-pair test-stackframe test-deadins test-userasm test-movimm test-litpool test-coalesce test-voldmb test-volmem test-constcond test-boolmat test-exit test-bitmask test-ladder test-regbirth test-chainfold test-movtpair test-pushpop test-addrfold test-remat test-vregemit test-alloc test-option test-rstack test-subpostinc test-crop test-vemit test-isel2 test-rmir
+test: test-arm test-c test-x86 test-riscv test-stdlib test-install test-reloc-text test-x86-64 test-memlint test-enumcheck test-pipeline test-unusedresult test-mir test-loop test-modern test-atomic test-ipo test-constglobal test-objir test-partiallink test-deadinline test-strinit test-layout test-complit test-knr test-bitfield test-dblprec test-floatlit test-softfloat test-arm-exec test-buffers test-tailmerge test-tailcall test-divconst test-xblock test-sizeweight test-inline test-vstack test-addr test-strength test-cbz test-branch test-imm test-peep test-cbranch test-copyprop test-cmat test-slotreg test-opalloc test-live test-spill test-ldhoist test-pair test-stackframe test-deadins test-userasm test-movimm test-litpool test-coalesce test-voldmb test-volmem test-constcond test-boolmat test-exit test-bitmask test-ladder test-regbirth test-chainfold test-movtpair test-pushpop test-objects test-addrfold test-remat test-vregemit test-alloc test-option test-rstack test-subpostinc test-crop test-vemit test-isel2 test-rmir
 
 test-arm: $(ARKCC)
 	./$(ARKCC) examples/hello.c -target arm -S -o $(NULLDEV)
@@ -381,15 +381,28 @@ test-movtpair: $(ARKCC)
 # the stack because it ran out of registers and reads back a few instructions
 # later is not parked at all.  The gate pins OFF IS OFF, that an independent
 # second implementation of the rule (tests/pp_oracle.py) rewrites all 95
-# translations of the corpus byte for byte (10,172 -> 10,125 instructions,
-# -417 bytes, 35 sites: 12 pairs deleted, 23 re-materialised), that every site
-# re-proves from the switch-on text, that the single-register PUSH census
-# (202 -> 167) and every refusal reason are pinned, that the executed fixture
-# returns the same value and leaves the same peripheral snapshot in both arms,
-# and that a cropped build (-DARKCC_FEATURE_OPT_PUSHPOP=0) refuses the flag by
-# name (C3900U).
+# translations of the corpus byte for byte (10,106 -> 10,061 instructions,
+# 371,771 -> 371,358 B, 33 sites: 12 pairs deleted, 21 re-materialised), that
+# every site re-proves from the switch-on text, that the single-register PUSH
+# census (202 -> 169) and every refusal reason are pinned -- including
+# `pool_behind`, an `LDR (literal)` whose pool word sits at or before the POP
+# and therefore cannot be re-materialised as a Thumb-2 literal load (S70) --
+# that the switch-on corpus also assembles to objects (27,962 bytes of code in
+# 18 units), that the executed fixture returns the same value and leaves the
+# same peripheral snapshot in both arms, and that a cropped build
+# (-DARKCC_FEATURE_OPT_PUSHPOP=0) refuses the flag by name (C3900U).
 test-pushpop: $(ARKCC)
 	$(PYTHON) tests/run_pushpop_tests.py ./$(ARKCC)
+
+# Gate for "the text assembles" (S70): every other gate compares `-S` text, so
+# a line the assembler rejects is invisible to all of them.  This one compiles
+# all 95 corpus translation units with the full optimisation stack
+# (-fopt-chainfold -fopt-pushpop -fopt-remat) to objects, insists every one
+# produces an ARKOBJ2 object, and pins the code-section bytes per unit
+# (18 code-bearing units, 26,658 bytes; the other 77 are header-only).  It is
+# the counter-check for the backward literal-pool load S70 fixed.
+test-objects: $(ARKCC)
+	$(PYTHON) tests/run_object_tests.py ./$(ARKCC)
 
 test-addrfold: $(ARKCC)
 	$(PYTHON) tests/run_addrfold_tests.py ./$(ARKCC)

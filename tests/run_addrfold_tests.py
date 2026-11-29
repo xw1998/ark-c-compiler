@@ -18,14 +18,14 @@ What this gate pins:
   1. OFF IS OFF.  All 95 translation units of the corpus, with the switch
      off, come out byte-identical to the same build with
      `-fno-opt-addrfold` -- both on the 31-flag baseline (10,106
-     instructions / 371,771 bytes) and on the S17+S19-a stack (9,703 /
-     357,296).
+     instructions / 371,771 bytes) and on the S17+S19-a stack (9,705 /
+     357,300).
   2. IT FIRES, AND ONLY BY THE RULE.  The switch-on text is compared against
      `tests/af_oracle.py` -- a second implementation of both rules that
      shares no code and no constants with the compiler, and re-derives the
      basic blocks and the liveness itself -- and comes out byte-identical for
      all 95 units on both arms: 38 sites, 24 of rule A and 14 of rule B, and
-     exactly 38 instructions fewer (10,068 / 371,040 and 9,665 / 356,565).
+     exactly 38 instructions fewer (10,068 / 371,040 and 9,667 / 356,569).
   3. EVERY SITE IS RE-PROVED FROM THE SWITCH-ON TEXT.  Walking the two texts
      with a cursor: the first line of each pair is gone, the second carries
      exactly the sum of the two offsets on the first line's base register,
@@ -84,10 +84,10 @@ WANT_OFF_INSNS = 10106
 WANT_OFF_BYTES = 371771
 WANT_ON_INSNS = 10068
 WANT_ON_BYTES = 371040
-WANT_STACK_INSNS = 9703
-WANT_STACK_BYTES = 357296
-WANT_STACK_ON_INSNS = 9665
-WANT_STACK_ON_BYTES = 356565
+WANT_STACK_INSNS = 9705
+WANT_STACK_BYTES = 357300
+WANT_STACK_ON_INSNS = 9667
+WANT_STACK_ON_BYTES = 356569
 
 WANT_SITES = 38
 WANT_A = 24

@@ -16,8 +16,8 @@ next slice's numbers.  This gate is step 1 -- the path is wired in and routes
 nothing yet, so it pins exactly what "wired in" must mean:
 
   1. OFF IS OFF.  All 95 translation units, with `-fopt-vregemit` given, come
-     out byte-identical to the same build without it: 9,588 instructions /
-     354,989 bytes on the S17+S19-a+S21 stack.  A switch that changes text
+     out byte-identical to the same build without it: 9,590 instructions /
+     354,993 bytes on the S17+S19-a+S21 stack.  A switch that changes text
      before its emitter exists would be lying about what it does.
   2. THE ROUTING RULE IS THE DOCUMENTED ONE.  With ARKCC_VREGEMIT_STATS=1 the
      compiler reports, per translation unit, how many functions and
@@ -52,8 +52,8 @@ FLAG = ['-fopt-vregemit']
 STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 
 # 1. OFF IS OFF, pinned on the S17+S19-a+S21 stack.
-WANT_INSNS = 9588
-WANT_BYTES = 354989
+WANT_INSNS = 9590
+WANT_BYTES = 354993
 
 # 2. routing census over the 95 units (pre-pass text: what the router sees).
 WANT_ELIG_FUNCS = 137

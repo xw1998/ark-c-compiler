@@ -19,6 +19,12 @@ The rule, as frozen in docs/EXPR_MODEL.md section 27.3:
 
   * every branch inside the PUSH..POP span lands on a label inside the span,
     and no label inside the span is reached from outside it;
+  * an `LDR rX, .Llit_N` definition is only re-materialised when the pool
+    word `.Llit_N` is still ahead of the POP.  Thumb-2 `LDR (literal)`
+    encodes a non-negative offset from the aligned PC, and `-fopt-litpool`
+    places the pool after the block that first uses it, so a POP in a
+    later block would need a backward reference the assembler cannot
+    encode.  Such a site is refused as `pool_behind`;
   * if rX is named by no instruction inside the span and rY == rX, both
     lines go; if rX is untouched and rY != rX, the PUSH line goes and the
     POP line becomes `MOV rY, rX`;
@@ -287,6 +293,10 @@ def sites(text):
             out.append(dict(push=i, pop=q, kind='copy', defn=d,
                             rep='    MOV r%d, r%d' % (ry, dfn[2])))
         else:
+            if dfn[0] == 'LDR':
+                lp = t.label.get(dfn[1], -1)
+                if lp < 0 or lp <= q:
+                    continue
             out.append(dict(push=i, pop=q, kind='remat', defn=d,
                             rep='    %s r%d, %s' % (dfn[0], ry, dfn[1])))
     return out
@@ -355,4 +365,8 @@ def explain(text, push_index):
         if t.named_between(i, q, dfn[2]):
             return 'copy_source_clobbered'
         return None
+    if dfn[0] == 'LDR':
+        lp = t.label.get(dfn[1], -1)
+        if lp < 0 or lp <= q:
+            return 'pool_behind'
     return None

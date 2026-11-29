@@ -17,8 +17,8 @@ What this gate pins:
 
   1. OFF IS OFF.  All 95 translation units on top of -fopt-chainfold
      -fopt-pushpop -fopt-remat, with the switch off, are byte-identical to the
-     same build with `-fno-opt-isel2`, and still total 9,588 instructions /
-     354,989 bytes.
+     same build with `-fno-opt-isel2`, and still total 9,590 instructions /
+     354,993 bytes.
   2. IT FIRES, AND ONLY BY THE RULE.  The switch-on text is compared against
      `tests/is2_oracle.py` -- a second implementation that shares no code with
      the compiler, re-parses the text and re-derives the rules and every guard
@@ -68,10 +68,10 @@ FLAG = ['-fopt-isel2']
 NOFLAG = ['-fno-opt-isel2']
 STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 
-WANT_OFF_INSNS = 9588
-WANT_OFF_BYTES = 354989
-WANT_ON_INSNS = 9440
-WANT_ON_BYTES = 353037
+WANT_OFF_INSNS = 9590
+WANT_OFF_BYTES = 354993
+WANT_ON_INSNS = 9442
+WANT_ON_BYTES = 353041
 
 WANT_SITES = 148
 WANT_RULES = {'R1': 35, 'R2': 24, 'R3': 70, 'R4': 19}

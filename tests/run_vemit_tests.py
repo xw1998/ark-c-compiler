@@ -14,7 +14,7 @@ The measurement came out the other way, and this gate pins the measurement as
 well as the invariants.  Its five points:
 
   1. THE SWITCH ABSENT CHANGES NOTHING.  The 95-unit corpus on the
-     S17+S19-a+S21 stack is 9,588 instructions / 354,989 bytes, exactly as it
+     S17+S19-a+S21 stack is 9,590 instructions / 354,993 bytes, exactly as it
      was before this slice: the feature lives behind its switch and behind its
      crop, and neither is on by default.
   2. THE SWITCH IS WIRED -- AND MEASURABLY NOT GOOD ENOUGH.  The same line
@@ -61,12 +61,12 @@ FLAG = ['-fopt-vemit']
 STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 
 # 1. the switch absent: the pinned stack.
-WANT_OFF_INSNS = 9588
-WANT_OFF_BYTES = 354989
+WANT_OFF_INSNS = 9590
+WANT_OFF_BYTES = 354993
 
 # 2. the switch given: the pinned (worse) measurement.
-WANT_ON_INSNS = 10450
-WANT_ON_BYTES = 367644
+WANT_ON_INSNS = 10452
+WANT_ON_BYTES = 367648
 
 # 3. the emitter's own accounting over the corpus.
 WANT_TAKEN = 120

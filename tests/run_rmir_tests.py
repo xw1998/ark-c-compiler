@@ -15,8 +15,8 @@ worth building for the covered set.
 This gate pins that set, and pins the two properties the whole line rests on:
 
   1. OFF IS OFF.  All 95 units are byte-identical with and without the
-     measurement running, and the corpus still carries the pinned 9,588
-     instructions / 354,989 bytes of the S17+S19-a+S21 stack.  A measurement
+     measurement running, and the corpus still carries the pinned 9,590
+     instructions / 354,993 bytes of the S17+S19-a+S21 stack.  A measurement
      may not leak a byte into the emitted text.
   2. THE CENSUS IS PINNED.  Summed over the corpus: 212 functions seen, 181
      translated, 31 refused, 6,884 of 17,540 IR instructions covered, 5,942
@@ -76,8 +76,8 @@ This gate pins that set, and pins the two properties the whole line rests on:
      consecutive single-register PUSH/POP into multi-register moves, priced at
      318 instructions, and 66.5's second clause says withdraw B1 if the fusion
      cannot save 300.  Reading the shipped text emitter (tools/
-     measure_block_move.py), the corpus carries 383 PUSH and 386 POP
-     instructions, of which only 167 and 74 are single-register, and adjacent
+     measure_block_move.py), the corpus carries 385 PUSH and 388 POP
+     instructions, of which only 169 and 76 are single-register, and adjacent
      runs inside one basic block are worth 7 instructions in three functions.
      The premise (1,169 single-register PUSH/POP) is stale because
      -fopt-pushpop/-fopt-pair/-fopt-vstack already ate the adjacent patterns:
@@ -118,8 +118,8 @@ import run_chainfold_tests as H        # the shared corpus harness
 STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 
 # 1. OFF IS OFF, pinned on the S17+S19-a+S21 stack.
-WANT_INSNS = 9588
-WANT_BYTES = 354989
+WANT_INSNS = 9590
+WANT_BYTES = 354993
 
 # 2. the translation census over the 95 units (measured, see 55.5).
 WANT_FUNCS = 212
@@ -221,8 +221,8 @@ WANT_VAL_D5 = 6900
 # the adjacent patterns, so the single-register forms that remain are
 # data-dependent (a value pushed, a MOV, another push) and no block move can
 # touch them.  The pinned reading is the answer to 66.5's second clause.
-WANT_BM = {'functions': 216, 'push': 383, 'push_single': 167,
-           'pop': 386, 'pop_single': 74, 'runs': 3, 'saved': 7}
+WANT_BM = {'functions': 216, 'push': 385, 'push_single': 169,
+           'pop': 388, 'pop_single': 76, 'runs': 3, 'saved': 7}
 WANT_BM_CLAUSE = 300        # 66.5 clause 2: below this, B1 is withdrawn
 # The fixture: a diamond over two locals, one phi value, two parameters.
 # alpha-4b mask census (docs/EXPR_MODEL.md 64.4 / 65).  Two readings over the

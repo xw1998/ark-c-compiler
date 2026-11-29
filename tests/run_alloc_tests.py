@@ -18,7 +18,7 @@ Checks:
 
   1. OFF IS OFF.  All 95 units, with -fopt-alloc given, are byte-identical to
      the same build without it, and the corpus still carries the pinned
-     9,588 instructions / 354,989 bytes of the S17+S19-a+S21 stack.
+     9,590 instructions / 354,993 bytes of the S17+S19-a+S21 stack.
   2. THE CENSUS IS PINNED.  Summed over the corpus: 167 of 212 functions and
      6,064 of 17,116 IR instructions routed, of which 47 contain a call, 1
      uses stack arguments and 10 have a back edge.  The pre-registration
@@ -62,8 +62,8 @@ FLAG = ['-fopt-alloc']
 STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 
 # 1. OFF IS OFF, pinned on the S17+S19-a+S21 stack.
-WANT_INSNS = 9588
-WANT_BYTES = 354989
+WANT_INSNS = 9590
+WANT_BYTES = 354993
 
 # 2. the routing census over the 95 units (measured, see 43.8).
 WANT_FUNCS = 212
