@@ -21,13 +21,18 @@ Everything else keeps the section-59 cost (MOVI folding, indexed addressing
 folding, JMP fallthrough and the four-instruction epilogue are all still
 granted).  Two variants are printed:
 
-    ideal        every phi coalesces away                     (5,805)
-    one-copy     one MOV per phi slot survives (397 slots)     (6,202)
+    ideal        every phi coalesces away                     (5,937)
+    one-copy     one MOV per phi slot survives (397 slots)     (6,334)
 
 Neither is a promise.  Both are upper bounds on what a register machine can
 do with *this* IR, and both are above armcc's 5,619 -- which is the point of
 section 62: the model can be fixed, and fixing it still does not by itself
 beat armcc's instruction selection.
+
+The two numbers in brackets are the section-63 scale: section 63.2 records
+that this tool's input used to drop every dump line ending in `[args]` or
+`name=...`, which undercounted the floor by 145 (the 59/61/62 scale read
+5,805 / 6,202 here).
 
 Usage:
     python tools/measure_rmir_reg_floor.py [path/to/arkcc.exe] [--ssa]

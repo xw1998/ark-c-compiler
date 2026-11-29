@@ -41,6 +41,14 @@ This gate pins that set, and pins the two properties the whole line rests on:
      the MIR CFG, so a build that drops MIR must drop RMIR with it, and a
      configuration nobody builds is a configuration nobody catches.  Skipped
      only when no C compiler is on PATH.
+  9. ALPHA-4 IS PINNED AS A MEASUREMENT, NOT AS A WIN.  ARKCC_RMIR_VAL
+     turns a frame slot whose every definition the function can name into a
+     value and a join into a phi *over values*; it emits nothing.  Over the
+     corpus it removes 294 RMIR instructions, but it only applies in 50 of
+     212 functions (37 more plan a value form and fall back), so the emitted
+     set still prices at 7,420 -- section 62's D5 asked for 6,200 and section
+     62.5's withdraw clause names exactly this 7,xxx.  Section 63 withdraws
+     the slice.
   8. ALPHA-3' IS PINNED AS A MEASUREMENT, NOT AS A WIN.  ARKCC_RMIR_SSA
      renames a frame slot's definition stream into values (a block with
      one predecessor inherits the map; a parameter starts as its GETARG
@@ -134,9 +142,40 @@ WANT_SSA_INST = 15668
 WANT_SSA_VERIFY_BAD = 0
 WANT_SSA_LOAD_SAVED = 239
 # The emitted set (206 functions, spills8 <= 4), read by
-# tools/measure_rmir_emit_floor.py in both arms.
-WANT_FLOOR_OFF = {'LOAD': 1019, 'floor': 7631, 'ops': 11806}
-WANT_FLOOR_ON = {'LOAD': 781, 'floor': 7387, 'ops': 11568}
+# tools/measure_rmir_emit_floor.py in both arms.  The readings moved up by
+# 145 between S62 and S63 without the corpus changing: the tool's dump-line
+# regex required the line to end after `aux=N`, so every CALL and every PHI
+# dump (both print a trailing `[args]`) was silently dropped.  Section 63.2
+# records the correction; 145 is exactly the CALL count of the emitted set.
+WANT_FLOOR_OFF = {'LOAD': 1019, 'floor': 7776, 'ops': 11887}
+WANT_FLOOR_ON = {'LOAD': 781, 'floor': 7532, 'ops': 11649}
+# alpha-4 (S63): the value form.  Section 62.6 step 1 is "turn the slot into
+# a value, make the join a phi over values"; this is that step at the census
+# level, with no emitter behind it.  Whole-corpus census with ARKCC_RMIR_VAL=1.
+WANT_VAL_FUNCS = 212
+WANT_VAL_TRANSLATED = 207
+WANT_VAL_REFUSED = 5
+WANT_VAL_IR = 17540
+WANT_VAL_COVERED = 16354
+WANT_VAL_INST = 15612
+WANT_VAL_VERIFY_BAD = 0
+WANT_VAL_SSA_LOAD_SAVED = 156
+WANT_VAL_FNS = 51          # functions the value form actually applies in
+WANT_VAL_KEPT = 206        # of those, how many the floor tool also prices
+WANT_VAL_CLASS = {'LOAD': 0, 'GETARG': 0, 'PEDGE': 0, 'STORE': 3}
+WANT_VAL_OPSTOTAL = 1115   # every op inside those functions, summed
+WANT_VAL_PARAM = 58
+WANT_VAL_PHI = 12
+WANT_VAL_READ = 115
+WANT_VAL_RETRY = 37        # planned a value form, then fell back to the slots
+WANT_VAL_PHI_SLOTS = 696
+WANT_VAL_PHI_STORES = 794
+# The floor tool under the value form, over the same 206 functions.
+WANT_VAL_FLOOR = {'LOAD': 754, 'floor': 7420, 'ops': 11583}
+# The fixture: a diamond over two locals, one phi value, two parameters.
+WANT_VAL_FIXTURE = {'functions': 1, 'phi': 1, 'param': 2, 'read': 6,
+                    'retry': 0, 'ir': 25, 'inst': 16, 'slots': 1,
+                    'stores': 0}
 # The four fixtures of section 8, LOAD per function: the straight block
 # and the two parameters lose every read, the diamond keeps exactly the
 # one read a join forces, the loop keeps the reads it carries.  The off
@@ -764,6 +803,241 @@ def main():
         check(counts['on'] == WANT_SSA_FIXTURE_ON,
               'with the rename only the join read and the loop reads survive',
               '; '.join('%s=%s' % kv for kv in sorted(counts['on'].items())))
+
+        # --- 9. alpha-4: the value form (S63) -----------------------------
+        # Section 62.6 step 1: a frame slot whose every definition this
+        # function can name becomes a value, and a join becomes a phi over
+        # values instead of a store to a phi slot.  Nothing is emitted -- the
+        # reading is the census, the dump and the floor tool -- and the point
+        # of the check is the *coverage*: 51 of 212 functions, which is why
+        # section 62's D5 (text <= 6,200) cannot follow from this form and
+        # the slice is withdrawn.
+        #
+        # The dump is read here for one reason: D3 is a statement about the
+        # functions the form applies in, and the only per-function evidence
+        # is the `rmir-valf` marker plus the op list under it.
+        val_agg = dict((k, 0) for k in ('functions', 'translated', 'refused',
+                                        'ir', 'covered', 'inst',
+                                        'verify_bad'))
+        val_ref, val_diff, val_errs = {}, [], []
+        val_saved = 0
+        val_d = {}
+        val_pslots = val_pstores = 0
+        valf, kept, classes = set(), set(), {}
+        named_store = [0, 0]      # [named, unnamed]
+        opstotal = 0
+        line_re = re.compile(r'^\s*\d+ \S+ ([A-Z0-9_]+)\s+\S+ \S+'
+                             r'(?: \[[^\]]*\])? val=-?\d+ aux=-?\d+')
+        for src in corpus_units():
+            base = os.path.basename(src)
+            env = {'ARKCC_RMIR_COV': '1', 'ARKCC_RMIR_PHI': '1',
+                   'ARKCC_RMIR_VAL': '1', 'ARKCC_RMIR_LS': '1',
+                   'ARKCC_RMIR_DUMP': '1'}
+            got, r, log = census_unit(ARKCC, work, src, env)
+            if got is None:
+                val_errs.append('%s: %s' % (base, log))
+                continue
+            for k in val_agg:
+                val_agg[k] += got.get(k, 0)
+            for k, v in r.items():
+                val_ref[k] = val_ref.get(k, 0) + v
+            local, cur, ops = set(), None, {}
+            for ln in log.splitlines():
+                if ln.startswith('rmir-ssa: '):
+                    d = dict((k, int(v)) for k, v in
+                             (kv.split('=') for kv in
+                              ln[len('rmir-ssa: '):].split()))
+                    val_saved += d['load_saved']
+                elif ln.startswith('rmir-val: '):
+                    d = dict((k, int(v)) for k, v in
+                             (kv.split('=') for kv in
+                              ln[len('rmir-val: '):].split()))
+                    for k in ('functions', 'phi', 'param', 'read', 'retry'):
+                        val_d[k] = val_d.get(k, 0) + d[k]
+                elif ln.startswith('rmir-phi: '):
+                    for kv in ln[len('rmir-phi: '):].split():
+                        k, v = kv.split('=')
+                        if k == 'slots':
+                            val_pslots += int(v)
+                        elif k == 'stores':
+                            val_pstores += int(v)
+                elif ln.startswith('rmir-ls ') and ': values=' in ln:
+                    nm, rest = ln[len('rmir-ls '):].split(': ', 1)
+                    dd = dict((k, int(v)) for k, v in
+                              (kv.split('=') for kv in rest.split()))
+                    if dd['spills8'] <= 4:
+                        local.add(nm)
+                elif ln.startswith('rmir-valf '):
+                    valf.add((base, ln[len('rmir-valf '):].split(':')[0]))
+                elif ln.startswith('rmir ') and ' n=' in ln:
+                    cur = ln.strip()[len('rmir '):].split(' n=')[0]
+                else:
+                    m = line_re.match(ln.strip())
+                    if m and cur is not None:
+                        op = m.group(1)
+                        ops.setdefault(cur, []).append(
+                            (op, 'name=' in ln))
+            for nm, ls in ops.items():
+                if nm not in local:
+                    continue
+                kept.add((base, nm))
+                if (base, nm) not in valf:
+                    continue
+                for op, named in ls:
+                    opstotal += 1
+                    classes[op] = classes.get(op, 0) + 1
+                    if op == 'STORE':
+                        named_store[0 if named else 1] += 1
+            cmd, out = unit_argv(ARKCC, work, src, STACK, 'val.s')
+            rc, l2 = run_env(cmd, work, env)
+            if rc != 0:
+                val_errs.append('%s: %s'
+                                % (base, ' '.join(l2.splitlines()[:1])))
+            elif read_text(out) != off[base]:
+                val_diff.append(base)
+        check(not val_errs, 'every unit builds with ARKCC_RMIR_VAL',
+              val_errs[:1])
+        check(not val_diff,
+              'the value form changes no byte of the 95 units',
+              '%d of 95 differ' % len(val_diff))
+        want = {'functions': WANT_VAL_FUNCS,
+                'translated': WANT_VAL_TRANSLATED,
+                'refused': WANT_VAL_REFUSED, 'ir': WANT_VAL_IR,
+                'covered': WANT_VAL_COVERED, 'inst': WANT_VAL_INST}
+        bad = ['%s=%d want %d' % (k, val_agg[k], want[k])
+               for k in want if val_agg[k] != want[k]]
+        check(not bad,
+              'the value form translates %d of %d functions and drops %d '
+              'RMIR instructions' % (WANT_VAL_TRANSLATED, WANT_VAL_FUNCS,
+                                     WANT_PHI_INST - WANT_VAL_INST), bad)
+        check(val_agg['verify_bad'] == WANT_VAL_VERIFY_BAD,
+              'the verifier reports %d violations under the value form'
+              % WANT_VAL_VERIFY_BAD, '%d' % val_agg['verify_bad'])
+        check(val_saved == WANT_VAL_SSA_LOAD_SAVED,
+              'the value form elides %d reads where the values are formed, '
+              'the rest it hands back' % WANT_VAL_SSA_LOAD_SAVED,
+              '%d' % val_saved)
+        bad = ['%s=%d want %d' % (k, val_d.get(k, 0), v)
+               for k, v in sorted({'functions': WANT_VAL_FNS,
+                                   'param': WANT_VAL_PARAM,
+                                   'phi': WANT_VAL_PHI,
+                                   'read': WANT_VAL_READ,
+                                   'retry': WANT_VAL_RETRY}.items())
+               if val_d.get(k, 0) != v]
+        check(not bad,
+              'the value form applies in %d of %d functions (%d decline its '
+              'pre-scan or fall back, %d reads, %d phi)'
+              % (WANT_VAL_FNS, WANT_VAL_TRANSLATED, WANT_VAL_RETRY,
+                 WANT_VAL_READ, WANT_VAL_PHI), bad)
+        check(val_d.get('functions', 0) + val_d.get('retry', 0)
+              <= WANT_VAL_TRANSLATED,
+              'no function is counted both as value-formed and as a fallback',
+              '%d + %d > %d' % (val_d.get('functions', 0),
+                                val_d.get('retry', 0), WANT_VAL_TRANSLATED))
+        check(val_pslots == WANT_VAL_PHI_SLOTS
+              and val_pstores == WANT_VAL_PHI_STORES,
+              'the value form turns %d joins into a phi value, leaving %d phi '
+              'slots and %d edge stores'
+              % (WANT_VAL_PHI, WANT_VAL_PHI_SLOTS, WANT_VAL_PHI_STORES),
+              'slots=%d stores=%d' % (val_pslots, val_pstores))
+        bad = ['%s=%d want %d' % (k, val_ref.get(k, 0), v)
+               for k, v in sorted(WANT_PHI_REFUSE.items())
+               if val_ref.get(k, 0) != v]
+        check(not bad, 'the value form refuses exactly what alpha-2b refused',
+              bad)
+
+        # 9b. D3, read off the dump: inside the functions the form applies in,
+        # the four op classes of section 62 must be gone.  The three STOREs
+        # that remain are named stores, i.e. global variables -- they are the
+        # program writing memory, not a frame slot the form failed to value.
+        check(len(kept) == WANT_VAL_KEPT and len(valf) == WANT_VAL_FNS,
+              'the dump marks %d value-formed functions among the %d the '
+              'floor tool prices' % (WANT_VAL_FNS, WANT_VAL_KEPT),
+              'kept=%d valf=%d' % (len(kept), len(valf)))
+        bad = ['%s=%d want %d' % (k, classes.get(k, 0), v)
+               for k, v in sorted(WANT_VAL_CLASS.items())
+               if classes.get(k, 0) != v]
+        check(not bad,
+              'inside the coverage LOAD/GETARG/PEDGE are %d and the only '
+              'STOREs are global' % 0, bad)
+        check(named_store[1] == 0,
+              'every STORE left inside the coverage writes a global',
+              '%d unnamed' % named_store[1])
+        check(opstotal == WANT_VAL_OPSTOTAL,
+              'the %d functions carry %d RMIR instructions' % (WANT_VAL_FNS,
+                                                              WANT_VAL_OPSTOTAL),
+              '%d' % opstotal)
+
+        # 9c. the floor tool under the value form, over the same 206
+        # functions.  This is the number D5 would have been measured against.
+        val_arm = {}
+        rc, log = run_env([sys.executable, floor_py, ARKCC], work,
+                          {'ARKCC_RMIR_VAL': '1'})
+        for ln in log.splitlines():
+            t = ln.strip()
+            if not t.startswith('val '):
+                continue
+            t = t[4:].strip()
+            m = re.match(r'optimistic floor\s+(\d+)', t)
+            if m:
+                val_arm['floor'] = int(m.group(1))
+                continue
+            m = re.match(r'RMIR ops\s+(\d+)', t)
+            if m:
+                val_arm['ops'] = int(m.group(1))
+                continue
+            m = re.match(r'LOAD\s+(\d+) -> floor', t)
+            if m:
+                val_arm['LOAD'] = int(m.group(1))
+        bad = ['%s=%s want %d' % (k, val_arm.get(k), v)
+               for k, v in sorted(WANT_VAL_FLOOR.items())
+               if val_arm.get(k) != v]
+        check(not bad,
+              'under the value form the floor tool prices the emitted set at '
+              '%d (LOAD %d), against section 62 D5 6,200'
+              % (WANT_VAL_FLOOR['floor'], WANT_VAL_FLOOR['LOAD']), bad)
+
+        # 9d. the fixture: one diamond, one phi value, two parameters.
+        vfix = os.path.join(work, 'val_fix.c')
+        with open(vfix, 'w', encoding='utf-8') as fh:
+            fh.write('int f(int a, int b) {\n'
+                     '    int x, y;\n'
+                     '    if (a > b) { x = a + 1; } else { x = b - 1; }\n'
+                     '    y = x * 2;\n'
+                     '    return y + x;\n'
+                     '}\n')
+        cmd, _o = unit_argv(ARKCC, work, vfix, STACK, 'val_fx.s')
+        rc, log = run_env(cmd, work, {'ARKCC_RMIR_COV': '1',
+                                      'ARKCC_RMIR_PHI': '1',
+                                      'ARKCC_RMIR_VAL': '1',
+                                      'ARKCC_RMIR_DUMP': '1'})
+        fx = {}
+        for ln in log.splitlines():
+            t = ln.strip()
+            if t.startswith('rmir: '):
+                for kv in t[len('rmir: '):].split():
+                    k, v = kv.split('=')
+                    if k in ('ir', 'inst'):
+                        fx[k] = int(v)
+            elif t.startswith('rmir-val: '):
+                for kv in t[len('rmir-val: '):].split():
+                    k, v = kv.split('=')
+                    fx[k] = int(v)
+            elif t.startswith('rmir-phi: '):
+                for kv in t[len('rmir-phi: '):].split():
+                    k, v = kv.split('=')
+                    if k in ('slots', 'stores'):
+                        fx[k] = int(v)
+        bad = ['%s=%s want %d' % (k, fx.get(k), v)
+               for k, v in sorted(WANT_VAL_FIXTURE.items())
+               if fx.get(k) != v]
+        check(not bad,
+              'the fixture forms %d phi value and %d parameters over %d IR '
+              'instructions in %d RMIR instructions'
+              % (WANT_VAL_FIXTURE['phi'], WANT_VAL_FIXTURE['param'],
+                 WANT_VAL_FIXTURE['ir'], WANT_VAL_FIXTURE['inst']), bad)
+        check(' PHI ' in log and log.count(' PARAM ') == 2,
+              'the dump shows one PHI and two PARAM, not a slot store', '')
 
         # --- 5. the crop matrix compiles ----------------------------------
         bad = flag_matrix(work)

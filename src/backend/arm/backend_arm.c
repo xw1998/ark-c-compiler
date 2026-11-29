@@ -3889,19 +3889,23 @@ static int gvar_find_size(const char *name);
 #endif
 
 #define RMIR_MAX_STK 32
+/* A PHI argument that has not been filled in yet: distinct from every
+ * vreg (>= 0) and every slot (-1 - slot), so a missing edge cannot be
+ * mistaken for a real one. */
+#define RM_PHI_UNSET (-2147483647 - 1)
 
 enum {
     RM_NOP = 0, RM_MOVI, RM_LOAD, RM_STORE, RM_LEA, RM_LOADSYM, RM_LEASYMBOL,
     RM_LEAFUNC, RM_LEASTR, RM_ALU, RM_ALU1, RM_TRUNC, RM_LOADIDX, RM_STOREIDX,
     RM_BFLDL, RM_BFLDS, RM_CALL, RM_RET, RM_BR, RM_CMPBR, RM_JMP, RM_LABEL,
-    RM_GETARG, RM_DIV, RM_MOD, RM_PEDGE, RM_OPCOUNT
+    RM_GETARG, RM_DIV, RM_MOD, RM_PEDGE, RM_PHI, RM_PARAM, RM_OPCOUNT
 };
 
 static const char *const rm_op_name[RM_OPCOUNT] = {
     "NOP", "MOVI", "LOAD", "STORE", "LEA", "LOADSYM", "LEASYMBOL", "LEAFUNC",
     "LEASTR", "ALU", "ALU1", "TRUNC", "LOADIDX", "STOREIDX", "BFLDL", "BFLDS",
     "CALL", "RET", "BR", "CMPBR", "JMP", "LABEL", "GETARG", "DIV", "MOD",
-    "PEDGE"
+    "PEDGE", "PHI", "PARAM"
 };
 
 /* How many value sources each op takes.  It is a function of the op alone --
@@ -3914,7 +3918,8 @@ static const unsigned char rm_nsrc[RM_OPCOUNT] = {
     /* ALU */ 2, /* ALU1 */ 1, /* TRUNC */ 1, /* LOADIDX */ 2,
     /* STOREIDX */ 2, /* BFLDL */ 1, /* BFLDS */ 2, /* CALL */ 0,
     /* RET */ 1, /* BR */ 1, /* CMPBR */ 1, /* JMP */ 0, /* LABEL */ 0,
-    /* GETARG */ 0, /* DIV */ 2, /* MOD */ 2, /* PEDGE */ 1
+    /* GETARG */ 0, /* DIV */ 2, /* MOD */ 2, /* PEDGE */ 1,
+    /* PHI */ 0, /* PARAM */ 0
 };
 
 /* One RMIR instruction.  `dst`/`src` are virtual-register numbers:
@@ -3928,7 +3933,7 @@ typedef struct RInst {
     int            dst;
     int            src[2];
     int            nsrc;
-    const int     *args;       /* RM_CALL: the argument vregs, arg0 first    */
+    int           *args;       /* RM_CALL / RM_PHI: operand vregs, first one */
     int            nargs;
     long long      val;
     const char    *name;
@@ -3963,6 +3968,10 @@ static int  g_ls_peak_max, g_ls_peak_sum, g_ls_peak_hist[16];
 static long g_phi_fn, g_phi_slots, g_phi_stores, g_phi_multi;
 /* alpha-3' (S61): frame-slot definitions renamed into values. */
 static long g_ssa_fn, g_ssa_subst;
+/* alpha-4 (S63): the value form -- slots renamed into single-assignment
+ * values and joins carried by value-carrying phis. */
+static long g_val_fn, g_val_phi, g_val_param, g_val_read, g_val_retry;
+static int  g_build_val_used;   /* the last build took the value form */
 
 
 static int ark_rmir_wanted(void) {
@@ -3974,9 +3983,11 @@ static int ark_rmir_wanted(void) {
         const char *l = getenv("ARKCC_RMIR_LS");
         const char *p = getenv("ARKCC_RMIR_PHI");
         const char *s = getenv("ARKCC_RMIR_SSA");
+        const char *v = getenv("ARKCC_RMIR_VAL");
         cached = ((e && *e && *e != '0') || (d && *d && *d != '0') ||
                   (t && *t && *t != '0') || (l && *l && *l != '0') ||
-                  (p && *p && *p != '0') || (s && *s && *s != '0')) ? 1 : 0;
+                  (p && *p && *p != '0') || (s && *s && *s != '0') ||
+                  (v && *v && *v != '0')) ? 1 : 0;
     }
     return cached;
 }
@@ -4013,6 +4024,26 @@ static int ark_rmir_ssa(void) {
     if (cached < 0) {
         const char *s = getenv("ARKCC_RMIR_SSA");
         cached = (s && *s && *s != '0') ? 1 : 0;
+    }
+    return cached;
+}
+
+/* alpha-4 (S63): the value form.
+ *
+ * alpha-3' renamed a slot only inside a block whose predecessor map it could
+ * inherit, and kept every join in memory.  The value form goes the rest of
+ * the way: a join materialises `RM_PHI` -- one source per predecessor -- so a
+ * slot that is written in two arms becomes one value, and a read of a slot
+ * that is a known value pushes that value instead of loading it.  Only a slot
+ * whose address is never taken, whose width is four bytes and which is never
+ * volatile is renamed; anything else stays in `smem` and is loaded/stored as
+ * before.  It needs alpha-3' as its base and is off unless ARKCC_RMIR_VAL
+ * asks for it. */
+static int ark_rmir_val(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *v = getenv("ARKCC_RMIR_VAL");
+        cached = (v && *v && *v != '0') ? 1 : 0;
     }
     return cached;
 }
@@ -4069,12 +4100,17 @@ typedef struct RmPhiPlan {
     int *phi;      /* nblk * RMIR_MAX_STK: 0, or the phi slot value id   */
     int  nslots;   /* phi slots allocated                               */
     int  nstores;  /* stores the emit pass will add (one per in-edge)    */
+    int  ns;       /* frame slots tracked, 0 when the value form is off  */
+    int *sent;     /* nblk * ns entry slot values, plan numbering        */
+    int *sphi;     /* nblk * ns: 0, or the phi slot value id             */
 } RmPhiPlan;
 
 static void rm_plan_free(RmPhiPlan *p) {
     if (p == 0) return;
     free(p->depth); free(p->ent); free(p->phi);
     p->depth = 0; p->ent = 0; p->phi = 0;
+    free(p->sent); free(p->sphi);
+    p->sent = 0; p->sphi = 0; p->ns = 0;
 }
 
 /* One IR instruction's effect on the abstract value stack, in the numbering the
@@ -4083,7 +4119,8 @@ static void rm_plan_free(RmPhiPlan *p) {
  * `-1 - slot` (equal whenever the slot is, which is what keeps a slot re-read
  * phi-free).  Returns -1 for an instruction family the translation refuses
  * anyway; the emit pass then reports the real reason. */
-static int rm_plan_step(const IrInst *I, int idx, int *stk, int *d) {
+static int rm_plan_step(const IrInst *I, int idx, int *stk, int *d,
+                        int *slot, int nsl) {
     int a;
     switch (I->op) {
     case IR_NOP: case IR_FUNC_BEGIN: case IR_FUNC_END: case IR_LOCAL_ALLOC:
@@ -4095,10 +4132,19 @@ static int rm_plan_step(const IrInst *I, int idx, int *stk, int *d) {
         if (*d >= RMIR_MAX_STK) return -1;
         stk[(*d)++] = idx + 1;
         break;
-    case IR_PUSH_VAR:
+    case IR_PUSH_VAR: {
+        int si = (int)(I->val >> 2);
         if (*d >= RMIR_MAX_STK) return -1;
-        stk[(*d)++] = -1 - (int)(I->val >> 2);
+        /* the value form: a four-byte, non-volatile cell the block map
+         * already holds needs no memory read at all */
+        if (nsl > 0 && si >= 0 && si < nsl && (I->aux & 0xFF) == 4 &&
+            !(I->aux & (IR_AUX_VOLATILE | IR_AUX_COMPLEX)) && slot[si] != 0) {
+            stk[(*d)++] = slot[si];
+            break;
+        }
+        stk[(*d)++] = -1 - si;
         break;
+    }
     case IR_POP:
         if (*d < 1) return -1;
         (*d)--;
@@ -4114,6 +4160,17 @@ static int rm_plan_step(const IrInst *I, int idx, int *stk, int *d) {
         break;
     case IR_STORE: case IR_STORE_GLOBAL:
         if (*d < 1) return -1;
+        if (I->op == IR_STORE && nsl > 0) {
+            int si = (int)(I->val >> 2);
+            int sw = I->aux & ~IR_AUX_VOLATILE;
+            if (sw == 0) sw = 4;
+            if (si >= 0 && si < nsl) {
+                if (sw == 4 && !(I->aux & (IR_AUX_VOLATILE | IR_AUX_COMPLEX)))
+                    slot[si] = stk[*d - 1];
+                else
+                    slot[si] = 0;    /* the cell, not a value, is live */
+            }
+        }
         (*d)--;
         break;
     case IR_STORE_FLD:
@@ -4152,6 +4209,10 @@ static int rm_plan_step(const IrInst *I, int idx, int *stk, int *d) {
     case IR_GETARG:
         if ((I->aux >> 8) >= 8) return -1;
         if (*d >= RMIR_MAX_STK) return -1;
+        if (nsl > 0 && ((I->aux >> 8) & 0xFFFFFF) == 4) {
+            int si = (int)(I->val >> 2);
+            if (I->val >= 0 && si >= 0 && si < nsl) slot[si] = idx + 1;
+        }
         stk[(*d)++] = idx + 1;
         break;
     case IR_RETURN:
@@ -4164,19 +4225,30 @@ static int rm_plan_step(const IrInst *I, int idx, int *stk, int *d) {
 }
 
 /* Build the plan.  Returns 0 and fills *p, or -1 and leaves *p empty. */
-static int ark_rmir_plan(const IrFunc *f, const MirFunc *m, RmPhiPlan *p) {
+static int ark_rmir_plan(const IrFunc *f, const MirFunc *m, RmPhiPlan *p,
+                         int want_slot) {
     int nslot, blk, rc = 0, changed = 1, rounds = 0, guard;
+    int *slot = 0;
     unsigned char *dirty = 0;
 
     memset(p, 0, sizeof *p);
     p->nblk = (int)m->blk_count;
     nslot = (int)(f->local_size / 4) + 2;
     if (nslot < 4) nslot = 4;
+    p->ns = want_slot ? nslot : 0;
     p->depth = (int *)malloc((size_t)p->nblk * sizeof(int));
     p->ent = (int *)calloc((size_t)p->nblk * RMIR_MAX_STK, sizeof(int));
     p->phi = (int *)calloc((size_t)p->nblk * RMIR_MAX_STK, sizeof(int));
     dirty = (unsigned char *)calloc((size_t)p->nblk, 1);
-    if (!p->depth || !p->ent || !p->phi || !dirty) { rc = -1; goto done; }
+    if (p->ns > 0) {
+        p->sent = (int *)calloc((size_t)p->nblk * p->ns, sizeof(int));
+        p->sphi = (int *)calloc((size_t)p->nblk * p->ns, sizeof(int));
+        slot = (int *)calloc((size_t)p->ns, sizeof(int));
+    }
+    if (!p->depth || !p->ent || !p->phi || !dirty ||
+        (p->ns > 0 && (!p->sent || !p->sphi || !slot))) {
+        rc = -1; goto done;
+    }
     for (blk = 0; blk < p->nblk; blk++) p->depth[blk] = -1;
     p->depth[0] = 0;
     dirty[0] = 1;
@@ -4192,8 +4264,11 @@ static int ark_rmir_plan(const IrFunc *f, const MirFunc *m, RmPhiPlan *p) {
             B = &m->blk[blk];
             memcpy(stk, p->ent + (size_t)blk * RMIR_MAX_STK, sizeof stk);
             d = p->depth[blk];
+            if (p->ns > 0)
+                memcpy(slot, p->sent + (size_t)blk * p->ns,
+                       (size_t)p->ns * sizeof(int));
             for (k = B->start; k < B->end && rc == 0; k++)
-                if (rm_plan_step(&f->code[k], k, stk, &d) != 0) {
+                if (rm_plan_step(&f->code[k], k, stk, &d, slot, p->ns) != 0) {
                     const char *jd3 = getenv("ARKCC_RMIR_JOINDBG");
                     if (jd3 && *jd3 && *jd3 != '0')
                         fprintf(stderr, "rmir-planstep %s: blk=%d op=%s\n",
@@ -4208,6 +4283,9 @@ static int ark_rmir_plan(const IrFunc *f, const MirFunc *m, RmPhiPlan *p) {
                 if (p->depth[to] < 0) {
                     p->depth[to] = d;
                     memcpy(p->ent + (size_t)to * RMIR_MAX_STK, stk, sizeof stk);
+                    if (p->ns > 0)
+                        memcpy(p->sent + (size_t)to * p->ns, slot,
+                               (size_t)p->ns * sizeof(int));
                     dirty[to] = 1;
                     changed = 1;
                     continue;
@@ -4229,6 +4307,26 @@ static int ark_rmir_plan(const IrFunc *f, const MirFunc *m, RmPhiPlan *p) {
                         changed = 1;
                     }
                 }
+                if (p->ns > 0) {
+                    for (pos = 0; pos < p->ns; pos++) {
+                        int *sp = &p->sent[(size_t)to * p->ns + pos];
+                        if (*sp == 0) {
+                            if (slot[pos] != 0) {
+                                *sp = slot[pos];
+                                dirty[to] = 1;
+                                changed = 1;
+                            }
+                        } else if (*sp != slot[pos] &&
+                                   p->sphi[(size_t)to * p->ns + pos] == 0) {
+                            p->sphi[(size_t)to * p->ns + pos] =
+                                -1 - (nslot + p->nslots);
+                            p->nslots++;
+                            *sp = p->sphi[(size_t)to * p->ns + pos];
+                            dirty[to] = 1;
+                            changed = 1;
+                        }
+                    }
+                }
             }
         }
     }
@@ -4248,7 +4346,7 @@ static int ark_rmir_plan(const IrFunc *f, const MirFunc *m, RmPhiPlan *p) {
         }
     }
 done:
-    free(dirty);
+    free(dirty); free(slot);
     if (rc != 0) { rm_plan_free(p); return -1; }
     return 0;
 }
@@ -4277,6 +4375,15 @@ static int rm_is_term(int op) {
     return op == RM_BR || op == RM_CMPBR || op == RM_JMP || op == RM_RET;
 }
 
+/* Position of `from` in `to`'s predecessor list: a value-carrying phi has
+ * one argument per predecessor, in exactly that order. */
+static int rm_pred_index(const MirFunc *m, int to, int from) {
+    int k;
+    for (k = 0; k < m->blk[to].pred_count; k++)
+        if (m->pred_list[m->blk[to].pred_start + k] == from) return k;
+    return -1;
+}
+
 /* Translate one function into explicit three-address form.
  *
  * Returns RM_OK and fills `ins`/`*n_out`/`*nvreg_out`, or a refusal code (in
@@ -4290,16 +4397,21 @@ static int rm_is_term(int op) {
  * a frame slot a single virtual register instead of a phi node. */
 static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
                           int max, int *n_out, int *nvreg_out,
-                          const RmPhiPlan *plan) {
+                          const RmPhiPlan *plan, int allow_val) {
     int *ent = 0, *dep = 0, *q = 0;
     unsigned char *queued = 0;
     int blk, n = 0, nv = 0, rc = RM_OK;
     int *smap = 0;              /* alpha-3': blk x ns slot map       */
     unsigned char *sready = 0;  /* block exit map is valid           */
     int ssa = 0, ns = 0, anyaddr = 0;
+    int val = 0, nsv = 0;       /* alpha-4: the value form is on     */
+    int *phistk = 0, *phis = 0; /* phi instruction index per site    */
+    int *vout = 0, *sout = 0;   /* exit vreg per stack pos / slot    */
+    unsigned char *vdone = 0;   /* block's exit maps are valid       */
 
     *n_out = 0;
     *nvreg_out = 0;
+    g_build_val_used = 0;
     if (f == 0 || m == 0 || m->blk_count <= 0) return RM_R_OP;
     ent = (int *)calloc((size_t)m->blk_count * RMIR_MAX_STK, sizeof(int));
     dep = (int *)calloc((size_t)m->blk_count, sizeof(int));
@@ -4308,7 +4420,7 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
     if (!ent || !dep || !q || !queued) { rc = RM_R_ROOM; goto done; }
     for (blk = 0; blk < m->blk_count; blk++) dep[blk] = -1;
 
-    if (ark_rmir_ssa()) {
+    if (ark_rmir_ssa() || ark_rmir_val()) {
         ns = (int)(f->local_size / 4) + 2;
         if (ns > 0 && ns <= 4096 &&
             (long)m->blk_count * (long)ns <= 200000) {
@@ -4329,6 +4441,49 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
         for (k2 = 0; k2 < f->code_count; k2++)
             if (f->code[k2].op == IR_PUSH_ADDR) { anyaddr = 1; break; }
     }
+    /* alpha-4 takes a function only when *every* local cell it names is
+     * a plain four-byte, non-volatile value: otherwise a read really is a
+     * memory access and the four counters this slice prices at zero would
+     * not be zero.  A function it declines keeps the alpha-3' text. */
+    if (allow_val && ark_rmir_val() && ssa && !anyaddr &&
+        plan != 0 && plan->ns == ns) {
+        int k2, ok = (ns > 0);
+        for (k2 = 0; k2 < f->code_count && ok; k2++) {
+            const IrInst *I = &f->code[k2];
+            int w;
+            if (I->op == IR_PUSH_VAR) {
+                w = I->aux & 0xFF;
+                if (w != 4 || (I->aux & (IR_AUX_VOLATILE | IR_AUX_COMPLEX)))
+                    ok = 0;
+            } else if (I->op == IR_STORE) {
+                w = I->aux & ~IR_AUX_VOLATILE;
+                if (w == 0) w = 4;
+                if (w != 4 || (I->aux & (IR_AUX_VOLATILE | IR_AUX_COMPLEX)))
+                    ok = 0;
+            } else if (I->op == IR_GETARG) {
+                if (((I->aux >> 8) & 0xFFFFFF) != 4) ok = 0;
+            }
+        }
+        if (ok) {
+            size_t nb = (size_t)m->blk_count;
+            nsv = ns;
+            phistk = (int *)malloc(nb * RMIR_MAX_STK * sizeof(int));
+            phis   = (int *)malloc(nb * (size_t)nsv * sizeof(int));
+            vout   = (int *)malloc(nb * RMIR_MAX_STK * sizeof(int));
+            sout   = (int *)malloc(nb * (size_t)nsv * sizeof(int));
+            vdone  = (unsigned char *)calloc(nb, 1);
+            if (phistk && phis && vout && sout && vdone) {
+                size_t t;
+                for (t = 0; t < nb * RMIR_MAX_STK; t++) {
+                    phistk[t] = -1; vout[t] = -1;
+                }
+                for (t = 0; t < nb * (size_t)nsv; t++) { phis[t] = -1; sout[t] = -1; }
+                val = 1;
+            }
+        }
+        if (!val) g_val_retry++;    /* declined: alpha-3' text stands */
+    }
+    if (val) g_build_val_used = 1;
 
     {
         int qh = 0, qt = 0;
@@ -4340,6 +4495,72 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
             const MirBlock *B = &m->blk[b];
             int stk[RMIR_MAX_STK];
             int d, k, nb0, *cur = 0;
+            if (val) {
+                int p2, z2, k2, p0 = -1;
+                cur = smap + (size_t)b * ns;
+                d = plan->depth[b];
+                if (d < 0) { rc = RM_R_JOIN; break; }
+                for (k2 = 0; k2 < B->pred_count; k2++) {
+                    int p = m->pred_list[B->pred_start + k2];
+                    if (p >= 0 && p < m->blk_count && vdone[p]) { p0 = p; break; }
+                }
+                memset(stk, 0, sizeof stk);
+                if (p0 >= 0) {
+                    memcpy(stk, vout + (size_t)p0 * RMIR_MAX_STK, sizeof stk);
+                    memcpy(cur, sout + (size_t)p0 * nsv,
+                           (size_t)nsv * sizeof(int));
+                } else {
+                    for (z2 = 0; z2 < nsv; z2++) cur[z2] = -1;
+                }
+                /* Both joins live at the head of the block: a value phi
+                 * for the operand stack and one for every slot the plan
+                 * found disagreeing.  Each starts with one argument per
+                 * predecessor, filled from the ones already walked and
+                 * filled in later by the others as they retire. */
+                for (p2 = 0; p2 < d && rc == RM_OK; p2++) {
+                    int idx;
+                    if (plan->phi[(size_t)b * RMIR_MAX_STK + p2] == 0) continue;
+                    if (rm_put(ins, &n, max, RM_PHI, 1, nv++, 0, 0, 0, 0, 0, 0,
+                               b) != 0) { rc = RM_R_ROOM; break; }
+                    idx = n - 1;
+                    ins[idx].nargs = B->pred_count;
+                    ins[idx].args = (int *)malloc(
+                        (size_t)(B->pred_count > 0 ? B->pred_count : 1) *
+                        sizeof(int));
+                    if (ins[idx].args == 0) { rc = RM_R_ROOM; break; }
+                    for (k2 = 0; k2 < B->pred_count; k2++) {
+                        int p = m->pred_list[B->pred_start + k2];
+                        int v2 = (p >= 0 && p < m->blk_count && vdone[p])
+                                 ? vout[(size_t)p * RMIR_MAX_STK + p2] : -1;
+                        ins[idx].args[k2] = v2 >= 0 ? v2 : RM_PHI_UNSET;
+                    }
+                    phistk[(size_t)b * RMIR_MAX_STK + p2] = idx;
+                    stk[p2] = ins[idx].dst;
+                    g_val_phi++;
+                }
+                for (z2 = 0; z2 < nsv && rc == RM_OK; z2++) {
+                    int idx;
+                    if (plan->sphi[(size_t)b * nsv + z2] == 0) continue;
+                    if (rm_put(ins, &n, max, RM_PHI, 1, nv++, 0, 0, 0, 0, 0, 0,
+                               b) != 0) { rc = RM_R_ROOM; break; }
+                    idx = n - 1;
+                    ins[idx].nargs = B->pred_count;
+                    ins[idx].args = (int *)malloc(
+                        (size_t)(B->pred_count > 0 ? B->pred_count : 1) *
+                        sizeof(int));
+                    if (ins[idx].args == 0) { rc = RM_R_ROOM; break; }
+                    for (k2 = 0; k2 < B->pred_count; k2++) {
+                        int p = m->pred_list[B->pred_start + k2];
+                        int v2 = (p >= 0 && p < m->blk_count && vdone[p])
+                                 ? sout[(size_t)p * nsv + z2] : -1;
+                        ins[idx].args[k2] = v2 >= 0 ? v2 : RM_PHI_UNSET;
+                    }
+                    phis[(size_t)b * nsv + z2] = idx;
+                    cur[z2] = ins[idx].dst;
+                    g_val_phi++;
+                }
+                nb0 = n;
+            } else {
             memset(stk, 0, sizeof stk);
             memcpy(stk, ent + (size_t)b * RMIR_MAX_STK,
                    sizeof(int) * RMIR_MAX_STK);
@@ -4363,6 +4584,7 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
                 else for (z = 0; z < ns; z++) cur[z] = -1;
             }
             nb0 = n;
+            }
             for (k = B->start; k < B->end && rc == RM_OK; k++) {
                 const IrInst *I = &f->code[k];
                 int a, c, fresh;
@@ -4400,6 +4622,15 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
                     if (w >= 8) { rc = RM_R_64; break; }
                     slot = -1 - (int)(I->val >> 2);
                     si = (int)(I->val >> 2);
+                    if (val) {
+                        if (si < 0 || si >= nsv || cur[si] < 0) {
+                            rc = RM_R_JOIN; break;    /* no value on some path */
+                        }
+                        if (d >= RMIR_MAX_STK) { rc = RM_R_STACK; break; }
+                        stk[d++] = cur[si];
+                        g_val_read++;
+                        break;
+                    }
                     if (ssa && cur != 0 && w == 4 &&
                         !(I->aux & IR_AUX_VOLATILE) &&
                         si >= 0 && si < ns && cur[si] >= 0) {
@@ -4485,6 +4716,14 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
                     if (sw >= 8) { rc = RM_R_64; break; }
                     if (d < 1) { rc = RM_R_STACK; break; }
                     d--;
+                    si = (int)(I->val >> 2);
+                    if (val) {
+                        if (si < 0 || si >= nsv || stk[d] < 0) {
+                            rc = RM_R_JOIN; break;
+                        }
+                        cur[si] = stk[d];   /* the cell becomes the value */
+                        break;
+                    }
                     slot = -1 - (int)(I->val >> 2);
                     if (rm_put(ins, &n, max, RM_STORE, 1, slot, stk[d], 0,
                                I->val, 0, I->aux, I->line, b) != 0) rc = RM_R_ROOM;
@@ -4615,8 +4854,10 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
                 case IR_GETARG:
                     if ((I->aux >> 8) >= 8) { rc = RM_R_64; break; }
                     fresh = nv++;
-                    if (rm_put(ins, &n, max, RM_GETARG, 1, fresh, 0, 0,
-                               I->val, 0, I->aux, I->line, b) != 0) rc = RM_R_ROOM;
+                    if (rm_put(ins, &n, max, val ? RM_PARAM : RM_GETARG, 1,
+                               fresh, 0, 0, I->val, 0, I->aux, I->line,
+                               b) != 0) rc = RM_R_ROOM;
+                    if (val) g_val_param++;
                     /* alpha-3': IR_GETARG *is* the definition of its slot
                      * (the emitter homes the incoming register there), so a
                      * four-byte parameter starts life as this value and the
@@ -4691,6 +4932,45 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
             }
             if (rc != RM_OK) break;
             if (ssa) sready[b] = 1;
+            if (val) {
+                /* The block's exit maps are now final.  Register them, then
+                 * give every successor's phi its argument for this edge; a
+                 * successor already walked has one, a later one will read
+                 * `sout`/`vout` when it builds its own. */
+                int p2, z2, k2;
+                for (p2 = 0; p2 < d; p2++)
+                    vout[(size_t)b * RMIR_MAX_STK + p2] = stk[p2];
+                for (z2 = 0; z2 < nsv; z2++) sout[(size_t)b * nsv + z2] = cur[z2];
+                vdone[b] = 1;
+                for (k2 = 0; k2 < B->succ_count && rc == RM_OK; k2++) {
+                    int to = B->succ[k2], kk;
+                    if (to < 0 || to >= m->blk_count) continue;
+                    kk = rm_pred_index(m, to, b);
+                    if (kk < 0) { rc = RM_R_JOIN; break; }
+                    for (p2 = 0; p2 < plan->depth[to]; p2++) {
+                        int idx;
+                        if (plan->phi[(size_t)to * RMIR_MAX_STK + p2] == 0) continue;
+                        idx = phistk[(size_t)to * RMIR_MAX_STK + p2];
+                        if (idx < 0) continue;      /* not walked yet */
+                        if (stk[p2] < 0) { rc = RM_R_JOIN; break; }
+                        ins[idx].args[kk] = stk[p2];
+                    }
+                    for (z2 = 0; z2 < nsv && rc == RM_OK; z2++) {
+                        int idx;
+                        if (plan->sphi[(size_t)to * nsv + z2] == 0) continue;
+                        idx = phis[(size_t)to * nsv + z2];
+                        if (idx < 0) continue;
+                        if (cur[z2] < 0) { rc = RM_R_JOIN; break; }
+                        ins[idx].args[kk] = cur[z2];
+                    }
+                    if (rc != RM_OK) break;
+                    if (dep[to] < 0) {
+                        dep[to] = plan->depth[to];
+                        if (!queued[to]) { queued[to] = 1; q[qt++] = to; }
+                    }
+                }
+                goto block_done;
+            }
             if (plan != 0) {
                 /* S57: the edge stores go in front of the branch, and only the
                  * edge that is actually taken executes them (aux = successor
@@ -4779,11 +5059,21 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
                     break;
                 }
             }
+        block_done: ;
         }
     }
 done:
+    if (val && rc == RM_OK) {
+        int t, j2;
+        for (t = 0; t < n && rc == RM_OK; t++) {
+            if (ins[t].op != RM_PHI) continue;
+            for (j2 = 0; j2 < ins[t].nargs; j2++)
+                if (ins[t].args[j2] == RM_PHI_UNSET) { rc = RM_R_JOIN; break; }
+        }
+    }
     free(ent); free(dep); free(q); free(queued);
     free(smap); free(sready);
+    free(phistk); free(phis); free(vout); free(sout); free(vdone);
     if (rc != RM_OK) return rc;
     *n_out = n;
     *nvreg_out = nv;
@@ -4805,7 +5095,7 @@ done:
 static int ark_rmir_verify(const IrFunc *f, const MirFunc *m, const RInst *ins,
                            int n, int nvreg, int *uninit_out) {
     int *dblk = 0, *dpos = 0, *dcnt = 0;
-    unsigned char *slot_def = 0;
+    unsigned char *slot_def = 0, *dphi = 0;
     int i, j, bad = 0, uninit = 0, nslot;
 
     if (uninit_out) *uninit_out = 0;
@@ -4814,7 +5104,8 @@ static int ark_rmir_verify(const IrFunc *f, const MirFunc *m, const RInst *ins,
     dpos = (int *)calloc((size_t)(nvreg > 0 ? nvreg : 1), sizeof(int));
     dcnt = (int *)calloc((size_t)(nvreg > 0 ? nvreg : 1), sizeof(int));
     slot_def = (unsigned char *)calloc((size_t)nslot, 1);
-    if (!dblk || !dpos || !dcnt || !slot_def) { bad = 1; goto done; }
+    dphi = (unsigned char *)calloc((size_t)(nvreg > 0 ? nvreg : 1), 1);
+    if (!dblk || !dpos || !dcnt || !slot_def || !dphi) { bad = 1; goto done; }
     for (i = 0; i < nvreg; i++) dblk[i] = -1;
 
     for (i = 0; i < n; i++) {
@@ -4822,7 +5113,10 @@ static int ark_rmir_verify(const IrFunc *f, const MirFunc *m, const RInst *ins,
         if (!r->defs_dst) continue;
         if (r->dst >= 0) {
             if (r->dst >= nvreg) { bad++; continue; }
-            if (dcnt[r->dst]++ == 0) { dblk[r->dst] = r->blk; dpos[r->dst] = i; }
+            if (dcnt[r->dst]++ == 0) {
+                dblk[r->dst] = r->blk; dpos[r->dst] = i;
+                dphi[r->dst] = (r->op == RM_PHI);
+            }
         } else {
             int s = -1 - r->dst;
             if (s >= 0 && s < nslot) slot_def[s] = 1;
@@ -4862,9 +5156,25 @@ static int ark_rmir_verify(const IrFunc *f, const MirFunc *m, const RInst *ins,
                 }
             }
         }
+        if (r->op == RM_PHI) {
+            /* One argument per predecessor, and every argument is defined
+             * on that edge: in the predecessor itself, or -- for a loop
+             * carried value -- by a phi of the same block. */
+            const MirBlock *PB = &m->blk[r->blk];
+            if (r->nargs != PB->pred_count) bad++;
+            else for (j = 0; j < r->nargs; j++) {
+                int sv = r->args[j];
+                int pb = m->pred_list[PB->pred_start + j];
+                if (sv < 0) { bad++; continue; }
+                if (sv >= nvreg || dblk[sv] < 0) { bad++; continue; }
+                if (dblk[sv] == pb) continue;
+                if (dblk[sv] == r->blk && dphi[sv]) continue;
+                if (!mir_dominates(m, dblk[sv], pb)) bad++;
+            }
+        }
     }
 done:
-    free(dblk); free(dpos); free(dcnt); free(slot_def);
+    free(dblk); free(dpos); free(dcnt); free(slot_def); free(dphi);
     if (uninit_out) *uninit_out = uninit;
     return bad;
 }
@@ -4893,7 +5203,7 @@ static void ark_rmir_dump(FILE *fp, const char *fname, const RInst *ins, int n) 
                 fprintf(fp, " -");
             }
         }
-        if (r->op == RM_CALL) {
+        if (r->op == RM_CALL || r->op == RM_PHI) {
             fprintf(fp, " [");
             for (j = 0; j < r->nargs; j++) {
                 if (r->args[j] >= 0) fprintf(fp, "%sv%d", j ? "," : "", r->args[j]);
@@ -5208,18 +5518,36 @@ static void ark_rmir_census(IrFunc *f) {
         const char *ls = getenv("ARKCC_RMIR_LS");
         const char *ph = getenv("ARKCC_RMIR_PHI");
         want_ls = (ls && *ls && *ls != '0');
-        want_phi = (ph && *ph && *ph != '0');
+        want_phi = (ph && *ph && *ph != '0') || ark_rmir_val();
     }
 
     if (f == 0) return;
     if (mir_build(f, &m) != 0 || m.blk_count <= 0) { g_rm_ref[RM_R_OP]++; return; }
-    if (want_phi && ark_rmir_plan(f, &m, &plan) == 0) have_plan = 1;
+    if (want_phi && ark_rmir_plan(f, &m, &plan, ark_rmir_val()) == 0)
+        have_plan = 1;
     cap = (int)f->code_count + 8 + (have_plan ? plan.nstores : 0);
+    if (ark_rmir_val()) cap = (int)f->code_count * 2 + 16 +
+                              (have_plan ? plan.nstores : 0);
     ins = (RInst *)calloc((size_t)cap, sizeof(RInst));
     if (ins == 0) { g_rm_ref[RM_R_ROOM]++; rm_plan_free(&plan); return; }
     g_rm_fn_total++;
     g_rm_in_total += f->code_count;
-    rc = ark_rmir_build(f, &m, ins, cap, &n, &nv, have_plan ? &plan : 0);
+    rc = ark_rmir_build(f, &m, ins, cap, &n, &nv, have_plan ? &plan : 0, 1);
+    if (rc != RM_OK && g_build_val_used) {
+        /* The value form declined this function under way: drop its
+         * counters and redo the walk without it, so the alpha-3' text
+         * is what a refusal is judged on. */
+        g_ssa_fn--; g_val_retry++;   /* g_val_fn was not counted yet */
+        n = 0; nv = 0;
+        rc = ark_rmir_build(f, &m, ins, cap, &n, &nv,
+                            have_plan ? &plan : 0, 0);
+    }
+    if (rc == RM_OK && g_build_val_used) {
+        g_val_fn++;
+        if (want_dump)
+            fprintf(stderr, "rmir-valf %s: inst=%d\n",
+                    f->name ? f->name : "?", n);
+    }
     if (rc != RM_OK) {
         rm_plan_free(&plan);
         g_rm_ref[rc]++;
@@ -5315,6 +5643,10 @@ static void ark_rmir_report(void) {
     if (g_ssa_fn > 0)
         fprintf(stderr, "rmir-ssa: functions=%ld load_saved=%ld\n",
                 g_ssa_fn, g_ssa_subst);
+    if (g_val_fn > 0)
+        fprintf(stderr, "rmir-val: functions=%ld phi=%ld param=%ld read=%ld "
+                        "retry=%ld\n",
+                g_val_fn, g_val_phi, g_val_param, g_val_read, g_val_retry);
 }
 #endif /* ARKCC_FEATURE_RMIR */
 

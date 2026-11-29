@@ -6455,3 +6455,237 @@ python tools/measure_rmir_reg_floor.py ./arkcc.exe --ssa
 (This section freezes only, it implements nothing. The next session starts at step 1 of
 62.6.)
 
+---
+
+### 63 0.9.2 alpha-4 verdict: the value form covers only 51 of 212 functions, withdrawn on its own pre-registration (D3 not zero, D5 7,420)
+
+#### 63.1 Baseline first
+
+The off arm (`ARKCC_RMIR_VAL` unset) reproduces section 61 item for item:
+`functions=212 translated=207 refused=5 ir=17540 covered=16354 inst=15906
+verify_bad=0`, `rmir-phi.slots=397 stores=794`. Neither the IR nor the routing rules
+drifted, so every difference below is attributable to the value form itself.
+
+The floor tool's readings, on the other hand, move up across the board (11,806 -> 11,887
+ops, 7,631 -> 7,776 floor). **That is not drift, it is a tool fix**, see 63.2.
+
+#### 63.2 Measurement fix: the floor tool was dropping dump lines
+
+The line regex in `tools/measure_rmir_emit_floor.py` required `aux=(-?\d+)$` -- the line had
+to end right after `aux=N`. Two kinds of dump line do not:
+
+- `RM_CALL` and `RM_PHI` print the argument list `[v1,v2,...]` **before** `aux=`;
+- a named operation (a global store, `LEASYMBOL` and friends) prints `name=xxx` **after**
+  `aux=`.
+
+Those lines were skipped whole: in the emitted set 81 `CALL`s, 13 named `STORE`s, plus the
+second-order effect of the skipped lines on the MOVI single-use test and on JMP
+fallthrough adjacency. Together **+145**:
+
+| reading | old scale (59/61/62) | new scale (this section) | delta |
+| --- | ---: | ---: | ---: |
+| RMIR ops | 11,806 | 11,887 | +81 (81 CALLs) |
+| `CALL` | not counted | 81 | +81 |
+| `STORE` | 340 | 353 | +13 (the `name=` lines) |
+| floor | 7,631 | **7,776** | +145 |
+| register machine, ideal | 5,805 | **5,937** | +132 |
+| register machine, one `MOV` per phi | 6,202 | **6,334** | +132 |
+
+The corpus did not change (the census `inst` is still 15,906); what changed is how much the
+tool sees. Sections 59/61/62's 7,631 / 7,387 / 5,805 / 6,202 and everything from here on use
+the new scale; the conversion is written down once, here, and not restated. No criterion
+needs rewriting: D4's 6,202 is **6,347** on the new scale and the 5,805 ideal is **5,950**,
+so the margin is 13 either way.
+
+(Was a `CALL` priced at 0 or 1? The old tool never saw one, which is the same as 0. The new
+scale charges one instruction each, the cheapest assumption there is: arguments already in
+place, nothing moved.)
+
+#### 63.3 Implementation: slot values and a phi over values, not one instruction emitted
+
+The changes live in the census path of `ark_rmir_build`; `.s` is byte-identical (D1 in 63.5)
+and the emitter is untouched.
+
+1. **Two new ops**: `RM_PHI` (a phi with a value, `nargs` equals the predecessor count, one
+   argument per predecessor) and `RM_PARAM` (the incoming register *is* the value; `aux`
+   records the slot width). Both cost 0 and appear in no counter beyond the census.
+2. **Switch**: `ARKCC_RMIR_VAL`, off by default, joined to `ark_rmir_wanted()`'s OR chain;
+   turning it on implies section 61's SSA base, because the value form is a superset of the
+   rename and needs the same map.
+3. **Plan extension**: `RmPhiPlan` grows from the value-stack dimension to the frame-slot
+   dimension -- `ns` slots, a per-block entry map `sent`, a synthetic phi slot `sphi` per
+   slot. Slot phis are placed in the *same* fixed point as the value-stack phis, so no second
+   scan is needed.
+4. **Pre-scan (one gate per function)**: **every** `IR_PUSH_VAR` / `IR_STORE` in the function
+   must be four bytes wide, non-`volatile` and non-`complex`; every `IR_GETARG` must be four
+   bytes; and the function must contain no `IR_PUSH_ADDR` at all. One violation and the whole
+   function falls back to the slot form, counted in `rmir-val.retry`. This follows directly
+   from "fail rather than answer wrongly": one slot that cannot be renamed is enough to keep
+   `LOAD`/`STORE` nonzero, and then D3 could not be stated exactly inside the coverage.
+5. **Emission**: the block head emits one `RM_PHI` (arguments start as `RM_PHI_UNSET`; a
+   predecessor already processed fills them at once, one still pending fills them when it
+   retires, which is how a back edge closes); `IR_PUSH_VAR` reads a value and emits
+   **nothing** (counted in `rmir-val.read`); `IR_STORE` only updates the map; `IR_GETARG`
+   emits `RM_PARAM` (counted in `rmir-val.param`).
+6. **Verifier**: `RM_PHI` has one argument per predecessor and each source must (a) be
+   defined in that predecessor's block, or (b) be this block's phi definition (loop-carried),
+   or (c) dominate that predecessor. `nargs != pred_count` is a violation, and no
+   `RM_PHI_UNSET` may survive to the end.
+7. **Per-function fallback**: if the value build fails (capacity, verifier), the function is
+   rebuilt through the slot form; `rmir-val.functions` does not move and `rmir-val.retry`
+   increments. D2's 207 is therefore untouched.
+
+#### 63.4 Readings
+
+**Table 1: whole-corpus census (95 TUs)**
+
+| arm | functions | translated | refused | ir | covered | inst | verify_bad | phi slots / edge stores |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| off (61 baseline) | 212 | 207 | 5 | 17,540 | 16,354 | 15,906 | 0 | 397 / 794 |
+| `ARKCC_RMIR_SSA=1` | 212 | 207 | 5 | 17,540 | 16,354 | 15,668 | 0 | 397 / 794 |
+| `ARKCC_RMIR_VAL=1` | 212 | **207** | **5** | 17,540 | 16,354 | **15,612** | **0** | **696 / 794** |
+
+Extra counters on the value arm: `rmir-val: functions=51 param=58 phi=12 read=115
+retry=37`, `rmir-ssa: load_saved=156`. The translated set and the refusal set are exactly
+section 61's (207 / 5, `join` 1, `64-bit` 4) and `verify_bad` is still 0.
+
+Phi slots rising from 397 to 696 is **expected**: the value form turns 12 join slots into
+`RM_PHI` values (10 of them inside the emitted set), while the slot dimension of the plan
+allocates synthetic slots for the joins
+that stay in memory. The 794 edge stores do not move because they are counted per
+predecessor.
+
+**Table 2: the emitted set (206 functions, `spills8 <= 4`) through the floor tool**
+
+| reading | off | `SSA` | `VAL` | section 62 target |
+| --- | ---: | ---: | ---: | --- |
+| RMIR ops | 11,887 | 11,649 | **11,583** | -- |
+| `LOAD` | 1,019 | 781 | **754** | 0 (D3) |
+| `STORE` | 353 | 353 | **324** | 0 (D3) |
+| `PEDGE` | 278 | 278 | **268** | 0 (D3) |
+| `GETARG` | 189 | 189 | **132** | 0 (D3) |
+| `PARAM` | -- | -- | 57 | 0 |
+| floor | 7,776 | 7,532 | **7,420** | <= 6,200 (D5) |
+
+The value form takes the floor from 7,776 to **7,420** (-356, -4.6%). Section 62.4 expected
+to remove 1,839 operations in one move; the implementation removed 356 -- **because the form
+only applies in 51 of the 212 functions, and in 51 of the 206 the floor tool prices**.
+
+**Table 3: op counts inside the 51 functions where the value form really applies**
+
+Scope: with `ARKCC_RMIR_DUMP=1` every value-formed function prints one line
+`rmir-valf <name>: inst=N` (added in S63 for this reading; `OFF IS OFF` is untouched because
+it goes to stderr). Take the 51 of the floor tool's 206 functions that carry that line and
+count their ops: **1,115** in total.
+
+| op | count | note |
+| --- | ---: | --- |
+| `LOAD` / `PEDGE` / `GETARG` | **0 / 0 / 0** | D3 holds inside the coverage |
+| `STORE` | 3 | all three are named: **global stores** (`HAL_InitTick` / `HAL_RCC_DeInit` / `LL_SetSystemCoreClock`), not frame slots |
+| the rest | PHI 10, PARAM 57, MOVI 380, ALU 192, LABEL 99, RET 68, STOREIDX 59, LOADIDX 53, BR 49, CALL 44, JMP 38, TRUNC 33, ALU1 20, LOADSYM 6, DIV 3, LEASYMBOL 1 | |
+
+**Table 4: the fixture (a diamond over two locals)**
+
+```c
+int f(int a, int b) {
+    int x, y;
+    if (a > b) { x = a + 1; } else { x = b - 1; }
+    y = x * 2;
+    return y + x;
+}
+```
+
+```
+   0 v0 PARAM ...   1 v1 PARAM ...   ...
+  10 v7 PHI   - - [v6,v4] ...
+rmir-val: functions=1 phi=1 param=2 read=6 retry=0
+rmir: functions=1 translated=1 refused=0 ir=25 covered=25 inst=16 verify_bad=0
+```
+
+The join is no longer a slot write plus a slot read, it is one `PHI`; both parameters are
+`PARAM`; neither assignment to `x` or `y` emits anything. That is what the value form looks
+like inside its coverage. (This is under the corpus' own `-fopt-*` base stack; without the
+base the same fixture reads ir=33 / read=10.)
+
+#### 63.5 D1-D6, one by one
+
+| # | criterion (section 62.5, verbatim) | measured | verdict |
+| --- | --- | --- | --- |
+| D1 | off: 95 TUs byte-identical to `1286eea` (9,588 / 354,989 B) | 9,588 / 354,989; 0 of 95 differ in all three arms | **pass** |
+| D2 | translatable >= 207; `verify_bad=0`; no new refusal class | 207 / 0 / `{join 1, 64-bit 4}` | **pass** |
+| D3 | `LOAD`/`STORE`/`PEDGE`/`GETARG` are 0 in the register-machine census | 0/3/0/0 inside the coverage (the 3 are global stores); **754/324/268/132 over the emitted set** | **fail** |
+| D4 | `measure_rmir_reg_floor.py` <= 6,202, ideal 5,805 | new scale 6,334 / 5,937 (old scale 6,189 / 5,792) | **pass** (margin 13) |
+| D5 | text 9,588 -> <= 6,200, bytes <= 354,989 | not emitted; value-form floor 7,420 | **fail** (section 62.5's withdrawal clause) |
+| D6 | `make test-rmir` green + four fixtures + full regression `MAKE_EXIT=0` | see 63.8 | gate |
+
+D4 passing while D3/D5 fail is not a contradiction: D4 measures the **paper** register
+machine (which assumes every one of the four classes goes to zero), D3 and D5 measure **this
+implementation**. A paper floor being reached only says the route is right, not that this
+slice is enough.
+
+#### 63.6 Why the coverage is only 51 of 212
+
+The pre-scan is one gate per function (63.3 item 4). Only three kinds of slot knock a
+function out on this corpus, and every one of them is common:
+
+1. **Slots narrower than four bytes** (`char`/`short`/`uint8_t`). In HAL nearly every
+   function has one; valuing them needs *width-carrying* values (a `TRUNC` at the definition,
+   an extension at each read), which the value model does not have.
+2. **`volatile` slots**. After a barrier memory must be re-read; the value form is not
+   allowed to cross a barrier, so the whole function exits.
+3. **Address-escaping slots** (the function took the address of some local). This one is the
+   most conservative: a single `PUSH_ADDR` anywhere sends the whole function back, while the
+   whole corpus has only 28 `LEA`s -- a badly asymmetric price.
+
+Plus one implementation choice: the fallback is **per function**, not per slot. A 60-line HAL
+function with one `uint8_t` local cannot be valued at all. That is where most of the 51/206
+comes from, and it is the most easily misread part of it.
+
+#### 63.7 Verdict and re-pricing
+
+D3 measured "emitted set 754/324/268/132", D5 measured "value-form floor 7,420". Section
+62.5 says, verbatim: "if D5 only reaches 7,xxx -- the register machine ate the phis and the
+parameters but not the slot reads -- allocation did not land on the four classes section 1
+points at, and the slice is withdrawn per pre-registration rather than pushed further."
+7,420 is exactly 7,xxx.
+
+=> Verdict **`not_passed_as_frozen`**: alpha-4 is withdrawn per pre-registration. **No
+register allocation, no emission on top of it.**
+
+The code stays, as a default-off diagnostic counter (the same disposition as alpha-3'):
+byte-identical `.s` already proves it reaches no compiler output, and 7,420 together with
+51/206 is the direct evidence for the re-pricing.
+
+Re-pricing, ordered by evidence, each needing its own pre-registration:
+
+- **alpha-4b: from "value the function" to "value the slot".** Three decidable sub-goals:
+  (a) decide per slot -- escaping, `volatile` and narrow slots stay in memory while the rest
+  are valued, mixed inside one function; (b) widths for 8/16-bit slots: `TRUNC` at the
+  definition, an extension at each read, one width field in the value model; (c)
+  `volatile` slots split into value segments at the barriers. alpha-4b's criterion should be
+  the **coverage** (valued functions >= 180/206), not the text: raise 51 first, talk about
+  the floor later.
+- **alpha-5: instruction selection.** Even if alpha-4b walks the floor down to 5,937, armcc's
+  5,619 is still 318 lower. Section 62.4 already says those 318 can only come from
+  `LDM`/`STM` fusion (armcc spends 156 `PUSH`/`POP`, we spend 1,169), `IT` blocks and 16-bit
+  Thumb encodings.
+- **alpha-4 steps 2-4 (allocate, parameters in `r0..r3`, emit) are deferred**: emitting on
+  51/206 coverage turns 7,420 into a real but poor emitter, where raising the coverage first
+  is the better order.
+
+#### 63.8 Reproduction
+
+```
+ARKCC_RMIR_VAL=0 python tools/measure_rmir_emit_floor.py ./arkcc.exe
+ARKCC_RMIR_VAL=1 python tools/measure_rmir_emit_floor.py ./arkcc.exe
+ARKCC_RMIR_SSA=1 python tools/measure_rmir_emit_floor.py ./arkcc.exe
+python tools/measure_rmir_reg_floor.py ./arkcc.exe
+make test-rmir
+```
+
+Section 9 of `make test-rmir` pins all four tables: the three arms' 11,887 / 11,649 / 11,583
+ops and 7776 / 7532 / 7420 floors, the corpus' 212 / 207 / 15,612 / `verify_bad 0` / 51 / 58
+/ 12 / 115 / 37 / 696 / 794, the 51 value-formed functions reading 0 `LOAD`/`GETARG`/`PEDGE`
+with all 3 remaining `STORE`s global, the 95 `.s` files byte-identical in all three arms, and
+the fixture's `phi=1 param=2 read=6 ir=25 inst=16`. Those pins hold the **measurement** still;
+they are not a claim that it wins.

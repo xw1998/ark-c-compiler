@@ -499,6 +499,20 @@ test-isel2: $(ARKCC)
 # not_passed_as_frozen and the switch stays off by default.  Corpus: 207 of
 # 212 functions, 15,668 instructions (was 15,906), 239 reads elided, zero
 # verifier violations, and all 95 units byte-identical either way.
+# alpha-4 (S63) turns a four-byte non-volatile frame slot whose every
+# definition the function can name into a value under ARKCC_RMIR_VAL=1, and a
+# join into RM_PHI -- a phi over values instead of a store to a phi slot --
+# with RM_PARAM for the incoming registers.  It still emits nothing.  The
+# coverage is the reading: 50 of 212 functions apply (37 more plan a value
+# form and fall back), so the emitted set still prices at a floor of 7,420
+# against section 62's D5 target of 6,200 and D3's 754/324/268/132 instead of
+# zero.  Section 63 withdraws the slice as not_passed_as_frozen and re-prices
+# the line as alpha-4b (per-slot rather than per-function decision) plus
+# alpha-5 (instruction selection).  The switch stays off by default.
+# Also in S63: the floor tool's dump-line regex required the line to end after
+# `aux=N`, so CALL lines (`[args]`) and named lines (`name=...`) were dropped;
+# with them counted the same corpus reads 11,887 ops / floor 7,776 (was
+# 11,806 / 7,631) and the register machine 6,334 / 5,937 (was 6,202 / 5,805).
 test-rmir: $(ARKCC)
 	$(PYTHON) tests/run_rmir_tests.py ./$(ARKCC)
 
