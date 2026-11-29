@@ -36,7 +36,7 @@ endif
         test-movtpair test-pushpop test-addrfold \
         test-remat \
         test-voldmb test-volmem test-constcond \
-        test-litpool test-coalesce test-option install \
+        test-litpool test-coalesce test-option test-regdef install \
         stm32 stm32-check
 
 all: $(ARKCC)
@@ -52,7 +52,7 @@ $(ARKCC): $(SRC) $(wildcard include/*.h)
 # (stdlib / install / reloc-text / x86-64) execute code and memlint checks the
 # diagnostics the compiler prints; those are what actually say "this works",
 # the rest only say "this still compiles".
-test: test-arm test-c test-x86 test-riscv test-stdlib test-install test-reloc-text test-x86-64 test-memlint test-enumcheck test-pipeline test-unusedresult test-mir test-loop test-modern test-atomic test-ipo test-constglobal test-objir test-partiallink test-deadinline test-strinit test-layout test-complit test-knr test-bitfield test-dblprec test-floatlit test-softfloat test-arm-exec test-buffers test-tailmerge test-tailcall test-divconst test-xblock test-sizeweight test-inline test-vstack test-addr test-strength test-cbz test-branch test-imm test-peep test-cbranch test-copyprop test-cmat test-slotreg test-opalloc test-live test-spill test-ldhoist test-pair test-stackframe test-deadins test-userasm test-movimm test-litpool test-coalesce test-voldmb test-volmem test-constcond test-boolmat test-exit test-bitmask test-ladder test-regbirth test-chainfold test-movtpair test-pushpop test-objects test-addrfold test-remat test-vregemit test-alloc test-option test-rstack test-subpostinc test-crop test-vemit test-isel2 test-rmir
+test: test-arm test-c test-x86 test-riscv test-stdlib test-install test-reloc-text test-x86-64 test-memlint test-enumcheck test-pipeline test-unusedresult test-mir test-loop test-modern test-atomic test-ipo test-constglobal test-objir test-partiallink test-deadinline test-strinit test-layout test-complit test-knr test-bitfield test-dblprec test-floatlit test-softfloat test-arm-exec test-buffers test-tailmerge test-tailcall test-divconst test-xblock test-sizeweight test-inline test-vstack test-addr test-strength test-cbz test-branch test-imm test-peep test-cbranch test-copyprop test-cmat test-slotreg test-opalloc test-live test-spill test-ldhoist test-pair test-stackframe test-deadins test-userasm test-movimm test-litpool test-coalesce test-voldmb test-volmem test-constcond test-boolmat test-exit test-bitmask test-ladder test-regbirth test-chainfold test-movtpair test-pushpop test-objects test-addrfold test-remat test-vregemit test-alloc test-option test-rstack test-subpostinc test-crop test-vemit test-isel2 test-rmir test-regdef
 
 test-arm: $(ARKCC)
 	./$(ARKCC) examples/hello.c -target arm -S -o $(NULLDEV)
@@ -632,6 +632,17 @@ test-deadpush: $(ARKCC)
 # cropped build (-DARKCC_FEATURE_OPT_CMAT=0) refuses the flag by name.
 test-cmat: $(ARKCC)
 	$(PYTHON) tests/run_cmat_tests.py ./$(ARKCC)
+
+# Gate for read-before-definition in the emitted ARM text (S73).  The
+# liveness inside -fopt-cmat runs over a block graph built from the
+# instruction table, and one missing edge makes it delete a definition a
+# later block still reads -- a wrong answer no instruction count can see.
+# The gate proves the checker itself catches a deleted definition, that the
+# guard shape which lost `MOV r10, r0` stays clean and still answers right,
+# and that five HAL drivers carry no read without a reaching definition
+# with every switch on.
+test-regdef: $(ARKCC)
+	$(PYTHON) tests/run_regdef_tests.py ./$(ARKCC)
 
 # Gate for -fopt-boolmat: OFF IS OFF (byte-identical without the flag), the
 # boolean materialisations and the instruction count both drop (and neither

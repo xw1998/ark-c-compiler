@@ -9568,7 +9568,12 @@ static void ark_cmat_function(AsmBuffer *b, int from) {
                  * first, so cm_label_block(u->ops) above could never resolve
                  * it and the branch edge was missing entirely. */
                 const char *p = strchr(u->ops, ',');
-                if (p) { if (p[1] == ' ') p++; tg = cm_label_block(nb, p); }
+                /* Skip the comma *and every* space after it: the operand
+                 * is "rN, .L_x", and a name that still begins with a
+                 * space never equals the label, which silently dropped
+                 * the branch edge (S73: that hid a live register and let
+                 * M8 delete its definition). */
+                if (p) { p++; while (*p == ' ') p++; tg = cm_label_block(nb, p); }
                 else tg = -1;
                 if (tg >= 0) cm_bsucc[j2][cm_bns[j2]++] = (short)tg;
                 if (nx >= 0) cm_bsucc[j2][cm_bns[j2]++] = (short)nx;

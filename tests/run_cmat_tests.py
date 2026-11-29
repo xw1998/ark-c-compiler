@@ -92,6 +92,10 @@ Checks:
      -- a wrong answer on `if ((a == b) && (b == c))` compiled with both
      passes.  CBZ/CBNZ are modelled now (block boundary, but a read), and the
      label is the operand after the comma, so its branch edge exists too.
+     (S73 added the other half: the name taken from `"rN, .L_x"` still
+     began with the space after the comma, so the edge was in fact never
+     created and M8 could delete a definition a far-away branch target
+     still read.  tests/run_regdef_tests.py now owns the whole class.)
 
  11. M8 FIRES, ON A REAL DRIVER.  The HAL DMA driver leaves dead constant
      materialisations behind that only the function-level liveness can see:
