@@ -6342,3 +6342,116 @@ Section 8 of `make test-rmir` pins all three tables above: the OFF-IS-OFF 11,806
 counts 3/2/4/7 against 0/0/1/7. Those pins freeze the *measurement*; they claim no
 victory.
 
+---
+
+### 62 0.9.2 alpha-4 pre-registration: the register machine (frozen before implementation, paper floor 5,805)
+
+#### 62.1 Why another slice at all
+
+Section 61.6 closed the value stack at 7,387, 1,768 instructions above armcc's 5,619.
+Section 1 already pointed at the whole content of that gap: `MOV` immediate, `MOV`
+register-to-register, `PUSH`/`POP` and frame access add up to 4,606 instructions while
+armcc spends 804 on the same four classes -- that is, "every intermediate value passes
+through a register or through memory once".
+
+So exactly one question is worth answering before any code is written: **if values were
+single-assignment objects living in registers instead of slots on a stack, what would the
+paper floor be?** This section freezes that question, its measurement and its criteria.
+It implements nothing.
+
+#### 62.2 The price model
+
+The measurement does not rescan the corpus. It takes the section-59/61 census (same 95
+TUs, same routing rules, the same generous MOVI folding, indexed-addressing folding, free
+`JMP` fallthrough and four-instruction epilogue) and zeroes four costs -- four operations
+a register machine simply does not have:
+
+| op | in the value-stack model | in a register machine |
+| --- | --- | --- |
+| `LOAD` | frame-slot read | the value is in a register => 0 |
+| `STORE` | frame-slot write | same => 0 |
+| `PEDGE` | edge store into a phi slot | a phi is a register, not a cell => 0 |
+| `GETARG` | homing an argument into a frame slot | it already arrived in `r0..r3` => 0 |
+
+Every other cost stays at section 59's value, so this is a floor among floors: it assumes
+perfect allocation for the whole function, not one spill, and address-taken slots still
+behave. No implementation can ever be lower.
+
+Tool: `tools/measure_rmir_reg_floor.py` (reads both arms; `--ssa` selects section 61's
+switch arm).
+
+#### 62.3 Readings
+
+| reading | value stack (alpha-3' off) | value stack (on) | register machine, ideal | register machine, one `MOV` per phi | armcc `-O2` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| the four zeroed classes | -- | -- | 1,826 | 1,826 | -- |
+| floor | 7,631 | 7,387 | **5,805** | 6,202 | **5,619** |
+| gap to armcc | +2,012 | +1,768 | **+186 (+3.3%)** | +583 | -- |
+
+(The SSA arm behaves the same way: 7,387 - 1,588 = **5,799**, conservative arm 6,196.)
+
+On the scope: the emitted set is 206 of 212 functions (those within four 8-pool spills) and
+it carries **11,806** RMIR operations, while the 95-TU text is **11,666** instructions (26
+flags). Those functions are essentially the whole corpus, so this is not a comparison of a
+small corner.
+
+#### 62.4 What the number says, and what it does not
+
+**It says** alpha-4 is the first route whose floor lands inside 3%. Alpha-3 was 7,631
+(+36%), alpha-3' was 7,387 (+31%): tuning the mapping never gets there. Only "turn the
+stack machine into a register machine" removes 1,826 operations in one move. So alpha-4 is
+worth building, and it is the only thing worth building.
+
+**It does not say** we beat armcc. The ideal floor, 5,805, is still **above** 5,619. Even a
+finished register machine whose text exactly equals its floor is 186 instructions short,
+and those 186 are not about IR shape -- they are **instruction selection**: `LDM`/`STM`
+fusion (armcc spends 156 `PUSH`/`POP`, we spend 1,169), `IT` blocks, 16-bit Thumb
+encodings (armcc averages 2.48 B per instruction). That is alpha-5. So if the goal is
+really "beat armcc", it has to be scheduled, or alpha-4 merely draws level.
+
+This section therefore splits "beat armcc" into two decidable targets:
+**alpha-4 takes the text from 9,588 down to <= 6,200; alpha-5 takes another ~600 with
+instruction selection.**
+
+#### 62.5 Criteria (frozen before implementation)
+
+| # | criterion | scope |
+| --- | --- | --- |
+| D1 | **OFF IS OFF**: with the new emission path off, all 95 units are byte-identical to `1286eea` (9,588 instructions / 354,989 B) | per TU |
+| D2 | translatable set >= 207 functions; `verify_bad = 0`; no new refusal class | counts |
+| D3 | in the register-machine census the `LOAD` / `STORE` / `PEDGE` / `GETARG` counts are **0** (address-taken and volatile slots leave the model by section 61's rules; that is not an exception) | counts |
+| D4 | floor: `python tools/measure_rmir_reg_floor.py ./arkcc.exe` <= **6,202**, ideal arm = 5,805 | floor |
+| D5 | text: 95 TUs from **9,588 down to <= 6,200** (-35.3%), bytes not up (<= 354,989 B) | text |
+| D6 | gate: `make test-rmir` green + four fixtures (straight line, join, loop, address-taken slot) + full regression `MAKE_EXIT=0` | gate |
+
+**Withdrawal clause**: if D5 only reaches 7,xxx -- the register machine ate the phis and
+the parameters but not the slot reads -- allocation did not land on the four classes
+section 1 points at, and the slice is withdrawn per pre-registration rather than pushed
+further.
+
+**Risk disclosure**: a floor is a floor, not a promise. Section 60's lesson is that a
+criterion can be mispriced by its author -- which is exactly why D5 reads the *text* and
+not only the floor.
+
+#### 62.6 Order of work (what the next session follows)
+
+1. **Turn slots into values first**: at IR level split each local slot into single-assignment
+   values (`IR_STORE` plus the following `IR_PUSH_VAR` become one value) and materialise a
+   **phi with a value** at every join (section 57's phi slot upgraded to a phi value; this is
+   the line between alpha-3' and alpha-4).
+2. **Allocate next**: reuse section 56's live intervals and linear scan (4/8 pool, spill
+   budget four).
+3. **Parameters**: `GETARG` no longer homes to the frame; it is "the argument is in
+   `r0..r3`".
+4. **Emit last**: only once 1-3 have readings and D3 is zero in the census does text follow.
+
+#### 62.7 Reproduction
+
+```
+python tools/measure_rmir_reg_floor.py ./arkcc.exe
+python tools/measure_rmir_reg_floor.py ./arkcc.exe --ssa
+```
+
+(This section freezes only, it implements nothing. The next session starts at step 1 of
+62.6.)
+
