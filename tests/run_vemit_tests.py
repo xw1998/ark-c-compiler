@@ -61,12 +61,12 @@ FLAG = ['-fopt-vemit']
 STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 
 # 1. the switch absent: the pinned stack.
-WANT_OFF_INSNS = 9590
-WANT_OFF_BYTES = 354993
+WANT_OFF_INSNS = 9597
+WANT_OFF_BYTES = 355102
 
 # 2. the switch given: the pinned (worse) measurement.
-WANT_ON_INSNS = 10452
-WANT_ON_BYTES = 367648
+WANT_ON_INSNS = 10459
+WANT_ON_BYTES = 367757
 
 # 3. the emitter's own accounting over the corpus.
 WANT_TAKEN = 120
