@@ -700,6 +700,14 @@ int main(int argc, char **argv) {
             return 1;
         }
 #endif
+#if !ARKCC_FEATURE_SSA_EMIT
+        else if (strcmp(a, "-fopt-ssaemit") == 0) {
+            fprintf(stderr,
+                    "Fatal error: C3900U: -fopt-ssaemit is not compiled into "
+                    "this build (rebuild with -DARKCC_FEATURE_SSA_EMIT=1)\n");
+            return 1;
+        }
+#endif
 #if !ARKCC_FEATURE_RM_EMIT
         else if (strcmp(a, "-fopt-rmemit") == 0) {
 # if ARKCC_FEATURE_RMIR

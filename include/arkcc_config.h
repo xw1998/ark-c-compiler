@@ -837,6 +837,22 @@
 # endif
 #endif
 
+/* ARKCC_FEATURE_SSA_EMIT: the S76 value-level emitter (-fopt-ssaemit).  It
+ * builds on the same RMIR translation as ARKCC_FEATURE_RM_EMIT, takes the
+ * value form (cross-block values merged by RM_PHI) and runs a local value
+ * optimiser -- copy propagation, constant folding, redundant load removal,
+ * common subexpression elimination and dead-definition removal -- over the
+ * value form before allocation.  Off by default; a function it does not model
+ * is left to the existing emitter and the text is byte-identical to a build
+ * without the switch.  Cropped with RM_EMIT: it reuses its helpers. */
+#ifndef ARKCC_FEATURE_SSA_EMIT
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_RM_EMIT
+#   define ARKCC_FEATURE_SSA_EMIT 0
+# else
+#   define ARKCC_FEATURE_SSA_EMIT 1
+# endif
+#endif
+
 /* ARKCC_FEATURE_IPO: --ipo / -flto, whole-program compilation (src/ipo.c).
  *
  * One front end run per input file inside one process, all units' IR

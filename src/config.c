@@ -113,6 +113,7 @@ void config_init(void) {
     g_config.enable_opt_vemit       = 0;
     g_config.enable_opt_isel2       = 0;
     g_config.enable_opt_rmemit      = 0;
+    g_config.enable_opt_ssaemit     = 0;
     g_config.enable_opt_copyprop  = 0;
     g_config.enable_opt_live      = 0;
     g_config.enable_opt_inline    = ARKCC_FEATURE_OPT_INLINE;
@@ -596,6 +597,8 @@ void config_apply_args(int argc, char **argv) {
                 g_config.enable_opt_isel2               = enable;
             else if (ark_streq(name, "opt-rmemit") || ark_streq(name, "rmemit"))
                 g_config.enable_opt_rmemit              = enable;
+            else if (ark_streq(name, "opt-ssaemit") || ark_streq(name, "ssaemit"))
+                g_config.enable_opt_ssaemit             = enable;
             else if (ark_streq(name, "opt-inline") || ark_streq(name, "autoinline"))
                 g_config.enable_opt_inline              = enable;
             else if (ark_streq(name, "opt-vectorize") || ark_streq(name, "vectorize"))
@@ -665,6 +668,7 @@ void config_print(void) {
     ark_log("  opt_vemit=%d\n", g_config.enable_opt_vemit);
     ark_log("  opt_isel2=%d\n", g_config.enable_opt_isel2);
     ark_log("  opt_rmemit=%d\n", g_config.enable_opt_rmemit);
+    ark_log("  opt_ssaemit=%d\n", g_config.enable_opt_ssaemit);
     ark_log("  opt_constcond=%d\n", g_config.enable_opt_constcond);
     ark_log("  opt_exit=%d\n", g_config.enable_opt_exit);
     ark_log("  opt_boolmat=%d\n", g_config.enable_opt_boolmat);

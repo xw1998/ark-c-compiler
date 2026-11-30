@@ -4039,8 +4039,10 @@ static int ark_rmir_ssa(void) {
  * volatile is renamed; anything else stays in `smem` and is loaded/stored as
  * before.  It needs alpha-3' as its base and is off unless ARKCC_RMIR_VAL
  * asks for it. */
+static int g_rmir_val_force = 0;   /* -fopt-ssaemit asks for the value form */
 static int ark_rmir_val(void) {
     static int cached = -1;
+    if (g_rmir_val_force) return 1;
     if (cached < 0) {
         const char *v = getenv("ARKCC_RMIR_VAL");
         cached = (v && *v && *v != '0') ? 1 : 0;
@@ -5894,6 +5896,12 @@ static void ark_rmir_report(void) {
 }
 #endif /* ARKCC_FEATURE_RMIR */
 
+/* S76: set while the text the passes below finalise came from the register
+ * emitter.  The passes that re-derive a frame or a register assignment from
+ * the stack machine's shape check it and stand down.  Declared outside the
+ * feature block because codegen_arm() refers to it unconditionally. */
+static int g_rm_text = 0;
+
 #if ARKCC_FEATURE_RM_EMIT
 /* Defined further down, in the text emitter: the frame adjust and the
  * two-word global address load are the only two helpers this emitter
@@ -5945,6 +5953,14 @@ static void emit_gvar_addr32(AsmBuffer *b, int rd, const char *name);
 /* One line per function on stderr when ARKCC_RMEMIT_STATS asks; the gate
  * reads the lines, and a build that never sets it pays one getenv(). */
 static int g_rme_stats = -1;
+static int g_sse_dbg_fwd = -1;
+static int sse_dbg_on(void) {
+    if (g_sse_dbg_fwd < 0) {
+        const char *e = getenv("ARKCC_SSE_DUMP");
+        g_sse_dbg_fwd = (e && *e && *e != '0') ? 1 : 0;
+    }
+    return g_sse_dbg_fwd;
+}
 static void rme_stats_init(void) {
     const char *e = getenv("ARKCC_RMEMIT_STATS");
     g_rme_stats = (e && *e && *e != '0') ? 1 : 0;
@@ -5991,7 +6007,10 @@ static void rme_mov_imm(AsmBuffer *b, int rd, int imm) {
     } else if (thumb_imm12_a(u, &i, &i3, &i8)) {
         snprintf(t, sizeof t, "    MOV r%d, #%d\n", rd, imm);
     } else if (thumb_imm12_a(~u, &i, &i3, &i8)) {
-        snprintf(t, sizeof t, "    MVN r%d, #%d\n", rd, imm);
+        /* MVN complements its immediate: the line must name ~imm, not imm.
+         * (Name imm and `~x` for x = -9 is assembled as MVN -9, which is
+         * not encodable at all.) */
+        snprintf(t, sizeof t, "    MVN r%d, #%d\n", rd, (int)(~u));
     } else {
         snprintf(t, sizeof t, "    MOVW r%d, #%u\n", rd, u & 0xFFFFu);
         asmbuf_puts(b, t);
@@ -6330,26 +6349,33 @@ static void rme_constprep(RmeFn *F, int *kid, int *kuse, int *kisconst,
 
 static int rme_ok_width(int w) { return w == 1 || w == 2 || w == 4; }
 
+/* S76: -fopt-ssaemit admits a volatile indexed access (the emitted text is
+ * one instruction per IR access, and the default build emits no DMB pair for
+ * volatile memory either).  -fopt-rmemit keeps refusing it so its gate pins
+ * do not move. */
+static int g_rme_admit_vol = 0;
+static const char *s_rme_why = "";
+static int rme_no(const char *w) { s_rme_why = w; return 0; }
 static int rme_eligible(const IrFunc *f, const RInst *ins, int n) {
     int i, j;
-    if (f->is_variadic || f->is_naked || f->is_irq || f->is_asm_func) return 0;
-    if (f->alias_target || f->global_reg >= 0 || f->smc_num > 0) return 0;
-    if (f->param_count > 4) return 0;
-    if (f->is_value_in_regs) return 0;
+    if (f->is_variadic || f->is_naked || f->is_irq || f->is_asm_func) return rme_no("variadic/naked/irq/asm");
+    if (f->alias_target || f->global_reg >= 0 || f->smc_num > 0) return rme_no("alias/greg/smc");
+    if (f->param_count > 4) return rme_no("paramc");
+    if (f->is_value_in_regs) return rme_no("value_in_regs");
     if (f->ret_type && (f->ret_type->kind == TYPE_STRUCT ||
                         f->ret_type->kind == TYPE_UNION ||
                         f->ret_type->kind == TYPE_FLOAT ||
-                        f->ret_type->kind == TYPE_DOUBLE)) return 0;
-    if (f->name && ark_streq(f->name, "Reset_Handler")) return 0;
+                        f->ret_type->kind == TYPE_DOUBLE)) return rme_no("rettype");
+    if (f->name && ark_streq(f->name, "Reset_Handler")) return rme_no("reset_handler");
     for (i = 0; i < f->param_count; i++) {
         const Type *t = f->param_types ? f->param_types[i] : 0;
-        if (!t) return 0;
+        if (!t) return rme_no("paramtype_null");
         switch (t->kind) {
         case TYPE_CHAR: case TYPE_SHORT: case TYPE_INT: case TYPE_LONG:
         case TYPE_ENUM: case TYPE_PTR:
             break;
         default:
-            return 0;                 /* float, 64-bit, aggregate: not modelled */
+            return rme_no("paramtype_kind");                 /* float, 64-bit, aggregate: not modelled */
         }
     }
     for (i = 0; i < n; i++) {
@@ -6363,39 +6389,47 @@ static int rme_eligible(const IrFunc *f, const RInst *ins, int n) {
         case RM_DIV: case RM_MOD: case RM_PEDGE: case RM_PHI: case RM_PARAM:
             break;
         default:
-            return 0;                 /* BFLDL/BFLDS: no emission yet */
+            return rme_no("op_default");                 /* BFLDL/BFLDS: no emission yet */
         }
         if ((r->op == RM_LABEL || r->op == RM_JMP) && r->name != 0)
-            return 0;                 /* user labels are not numbered */
+            return rme_no("user_label");                 /* user labels are not numbered */
         if (r->op == RM_CALL) {
-            if (r->name == 0 || r->name[0] == '?') return 0;   /* indirect */
-            if (r->nargs > 4) return 0;
+            if (r->name == 0 || r->name[0] == '?') return rme_no("call_indirect");   /* indirect */
+            if (r->nargs > 4) return rme_no("call_nargs");
             for (j = 0; j < r->nargs; j++)
-                if (r->args == 0 || r->args[j] < 0) return 0;
+                if (r->args == 0 || r->args[j] < 0) return rme_no("call_argneg");
         }
         if (r->op == RM_LOAD || r->op == RM_STORE) {
             int w = (int)(r->aux & 0xFF);
             if (w == 0) w = 4;
-            if (!rme_ok_width(w)) return 0;
-            if (r->op == RM_STORE && r->src[0] < 0) return 0;
+            if (!rme_ok_width(w)) return rme_no("load_store_width");
+            if (r->op == RM_STORE && r->src[0] < 0) return rme_no("store_srcneg");
         }
         if (r->op == RM_LOADIDX || r->op == RM_STOREIDX) {
-            if (r->aux & (IR_AUX_VOLATILE | 0x400)) return 0;  /* packed */
-            if (r->val != 1 && r->val != 2 && r->val != 4) return 0;
-            if (r->src[0] < 0 || r->src[1] < 0) return 0;
+            /* 0x400 is a __packed access: it needs byte-wise unaligned code the
+             * emitter does not have.  A volatile one is an ordinary access in
+             * the emitted text (one instruction per IR access, never merged or
+             * reordered), and the default build emits no DMB pair for volatile
+             * frame/global access either (-fopt-volbar is off), so it is
+             * admitted here on the same terms. */
+            if (r->aux & 0x400u) return rme_no("idx_packed");
+            if ((r->aux & IR_AUX_VOLATILE) && !g_rme_admit_vol)
+                return rme_no("idx_volatile");
+            if (r->val != 1 && r->val != 2 && r->val != 4) return rme_no("idx_size");
+            if (r->src[0] < 0 || r->src[1] < 0) return rme_no("idx_srcneg");
         }
         if (r->op == RM_PARAM || r->op == RM_GETARG) {
             int w = (int)((r->aux >> 8) & 0xFF);
             if (w == 0) w = 4;
-            if (!rme_ok_width(w)) return 0;
-            if ((int)(r->aux & 0xFF) > 3) return 0;
+            if (!rme_ok_width(w)) return rme_no("param_width");
+            if ((int)(r->aux & 0xFF) > 3) return rme_no("param_areg");
         }
         if (r->op == RM_TRUNC && r->val != 8 && r->val != 16 && r->val != 32)
-            return 0;
+            return rme_no("trunc_val");
         if (r->op == RM_ALU1 &&
             (r->aux & ~0x100) != (int)TOK_MINUS &&
             (r->aux & ~0x100) != (int)TOK_BNOT &&
-            (r->aux & ~0x100) != (int)TOK_NOT) return 0;
+            (r->aux & ~0x100) != (int)TOK_NOT) return rme_no("alu1");
     }
     return 1;
 }
@@ -6455,6 +6489,338 @@ static int rme_slotize(RInst *ins, int n, int *nv_io, int local_size) {
         }
     }
     free(map);
+    return 0;
+}
+
+
+/* ============ 0.9.3 S76: the value-level optimiser (-fopt-ssaemit) =======
+ *
+ * The emitter below takes RMIR op by op.  The stack-machine text saw 9,648
+ * insns for 95 TUs against armcc's 5,740, and the census (section 72.3) put
+ * 75% of the gap on values that are not in a register: `mem` (slot round
+ * trips), `mov` (constants materialised one by one) and `addsub` (addresses
+ * recomputed).  Folding constants into immediate fields (rme_constprep) took
+ * the first bite; the rest is *redundancy*: the same value loaded twice, the
+ * same expression computed twice, a definition nobody reads.
+ *
+ * sse_opt works on the value form, where each value has exactly one
+ * definition, so the usual local rules are safe without a dominator tree:
+ *
+ *   copy     v = w + 0 / w * 1 / w << 0 / w & -1 / w | 0 / w ^ 0  -> alias
+ *   const    a pure op on two known constants is evaluated here; the result
+ *            becomes an RM_MOVI, which rme_constprep folds into the reader
+ *   CSE      two pure ops with the same opcode, aux and resolved operands are
+ *            the same value -> alias (last 96 definitions are remembered)
+ *   load     an RM_LOAD of the same frame word, same width, with no store and
+ *            no call in between, reloads what is already in a value -> alias
+ *   dead     a pure definition whose value nobody reads is dropped, and the
+ *            drop repeats because it can make another definition dead
+ *
+ * Memory is only trusted inside a basic block: a store clears the words it
+ * writes, a call or an indexed store clears the map, and a volatile access is
+ * a barrier in both directions.  A slot the value naming did not rename still
+ * reaches here as a plain load, and behaves exactly as before.
+ */
+static int g_sse_nfun = 0;      /* functions the S76 path took         */
+static int g_sse_insns = 0;     /* RMIR instructions in them           */
+static int g_sse_saved = 0;     /* instructions the optimiser dropped  */
+
+typedef struct SseDef {
+    int op, aux, a, c, dst;
+} SseDef;
+
+static int sse_res(const int *alias, int v) {
+    int guard = 0;
+    while (v >= 0 && alias[v] >= 0 && alias[v] != v && guard++ < 64) v = alias[v];
+    return v;
+}
+
+static int sse_tok(int aux) { return aux & ~0x100; }
+
+/* Evaluate a pure binary op on two known constants.  Only the operators whose
+ * result is well defined for every input are folded (no division, no shift by
+ * an out-of-range count); unsigned compare-and-set results are not constants
+ * at this level either. */
+static int sse_const_alu(int tok, int uns, long long x, long long y, long long *out) {
+    unsigned ux = (unsigned)x, uy = (unsigned)y;
+    (void)uns;
+    switch (tok) {
+    case TOK_PLUS:  *out = (long long)(int)(ux + uy); return 1;
+    case TOK_MINUS: *out = (long long)(int)(ux - uy); return 1;
+    case TOK_MUL:   *out = (long long)(int)(ux * uy); return 1;
+    case TOK_BAND:  *out = (long long)(int)(ux & uy); return 1;
+    case TOK_BOR:   *out = (long long)(int)(ux | uy); return 1;
+    case TOK_BXOR:  *out = (long long)(int)(ux ^ uy); return 1;
+    case TOK_SHL:   if (uy < 32) { *out = (long long)(int)(ux << uy); return 1; } return 0;
+    case TOK_SHR:   if (uy < 32) { *out = (long long)(int)(ux >> uy); return 1; } return 0;
+    default:        return 0;
+    }
+}
+
+/* The identity rewrite `v = x OP k` with k the neutral element.  Returns the
+ * operand v is a copy of, or -1. */
+static int sse_identity(int tok, long long k, int a, int c, int isc_a, int isc_c) {
+    if (isc_c) {
+        switch (tok) {
+        case TOK_PLUS: case TOK_MINUS: case TOK_BOR: case TOK_BXOR:
+            if (k == 0) return a;
+            break;
+        case TOK_MUL:
+            if (k == 1) return a;      /* x * 1 == x                    */
+            break;
+        case TOK_SHL: case TOK_SHR:
+            if (k == 0) return a;      /* x << 0 == x >> 0 == x; a shift
+                                        * by one is emphatically not an
+                                        * identity (it was folded as one,
+                                        * which miscompiled x * 2 once
+                                        * -fopt-strength turned it into
+                                        * x << 1)                       */
+            break;
+        case TOK_BAND:
+            if (k == -1) return a;
+            break;
+        }
+    }
+    if (isc_a) {
+        switch (tok) {
+        case TOK_PLUS: case TOK_BOR: case TOK_BXOR:
+            if (k == 0) return c;
+            break;
+        case TOK_MUL:
+            if (k == 1) return c;
+            break;
+        case TOK_BAND:
+            if (k == -1) return c;
+            break;
+        }
+    }
+    return -1;
+}
+
+/* mem: the frame words this block has loaded and that no store has touched */
+typedef struct SseMem { long long off; int w; int uns; int val; } SseMem;
+#define SSE_MEM_MAX 96
+#define SSE_CSE_MAX 96
+
+static int sse_opt(RInst *ins, int n, int nv, int *saved_out) {
+    int *alias = 0, *kon = 0, *kuse = 0;
+    long long *kval = 0;
+    unsigned char *skip = 0;
+    SseDef *cse = 0;
+    SseMem *mem = 0;
+    int ncse = 0, nmem = 0, i, j, rounds, saved = 0;
+
+    if (nv <= 0 || n <= 0) return 0;
+    alias = (int *)malloc((size_t)nv * sizeof(int));
+    kon   = (int *)calloc((size_t)nv, sizeof(int));
+    kuse  = (int *)calloc((size_t)nv, sizeof(int));
+    kval  = (long long *)calloc((size_t)nv, sizeof(long long));
+    skip  = (unsigned char *)calloc((size_t)n, 1);
+    cse   = (SseDef *)calloc(SSE_CSE_MAX, sizeof(SseDef));
+    mem   = (SseMem *)calloc(SSE_MEM_MAX, sizeof(SseMem));
+    if (!alias || !kon || !kuse || !kval || !skip || !cse || !mem) {
+        free(alias); free(kon); free(kuse); free(kval);
+        free(skip); free(cse); free(mem);
+        return -1;
+    }
+    for (i = 0; i < nv; i++) alias[i] = -1;
+
+    for (i = 0; i < n; i++) {
+        RInst *r = &ins[i];
+        int tok, a, c, isa = 0, isc = 0, k;
+        long long ka = 0, kc = 0, res;
+
+        if (i > 0 && r->blk != ins[i - 1].blk) {
+            /* memory is only trusted inside one block */
+            nmem = 0; ncse = 0;
+        }
+        /* resolve every source through the alias chains */
+        for (j = 0; j < r->nsrc && j < 2; j++)
+            if (r->src[j] >= 0) r->src[j] = sse_res(alias, r->src[j]);
+        if (r->op == RM_PHI && r->args)
+            for (j = 0; j < r->nargs; j++)
+                if (r->args[j] >= 0) r->args[j] = sse_res(alias, r->args[j]);
+        if (r->op == RM_CALL && r->args)
+            for (j = 0; j < r->nargs; j++)
+                if (r->args[j] >= 0) r->args[j] = sse_res(alias, r->args[j]);
+
+        switch (r->op) {
+        case RM_MOVI:
+            if (r->dst >= 0 && r->dst < nv) {
+                kon[r->dst] = 1; kval[r->dst] = r->val;
+            }
+            break;
+
+        case RM_TRUNC:
+            if (r->src[0] >= 0 && r->src[0] < nv && kon[r->src[0]] &&
+                (r->val == 8 || r->val == 16 || r->val == 32)) {
+                unsigned u = (unsigned)kval[r->src[0]];
+                int w = (int)r->val;
+                if (w == 8) u = (r->aux & 1) ? (u & 0xFFu)
+                                             : (unsigned)(int)(signed char)u;
+                else if (w == 16) u = (r->aux & 1) ? (u & 0xFFFFu)
+                                                   : (unsigned)(int)(short)u;
+                r->op = RM_MOVI; r->val = (long long)(int)u;
+                r->src[0] = 0; r->nsrc = 0;
+                if (r->dst >= 0 && r->dst < nv) { kon[r->dst] = 1; kval[r->dst] = r->val; }
+            }
+            break;
+
+        case RM_ALU1:
+            if (r->src[0] >= 0 && r->src[0] < nv && kon[r->src[0]]) {
+                unsigned u = (unsigned)kval[r->src[0]];
+                tok = sse_tok(r->aux);
+                if (tok == TOK_NOT) {
+                    r->op = RM_MOVI; r->val = (u == 0) ? 1 : 0;
+                    r->src[0] = 0; r->nsrc = 0;
+                } else if (tok == TOK_BNOT) {
+                    r->op = RM_MOVI; r->val = (long long)(int)(~u);
+                    r->src[0] = 0; r->nsrc = 0;
+                } else if (tok == TOK_MINUS) {
+                    r->op = RM_MOVI; r->val = (long long)(int)(0u - u);
+                    r->src[0] = 0; r->nsrc = 0;
+                }
+                if (r->op == RM_MOVI && r->dst >= 0 && r->dst < nv) {
+                    kon[r->dst] = 1; kval[r->dst] = r->val;
+                }
+            }
+            break;
+
+        case RM_ALU:
+            tok = sse_tok(r->aux);
+            a = r->src[0]; c = r->src[1];
+            isa = (a >= 0 && a < nv && kon[a]);
+            isc = (r->src[1] >= 0 && r->src[1] < nv && kon[r->src[1]]);
+            if (isa) ka = kval[a];
+            if (isc) kc = kval[c];
+            /* constant folding: rewrite in place into an RM_MOVI */
+            if (isa && isc && sse_const_alu(tok, r->aux & 0x100, ka, kc, &res)) {
+                r->op = RM_MOVI; r->val = res; r->src[0] = 0; r->src[1] = 0;
+                r->nsrc = 0;
+                if (r->dst >= 0 && r->dst < nv) { kon[r->dst] = 1; kval[r->dst] = res; }
+                break;
+            }
+            /* copy propagation: x OP neutral -> x */
+            k = sse_identity(tok, isc ? kc : ka, a, c, isa, isc);
+            if (k >= 0 && r->dst >= 0 && r->dst < nv) {
+                alias[r->dst] = k;
+                skip[i] = 1; saved++;
+                break;
+            }
+            /* common subexpression: same opcode, aux and operands */
+            for (j = 0; j < ncse; j++) {
+                if (cse[j].op == RM_ALU && cse[j].aux == r->aux &&
+                    cse[j].a == a && cse[j].c == c) {
+                    if (r->dst >= 0 && r->dst < nv) alias[r->dst] = cse[j].dst;
+                    skip[i] = 1; saved++;
+                    break;
+                }
+            }
+            if (skip[i]) break;
+            if (ncse < SSE_CSE_MAX) {
+                cse[ncse].op = RM_ALU; cse[ncse].aux = r->aux;
+                cse[ncse].a = a; cse[ncse].c = c; cse[ncse].dst = r->dst; ncse++;
+            }
+            break;
+
+        case RM_LOAD: {
+            int w = (int)(r->aux & 0xFF), uns = (r->aux & 0x100) ? 1 : 0;
+            if (r->aux & IR_AUX_VOLATILE) { nmem = 0; break; }
+            if (w == 0) w = 4;
+            if (r->dst < 0) break;         /* a slot id, not a value: leave it */
+            for (j = 0; j < nmem; j++) {
+                if (mem[j].off == r->val && mem[j].w == w && mem[j].uns == uns) {
+                    if (r->dst < nv) alias[r->dst] = mem[j].val;
+                    skip[i] = 1; saved++;
+                    break;
+                }
+            }
+            if (skip[i]) break;
+            if (nmem < SSE_MEM_MAX) {
+                mem[nmem].off = r->val; mem[nmem].w = w; mem[nmem].uns = uns;
+                mem[nmem].val = r->dst; nmem++;
+            }
+            break;
+        }
+
+        case RM_STORE: {
+            int w = (int)(r->aux & 0xFF);
+            if (w == 0) w = 4;
+            if (r->aux & IR_AUX_VOLATILE) { nmem = 0; break; }
+            for (j = 0; j < nmem; j++) {
+                long long a0 = mem[j].off, a1 = mem[j].off + mem[j].w;
+                long long b0 = r->val, b1 = r->val + w;
+                if (a0 < b1 && b0 < a1) {   /* overlapping words */
+                    mem[j] = mem[--nmem];
+                    j--;
+                }
+            }
+            break;
+        }
+
+        case RM_LOADIDX:
+            /* an indexed load through a computed address is never folded into
+             * another one, but a volatile access must not be moved past the
+             * memory facts recorded so far. */
+            if (r->aux & IR_AUX_VOLATILE) { nmem = 0; ncse = 0; }
+            break;
+
+        case RM_CALL: case RM_STOREIDX: case RM_BFLDS:
+            nmem = 0; ncse = 0;           /* memory or calls invalidate */
+            break;
+
+        default:
+            break;
+        }
+    }
+
+    /* dead definitions: a pure op nobody reads can go.  Repeats because each
+     * removal can orphan another definition. */
+    for (rounds = 0; rounds < 4; rounds++) {
+        int again = 0;
+        for (i = 0; i < nv; i++) kuse[i] = 0;
+        for (i = 0; i < n; i++) {
+            RInst *r = &ins[i];
+            if (skip[i]) continue;
+            for (j = 0; j < r->nsrc && j < 2; j++)
+                if (r->src[j] >= 0 && r->src[j] < nv) kuse[r->src[j]]++;
+            if (r->op == RM_PHI && r->args)
+                for (j = 0; j < r->nargs; j++)
+                    if (r->args[j] >= 0 && r->args[j] < nv) kuse[r->args[j]]++;
+            if (r->op == RM_CALL && r->args)
+                for (j = 0; j < r->nargs; j++)
+                    if (r->args[j] >= 0 && r->args[j] < nv) kuse[r->args[j]]++;
+        }
+        for (i = 0; i < n; i++) {
+            RInst *r = &ins[i];
+            if (skip[i] || r->dst < 0 || r->dst >= nv) continue;
+            if (r->op != RM_MOVI && r->op != RM_LEA && r->op != RM_ALU &&
+                r->op != RM_ALU1 && r->op != RM_TRUNC && r->op != RM_LEASYMBOL &&
+                r->op != RM_LEAFUNC && r->op != RM_LEASTR && r->op != RM_LOADSYM)
+                continue;
+            if (kuse[r->dst] == 0) { skip[i] = 1; again = 1; saved++; }
+        }
+        if (!again) break;
+    }
+
+    if (sse_dbg_on()) {
+        static const char *const nm[] = {
+            "NOP","MOVI","LOAD","STORE","LEA","LOADSYM","LEASYMBOL","LEAFUNC",
+            "LEASTR","ALU","ALU1","TRUNC","LOADIDX","STOREIDX","BFLDL","BFLDS",
+            "CALL","RET","BR","CMPBR","JMP","LABEL","GETARG","DIV","MOD",
+            "PEDGE","PHI","PARAM"
+        };
+        for (i = 0; i < n; i++) {
+            RInst *r = &ins[i];
+            fprintf(stderr, "sse %4d %-8s d=%-4d s0=%-4d s1=%-4d val=%lld aux=%d%s\n",
+                    i, nm[r->op < RM_OPCOUNT ? r->op : 0], r->dst, r->src[0],
+                    r->src[1], r->val, r->aux, skip[i] ? "  SKIP" : "");
+        }
+    }
+
+    if (saved_out) *saved_out = saved;
+    free(alias); free(kon); free(kuse); free(kval);
+    free(skip); free(cse); free(mem);
     return 0;
 }
 
@@ -6686,10 +7052,53 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
     cap = (int)f->code_count * 2 + 16 + plan.nstores;
     ins = (RInst *)calloc((size_t)cap, sizeof(RInst));
     if (ins == 0) goto done;
+    g_rme_admit_vol = g_config.enable_opt_ssaemit ? 1 : 0;
+    if (g_config.enable_opt_ssaemit) g_rmir_val_force = 1;
     rc = ark_rmir_build(f, &m, ins, cap, &n, &nv, &plan, 1);
+    g_rmir_val_force = 0;
     if (rc != RM_OK || n <= 0) goto done;
-    if (!rme_eligible(f, ins, n)) goto done;
-    if (rme_slotize(ins, n, &nv, local_size) != 0) goto done;
+#if ARKCC_FEATURE_SSA_EMIT
+    if (g_config.enable_opt_ssaemit) {
+        /* The value form is the point of this route: without it the emitter
+         * is the alpha-5 one and the function is left to it. */
+        if (!g_build_val_used) {
+            if (sse_dbg_on()) fprintf(stderr, "ssa-refuse %s: no value form\n", f->name);
+            goto done;
+        }
+        {
+            /* The value form merges a join with an RM_PHI that names one
+             * argument per predecessor, and the emitter has no place to put
+             * the copy: it emits in source layout and a predecessor with two
+             * successors cannot fork its copy by condition.  Materialising
+             * those copies needs edge blocks, which this slice does not
+             * build, so a join is refused whole rather than left reading a
+             * register nobody wrote -- the function keeps the stack
+             * machine's text, which is correct by construction. */
+            int q;
+            for (q = 0; q < n; q++) if (ins[q].op == RM_PHI) break;
+            if (q < n) {
+                if (sse_dbg_on())
+                    fprintf(stderr, "ssa-refuse %s: value-form phi\n", f->name);
+                goto done;
+            }
+        }
+        if (!rme_eligible(f, ins, n)) {
+            if (sse_dbg_on()) fprintf(stderr, "ssa-refuse %s: shape/%s\n", f->name, s_rme_why);
+            goto done;
+        }
+        if (rme_slotize(ins, n, &nv, local_size) != 0) {
+            if (sse_dbg_on()) fprintf(stderr, "ssa-refuse %s: slotize\n", f->name);
+            goto done;
+        }
+        if (sse_opt(ins, n, nv, &g_sse_saved) != 0) goto done;
+        g_sse_nfun++;
+        g_sse_insns += n;
+    } else
+#endif
+    {
+        if (!rme_eligible(f, ins, n)) goto done;
+        if (rme_slotize(ins, n, &nv, local_size) != 0) goto done;
+    }
     if (nv > 8192 || n > 20000) goto done;
 
     F.ins = ins; F.n = n; F.nv = nv;
@@ -20765,6 +21174,7 @@ static char *codegen_arm(IrProgram *prog) {
         if (ark_rmir_wanted()) ark_rmir_census(f);
 #endif
         fstart = buf.len;
+        g_rm_text = 0;
 #if ARKCC_FEATURE_RM_EMIT
         /* 0.9.3 alpha-5: the register-machine emitter.  A function is
          * taken whole or not at all: ark_rmemit_function refuses anything
@@ -20772,9 +21182,17 @@ static char *codegen_arm(IrProgram *prog) {
          * byte-identical to a build without the switch.  A taken one emits
          * its own prologue/epilogue, which is why the text passes are
          * skipped right after. */
-        if (g_config.enable_opt_rmemit && !fn_user_asm) {
-            if (ark_rmemit_function(&buf, f, local_size, dbg))
+        if ((g_config.enable_opt_rmemit || g_config.enable_opt_ssaemit)
+            && !fn_user_asm) {
+            if (ark_rmemit_function(&buf, f, local_size, dbg)) {
+                /* S76: the register emitter's own text goes through the
+                 * value-flow passes below.  The passes that re-derive a frame
+                 * or a register assignment from the stack machine's shape
+                 * (vstack, regalloc, vreg, slotreg, frame, exit, ldhoist,
+                 * stackframe) check g_rm_text and stand down. */
+                if (g_config.enable_opt_ssaemit) { g_rm_text = 1; goto arm_rm_text_opts; }
                 goto arm_skip_text_opts;
+            }
         }
 #endif
 #if ARKCC_FEATURE_OPT_VEMIT
@@ -23538,10 +23956,11 @@ static char *codegen_arm(IrProgram *prog) {
         }
 #endif
         if (fn_user_asm) goto arm_skip_text_opts;
+arm_rm_text_opts:
 #if ARKCC_FEATURE_OPT_VSTACK
         /* Keep the value stack in r5/r7 instead of memory.  Runs first, so the
          * slot rewriter below sees the already shortened function. */
-        if (g_config.enable_opt_vstack) ark_vstack_function(&buf, fstart);
+        if (g_config.enable_opt_vstack && !g_rm_text) ark_vstack_function(&buf, fstart);
 #endif
 #if ARKCC_FEATURE_OPT_ADDR
         /* Fold the address arithmetic into the operand: one access instead of
@@ -23577,14 +23996,14 @@ static char *codegen_arm(IrProgram *prog) {
 #if ARKCC_FEATURE_OPT_REGALLOC
         /* The text of this function is complete: it is the last slice of the
          * buffer, so the rewrite sees exactly this function and nothing else. */
-        ark_regalloc_function(&buf, fstart, f, local_size);
+        if (!g_rm_text) ark_regalloc_function(&buf, fstart, f, local_size);
 #if ARKCC_FEATURE_OPT_VREG
         /* Slot promotion names the same r8-r11 pool, but it runs *after*
          * regalloc on purpose: the constant cache lives inside regalloc and
          * the frame save is already widened by the time this pass sees it, so
          * the two share one owner of PUSH/POP and one base offset instead of
          * replacing each other.  Neither pass is a barrier for the other. */
-        if (g_config.enable_opt_vreg)
+        if (g_config.enable_opt_vreg && !g_rm_text)
             ark_vreg_function(&buf, fstart, f, local_size);
 #endif
 #endif
@@ -23593,7 +24012,7 @@ static char *codegen_arm(IrProgram *prog) {
          * a store the block overwrites before anything can read it.  Runs
          * before cmat so the constant that fed a dropped store is then seen as
          * a dead write by M3 and goes away in the same build. */
-        if (g_config.enable_opt_slotreg) ark_slotreg_function(&buf, fstart, f, local_size);
+        if (g_config.enable_opt_slotreg && !g_rm_text) ark_slotreg_function(&buf, fstart, f, local_size);
 #endif
 #if ARKCC_FEATURE_OPT_CMAT
         /* Constant materialisation cleanup, last of the text passes: it
@@ -23676,14 +24095,14 @@ static char *codegen_arm(IrProgram *prog) {
         /* Frame trimming is last: every pass above has already renamed
          * registers, and the far-offset fixer below must see the final
          * frame size. */
-        if (g_config.enable_opt_frame) ark_frame_function(&buf, fstart);
+        if (g_config.enable_opt_frame && !g_rm_text) ark_frame_function(&buf, fstart);
 #endif
 #if ARKCC_FEATURE_OPT_EXIT
         /* Dead frame maintenance, right after the frame trimmer: it sees the
          * final frame save list, and the far-offset fixer below sees the final
          * text.  It only deletes `MOV sp, base` / `MOV base, sp` when the body
          * provably never moves sp, so no other pass has anything to re-derive. */
-        if (g_config.enable_opt_exit) ark_exit_function(&buf, fstart);
+        if (g_config.enable_opt_exit && !g_rm_text) ark_exit_function(&buf, fstart);
 #endif
 #if ARKCC_FEATURE_OPT_LDHOIST
         /* Same-address load hoisting (S12-1) runs last among the text passes:
@@ -23693,9 +24112,10 @@ static char *codegen_arm(IrProgram *prog) {
          * the final save list).  It sits before the far-offset fixer, but only
          * ever touches "[Rb, #imm]" loads with imm <= 4095, so the fixer has
          * nothing to rewrite in what it produces. */
-        if (g_config.enable_opt_ldhoist) ark_ldhoist_function(&buf, fstart);
+        if (g_config.enable_opt_ldhoist && !g_rm_text) ark_ldhoist_function(&buf, fstart);
 #endif
 arm_skip_text_opts:
+        g_rm_text = 0;
         /* Correctness, not an option: a frame slot beyond 4095 bytes cannot be
          * reached by "[r6, #off]" at all.  It stays correct on a function that
          * holds user assembly, so it runs for every function. */
@@ -23707,7 +24127,7 @@ arm_skip_text_opts:
          * of an offset the far-offset fixer has already proven reachable, and
          * it deletes the frame base itself, so every pass above must have
          * finished.  Nothing below re-derives a frame. */
-        if (g_config.enable_opt_stackframe) ark_stackframe_function(&buf, fstart);
+        if (g_config.enable_opt_stackframe && !g_rm_text) ark_stackframe_function(&buf, fstart);
 #endif
 #if ARKCC_FEATURE_OPT_DEADINS
         /* S13, dead instructions after the frame rewrite: the rewrite changes

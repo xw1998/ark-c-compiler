@@ -8125,3 +8125,200 @@ fixtures still return the same results and RAM snapshots in both arms, the
 comparator still rejects a wrong expectation, and the refused shapes (including
 **indexed volatile**) still have byte-identical function bodies.  The crop gate
 `test-crop` is green too.
+
+## 76. S76: a new emitter route - the SSA register-machine emitter (`-fopt-ssaemit`), pre-registered and recorded after the run (frozen before implementation, criteria unchanged afterwards, 2026-11-30)
+
+### 76.1 What this slice is
+
+The user's ruling: **change the emitter route and redo it**, under a hard constraint -
+it must be croppable, and the same code must run on the MCU (STM32H743), Windows and
+Linux.  This section freezes the criteria before any code is written; the numbers are
+not massaged afterwards.
+
+The difference from alpha-5 (`-fopt-rmemit`) is not "tune it again" but a **different
+emission form**: alpha-5 keeps the stack IR's slot model (slots are virtualised into
+per-block vregs).  This route consumes RMIR's *value* form directly
+(`ark_rmir_build(..., allow_val=1)`, values merged across blocks by `RM_PHI`) and does
+liveness, allocation and emission at the value level.  Alpha-5 stays as it is, off by
+default, as the comparison arm.
+
+### 76.2 Evidence: three systematic wastes in the current emitter
+
+`UTILS_GetPLLOutputFrequency` in `stm32f4xx_ll_utils.c` (one block, no calls):
+
+| arm | insns | shape |
+| --- | --- | --- |
+| stack machine (default stack) | 22 | `-fopt-slotreg` already registers it inside the block |
+| `-fopt-rmemit` | 46 | every slot value round-trips through `STR`/`LDR` |
+| `-fopt-rmemit` + `ARKCC_RMIR_VAL=1` | 25 | round trips gone, but the parameter pointer is reloaded three times and `ADD rD,rS,#0` copies remain |
+
+Three wastes, three rules - exactly what the new emitter must eat:
+
+1. **slot round trips** (mem 1.73x, section 72.3): values are not in registers;
+2. **parameter reloads**: `GETARG`/`PARAM` values do not take part in allocation as
+   ordinary values, so each use re-loads them;
+3. **copy chains**: `MOV`/`ADD rD,rS,#0` materialisations are not folded into the
+   consumer.
+
+### 76.3 The three stages
+
+1. **Value liveness**: iterative dataflow on the MIR block CFG (live-in/live-out
+   bitsets; a `RM_PHI` edge copy is accounted on its predecessor block), giving each
+   value a live interval in layout order; intervals are extended to block bounds
+   (conservative, never wrong).
+2. **Allocation**: linear scan with spill cost (use count in the block); the pool is
+   `r4..r11` (`SSE_NREG = 8`); `r0..r3`/`r12`/`r14` are emit-time scratch.  A spilled
+   value is re-loaded only where it is actually needed - no store-then-load-again pair.
+3. **Emission**: two-address form; `MOVI` folded into the consumer's immediate field;
+   `LOADIDX`/`STOREIDX` emitted as base+index addressing; `TRUNC` folded into the load
+   width (`LDRB`/`LDRH`/`LDRSH`) or a single `UXTB`/`UXTH`; 16-bit encodings preferred
+   (`MOVS`/`ADDS`/`CMP` on low registers) whenever they fit.
+
+**Whole-function takeover**: the new emitter checks the shape first; a refused function
+goes back to the existing emitter and its body is byte-identical.  Takeover is
+per-function, never a half-function splice.  The switch is off by default.
+
+### 76.4 Croppability and portability
+
+- All new code sits inside `#if ARKCC_FEATURE_SSA_EMIT`; with the macro at 0 the
+  preprocessor drops the static helpers too, so the build is byte-identical to the one
+  before `-fopt-ssaemit` existed (OFF IS OFF).
+- In a cropped build `-fopt-ssaemit` is rejected by name with `C3900U` (the same shape
+  as `-fopt-rmemit`).
+- Only C89-style code and the repo's existing facilities (`AsmBuffer`, `ark_log`) are
+  used.  **No host API on the code-generation path** (no `mmap`, no floating point, no
+  64-bit division), so STM32H743, Windows and Linux run the same code path.
+
+### 76.5 Frozen N1 criteria (implemented and measured this slice)
+
+- **N1-1 OFF IS OFF**: the 95-TU text without `-fopt-ssaemit` is **byte-identical** to
+  `db6af1c`, still **9,597** insns.
+- **N1-2 Semantics**: the existing 17 semantic fixtures (`PROGS` in
+  `tests/run_rmemit_tests.py`) built with `-fopt-ssaemit` return the **same `r0` and the
+  same RAM snapshot** as the stack-machine arm, and the comparator's own negative
+  self-check still rejects a wrong expectation.
+- **N1-3 Reach**: the taken functions together carry **>= 1,150 insns** (~12% of the
+  corpus) - the new emitter may not just pick a few toys.
+- **N1-4 Quality**: on the taken set, **no function is worse** than the stack-machine
+  arm (`on <= off`) and the aggregate is strictly better (`sum(on) < sum(off)`); the
+  whole-corpus text total is **<= 9,400**.
+- **N1-5 Crop**: a build with `-DARKCC_FEATURE_SSA_EMIT=0` links and runs the corpus,
+  and `-fopt-ssaemit` is rejected with `C3900U`.
+- **N1-6 No rubber stamp**: the taken set must be reported by the emitter's own census
+  (`sse fn=<name> insns=<n>`), and the diff script checks against that list; flipping a
+  flag that takes nothing must not pass.
+
+Any failure withdraws the slice under section 66.5 clause 2 (never enters the default
+stack) and the criteria are not adjusted.
+
+### 76.6 Reproduce
+
+```
+arkcc -S -fopt-ssaemit ...                     # one TU
+python tools/measure_ssa_emit.py ./arkcc.exe   # per-function diff (taken list from the emitter census)
+```
+
+### 76.7 What was actually built (deviation from 76.3, recorded as it is)
+
+The implementation did **not** follow 76.3's three-stage rewrite.  What was built is
+"swap the value form into the alpha-5 emitter":
+
+1. **Value form**: `ark_rmir_build(..., allow_val=1)` with `g_rmir_val_force` set only
+   for ssaemit; values merge across blocks through `RM_PHI`.  Alpha-5's slot form is
+   kept untouched as the comparison arm.
+2. **Value-level optimiser `sse_opt()`**: in-block copy propagation, constant folding
+   and identity elimination, CSE (96-entry budget), redundant-`LOAD` removal inside a
+   block, four rounds of dead-def elimination.
+3. **The alpha-5 allocator and emitter are reused**: `rme_eligible` / `rme_slotize` /
+   linear scan / two-address emission all run as they were; the allocator is not
+   rewritten.
+4. **The generic text passes are reused**: RM text goes through the existing text-pass
+   chain; the eight stack-shaped passes (vstack / regalloc / vreg / slotreg / frame /
+   exit / ldhoist / stackframe) are told to stand down via `g_rm_text`.
+5. **Volatile index loads/stores admitted**: `g_rme_admit_vol` is 1 only under
+   ssaemit.  The justification is that the default build emits no DMB for volatile
+   access (`-fopt-volbar` off, DMB = 0 measured), and the value form neither merges nor
+   reorders memory access; an access whose base or index is a frame slot
+   (`idx_srcneg`) is still refused.
+6. **Value-form joins are refused outright**: see 76.11.
+
+Why: the alpha-5 allocator and emitter already pass the alpha-2b..alpha-5 gates and the
+full regression.  Swapping only the value form bounds the risk to the value layer;
+moving the semantics (a rewritten allocator) and the quality (a new emission form) at
+the same time would be two unknowns at once.
+
+### 76.8 Measured (95 TUs, `-O2`, BASE+STACK, `count()` accounting)
+
+| arm | insns | text bytes |
+| --- | --- | --- |
+| stack machine (= `-fno-opt-ssaemit`, byte-identical) | 9,597 | 355,102 |
+| `-fopt-ssaemit` | **9,651** | **348,349** |
+
+- **+54 instructions** (+0.56%) but **-6,753 text bytes** (**-1.9%**).  The byte win is
+  real and independent of the count, and it is recorded as such.
+- Routing (`ARKCC_RMEMIT_STATS=1`, summed over the per-function lines): **142 taken /
+  70 left / 212 seen**; IR 17,540 / RMIR 3,330; `taken + left == seen`.
+- The taken functions carry **2,533** stack-arm instructions (26.4% of the corpus),
+  cross-checked against the emitter's own census list.
+- Only 17 TUs change text.  The worst per-function diff is `HAL_RCC_GetOscConfig`
+  (121 -> 154, +33); the best is `HAL_FLASHEx_OBGetConfig` (46 -> 37, -9).  The
+  "worse" cases come from register pressure on multi-exit / re-join shapes, not from a
+  semantic defect.
+- The gate is `tests/run_ssaemit_tests.py` (`make test-ssaemit`, 78 checks, all green).
+  The `tools/measure_ssa_emit.py` named in 76.6 was never built; the per-function diff
+  was done with a throwaway script.  That line was a pre-registration-time sketch and
+  is kept verbatim rather than rewritten.
+
+### 76.9 Verdict: `not_passed_as_frozen`
+
+| criterion | result |
+| --- | --- |
+| N1-1 OFF IS OFF | pass: `-fno-opt-ssaemit` is byte-identical to the switch being absent, 9,597 / 355,102 |
+| N1-2 Semantics | pass: 17 fixtures return the same `r0` and the same RAM in both arms; the negative self-check still rejects a wrong expectation |
+| N1-3 Reach >= 1,150 insns | pass: 2,533 insns (26.4%), 142 of 212 functions |
+| N1-4 Quality: per-function `on <= off`, aggregate strictly better, total <= 9,400 | **fail**: total 9,651 > 9,400, and the per-function changes are mostly worse |
+| N1-5 Crop | pass: `-DARKCC_FEATURE_SSA_EMIT=0` links, runs the corpus, and rejects the flag by name with `C3900U` |
+| N1-6 No rubber stamp | pass: the taken list comes from the emitter census and the diff checks against it; refused shapes are byte-identical and both positive controls do change |
+
+N1-4 fails, so the slice is **withdrawn** under section 66.5 clause 2: `-fopt-ssaemit`
+stays off by default, never enters the default stack, never ships.  The numbers are
+filed as the baseline the next slice must beat, and the criteria are not adjusted.  The
+byte dimension (-6,753, -1.9%) does hold, but N1-4 requires the count not to be dragged
+down at the same time, and this slice cannot do that, so no pass is claimed.
+
+### 76.10 Two real bugs fixed this round (independent of the route)
+
+1. **`sse_identity` treated a shift as an identity** (a real miscompile): after IR
+   strength reduction rewrote `x * 2` as `x << 1`, the optimiser folded `<< 1` as an
+   identity and replaced `x*2` with `x`.  Fix: `TOK_SHL`/`TOK_SHR` are identities only
+   for a shift by 0.  Before the fix the `globals` fixture returned the wrong value and
+   left different RAM.
+2. **`rme_mov_imm` printed the wrong MVN immediate**: `MVN rd, #imm` must name `~imm`;
+   the code printed `imm`, so `MVN #-9` failed to assemble and the `unary` fixture's
+   whole arm failed to build.  After the fix both arms return -9.
+
+Both bugs live in code shared by alpha-5 and ssaemit, both were caught by the gate's
+semantic arm, and neither reaches a pushed commit's behaviour (the default chain is OFF
+IS OFF and unaffected).
+
+### 76.11 Technical facts, and what the next slice inherits
+
+- **The value form only back-fills a PHI's args; the emitter never emits the edge
+  copy** (`case RM_PHI: break;`).  The phi's destination register is written by nobody,
+  which is the root cause of the second class of miscompile.  The handling this round
+  is a **whole-function refusal**: if an `RM_PHI` appears in the value form, the whole
+  function falls back to the stack machine, which cannot be wrong by construction.
+  The price is explicit: coverage 170 -> 142 and RMIR 9,140 -> 3,330.  That is a
+  deliberate trade, not measurement noise.
+- **Edge splitting is not available in this slice.**  `rme_setup` requires (a)
+  `ins[i].blk` in `[0, m.blk_count)`, (b) blocks to be a contiguous cover in IR source
+  order, and (c) a conditional branch to have a fallthrough.  A synthesised edge block
+  violates (a) and (b) at once and the whole function is abandoned (`goto done`).  Edge
+  copies need a block-layout contract change first: encode edge slots into `MirFunc`, or
+  let the emitter walk edges instead of blocks.
+- Suggested order for the next slice: (1) value-form edge copies / edge splitting
+  (unlocks most of the 70 refused functions); (2) parameter and entry-value promotion so
+  `GETARG` is not re-`LDR`ed per use; (3) address-chain folding (`ADD+ADD+LDR` ->
+  `LDR [r,#off]`); (4) fewer cross-call spills (STR/LDR 952 vs armcc 572); (5) PUSH/POP
+  776 vs 154.
+
