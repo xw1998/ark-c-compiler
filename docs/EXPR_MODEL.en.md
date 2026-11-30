@@ -8322,3 +8322,272 @@ IS OFF and unaffected).
   `LDR [r,#off]`); (4) fewer cross-call spills (STR/LDR 952 vs armcc 572); (5) PUSH/POP
   776 vs 154.
 
+
+
+## 77. S77: value-form phi edge copies, source-order reordering, a spill-threshold sweep, and a wider copyprop
+
+This slice attacked head-on the question section 76 left open: can the value form be
+turned around?  Three implementations were written and measured; **all three missed the
+pre-registered criterion**, so under section 76.5 / 66.5 clause 2 they are withdrawn and
+the tree is back at `01d058f`.  No improvement is claimed.  What stays is the readings,
+the per-function decomposition, and the structural evidence for *why* the corpus is still
+far from armcc.
+
+### 77.1 Pre-registered criteria (frozen before the run, not re-worded after)
+
+| Id | Criterion | Note |
+| --- | --- | --- |
+| P | 95-TU total instruction count < 9,597 | Main criterion. 9,597 is the stack-machine baseline (`-fopt-chainfold -fopt-pushpop -fopt-remat` plus all 33 text passes, see section 17) |
+| Q | text bytes <= 355,102 | Tie-breaker, only used when P is level |
+| Withdraw | any miss means withdraw | code reverted, readings filed, criteria unchanged |
+
+Corpus: the same 95 translation units as section 17 / 76, `-target arm -O2 -mcpu
+Cortex-M4`; an instruction is a line that starts with whitespace, does not start with
+`.` and does not end with `label:`.
+
+### 77.2 What was written
+
+1. **`rme_phi_edges()` (new)**: every `RM_PHI` in the value form is destroyed into one
+   `RM_PEDGE` copy per predecessor edge, and the phi itself is removed.  Removing it
+   rather than leaving a no-op matters: `rme_liveness` treats `RM_PHI` as "defs do not
+   count, args are uses", which yields a wrong `lastuse`; after removal liveness only
+   sees the `RM_PEDGE` def/use, which is exactly right.  The copy writes the phi's home
+   register unconditionally -- on a two-successor block it therefore also writes the
+   *other* successor's home, which is a dead write and harmless.  Out-of-range edges, a
+   block with nothing but phis to hang a copy on, or a count mismatch refuse the whole
+   function (`goto done`).
+   **Coverage gain**: the 42 functions formerly refused for "value-form phi" became
+   emittable.
+2. **A source-order reordering at the tail of `ark_rmir_build`**: the emitter walks blocks
+   in `F.lay` (source order) while `defpos/lastuse` are array indices, so a worklist order
+   made "def->use inside one block" span every block in between.  Value-form instructions
+   are now sorted by `m->blk[].start` (stable inside a block) so the linear-scan assumption
+   holds.  Only the value form is reordered; the alpha-5 gate pins the slot-form text.
+3. **An `ARKCC_RMEMAXSPILL` threshold sweep (experimental, never committed, deleted)**:
+   right after `nspill = rme_alloc(...)` a function was refused when `nspill > threshold`,
+   to measure whether "take only the functions that barely spill" can flip the arm.
+
+### 77.3 Readings
+
+| Arm | Insns | Text bytes |
+| --- | --- | --- |
+| stack-machine baseline (P's reference) | **9,597** | **355,102** |
+| value form (S76 pin, phi refused) | 9,651 | 348,349 |
+| value form + phi edge copies | 9,925 | 349,409 |
+| value form + phi edge copies + source order | 9,913 | 348,980 |
+| arm 4 + `RMEMAXSPILL=0` | 9,610 | 343,792 |
+| arm 4 + `RMEMAXSPILL=1`/`2` | **9,600** (best tier) | 343,282 |
+| arm 4 + `RMEMAXSPILL=4` | 9,600 | 342,995 |
+| arm 4 + `RMEMAXSPILL=8`/`16`/`32` | 9,610 | 342,696 |
+| arm 4 + `RMEMAXSPILL=64` | 9,654 | 343,582 |
+| arm 4 + `RMEMAXSPILL=128`/`inf` | 9,913 | 348,980 |
+| reference: armcc 5.06u7 `-O2` | 5,619 | 13,920 (machine code) |
+| reference: gcc 13.2.1 `-O2` | 4,469 | 12,252 (machine code) |
+
+### 77.4 Verdict
+
+**P missed**: the best tier (threshold 1--4) is 9,600, still 3 above the 9,597 baseline;
+unthresholded it is 9,913, 316 above.  **Q passed but is moot**: the phi-edge arm is
+348,980 bytes, 6,122 fewer than 355,102 (-1.7%), but P already failed.
+
+Withdrawn under clause 2.  `-fopt-ssaemit` stays off by default, the value form stays out
+of the default stack, all three code changes are reverted, and the default chain is still
+OFF IS OFF.
+
+### 77.5 Per-function decomposition: why a threshold cannot rescue it
+
+Value form + phi edge copies versus the stack machine: 121 functions change.  Worst
+(value form is worse):
+
+| Function | Unit | stack -> value |
+| --- | --- | --- |
+| `HAL_GPIO_Init` | stm32f4xx_hal_gpio.c | 282 -> **541** (+259) |
+| `HAL_RCC_OscConfig` | stm32f4xx_hal_rcc.c | 952 -> 996 (+44) |
+| `HAL_DMA_UnRegisterCallback` | stm32f4xx_hal_dma.c | 81 -> 118 (+37) |
+| `HAL_RCC_GetOscConfig` | stm32f4xx_hal_rcc.c | 121 -> 154 (+33) |
+| `HAL_GPIO_DeInit` | stm32f4xx_hal_gpio.c | 172 -> 203 (+31) |
+| `HAL_DMA_Abort` | stm32f4xx_hal_dma.c | 91 -> 110 (+19) |
+
+Best (value form wins): `HAL_RCC_ClockConfig` 307->282 (-25), `HAL_RCCEx_EnablePLLI2S`
+113->90 (-23), `HAL_PWREx_ControlVoltageScaling` 162->142 (-20),
+`HAL_RCCEx_PeriphCLKConfig` 287->274 (-13), `HAL_EXTI_ClearConfigLine` 80->68 (-12).
+
+`HAL_GPIO_Init` alone accounts for 82% of the regression (+259 of +316).  Its value-form
+diagnosis: `n=489 nv=385 live=245 blk=53 nspill=108`, and the emitted text is
+`LDR 219 + STR 121 = 340 / 541 = 63%` spill traffic.  In other words **large functions are
+drowned by the 7-register pool while small ones win big** (a 45-instruction
+`int f(int a,int b){int x=a*b;int y=x+1;if(y>10){g=y;return x;}return y-2;}` becomes 19;
+`if((a&b)==b)g=2;` is just `AND r6,r4,r5 / CMP r6,r5 / BNE`, on par with armcc).
+
+Gating on `nspill` was meant to keep the small functions and drop the big ones, but the
+best tier is 9,600 -- level with the baseline.  Functions that barely spill contain both
+real wins and real losses, and no scalar threshold separates them.  Separating them needs
+**per-function best-of-two** (emit both forms, keep the smaller), which cannot regress by
+construction but costs double compile time and a new gate contract.
+
+### 77.6 A second cut: a wider copyprop (also missed)
+
+The second candidate was the two rules of `-fopt-copyprop`.  Census: 626 `MOV rd, rs`
+copies survive the whole pipeline, of which 102 have `rd` fully overwritten before any
+read inside the block, and 90 have `rd` read by exactly one following instruction that
+neither reads nor writes `rs`.  Rule B only absorbed the three-operand shape
+`OP rD, rD, X`, never the two-operand `OP rD, X` the accumulator emitter writes; and
+copyprop runs *before* `-fopt-live`, `-fopt-chainfold`, `-fopt-pushpop`, `-fopt-remat` and
+`-fopt-isel2`, which all delete text and thereby *expose* new copies.
+
+So: extend rule B to the two-operand shape (`MOV r0,r5` + `AND r0,r7` ->
+`AND r0,r5,r7`, restricted to `LSL/LSR/ASR/ADD/SUB/AND/ORR/EOR/BIC`; `RSB` has no such
+reading and `MUL/UDIV/SDIV` are only ever encoded with three registers), and add a second
+`ark_copyprop_function` sweep after `-fopt-isel2`.
+
+| Arm | Insns | Text bytes |
+| --- | --- | --- |
+| HEAD (`01d058f`), copyprop on | 9,597 | 355,102 |
+| HEAD, copyprop off (`-fno-opt-copyprop`) | 9,568 | 354,571 |
+| rule B, two-operand extension | 9,578 | 356,239 |
+| rule B + tail sweep | **9,559** | 355,954 |
+
+Against HEAD: -38 instructions (-0.40%) and **+852 bytes**; against copyprop-off: -9
+instructions, +1,383 bytes.  The two dimensions disagree in sign, so criterion Q is
+missed and the change is withdrawn.
+
+**A pre-existing fact found on the way (not changed here, only filed)**: the shipped
+`-fopt-copyprop` is a **net loss** on this corpus -- on 9,597 / 355,102 versus off
+9,568 / 354,571, i.e. +29 instructions and +531 bytes.  Changing that default would move
+every pinned text value in the gates, so it is left alone; a later slice that touches it
+must be pre-registered separately and ship a re-pin list.
+
+### 77.7 Structural evidence: why the instruction count cannot reach armcc
+
+**Memory-operation breakdown** (inside the 9,597-instruction stack-machine baseline):
+
+| Category | Count | Share |
+| --- | --- | --- |
+| memory ops, total | 2,916 | 30.4% |
+| - `[sp, #n]` and `[sp]` | 453 | 4.7% |
+| - literal pool `LDR rX, .Llit` | 764 | 8.0% |
+| - `[rN, #n]` | 1,699 | 17.7% |
+| everything else (PUSH/POP, ALU, branches) | 6,681 | 69.6% |
+
+**`HAL_DMAEx_MultiBufferStart_IT`, side by side** (ours 1,183 / armcc 447, 2.6x):
+
+| Metric | ours | armcc |
+| --- | --- | --- |
+| function total | 1,183 | 447 |
+| `CMP` | 262 | -- |
+| `BEQ` / `BNE` | 179 / 65 | -- |
+| `LDR` | 348 | -- |
+| of which literal-pool loads | 292 (only 74 distinct constants) | -- |
+| `MOV` | 106 | -- |
+| each comparison | `LDR r7, .Llit` + `CMP r4, r7` + `BEQ` (3) | `CMP r1, r2` + `BEQ` (2) |
+| null check | `MOV r5,#0` / `LDR r7,[r8,#64]` / `CMP r5,r7` / `MOV r1,r7` / `BEQ` (5, with one dead `MOV r1,r7`) | `LDR r0,[r4,#0x3c]` / `CBZ r0,L` (2) |
+
+armcc fits the nested ternaries of `__HAL_DMA_GET_*_FLAG_INDEX` into 447 instructions by
+**loading the two DMA base addresses (`0x40026458` / `0x40026010`) into registers once and
+deriving the eight stream addresses with `SUBS`/`ADDS`**, so every comparison on the chain
+is just `CMP rX, rY` plus a branch.  Ours reloads every constant from the pool on every
+use, and never folds `x == 0` into `CBZ`.  Neither is reachable by a peephole: the first
+needs constant CSE plus base derivation (and cross-block liveness), the second needs
+compare-to-branch fusion.
+
+**Per-function gap** (184 matchable functions): armcc 4,575 / ours 8,957.  The top nine
+functions are 53% of the gap: `HAL_DMAEx_MultiBufferStart_IT` 447->1,183,
+`HAL_RCC_OscConfig` 336->952, `HAL_DMA_IRQHandler` 171->421,
+`HAL_RCC_ClockConfig` 112->307, `HAL_RCCEx_PeriphCLKConfig` 125->287,
+`HAL_GPIO_Init` 155->282, `HAL_GPIO_DeInit` 94->172, `HAL_DMA_PollForTransfer` 107->191,
+`HAL_FLASH_IRQHandler` 77->170.  Going the other way, we already beat armcc on a batch of
+5--10-instruction functions (`HAL_NVIC_EnableIRQ` 10->5 and friends).
+
+### 77.8 Conclusion, and the next slice
+
+- Reaching armcc's 5,619 on **instruction count** (we are 41% above) needs all three of:
+  (1) constant CSE plus base derivation, cutting the 764 pool loads to a few dozen;
+  (2) a full-register-file allocator, which is what actually removes the bulk of the 2,916
+  memory ops -- the value form can only allocate 7 registers (`r0/r1` are two-operand
+  scratch, `r2` spill scratch, `r3` the MOD temporary, `r11` unused); (3) real CSE, load
+  reuse and `CBZ` folding.  Each is worth 1--4%; together they still do not close 41%.
+  This is a multi-session programme, not one cut.
+- This slice is withdrawn under its own pre-registration and **claims no improvement**.
+  The readings, the per-function table and the side-by-side dissection are filed as the
+  next slice's baseline.
+- Next slice (S79) candidates, ordered by measured payoff:
+  1. **constant-pool CSE + base derivation** (target: 764 -> <= 300 pool loads);
+  2. **`x == 0` -> `CBZ`/`CBNZ`** (101 `CMP #0` sites plus their `BEQ`/`BNE`);
+  3. **full-register-file allocator** (value form 7 -> 13 allocatable registers, including
+     caller-saved values across `BL` and the "two spilled operands need two scratch
+     registers" problem);
+  4. **per-function best-of-two** (emit both forms, keep the smaller; cannot regress by
+     construction, at the cost of double compile time).
+## 77.9 S77 defect fix: out-of-bounds read in liveness on empty blocks (root cause found)
+
+### Symptom
+Two closing full `make test` runs both died in `test-ssaemit`: the `arkcc` process for one
+translation unit exited with `0xC0000005` (the gate reported `1 silent`), so that unit's
+17--34 functions vanished from the census and all four pinned totals (`taken/left/seen`,
+`ir/rmir`) came out short. Re-running the gate on its own passed -- it was intermittent.
+
+### How it was localised
+1. Ruled out pin drift first: after `git stash`, a rebuilt baseline reproduced 9,597
+   instructions / 355,102 bytes exactly.
+2. Quantified the reproduction rate, confirming an access violation rather than a reading
+   change. `src/backend/arm/backend_arm.c` was byte-identical to `01d058f`, so the defect
+   predates this slice and lives in the s76 commit; `-fopt-ssaemit` is off by default, so
+   the shipping path is unaffected.
+3. Ruled out the usual tools: MinGW has no `-lasan`; WSL/valgrind are not installed; there
+   is no ARM `objdump`; the Windows event log has no Application Error record; a hand-written
+   ctypes debugger did not reproduce it in 200 runs.
+4. Three purpose-built probes all came up empty, which was itself the clue:
+   - a canary heap allocator (`ck_malloc`, header + 16-byte tail sentinel, `abort` on
+     overrun or double free);
+   - a `-fstack-protector-all` build;
+   - front/back sentinels around every nv-sized array (`F.reg`, `F.spill`, `kid`, `kuse`,
+     `sse.alias`, ...).
+   Over a thousand compiles (including several full passes over all 95 units) produced
+   **not one write overrun** -- so nothing was being written out of bounds; something was
+   being *read* from out of bounds.
+5. Switched to an invariant assertion on the suspect itself, which hit immediately: an
+   assertion in `rme_liveness` that a block's instruction range is non-empty aborted on 17
+   units (e.g. `stm32f4xx_hal_flash_ex.c` `b=4 nblk=5 n=100 nv=84`;
+   `stm32f4xx_hal_gpio.c` `b=1 nblk=2`; `stm32f4xx_hal_rcc.c` `b=1 nblk=2 n=2 nv=1`).
+
+### Root cause
+When computing successors, `rme_liveness` unconditionally took the block's last
+instruction:
+
+```c
+const RInst *term = &ins[F->bend[b] - 1];
+if (F->tgt[F->bend[b] - 1] >= 0 && (term->op == RM_JMP || ...))
+    succ[ns++] = F->bof[F->tgt[F->bend[b] - 1]];
+```
+
+But the RMIR builder only numbers blocks that actually carry an instruction, so a block can
+exist with **nothing mapped to it** (17 units prove it). For such a block
+`bstart == bend == 0`, and both `ins[-1]` and `F->tgt[-1]` are reads before the start of
+their arrays. If the garbage so read happens to look like "branch terminator with a
+non-negative target", `F->bof[garbage]` yields a huge block number which is then used to
+index `lin[succ*W + t]`. How far out that read lands depends on heap layout, which is
+exactly why it crashed only on some runs and disappeared under every allocator change
+(canary, sentinels, debugger).
+
+### Fix
+- An empty block (`bend[b] <= bstart[b]`) does **not** look at a terminator; it only falls
+  through to `F->ftsucc[b]`.
+- A belt-and-braces guard in the same loop: if any successor `succ[k]` is outside
+  `[0, nblk)`, `rme_liveness` returns `-1` and the function is refused rather than being
+  emitted from a bogus graph ("rather fail than emit a wrong answer").
+- The change is confined to `rme_liveness`, which only runs on the `-fopt-rmemit` /
+  `-fopt-ssaemit` paths.
+
+### Verification
+| Check | Result |
+|---|---|
+| `make test-rmemit` | `all checks passed` (pins unchanged) |
+| `make test-ssaemit`, 3 consecutive runs | 3/3 `EXIT=0`, 78 `ok` each, `0 silent` |
+| routing census | `taken=142 left=70 seen=212` (= pin) |
+| IR/RMIR totals | `ir=17540 rmir=3330` (= pin) |
+| closing full `make test` | `EXIT=0` |
+
+Conclusion: this was a genuine out-of-bounds read in pre-existing s76 code, not something
+S77 experiments introduced. Every pinned number is unchanged after the fix, which proves the
+empty-block path never actually influenced emitted text -- it only occasionally read the
+process to death -- so **OFF IS OFF is preserved**.

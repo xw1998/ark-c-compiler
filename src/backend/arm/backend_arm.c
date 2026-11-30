@@ -6891,17 +6891,38 @@ static int rme_liveness(RmeFn *F) {
             unsigned long long *oo = lout + (size_t)b * W;
             unsigned long long *ii = lin + (size_t)b * W;
             int succ[2], ns = 0, t;
-            const RInst *term = &ins[F->bend[b] - 1];
-            if (F->tgt[F->bend[b] - 1] >= 0 &&
-                (term->op == RM_JMP || term->op == RM_BR || term->op == RM_CMPBR))
-                succ[ns++] = F->bof[F->tgt[F->bend[b] - 1]];
-            /* The RMIR stream is laid out in the order the builder walks
-             * the CFG (a worklist from block 0), so the block after `b`
-             * in that stream is *not* the fall-through.  The fall-through
-             * is the block whose source range starts where `b` ends. */
-            if (term->op != RM_JMP && term->op != RM_RET) {
+            /* A block can exist in the CFG with not a single RMIR
+             * instruction mapped to it (the builder only numbers blocks a
+             * reachable instruction carries).  Such a block has no
+             * terminator at all, so looking at ins[bend[b] - 1] would read
+             * before the start of `ins` -- an out-of-bounds read whose
+             * garbage can look like a branch to nowhere and then be used to
+             * index F->bof[].  Empty blocks fall through, full stop. */
+            if (F->bend[b] > F->bstart[b]) {
+                const RInst *term = &ins[F->bend[b] - 1];
+                if (F->tgt[F->bend[b] - 1] >= 0 &&
+                    (term->op == RM_JMP || term->op == RM_BR || term->op == RM_CMPBR))
+                    succ[ns++] = F->bof[F->tgt[F->bend[b] - 1]];
+                /* The RMIR stream is laid out in the order the builder walks
+                 * the CFG (a worklist from block 0), so the block after `b`
+                 * in that stream is *not* the fall-through.  The fall-through
+                 * is the block whose source range starts where `b` ends. */
+                if (term->op != RM_JMP && term->op != RM_RET) {
+                    int fs = F->ftsucc[b];
+                    if (fs >= 0 && ns < 2) succ[ns++] = fs;
+                }
+            } else {
                 int fs = F->ftsucc[b];
-                if (fs >= 0 && ns < 2) succ[ns++] = fs;
+                if (fs >= 0) succ[ns++] = fs;
+            }
+            for (k = 0; k < ns; k++) {
+                if (succ[k] < 0 || succ[k] >= nblk) {
+                    /* Belt and braces: never build a liveness graph from a
+                     * successor we cannot place.  Refusing the function is
+                     * cheaper than emitting code from a bogus graph. */
+                    free(lin); free(lout); free(luse); free(ldef);
+                    return -1;
+                }
             }
             for (t = 0; t < W; t++) {
                 unsigned long long v = 0;
