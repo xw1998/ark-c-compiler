@@ -52,7 +52,7 @@ $(ARKCC): $(SRC) $(wildcard include/*.h)
 # (stdlib / install / reloc-text / x86-64) execute code and memlint checks the
 # diagnostics the compiler prints; those are what actually say "this works",
 # the rest only say "this still compiles".
-test: test-arm test-c test-x86 test-riscv test-stdlib test-install test-reloc-text test-x86-64 test-memlint test-enumcheck test-pipeline test-unusedresult test-mir test-loop test-modern test-atomic test-ipo test-constglobal test-objir test-partiallink test-deadinline test-strinit test-layout test-complit test-knr test-bitfield test-dblprec test-floatlit test-softfloat test-arm-exec test-buffers test-tailmerge test-tailcall test-divconst test-xblock test-sizeweight test-inline test-vstack test-addr test-strength test-cbz test-branch test-imm test-peep test-cbranch test-copyprop test-cmat test-slotreg test-opalloc test-live test-spill test-ldhoist test-pair test-stackframe test-deadins test-userasm test-movimm test-litpool test-coalesce test-voldmb test-volmem test-constcond test-boolmat test-exit test-bitmask test-ladder test-regbirth test-chainfold test-movtpair test-pushpop test-objects test-addrfold test-remat test-vregemit test-alloc test-option test-rstack test-subpostinc test-crop test-vemit test-rmemit test-ssaemit test-isel2 test-rmir test-regdef
+test: test-arm test-c test-x86 test-riscv test-stdlib test-install test-reloc-text test-x86-64 test-memlint test-enumcheck test-pipeline test-unusedresult test-mir test-loop test-modern test-atomic test-ipo test-constglobal test-objir test-partiallink test-deadinline test-strinit test-layout test-complit test-knr test-bitfield test-dblprec test-floatlit test-softfloat test-arm-exec test-buffers test-tailmerge test-tailcall test-divconst test-xblock test-sizeweight test-inline test-vstack test-addr test-strength test-cbz test-branch test-imm test-peep test-cbranch test-copyprop test-cmat test-slotreg test-opalloc test-live test-spill test-ldhoist test-pair test-stackframe test-deadins test-userasm test-movimm test-litpool test-coalesce test-voldmb test-volmem test-constcond test-boolmat test-exit test-bitmask test-ladder test-regbirth test-chainfold test-movtpair test-pushpop test-objects test-addrfold test-remat test-vregemit test-alloc test-option test-rstack test-subpostinc test-crop test-vemit test-rmemit test-ssaemit test-bot2 test-isel2 test-rmir test-regdef
 
 test-arm: $(ARKCC)
 	./$(ARKCC) examples/hello.c -target arm -S -o $(NULLDEV)
@@ -479,6 +479,16 @@ test-rmemit: $(ARKCC)
 # census, semantics on 17 fixtures, refused shapes untouched, and the crop.
 test-ssaemit: $(ARKCC)
 	$(PYTHON) tests/run_ssaemit_tests.py ./$(ARKCC)
+
+# Gate for -fopt-bot2 (S79): per-function best-of-two between the stack
+# machine (the incumbent) and the SSA value form.  Emits both, keeps the
+# shorter on final text, keeps the incumbent on a tie -- so the switch cannot
+# regress a function.  Pins OFF IS OFF byte for byte, the corpus measurement
+# (9,597 -> 9,489 instructions, -1.13%), per-function monotonicity over all
+# 212 functions, eight executed fixtures in both arms, a user-assembly
+# function left untouched, and the crop.
+test-bot2: $(ARKCC)
+	$(PYTHON) tests/run_bot2_tests.py ./$(ARKCC)
 
 # Gate for -fopt-isel2 (S54): four in-place selection peepholes
 # that delete the instruction a bad shape left behind (AND+CMP+Bcc -> ANDS+Bcc,

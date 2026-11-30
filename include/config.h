@@ -64,6 +64,7 @@ typedef struct {
     int enable_opt_isel2;          /* -fopt-isel2: 原地选指 peephole（S54） */
     int enable_opt_rmemit;         /* -fopt-rmemit: 寄存器机发射器（α5，S74） */
     int enable_opt_ssaemit;        /* -fopt-ssaemit: 值级优化的寄存器机发射（S76） */
+    int enable_opt_bot2;           /* -fopt-bot2: 逐函数 best-of-two（栈机 vs 值形态，S79） */
     int enable_opt_inline;   /* --autoinline / -O2 */
     int enable_opt_vectorize;/* --vectorize / -O2 */
     int opt_level;          /* 0=none, 1=basic, 2=aggressive */

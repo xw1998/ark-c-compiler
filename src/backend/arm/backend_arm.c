@@ -7051,6 +7051,37 @@ static int rme_alloc(RmeFn *F, int local_size) {
     return F->nspill;
 }
 
+#if ARKCC_FEATURE_OPT_BOT2
+/* S79 best-of-two: the two numbers the choice between the emitters is made
+ * on, measured on the FINAL text of a function -- exactly the rule the
+ * corpus census uses (a line is an instruction when it is indented, is not
+ * blank, does not start with a directive dot or a comment semicolon, and is
+ * not a `label:`).  `bytes` is the non-blank length, so a tie on instructions
+ * is broken toward the shorter encoding and never the other way. */
+static void bot2_count(const char *p, int len, int *ins, int *bytes)
+{
+    int i = 0, ni = 0, nb = 0;
+    while (i < len) {
+        int s = i, e, a, b;
+        while (i < len && p[i] != '\n') i++;
+        e = i;
+        if (i < len) i++;
+        a = s;
+        while (a < e && (p[a] == ' ' || p[a] == '\t')) a++;
+        b = e;
+        while (b > a && (p[b-1] == '\r' || p[b-1] == ' ' || p[b-1] == '\t')) b--;
+        if (b <= a) continue;                       /* blank */
+        if (p[a] == '.' || p[a] == ';') continue;   /* directive / comment */
+        if (s == a) continue;                       /* column 0: a label */
+        if (p[b-1] == ':') continue;                /* a label, indented */
+        ni++;
+        nb += b - a;
+    }
+    *ins = ni;
+    *bytes = nb;
+}
+#endif /* ARKCC_FEATURE_OPT_BOT2 */
+
 /* Emit one function in register-machine form into `b`.  Returns 1 when the
  * function was taken, 0 when it was left to the stack machine (nothing is
  * written in that case). */
@@ -7060,7 +7091,7 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
     RInst *ins = 0;
     RmeFn F;
     AsmBuffer tb;
-    int n = 0, nv = 0, rc, i, j, cap, taken = 0, nspill;
+    int n = 0, nv = 0, rc, i, j, cap, taken = 0, nspill, valform;
     int *kid = 0, *kuse = 0, *kisconst = 0, *kval = 0, *skip = 0, *nreg = 0;
     memset(&m, 0, sizeof m);
     memset(&plan, 0, sizeof plan);
@@ -7073,13 +7104,16 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
     cap = (int)f->code_count * 2 + 16 + plan.nstores;
     ins = (RInst *)calloc((size_t)cap, sizeof(RInst));
     if (ins == 0) goto done;
-    g_rme_admit_vol = g_config.enable_opt_ssaemit ? 1 : 0;
-    if (g_config.enable_opt_ssaemit) g_rmir_val_force = 1;
+    /* S79: -fopt-bot2 compares against the same value form -fopt-ssaemit
+     * emits, so it asks the RMIR builder for it the same way. */
+    valform = (g_config.enable_opt_ssaemit || g_config.enable_opt_bot2) ? 1 : 0;
+    g_rme_admit_vol = valform;
+    if (valform) g_rmir_val_force = 1;
     rc = ark_rmir_build(f, &m, ins, cap, &n, &nv, &plan, 1);
     g_rmir_val_force = 0;
     if (rc != RM_OK || n <= 0) goto done;
 #if ARKCC_FEATURE_SSA_EMIT
-    if (g_config.enable_opt_ssaemit) {
+    if (valform) {
         /* The value form is the point of this route: without it the emitter
          * is the alpha-5 one and the function is left to it. */
         if (!g_build_val_used) {
@@ -20930,6 +20964,15 @@ static char *codegen_arm(IrProgram *prog) {
          * its own buffer at a known r6-relative offset. */
         int sret_call_buf_off[ARK_MAX_SRET_FUNCS];
         int sret_call_n = 0;
+#if ARKCC_FEATURE_OPT_BOT2
+        /* S79 best-of-two state.  The saved text is a static buffer: it is
+         * reused across functions, so no function leaks one. */
+        static char *bot2_save;
+        static int bot2_cap;
+        int bot2_tried = 0;          /* the value form was emitted already */
+        int bot2_len = 0;            /* length of the saved stack-machine text */
+        int bot2_ins = 0, bot2_bytes = 0;
+#endif
 
         /* Detect sret: struct/union return > 8 bytes */
         {
@@ -24215,6 +24258,67 @@ arm_skip_text_opts:
          * deleted here, on the final text, and nothing below re-derives
          * what they read; see docs/EXPR_MODEL.md section 54. */
         if (g_config.enable_opt_isel2) ark_isel2_function(&buf, fstart);
+#endif
+#if ARKCC_FEATURE_OPT_BOT2
+        /* ---------------- S79: per-function best-of-two ----------------
+         * The two emitters disagree function by function and neither is
+         * uniformly better: the value form wins on small functions by a wide
+         * margin and loses on big ones to register pressure, and S77.5 showed
+         * no scalar predicate (spill count) separates the two sets.  What
+         * does work is to emit both and keep the shorter, so that is what
+         * this switch does -- on the FINAL text, after every text pass, so
+         * nothing below can undo the choice.
+         *
+         * The stack machine's text is the incumbent: a tie on instructions
+         * and a tie on bytes keeps it, which makes the switch impossible to
+         * regress against a build without it.  (A function the value form
+         * refuses restores the incumbent byte for byte.) */
+        if (g_config.enable_opt_bot2 && !fn_user_asm) {
+            if (!bot2_tried) {
+                bot2_len = buf.len - fstart;
+                if (bot2_len > 0) {
+                    if (bot2_len + 1 > bot2_cap) {
+                        char *grown = (char *)realloc(bot2_save, (size_t)bot2_len + 1);
+                        if (grown) { bot2_save = grown; bot2_cap = bot2_len + 1; }
+                    }
+                    if (bot2_save && bot2_cap >= bot2_len + 1) {
+                        int rm_ins = 0, rm_bytes = 0;
+                        memcpy(bot2_save, buf.buf + fstart, (size_t)bot2_len);
+                        bot2_save[bot2_len] = 0;
+                        bot2_count(bot2_save, bot2_len, &bot2_ins, &bot2_bytes);
+                        bot2_tried = 1;
+                        /* the value form gets the function from scratch */
+                        buf.len = fstart;
+                        buf.buf[fstart] = 0;
+                        g_rm_text = 0;
+                        if (ark_rmemit_function(&buf, f, local_size, dbg)) {
+                            g_rm_text = 1;     /* the value-flow passes stand down */
+                            goto arm_rm_text_opts;
+                        }
+                        /* not modelled: put the incumbent back untouched */
+                        asmbuf_reserve(&buf, fstart + bot2_len + 1);
+                        if (fstart + bot2_len + 1 <= buf.cap) {
+                            memcpy(buf.buf + fstart, bot2_save, (size_t)bot2_len);
+                            buf.buf[fstart + bot2_len] = 0;
+                            buf.len = fstart + bot2_len;
+                        }
+                        g_rm_text = 0;
+                        (void)rm_ins; (void)rm_bytes;
+                    }
+                }
+            } else {
+                int rm_ins = 0, rm_bytes = 0;
+                bot2_count(buf.buf + fstart, buf.len - fstart, &rm_ins, &rm_bytes);
+                if (rm_ins > bot2_ins || (rm_ins == bot2_ins && rm_bytes >= bot2_bytes)) {
+                    asmbuf_reserve(&buf, fstart + bot2_len + 1);
+                    if (fstart + bot2_len + 1 <= buf.cap) {
+                        memcpy(buf.buf + fstart, bot2_save, (size_t)bot2_len);
+                        buf.buf[fstart + bot2_len] = 0;
+                        buf.len = fstart + bot2_len;
+                    }
+                }
+            }
+        }
 #endif
 arm_skip_frame_opts:
 

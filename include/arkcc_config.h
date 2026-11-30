@@ -853,6 +853,20 @@
 # endif
 #endif
 
+/* ARKCC_FEATURE_OPT_BOT2: -fopt-bot2, per-function best-of-two between the
+ * stack machine's text and the value form's (src/backend/arm/backend_arm.c).
+ * Neither emitter is uniformly better and no scalar predicate separates them
+ * (docs/EXPR_MODEL.md 77.5), so this switch emits both and keeps the shorter
+ * one per function; by construction it cannot make any function longer.  It
+ * builds on the value-form emitter, so it is cropped wherever that is. */
+#ifndef ARKCC_FEATURE_OPT_BOT2
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_SSA_EMIT
+#   define ARKCC_FEATURE_OPT_BOT2 0
+# else
+#   define ARKCC_FEATURE_OPT_BOT2 1
+# endif
+#endif
+
 /* ARKCC_FEATURE_IPO: --ipo / -flto, whole-program compilation (src/ipo.c).
  *
  * One front end run per input file inside one process, all units' IR

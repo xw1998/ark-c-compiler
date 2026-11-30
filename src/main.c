@@ -504,6 +504,14 @@ int main(int argc, char **argv) {
             return 1;
         }
 #endif
+#if !ARKCC_FEATURE_OPT_BOT2
+        else if (strcmp(a, "-fopt-bot2") == 0) {
+            fprintf(stderr,
+                    "Fatal error: C3900U: -fopt-bot2 is not compiled into "
+                    "this build (rebuild with -DARKCC_FEATURE_OPT_BOT2=1)\n");
+            return 1;
+        }
+#endif
 #if !ARKCC_FEATURE_OPT_CBZ
         else if (strcmp(a, "-fopt-cbz") == 0) {
             fprintf(stderr,

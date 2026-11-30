@@ -8591,3 +8591,129 @@ Conclusion: this was a genuine out-of-bounds read in pre-existing s76 code, not 
 S77 experiments introduced. Every pinned number is unchanged after the fix, which proves the
 empty-block path never actually influenced emitted text -- it only occasionally read the
 process to death -- so **OFF IS OFF is preserved**.
+
+## 78. S79: an opportunity census and per-function best-of-two (`-fopt-bot2`)
+
+### 78.1 Why the census came first
+
+S77.7 already showed that the functions the value form takes carry only
+**2,533 / 9,597 = 26.4%** of the corpus instructions, so even an emitter that
+reduced those functions to zero instructions would bottom out at
+`9,597 - 2,533 = 7,064`, still above armcc's 5,619.  **Coverage is the hard
+constraint**, not emission quality.  Before writing code this slice counted,
+item by item, where instructions could still come from, and let the readings
+decide which slice to spend the session on.
+
+### 78.2 Five census readings (all measured on the 95-unit corpus)
+
+**(a) Why `-fopt-cbz` declines.**  Replicating the three C-side conditions over
+the 58 `CMP #0` + `BEQ/BNE` pairs:
+
+| Reason | Count |
+|---|---|
+| `cmp0_split` (compare and branch not adjacent) | 43 |
+| `region>64 bytes` (conservative bound of 4 bytes/insn) | 39 |
+| `data-in-region` (a `.word` literal pool inside the region) | 10 |
+| SHOULD-FUSE-but-didnt (model says fusable, C side did not) | 3 |
+| `reg>7` (CBZ T1 cannot encode r8-r11) | 6 |
+| `label-not-forward` | 2 |
+
+Instrumentation shows the region the pass actually runs on is **17 insns /
+68 bytes** while the final text is 14: spending the remainder needs a **precise
+instruction-size model** (a 16-bit encoding whitelist) or a third tail scan
+(worth +3).  The ceiling is roughly 42 instructions (0.4%), and a wrong size is
+a hard assembler error.  **Not spent here.**
+
+**(b) MOV shapes** (1,932 mov-class instructions): `MOV rd,#imm` 842 (326 of
+them `#0`, 203 `#1`), `LDR lit` 764, `MOV rd,rm` 626, `MOVW` 190, `MOVT` 102,
+`MVN` 87, `MOV rd,sp` 25.  Register-to-register copies remain the largest
+single block, but the S76/S77 copyprop widening measured +2 instructions.
+
+**(c) Folding text-level constants into consumers**: only **58** instructions in
+the whole corpus fold, and several are `#0xFFFFFFFF` / `#0x80000000`, which are
+not encodable ARM immediates -- folding them costs instructions.  **The text
+layer is dead.**
+
+**(d) Register pool 7 -> 8 (adding r11)**: `rmemit` unchanged at 9,648,
+`ssaemit` 9,651 -> 9,649 (**-2**).  Conclusion: **the number of registers is not
+the lever.**  The paper lower bound of 5,805 in section 62 is 41% away from the
+measured 9,649, and what is missing is an **implementation gap** (coverage plus
+emission shape), not pool size.  The experiment was **reverted in code** as the
+discipline requires; no pinned number moved.
+
+**(e) Per-function best-of-two potential**: taking `min(stack, value form)` per
+function gives 9,489 (**-108**); the value form is better on 39 functions, the
+stack machine better on 52, and 125 are equal.  S77.5 already showed that **no
+scalar predicate** (spill count, live-value count, instruction count) separates
+the two sets -- only a real comparison does.
+
+### 78.3 What was written: per-function best-of-two
+
+`-fopt-bot2` compares once per function, at the **end of the text chain** (after
+every text pass has run):
+
+1. save the stack-machine text (the incumbent) into a static buffer and count it;
+2. truncate the buffer to the function start and call `ark_rmemit_function()`
+   to re-emit the function in **value form**;
+3. on success set `g_rm_text = 1` and re-enter the text chain (the value-flow
+   passes stand down; addr/cbz/peep/... still run), then compare at the same
+   hook: **`rm_ins > bot2_ins`, or `rm_ins == bot2_ins && rm_bytes >= bot2_bytes`
+   => roll back to the stack-machine text**;
+4. if the value form refuses the function, restore the incumbent byte for byte.
+
+Three constructional guarantees make it **impossible** to be worse than a build
+without the switch:
+
+- **a tie keeps the stack machine** (the incumbent wins), and both the
+  comparison and the rollback run on final text;
+- the refusal path is a `memcpy` restore, never a re-emit;
+- a function carrying user assembly (`fn_user_asm`) is skipped outright.
+
+Croppable: `ARKCC_FEATURE_OPT_BOT2` is 0 under `ARKCC_PROFILE_STM32_MIN` or
+`!ARKCC_FEATURE_SSA_EMIT`, and a cropped build refuses `-fopt-bot2` by name
+(`C3900U`).
+
+### 78.4 Readings
+
+| Arm | Instructions | Bytes |
+|---|---|---|
+| stack machine (`-fno-opt-bot2`, = the OFF IS OFF pin) | 9,597 | 355,102 |
+| `-fopt-rmemit` | 9,648 | 356,815 |
+| `-fopt-ssaemit` | 9,651 | 348,349 |
+| **`-fopt-bot2`** | **9,489** | **349,870** |
+
+-108 instructions (**-1.13%**), -5,232 bytes.  This is a **measured net win**,
+not a paper estimate.
+
+### 78.5 The per-function invariant (gate item 3)
+
+Comparing all 212 functions one at a time (bytes counted with literal-pool label
+indices normalised, because the two emitters assign different pool numbers to
+the same constant: `LDR r5, .Llit_9_0_0` and `.Llit_13_0_0` are not a code
+difference):
+
+| Result | Functions |
+|---|---|
+| shorter | 62 |
+| equal | 150 |
+| **longer** | **0** |
+
+"No function may grow" is the whole reason the switch exists, and it is pinned
+as a gate (`make test-bot2`, including a planted-growth self-check proving the
+comparator is not a rubber stamp).
+
+### 78.6 Verdict and the next slice
+
+`-fopt-bot2` is a slice that **met its criterion** (-1.13%, per-function
+monotone, eight fixtures executed in both arms, OFF IS OFF byte for byte).  But
+it is a **skeleton, not the answer**: 1% does nothing for the 41% gap.  Its value
+is that **every later improvement to either emitter is banked function by
+function** instead of backfiring on some class of functions.
+
+The next slice follows the arithmetic of 78.1 and goes for **coverage**, in a
+fixed order: (1) phi edge copies (fully designed in 77.2; unlocks 42 functions);
+(2) splitting edge blocks needs a change to the block-layout contract (either
+edge slots compiled into `MirFunc` or an edge walk); (3) `GETARG` parameter
+promotion; (4) address-chain folding.  No more emission-level micro-optimisation
+until coverage is at least 95%.
+
