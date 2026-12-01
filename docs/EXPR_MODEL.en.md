@@ -9013,3 +9013,120 @@ Three remaining opportunities, ordered by expected gain, each needing its own pr
 
 None of the three promises to beat armcc. Matching 5,619 eventually means re-evaluating the emitter route itself rather than saving more instructions inside RMIR.
 
+
+## 82. S82 evidence: the planned "constant materialisation / literal dedup" slice is refuted by measurement (2026-12-01, recorded after the run; **no code changed**)
+
+### 82.1 The S82 criterion frozen when S81 closed
+
+S81 left the next slice as "constant materialisation and literal-pool dedup": follow the four rules in `c_compiler/iar/docs/09-literal-pool-and-address-materialization.md` (addresses always through the pool, dedup the pool, derive neighbours by displacement, cluster pool entries by symbol) and push the `-fopt-bot2` number down further. The criterion had the same shape as S81: **bot2 corpus count drops another >=200 from 9,135 (i.e. <=8,935), no function grows, four gates green**.
+
+This section does the **evidence pass** first, then decides. The pass only reads code and disassembly; `backend_arm.c` is untouched.
+
+### 82.2 Evidence 1: where the value-form MOVIs come from (`tools/_movi_src_census.py`)
+
+Scope: `ARKCC_RMIR_VAL=1`, 206 functions; each `MOVI` in the value form is bucketed by value, by use, by within-function duplication, and by whether its first definition is still live.
+
+| dimension | reading |
+|---|---:|
+| MOVI total | **4,866** |
+| by value: `0` / `large` / `small` / `1` / `imm12` / `-1` | 1,977 / 1,163 / 1,248 / 351 / 121 / 6 |
+| by use: single / dead / multi | **4,214 / 516 / 136** |
+| functions with duplicate values / extra MOVIs they carry | 149 / 3,603 |
+| **first definition still live (truly removable)** | **42** |
+
+The point: 4,214 of the 4,866 are used exactly once, so their paper cost is already minimal; only further *uses* cost a move, and those are +1 rather than -1. Of the 3,603 duplicates inside 149 functions, nearly all are "the previous definition already died within the same expression": removing one saves no instruction and, when registers are tight, only creates a new spill. The genuinely removable set is **42**.
+
+### 82.3 Evidence 2: repeated literal loads and the register budget
+
+The `-fopt-bot2` corpus contains **830** literal-pool loads (`LDR rX, .Llit*`) across 143 functions.
+
+| assumption | saveable |
+|---|---:|
+| registers unbounded | 459 |
+| greedy allocation over actually-free registers (r4-r11 not already occupied) | **181** |
+
+Top contributors: `HAL_RCC_ClockConfig` 13, `HAL_DMAEx_MultiBufferStart_IT` 11 (that function has only 2 free registers). **Note**: `ark_remat_function`'s `rm_ident()` already covers `LDR rX, .Llit*`, and the corpus baseline already enables `-fopt-remat` (`STACK = ['-fopt-chainfold','-fopt-pushpop','-fopt-remat']` in `run_bot2_tests.py`). The same-register reloads among those 830 are **already eaten by remat**; rule A-1 of `iar/docs/09` has no inventory left to collect in this compiler.
+
+### 82.4 Evidence 3: peephole patterns enumerated (`tools/_peepcensus.py`)
+
+| pattern | hits |
+|---|---:|
+| P1 constant folded into compare | 14 |
+| P2 constant index addressing | 0 |
+| P3 null-pointer test shape | 3 |
+| P4 dead register copy (coarse 12-line window, cross-block false positives) | 228 (untrustworthy) |
+| relaxed const-into-compare / other folds | 8 / 182 |
+| `MOV rX,rY` immediately before a conditional branch | 38 (`cmp/mov/br` in one block: 19) |
+| same register reloading the same `.Llit` (coarse, cross-block) | 90 (remat already covers) |
+
+**All below 250, most of them untrustworthy coarse counts.** The text-level peephole space is nearly exhausted; no single slice here can exceed ~3%.
+
+### 82.5 Evidence 4: branches and block layout (the real item)
+
+Mnemonic classes over the same 95 TUs / 212 functions (this section's own census; bot2 text totals **9,622** here versus the gate's 9,135, the difference being label/directive filtering):
+
+| class | count |
+|---|---:|
+| mem | 2,773 |
+| mov (MOV 1,611 / MOVW 217 / MOVT 102 / MOVS 0) | 1,930 |
+| **branch** | **1,534** |
+| stack | 752 |
+| logic | 723 |
+| addsub | 682 |
+| cmp | 599 |
+| shift | 202 |
+| call | 182 |
+| other / sat / muldiv | 141 / 78 / 26 |
+
+Breaking the branches down is the key finding of this round:
+
+| fact | reading |
+|---|---:|
+| `B` (unconditional) total | **817** |
+| armcc on the same corpus | **262** |
+| `B` whose target block is referenced only by that one `B` (single predecessor) | **776** |
+| `B` to an epilogue block starting with `ADD sp` / `POP` | **258** |
+| `B` to a trampoline block containing only one `B` | **99** |
+| greedy trace-layout simulation: before -> after | 748 -> 522 (**-226**) |
+
+The cause is definite in the code: the `F.lay` computation in `backend_arm.c` (about 7461-7478) is only an **insertion sort by `m.blk[i].start`, i.e. source order**, plus a requirement that the blocks be a contiguous cover of the source, otherwise it does `goto done` and gives up on the whole function. **There is no block-placement / trace-scheduling algorithm at all.** The paper floor itself already says "JMP 464 -> 82".
+
+### 82.6 Evidence 5: one file against armcc, class by class (`tools/_armdis.py`)
+
+`stm32f4xx_hal_dma_ex.c` (4 functions):
+
+| reading | instructions |
+|---|---:|
+| armcc `-O2 --cpu Cortex-M4 --c99` | **1,056** |
+| this compiler `-fopt-bot2` | **1,665** |
+
+Deltas: `LDR +195`, `B +182`, `MOV +181`, `BNE +187`, `BEQ -186`, `MOVW +66`, `POP +37`, `PUSH +35`, `MOVS -39`. `HAL_DMAEx_MultiBufferStart_IT` alone is 1,183 on the stack machine and 1,565 in the value form, against 1,056 for armcc's entire file.
+
+armcc's address materialisation in that file confirms `iar/docs/09`: `LDR r8,[pc,#1024] ; 0x40026458` reuses one pool slot many times (A-1 dedup), and `SUBS r2,r2,#0x48` / `ADDS r3,r3,#0x60` derive neighbouring addresses from a base (A-2 displacement reuse). **Our remat and addrfold already do both**; the difference is not the rules but that armcc's block layout gives those reuses a chance to occur.
+
+### 82.7 Verdict: the S82 criterion is **not_passed_as_frozen**; the direction is withdrawn, no code changed
+
+| # | 82.1 criterion | evidence | verdict |
+|---|---|---|---|
+| 1 | bot2 <= 8,935 (save 200 more) | available inventory: 42 true dedup + 181 literal caching + <=250 peephole (incl. untrustworthy) | **not met** |
+| 2 | no function grows | not implemented, no reading | **not met** |
+| 3 | four gates green | not implemented, no reading | **not met** |
+
+By pre-registration discipline: **a criterion not met means the direction is withdrawn and not one line of code changes.** `backend_arm.c` is untouched this round; the tree is clean apart from the pre-existing untracked leftovers.
+
+One methodology error is recorded honestly as well: earlier in this round I compared against "delete `-fopt-deadins` from `H.BASE`" and concluded "deadins deletes 0". That was wrong -- `H.build_asm()` in `tests/run_chainfold_tests.py` **always appends `list(BASE)` after the flags you pass**, so both arms were identical. The real reading is **160 deletions over 95 units**, each oracle-justified, in `run_deadins_tests.py`. **Lesson: any "turn a pass off" control may not go through `build_asm`; use `-fno-opt-*` or assemble the command line yourself.**
+
+### 82.8 S83 pre-registration: block placement (trace layout) (frozen before implementation, 2026-12-01)
+
+- **Change point**: the `F.lay` computation in `backend_arm.c`, behind a new `-fopt-blkplace` (**default off**, OFF IS OFF with byte-identical comparison).
+- **Algorithm**: greedy trace -- open a new trace for each unplaced block, preferring the target of an unconditional branch and then the fall-through; a conditional branch must keep its fall-through landing place (existing assertion kept). The block set and the contents of each block do not change, only the emission order.
+- **Frozen criterion (written before the run, not edited after)**:
+  1. bot2 corpus count **<= 8,935** (saves >=200); **no function worsens** (equal is fine, longer is not), across all 212.
+  2. With the switch on, `arm_exec` gives 40 ok / 0 failure on both arms and `--selfcheck` still reports a mismatch.
+  3. `test-bot2` / `test-ssaemit` / `test-rmemit` / `test-rmir` all green.
+  4. With the switch off (default), the four gates read **byte-identically** to `e248b7a`.
+- **Expected gain**: simulation value -226 (~-2.5%). If the measured gain is below -200, or any function grows, the slice is withdrawn and the code reverted.
+
+### 82.9 The ceiling has to be stated plainly
+
+`-fopt-bot2` 9,135 against armcc 5,619 (+62.5%); the RMIR value-form paper floor of 6,248 is still 629 above. Block placement (-226), literal caching (-181), trampoline/epilogue convergence (~-99 plus 258 related), constant-into-compare (~-190) add up to about **-700, roughly -7.6%**, still short of 5,619. **The conclusion is unchanged: matching armcc ultimately requires changing the IR / register allocation, not saving more instructions in the emitter.**
