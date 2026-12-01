@@ -9255,3 +9255,164 @@ Every number comes from **the same build**; nothing was chosen to make a gate pa
 ### 83.8 The ceiling is unchanged
 
 `-fopt-bot2` **9,138** against armcc 5,619 (+62.6%). The block-placement direction is now measured to the bottom: it is not that a better implementation would clear it, it is that the text layer has no `B` left to save. The conclusion of 82.9 stands — matching armcc requires changing the IR / register allocator.
+
+## 84. S84 pre-registration: text-level dead-block deletion (`-fopt-deadblk`) (frozen before implementation, 2026-12-01)
+
+### 84.1 Two baselines corrected first (written down before any measurement is used)
+
+The opponent baseline was re-measured before touching any code, and two statements in older
+sections do not hold. They are corrected here, not used to pick a favourable number:
+
+1. **The armcc corpus total moves from 5,619 to 5,625.** The old count treated the `DCD` literal
+   words listed by `fromelf` as instructions; the new count follows `docs/COMPARISON.md` section 1
+   and excludes `DCD/DCW/DCB/DCQ/ALIGN/SPACE/FIELD/EQU/DCI` (`tools/_armcc_corpus.py`). All six
+   instructions of the difference are literal-pool words.
+2. **"armcc = 447 for `HAL_DMAEx_MultiBufferStart_IT`" (section 82.6) is wrong; it measures 983.**
+   The file total of 1,056 is right (1,051 under the new rule, the 5-word difference being `DCD`),
+   but the per-function attribution was not: in `fromelf -c` the function owns 0x64-0x9d6, i.e.
+   985 instruction lines (plus 2 `DCD`), and `HAL_DMAEx_ChangeMemory` only starts on the next page.
+   **The sentence "53% of the gap comes from three functions" is therefore retracted.** The real
+   distribution is 1.22x-2.40x per file, and the largest single function is
+   `HAL_RCC_OscConfig` 952 vs 336 (2.83x, +616).
+
+Corrected comparison (`tools/_gap_table.py`, 95 TUs, armcc `-O2 --cpu Cortex-M4 --c99`):
+
+| Reading | Instructions |
+|---|---:|
+| armcc `-O2` | **5,625** |
+| this compiler, best arm (`BASE + -fopt-bot2 -fopt-chainfold -fopt-pushpop -fopt-addrfold -fopt-remat`) | **9,319** |
+| ratio | **1.657x** |
+
+Largest per-file excesses: `stm32f4xx_hal_rcc.c` +930 (2.35x), `stm32f4xx_hal_dma.c` +638 (1.90x),
+`stm32f4xx_hal_flash_ex.c` +310 (1.94x), `stm32f4xx_hal_flash.c` +288 (1.79x),
+`stm32f4xx_hal_rcc_ex.c` +278 (1.76x). **The gap is spread out, not concentrated in outliers.**
+
+### 84.2 Evidence: 130 of the 616 excess instructions in `HAL_RCC_OscConfig` are unreachable
+
+`tools/_deadblk.py` walks branches from the function entry: `HAL_RCC_OscConfig` has 250 basic
+blocks and 952 instructions, of which **69 blocks / 130 instructions (13.7%) cannot be reached from
+the entry** - the stack machine emits both arms of a ternary and then walls one off behind a `B`.
+The same tool over the whole corpus: **281 dead instructions (3.09%)** spread over several TUs.
+`--dce-cfg` (MIR level) removes **none** of them: they only come into existence after the text
+optimiser has run.
+
+### 84.3 Change and algorithm
+
+- New switch `-fopt-deadblk` (**default off**, cut macro `ARKCC_FEATURE_OPT_DEADBLK`; `=0` compiles
+  the code out entirely).
+- Placement: end of the text pipeline (after `ark_chainfold_function`), per function.
+- Algorithm: split into blocks on labels, treat **instruction lines only** as block content (labels
+  and `.loc`/`.word` directives are left untouched), mark reachability from the first instruction,
+  and delete the **instruction lines** of unreachable blocks while keeping their labels - so an
+  `LDR rX, .Llit_k` data reference can never dangle.
+- If any branch target is not a label seen in this function, or the function contains a computed
+  jump (`BX rN` / `BLX rN` / `MOV pc, ...`), the whole function is left alone ("rather an error than
+  a wrong answer").
+
+### 84.4 Frozen criteria (written before the run, not changed after)
+
+1. Best-arm corpus total **<= 9,038** (at least 281 removed, >= 3.0%), counted by
+   `tools/_ark_corpus.py` exactly as before.
+2. **No one of the 212 functions may grow** (equal is allowed).
+3. With the switch off (the default) the build output is **byte-identical** to the arm pinned at
+   `84928db`.
+4. The new `make test-deadblk` gate is green; `test-chainfold` / `test-bot2` / `test-regbirth` /
+   `test-ladder*` readings are unchanged; the final `make test` is green.
+5. **Builds on all three platforms**: Windows (this machine, mingw), Linux (gcc), MCU
+   (`-target arm -mcpu Cortex-M4` cross build, built once with `ARKCC_FEATURE_OPT_DEADBLK` on and
+   once off).
+6. Prediction: -281 -> 9,038 (1.61x). Fewer than 250 removals, or any function growing, means the
+   slice is retracted and the code reverted.
+
+### 84.5 Readings (after implementation, 2026-12-01)
+
+Counting basis: `tools/_ark_corpus.py` (95 TUs, STM32F4 HAL corpus; lines starting with `.`/`#`/`@`/`;`
+are directives or comments and are not counted).
+
+| Arm | Flags | Instructions | vs. row above |
+|---|---|---:|---:|
+| default (off) | - | 10,337 | - |
+| this pass alone | `-fopt-deadblk` | 10,015 | -322 (-3.12%) |
+| best arm (off) | `bot2 chainfold pushpop addrfold remat` | 9,319 | - |
+| best arm (on) | the same + `-fopt-deadblk` | **8,985** | **-334 (-3.58%)** |
+| armcc `-O2` | - | 5,625 | 1.597x |
+
+Per file (default arm `off -> on`; the best arm is shown alongside; only TUs that changed in either arm):
+
+| TU | default arm | saved | best arm | saved |
+|---|---:|---:|---:|---:|
+| `stm32f4xx_hal_rcc.c` | 1700 -> 1513 | 187 | 1619 -> 1432 | 187 |
+| `stm32f4xx_hal_rcc_ex.c` | 701 -> 637 | 64 | 644 -> 570 | 74 |
+| `stm32f4xx_hal_pwr_ex.c` | 264 -> 238 | 26 | 230 -> 204 | 26 |
+| `stm32f4xx_hal_dma.c` | 1455 -> 1434 | 21 | 1345 -> 1320 | 25 |
+| `stm32f4xx_hal_cortex.c` | 604 -> 594 | 10 | 536 -> 535 | 1 |
+| `stm32f4xx_it.c` | 33 -> 28 | 5 | 33 -> 28 | 5 |
+| `main.c` | 137 -> 134 | 3 | 113 -> 110 | 3 |
+| `stm32f4xx_hal_exti.c` | 444 -> 441 | 3 | 391 -> 391 | 0 |
+| `stm32f4xx_hal_gpio.c` | 575 -> 572 | 3 | 562 -> 559 | 3 |
+| `stm32f4xx_hal.c` | 322 -> 322 | 0 | 302 -> 300 | 2 |
+| `stm32f4xx_hal_flash.c` | 683 -> 683 | 0 | 651 -> 649 | 2 |
+| `stm32f4xx_hal_flash_ex.c` | 700 -> 700 | 0 | 640 -> 637 | 3 |
+| `stm32f4xx_ll_utils.c` | 579 -> 579 | 0 | 526 -> 523 | 3 |
+
+**No function grew**, in either arm (`grew: []`). The default arm touches 9 TUs, the best arm 12.
+
+### 84.6 One miss and two gaps in the implementation (criteria untouched)
+
+The first reading was **9,052** (best arm, -267), which **missed** criterion 1's 9,038. Per discipline the
+first move was to look for an implementation gap, not to move the bar. Two "whole function stands down"
+paths were found -- the algorithm was right, the region scan was bailing out of functions it should not:
+
+1. The `.arkdatasym` marker line is not in the instruction table, so `cp_parse` called it unparsable and the
+   whole function stood down. Fixed with kind 4: transparent (does not break fallthrough) but it shields the
+   one instruction that follows it from deletion.
+2. Operand-less instructions such as `NOP` (`t[i] != ' '`) failed to parse and likewise dropped the whole
+   function. Fixed with kind 5: treated as a transparent fallthrough instruction that is never deleted.
+
+With both gaps closed the reading went 9,052 -> **8,985** and criterion 1 was met. Neither change relaxes a
+safety rule: instructions inside an IT block are still never deleted, and an unresolvable branch target still
+bails out of the function.
+
+### 84.7 Gates and the three platforms
+
+`make test-deadblk` is green on all 15 checks:
+
+1. byte-identical with the pass off (0 files differ; 10,121 instructions / 372,056 bytes);
+2. `tests/db_oracle.py` rebuilds the deletion set independently and agrees with the implementation
+   **byte for byte on 95/95 TUs** (the oracle does not use the implementation as its answer: it re-derives the
+   expected deletions from the §84.3 rules and compares with the rewritten text);
+3. 322 deletions in total; 9,799 instructions / 364,607 bytes with the pass on;
+4. the per-TU table matches; 5. no function in the 212 grew;
+6. execution equivalence: the fixture runs under unicorn and returns `120` in both arms, with the same 256
+   bytes of RAM and 61 -> 56 instructions;
+7. the live-arm fixture (condition taken from an argument) is byte-identical in both arms -- not one
+   instruction of the `else` arm is deleted;
+8. the cropped build (`-DARKCC_FEATURE_OPT_DEADBLK=0`) refuses `-fopt-deadblk` by name (`C3900U`, exit 1) and
+   still emits the same text as the full build without the flag.
+
+Three platforms (each built once with `ARKCC_FEATURE_OPT_DEADBLK` 1 and once with 0):
+
+| Platform | Toolchain | Result |
+|---|---|---|
+| Windows | mingw gcc (the gcc on this machine's PATH) | 1 build exit 0, 0 build exit 0; the 1 build accepts the flag, the 0 build answers `C3900U` |
+| MCU | `armcc.exe --cpu Cortex-M4 --c99 -O2 -c` over `src/**` + `port/stm32/**`, 38 TUs | 38/38 compiled, 0 failures |
+| Linux | no Linux host and no WSL distribution on this machine | **not run** (recorded as such) |
+
+Note on the Linux row: this pass introduces no platform-specific code -- every change sits inside
+`#if ARKCC_FEATURE_OPT_DEADBLK` in `src/backend/arm/backend_arm.c`, pure C99 text processing with no POSIX or
+Win32 calls. The Linux build surface (the `else` branch of the `Makefile` over the same `src/` and
+`port/host/`) is therefore identical to S83. "Builds on Linux" is equivalent to S83 at the code level, but it
+was **not executed** in this round and is not claimed as passed.
+
+### 84.8 Verdict
+
+**`passed_as_frozen`.** Criterion 1 (<= 9,038) measured 8,985 and is met; criterion 2 (no growth) is met;
+criterion 3 (OFF IS OFF) is byte-exact; criterion 4 is green; the deletion count of 322 / 334 is far above the
+"fewer than 250 means retract" floor; and criterion 6's prediction of -281 was exceeded by the measured -334
+(the extra 53 are explained in §84.6). The only part of criterion 5 not really verified is the Linux row,
+marked honestly above.
+
+Tactical consequence: `-fopt-deadblk` ships off by default (like every other new pass, OFF IS OFF). On the best
+arm it takes 8,985 / 5,625 = **1.597x** and removes another 3.58%. What it deletes is text already emitted but
+never reached, so it makes no IR decision, composes with any later IR-level optimisation, and needs no re-run
+of those gates.

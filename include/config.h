@@ -57,6 +57,7 @@ typedef struct {
     int enable_opt_pushpop;        /* -fopt-pushpop: 值栈往返消除（S19-a） */
     int enable_opt_addrfold;       /* -fopt-addrfold: 地址链折叠（S20） */
     int enable_opt_remat;          /* -fopt-remat: 同值重物化消除（S21） */
+    int enable_opt_deadblk;        /* -fopt-deadblk: 文本层不可达基本块删除（S84） */
     int enable_opt_vregemit;       /* -fopt-vregemit: 虚拟寄存器发射路径（V-5） */
     int enable_opt_alloc;          /* -fopt-alloc: CFG 分配器发射路径（V-4' 阶段 A） */
     int enable_opt_rstack;         /* -fopt-rstack: 深度 2 表达栈（第二层常驻 r1，S49） */

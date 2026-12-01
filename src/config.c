@@ -107,6 +107,7 @@ void config_init(void) {
     g_config.enable_opt_pushpop     = 0;
     g_config.enable_opt_addrfold    = 0;
     g_config.enable_opt_remat       = 0;
+    g_config.enable_opt_deadblk     = 0;
     g_config.enable_opt_vregemit    = 0;
     g_config.enable_opt_alloc       = 0;
     g_config.enable_opt_rstack      = 0;
@@ -586,6 +587,8 @@ void config_apply_args(int argc, char **argv) {
                 g_config.enable_opt_addrfold            = enable;
             else if (ark_streq(name, "opt-remat") || ark_streq(name, "remat"))
                 g_config.enable_opt_remat               = enable;
+            else if (ark_streq(name, "opt-deadblk") || ark_streq(name, "deadblk"))
+                g_config.enable_opt_deadblk             = enable;
             else if (ark_streq(name, "opt-vregemit") || ark_streq(name, "vregemit"))
                 g_config.enable_opt_vregemit            = enable;
             else if (ark_streq(name, "opt-alloc") || ark_streq(name, "alloc"))
@@ -665,6 +668,7 @@ void config_print(void) {
     ark_log("  opt_pushpop=%d\n", g_config.enable_opt_pushpop);
     ark_log("  opt_addrfold=%d\n", g_config.enable_opt_addrfold);
     ark_log("  opt_remat=%d\n", g_config.enable_opt_remat);
+    ark_log("  opt_deadblk=%d\n", g_config.enable_opt_deadblk);
     ark_log("  opt_vregemit=%d\n", g_config.enable_opt_vregemit);
     ark_log("  opt_alloc=%d\n", g_config.enable_opt_alloc);
     ark_log("  opt_rstack=%d\n", g_config.enable_opt_rstack);

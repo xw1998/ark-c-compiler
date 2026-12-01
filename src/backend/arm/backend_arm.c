@@ -14597,7 +14597,7 @@ static void ark_deadins_function(AsmBuffer *b, int from) {
 }
 #endif /* ARKCC_FEATURE_OPT_DEADINS */
 
-#if ARKCC_FEATURE_OPT_LADDER || ARKCC_FEATURE_OPT_REGBIRTH || ARKCC_FEATURE_OPT_CHAINFOLD
+#if ARKCC_FEATURE_OPT_LADDER || ARKCC_FEATURE_OPT_REGBIRTH || ARKCC_FEATURE_OPT_CHAINFOLD || ARKCC_FEATURE_OPT_DEADBLK
 /* ---------------------------------------------------------------------------
  * S15: ladder-local redundancy (docs/EXPR_MODEL.md section 17)
  *
@@ -15581,7 +15581,260 @@ static void ark_chainfold_function(AsmBuffer *b, int from) {
     pp_splice(b, from, &out);
 }
 #endif /* ARKCC_FEATURE_OPT_CHAINFOLD */
-#endif /* ARKCC_FEATURE_OPT_LADDER || ARKCC_FEATURE_OPT_REGBIRTH */
+#if ARKCC_FEATURE_OPT_DEADBLK
+/* ---------------------------------------------------------------------------
+ * S84: text-level dead block deletion (-fopt-deadblk)
+ * docs/EXPR_MODEL.md section 84.
+ *
+ * The text passes above delete redundant instructions, and deleting an
+ * instruction can orphan the whole arm it guarded: an `LDR`/`MOV`/`CMP` run
+ * that only fed a branch the ladder pass just removed, or the second arm of
+ * an if/else whose condition the constant folder already decided.  None of
+ * those are visible to the IR CFG (they are born after the text passes run),
+ * so this pass rebuilds the control-flow graph ON THE FINAL TEXT and deletes
+ * every instruction no path from the function entry can reach.
+ *
+ * Safety rules, all of them "rather miss than miscompile":
+ *   - the scan is bounded to one function: it stops at the `.size` directive;
+ *   - a branch whose target is not a local label inside the function, an
+ *     indirect control transfer (`BX rN`, `MOV pc, ...`, `BLX rN`), or a
+ *     branch inside an IT block abandons the whole function;
+ *   - a data directive (`.word`, `.byte`, ...) ends the fall-through path but
+ *     is never itself deleted;
+ *   - labels and data lines are never deleted, only instruction lines;
+ *   - an instruction inside an IT block is never deleted.
+ * ------------------------------------------------------------------------- */
+static unsigned char db_reach[LD_MAX_LINES];
+static unsigned char db_kind[LD_MAX_LINES];   /* 0 thru, 1 insn, 2 label, 3 data */
+static unsigned char db_itp[LD_MAX_LINES];    /* protected: inside an IT block */
+static int db_wl[LD_MAX_LINES];
+
+/* Is "pc" a standalone token in t? */
+static int db_has_pc(const char *t) {
+    const char *p = t;
+    while (*p) {
+        if (p[0] == 'p' && p[1] == 'c' &&
+            !(p > t && ((p[-1] >= 'a' && p[-1] <= 'z') ||
+                        (p[-1] >= 'A' && p[-1] <= 'Z') ||
+                        (p[-1] >= '0' && p[-1] <= '9') || p[-1] == '_')) &&
+            !((p[2] >= 'a' && p[2] <= 'z') || (p[2] >= 'A' && p[2] <= 'Z') ||
+              (p[2] >= '0' && p[2] <= '9') || p[2] == '_'))
+            return 1;
+        p++;
+    }
+    return 0;
+}
+
+/* A directive that emits data, so execution never falls through it. */
+static int db_data_dir(const char *t) {
+    static const char *D[] = {
+        ".word", ".byte", ".short", ".int", ".long", ".ascii", ".asciz",
+        ".string", ".hword", ".quad", ".4byte", ".2byte", ".1byte", ".space",
+        ".zero", ".fill", NULL
+    };
+    int i;
+    for (i = 0; D[i]; i++) {
+        int L = ark_strlen(D[i]);
+        if (!strncmp(t, D[i], (size_t)L) &&
+            (t[L] == 0 || t[L] == ' ' || t[L] == '\t')) return 1;
+    }
+    return 0;
+}
+
+/* A directive that carries no data and no control flow. */
+static int db_thru_dir(const char *t) {
+    static const char *D[] = {
+        ".loc", ".cfi_", ".align", ".p2align", ".balign", ".thumb_func",
+        ".global", ".globl", ".type", ".file", ".section", ".text", ".syntax",
+        ".arch", ".fpu", ".eabi_attribute", ".code", ".thumb", ".arm",
+        ".weak", ".equ", ".set", ".skip", ".ident", ".symver",
+        ".bss", ".data", ".arkdata", ".arktext", ".ark_buf",
+        ".init_array", ".fini_array", NULL
+    };
+    int i;
+    for (i = 0; D[i]; i++) {
+        int L = ark_strlen(D[i]);
+        if (!strncmp(t, D[i], (size_t)L)) return 1;
+    }
+    return 0;
+}
+
+/* `.arkdatasym NAME` tags the address materialisation that follows it, so the
+ * marker line stays and the instruction it tags is never deleted. */
+static int db_mark_dir(const char *t) {
+    return !strncmp(t, ".arkdatasym", (size_t)11);
+}
+
+/* `IT`, `ITE`, `ITT`, `ITET`, ... -> number of masked instructions, else -1. */
+static int db_it_count(const char *mn) {
+    int i;
+    if (mn[0] != 'I' || mn[1] != 'T') return -1;
+    for (i = 0; mn[i]; i++)
+        if (mn[i] != 'I' && mn[i] != 'T') return -1;
+    return ark_strlen(mn) - 2;
+}
+
+/* A mnemonic that is a control transfer, so nothing may fall into its
+ * fall-through slot without this pass understanding it. */
+static int db_is_branch_mn(const char *mn) {
+    static const char *D[] = {
+        "B", "B.W", "BNE", "BEQ", "BLS", "BHI", "BCC", "BCS", "BLO", "BHS",
+        "BMI", "BPL", "BGT", "BGE", "BLT", "BLE", "BVS", "BVC", "CBZ", "CBNZ",
+        "BX", "BLX", NULL
+    };
+    int i;
+    for (i = 0; D[i]; i++) if (!strcmp(mn, D[i])) return 1;
+    return 0;
+}
+
+#define DB_PUSH(K)                                                      \
+    do {                                                                \
+        int _k = (K);                                                   \
+        if (_k >= 0 && _k < fend && !db_reach[_k]) {                    \
+            db_reach[_k] = 1; db_wl[nwl++] = _k;                        \
+        }                                                               \
+    } while (0)
+
+static void ark_deadblk_function(AsmBuffer *b, int from) {
+    int n, i, fend = -1, nwl = 0, ndel = 0, bail = 0, itleft = 0;
+    AsmBuffer out;
+    char t[256];
+
+    n = ld_scan(b, from);
+    if (n < 2) return;
+
+    /* Function end: `.size NAME, .-NAME` closes the block we may rewrite.
+     * Everything from there on belongs to the next function and is copied
+     * through untouched. */
+    for (i = 0; i < n; i++) {
+        if (ld_ll[i] >= (int)sizeof t) return;
+        if (pp_trim(b->buf + ld_ls[i], ld_ll[i], t, sizeof t) < 0) return;
+        if (!strncmp(t, ".size", (size_t)5)) { fend = i; break; }
+    }
+    if (fend < 1) return;
+
+    /* Classify every line inside the function. */
+    for (i = 0; i < fend; i++) {
+        db_reach[i] = 0;
+        db_itp[i] = 0;
+        if (ld_ll[i] >= (int)sizeof t) return;
+        if (pp_trim(b->buf + ld_ls[i], ld_ll[i], t, sizeof t) < 0) return;
+        if (ld_kd[i] == 2) { db_kind[i] = 2; continue; }
+        if (ld_kd[i] == 1) { db_kind[i] = 1; continue; }
+        if (!t[0] || t[0] == ';' || t[0] == '@') { db_kind[i] = 0; continue; }
+        if (t[0] != '.') {
+            /* An instruction cp_parse could not split: a mnemonic with no
+             * operands (`NOP`).  It is not a branch, so control flows
+             * through it, and it is never deleted. */
+            db_kind[i] = 5;
+            continue;
+        }
+        if (db_data_dir(t)) { db_kind[i] = 3; continue; }
+        if (db_mark_dir(t)) { db_kind[i] = 4; continue; }
+        if (db_thru_dir(t)) { db_kind[i] = 0; continue; }
+        return;                                   /* unknown directive: stand down */
+    }
+
+    /* Mark the masked instructions of every IT block: deleting one would
+     * change which instruction the IT mnemonic conditions.  A marker line
+     * protects the instruction it tags in the same way. */
+    {
+        int pending = 0;
+        for (i = 0; i < fend; i++) {
+            if (db_kind[i] == 4) { pending = 1; continue; }
+            if (db_kind[i] == 0) continue;
+            if (db_kind[i] == 1 && pending) db_itp[i] = 1;
+            pending = 0;
+        }
+    }
+    for (i = 0; i < fend; i++) {
+        int c;
+        if (db_kind[i] == 5) { if (itleft > 0) itleft--; continue; }
+        if (db_kind[i] != 1) continue;
+        c = db_it_count(ld_iv[i].mn);
+        if (c >= 0) { itleft = c; continue; }
+        if (itleft > 0) { db_itp[i] = 1; itleft--; }
+    }
+
+    /* Reachability from the first line of the function. */
+    db_reach[0] = 1;
+    db_wl[nwl++] = 0;
+    while (nwl > 0) {
+        int q = db_wl[--nwl];
+        const cp_ins *o;
+        char tgt[64];
+        int tt;
+
+        if (db_kind[q] == 0 || db_kind[q] == 2 || db_kind[q] == 4 ||
+            db_kind[q] == 5) { DB_PUSH(q + 1); continue; }
+        if (db_kind[q] == 3) continue;            /* data: no fall-through */
+
+        o = &ld_iv[q];
+        if (db_itp[q]) {
+            if (db_is_branch_mn(o->mn) || !strcmp(o->mn, "BL")) { bail = 1; break; }
+            DB_PUSH(q + 1);
+            continue;
+        }
+        if (ld_plain_b(o, tgt, (int)sizeof tgt)) {
+            tt = ld_find_label(tgt);
+            if (tt < 0 || tt >= fend) { bail = 1; break; }
+            DB_PUSH(tt);
+            continue;
+        }
+        if (ld_cond_br(o, tgt, (int)sizeof tgt)) {
+            tt = ld_find_label(tgt);
+            if (tt < 0 || tt >= fend) { bail = 1; break; }
+            DB_PUSH(tt);
+            DB_PUSH(q + 1);
+            continue;
+        }
+        if (!strcmp(o->mn, "CBZ") || !strcmp(o->mn, "CBNZ")) {
+            if (o->nops != 2) { bail = 1; break; }
+            tt = ld_find_label(o->op[1]);
+            if (tt < 0 || tt >= fend) { bail = 1; break; }
+            DB_PUSH(tt);
+            DB_PUSH(q + 1);
+            continue;
+        }
+        if (!strcmp(o->mn, "BX")) {
+            if (o->nops == 1 && !strcmp(o->op[0], "lr")) continue;  /* returns */
+            bail = 1;
+            break;
+        }
+        if (!strcmp(o->mn, "BL") || !strcmp(o->mn, "BLX")) {
+            DB_PUSH(q + 1);                      /* a call always comes back */
+            continue;
+        }
+        if (!strcmp(o->mn, "POP") || !strncmp(o->mn, "LDM", (size_t)3)) {
+            if (o->nops >= 1 && db_has_pc(o->op[0])) continue;      /* returns */
+            DB_PUSH(q + 1);
+            continue;
+        }
+        if ((!strcmp(o->mn, "MOV") || !strcmp(o->mn, "ADD")) &&
+            o->nops == 2 && !strcmp(o->op[0], "pc")) { bail = 1; break; }
+        if (db_is_branch_mn(o->mn)) { bail = 1; break; }
+        DB_PUSH(q + 1);
+    }
+    if (bail) return;
+
+    for (i = 0; i < fend; i++)
+        if (db_kind[i] == 1 && !db_reach[i] && !db_itp[i]) ndel++;
+    if (ndel <= 0) return;
+
+    memset(ld_del, 0, (size_t)n);
+    for (i = 0; i < fend; i++)
+        if (db_kind[i] == 1 && !db_reach[i] && !db_itp[i]) ld_del[i] = 1;
+
+    asmbuf_init(&out);
+    for (i = 0; i < n; i++) {
+        if (i < fend && ld_del[i]) continue;
+        pp_copy_line(&out, b->buf + ld_ls[i], ld_ll[i]);
+    }
+    pp_splice(b, from, &out);
+}
+#undef DB_PUSH
+#endif /* ARKCC_FEATURE_OPT_DEADBLK */
+#endif /* ARKCC_FEATURE_OPT_LADDER || ARKCC_FEATURE_OPT_REGBIRTH || ARKCC_FEATURE_OPT_DEADBLK */
 
 #if ARKCC_FEATURE_OPT_PUSHPOP
 /* ------------------- value-stack round trip elimination -------------------
@@ -24619,6 +24872,16 @@ arm_skip_text_opts:
             }
         }
 #endif
+#if ARKCC_FEATURE_OPT_DEADBLK
+        /* S84, text-level dead block deletion last of all: it rebuilds the
+         * control-flow graph on the final text and deletes what no path from
+         * the entry can reach, so every pass above must have finished and
+         * nothing below re-derives the arms it removes -- see
+         * docs/EXPR_MODEL.md section 84. */
+        if (g_config.enable_opt_deadblk && !fn_user_asm)
+            ark_deadblk_function(&buf, fstart);
+#endif
+
 arm_skip_frame_opts:
 
         /* __attribute__((constructor/destructor)): register the function address in .init_array/.fini_array;
