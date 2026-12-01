@@ -4300,10 +4300,16 @@ static unsigned char *ark_rmir_slot_ok(const IrFunc *f, int ns) {
         if (s < 0 || s >= ns) continue;
         if (I->op == IR_GETARG)
             w = (int)((I->aux >> 8) & 0xFFFFFF);
-        else {
+        else
             w = (int)(I->aux & 0xFF);
-            if (I->op == IR_STORE && w == 0) w = 4;
-        }
+        /* A zero width means "plain word".  Every other reader of this
+         * field already says so -- the emitter's argument homing does, and
+         * so does IR_STORE's slot test here.  Leaving IR_PUSH_VAR and
+         * IR_GETARG unnormalised kept pointer parameters and pointer
+         * locals out of the value form on the grounds that their width was
+         * "unknown"; a word is exactly what they are.  Registered before
+         * the change in docs/EXPR_MODEL.md S80. */
+        if (w == 0) w = 4;
         if (w != 4 || (I->aux & (IR_AUX_VOLATILE | IR_AUX_COMPLEX)) ||
             (I->aux & IR_AUX_SLOT64))
             sok[s] = 1;
@@ -5689,8 +5695,15 @@ static int valslot_one(const IrFunc *f, int n, int allow_w,
             w = (int)((I->aux >> 8) & 0xFFFFFF);
         } else {
             w = (int)(I->aux & 0xFF);
-            if (I->op == IR_STORE && w == 0) w = 4;
         }
+        /* A zero width means "plain word".  Every other reader of this
+         * field already says so -- the emitter's argument homing does, and
+         * so does IR_STORE's slot test here.  Leaving IR_PUSH_VAR and
+         * IR_GETARG unnormalised kept pointer parameters and pointer
+         * locals out of the value form on the grounds that their width was
+         * "unknown"; a word is exactly what they are.  Registered before
+         * the change in docs/EXPR_MODEL.md S80. */
+        if (w == 0) w = 4;
         if ((w != 4 && !(allow_w && (w == 1 || w == 2))) ||
             (I->aux & (IR_AUX_VOLATILE | IR_AUX_COMPLEX)) ||
             (I->aux & IR_AUX_SLOT64))

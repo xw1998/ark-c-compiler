@@ -8907,3 +8907,109 @@ All seven come from the same-methodology trial in §79.5.  **If the run disagree
 ### 80.5 Semantic risk and what refutes it
 
 Treating width 0 as a word can hide a genuinely non-word object (a bit-field, a struct member, a `long long`).  What refutes it: the `IR_AUX_SLOT64` / `complex` / `volatile` refusals are untouched, the eight value-form semantic fixtures run, and all forty `arm_exec` cases (including `ptr_llong_arg`, `setjmp_longjmp` and the four atomic cases) run in both arms.  One wrong answer reverts the change; a better reading never buys a wrong answer.
+
+## 81. S81 recorded: normalising slot width 0 (turning the S79.5 negative result positive) (2026-12-01, recorded after the run; `-fopt-bot2` is the shipped winner)
+
+### 81.1 Judgement against the five criteria frozen in 80.3
+
+| # | 80.3 criterion | Reading | Verdict |
+|---|---|---|---|
+| 1 | bot2 not longer than 9,306 / 344,351, saving at least 100 instructions; no function longer | 9,135 / 337,424, 171 saved; 107 shorter / 105 equal / 0 longer / 0 missing | **met** |
+| 2 | ssaemit not worse than 9,626 / 348,091; at least 142 functions taken | 9,502 / 345,265; 144 taken | **met** |
+| 3 | arm_exec 40 ok / 0 failure in both arms; `--selfcheck` still catches a mismatch | 40 ok in each arm; `[SELFCHECK] expectation-mismatch: OK` | **met** |
+| 4 | bot2 / ssaemit / rmemit / rmir gates all green | all four `all checks passed` (rmemit unchanged) | **met** |
+| 5 | the section 66 census pins may be re-pinned to measured values; D5 and 6,833 / 6,900 retired | see 81.4, every pin re-pinned; D5 explicitly retired | **met** |
+
+### 81.2 Readings: all seven predictions in 80.4 hit
+
+| Reading | S80 as shipped (938f72f) | S81 measured | 80.4 predicted | Hit |
+|---|---:|---:|---:|:-:|
+| bot2 instructions | 9,306 | **9,135** (-171, -1.84%) | 9,135 | yes |
+| bot2 bytes | 344,351 | **337,424** (-6,927, -2.01%) | 337,424 | yes |
+| ssaemit instructions | 9,626 | **9,502** | 9,502 | yes |
+| ssaemit functions taken | 142 | **144** | 144 | yes |
+| census phi slots | 577 | **683** | 683 | yes |
+| census reads the value form elides | 400 | **1,234** | 1,234 | yes |
+| census residual LOAD | 871 | **78** | 78 | yes |
+| census paper floor | 6,833 | **6,248** | 6,248 | yes |
+
+Every row hit, and no number had to be corrected after the fact. That also says the S79.5 reading was not noise: same change, same corpus, same methodology, and two independent runs land in the same place.
+
+### 81.3 Per function (bot2 against the stack machine)
+
+107 functions get shorter, 105 stay the same, **none gets longer and none is missing**. 80.3 clause 1 makes "no function longer" a hard condition, and it holds without having to inspect individual functions.
+
+The stack-machine baseline (identical in both readings): 9,597 instructions / 355,102 bytes. So `-fopt-bot2` is **-462 instructions / -17,678 bytes (-4.81%)** against it.
+
+### 81.4 The section 66 census pins (authorised by 80.3 clause 5, fixed in writing before the code moved)
+
+| pin | was | now | why |
+|---|---:|---:|---|
+| `WANT_VAL_PHI` | 577 | **683** | normalising turns more joins into phi values |
+| `WANT_VAL_READ` | 400 | **1,234** | memory reads the value form elides |
+| `WANT_VAL_PHI_SLOTS` | 577 | **683** | same source as the phi count |
+| `WANT_VAL_CLASS['LOAD']` | 871 | **78** | a valued cell is not loaded again |
+| `WANT_VAL_CLASS['STORE']` | 93 | **60** | likewise |
+| `WANT_VAL_CLASS['PHI']` | 541 | **647** | same source as the phi slots |
+| `WANT_VAL_UNNAMED_STORE` | 80 | **47** | residual unqualified cells |
+| `WANT_VAL_OPSTOTAL` | 14,668 | **13,953** | every op inside the 207 functions |
+| `WANT_VAL_INST` | 15,045 | **14,290** | RMIR instructions the value form emits |
+| `WANT_VAL_FLOOR` | `{LOAD 634, floor 6,833, ops 10,972}` | **`{LOAD 78, floor 6,248, ops 10,387}`** | the paper floor |
+| `WANT_VAL_D5` | 6,900 | **retired (kept as a historical threshold)** | see below |
+
+`WANT_VAL_D5 = 6,900` stays as a constant but **is no longer a criterion**: it was a way-station on the alpha-4 road, and the alpha-4 experiment that depended on it was closed as `not_passed_as_frozen` in section 61. The only target now is armcc's 5,619.
+
+The alpha-4b mask census (sections 64/65) moves with it, because it describes the same mask:
+
+| reading | was | now |
+|---|---:|---:|
+| strict mask slots / mem | 1,185 / 134 | **1,274 / 45** |
+| strict mask reads / writes | 432 / 285 | **1,350 / 316** |
+| strict mask memreads / memwrites | 995 / 78 | **77 / 47** |
+| width-model slots / mem | 1,206 / 113 | **1,295 / 24** |
+| width-model reads / writes | 461 / 292 | **1,379 / 323** |
+| width-model memreads / memwrites | 966 / 71 | **48 / 40** |
+| priced set covered / reads / writes | 204 / 396 / 266 | **204 / 954 / 295** |
+| four-byte GETARG | 172 | **172** (unchanged) |
+
+Section 64.5's upper-bound arithmetic was `7,776 - (396 + 266 + 172 + 278) = 6,664 > D5 6,600`, which is why alpha-4b was withdrawn without an emitter. The normalisation removes 918 of the reads that bound assumed were declined, so the same arithmetic now reads `7,776 - (954 + 295 + 172 + 278) = 6,077`, below D5. **alpha-4b stays withdrawn** -- it was superseded by the mixed form in section 66, not revived by this drop; the check now pins the arithmetic only, so nobody can quote a stale number as a live criterion.
+
+Section 66.4's op book-keeping is re-computed the same way, and the three class deltas must land exactly on the floor difference:
+
+```
+gain  LOAD 1019-78 + STORE 353-60 + PEDGE 278 + GETARG 189 + STOREIDX 561-531 = 1,731
+loss  MOVI 389-186                                   =   203
+7,776 - (1,731 - 203) = 6,248
+```
+
+The old book was `7,776 - (1,113 - 195) = 6,833`; the identity is kept because a drifted pin would break it.
+
+### 81.5 Admission and semantics (a better reading never buys a wrong answer)
+
+- `tests/run_bot2_tests.py`: 42 checks green.
+- `tests/run_ssaemit_tests.py`: green. `volptr` was **promoted from a negative control to a positive control plus an execution case** -- the normalisation makes "a volatile dereference through a pointer parameter" take the value form, so "this text must not change" is no longer true; it now asserts "the text must change and the simulation must return 7". A comparison may not rest on having compared nothing.
+- `tests/run_rmemit_tests.py`: the reading does not move at all (9,648 / 354,745, taken 23 / left 189 / rmir 158), because it prices the alpha-5 value form and never walks the SSA slot model. This is the important **reverse control**: the change may only touch paths that use the slot model.
+- `tests/arm_exec/run_arm_exec.py`: `--extra=-fopt-bot2` 40 ok / 0 failure; baseline 40 ok / 0 failure; `--selfcheck` prints `[SELFCHECK] expectation-mismatch: OK`, so the harness can still tell an expectation from a result.
+
+### 81.6 Why this is not changing the yardstick after the run
+
+The only reason S79.5 was reverted was "changing a pin frozen in section 66 inside the same slice" -- i.e. the yardstick moved after the measurement. This slice wrote "how the census will move, that D5 is retired, that the upper bound is re-priced" into section 80, **which was committed and pushed as `938f72f` before the two lines of code moved**. The precondition for the accusation is gone.
+
+### 81.7 The opponent still not beaten
+
+| reading | instructions |
+|---|---:|
+| armcc (same 95 TUs / 212 functions) | **5,619** |
+| `-fopt-bot2` measured | **9,135** |
+| RMIR value-form paper floor (strict mask) | **6,248** |
+
+The paper floor is still 629 above armcc. In other words: **on the current IR route, the whole "turn the slot into a value" family of changes cannot reach armcc's instruction count.** The normalisation was the last big saving on that route (-4.81%), and it is spent.
+
+Three remaining opportunities, ordered by expected gain, each needing its own pre-registration first:
+
+1. **Promote GETARG parameters.** Under the value form a parameter is already a `PARAM`, but call sites still move 189 `GETARG` through the stack-machine path; homing the first four arguments straight into `r0..r3` removes the whole `PUSH`/`POP` round trip.
+2. **Fold address chains.** `mul 4 / add` addressing arithmetic shows up all over the corpus (`LOADIDX 748` plus `ALU`); the part that could become `LDR Rt, [Rb, Rm, LSL #2]` is currently computed by hand.
+3. **Split edge blocks** (highest risk, changes the block-layout contract): a phi edge copy is currently one block per edge, and roughly half of the 464 `JMP` are those.
+
+None of the three promises to beat armcc. Matching 5,619 eventually means re-evaluating the emitter route itself rather than saving more instructions inside RMIR.
+

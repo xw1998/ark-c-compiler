@@ -15,10 +15,10 @@ stackframe) stand down via g_rm_text.
 HONEST HEADLINE: at S76 this slice was a measured LOSS in instruction count,
 pinned rather than praised, and the pre-registered criterion in
 docs/EXPR_MODEL.md S76.5 is recorded as NOT PASSED.  The S80 fixes (builtin
-inlining, the far-offset guard, save-list padding) moved the same switch to
-9,626 / 348,091: 25 instructions and 7,011 bytes below the stack machine.
-The switch still stays out of the default chain; -fopt-bot2 is the opt-in
-route that uses it.
+inlining, the far-offset guard, save-list padding) and the S81 slot-width
+normalisation moved the same switch to 9,502 / 345,265: 95 instructions and
+9,837 bytes below the stack machine.  The switch still stays out of the
+default chain; -fopt-bot2 is the opt-in route that uses it.
 
 What this gate pins:
 
@@ -26,29 +26,29 @@ What this gate pins:
      byte the switch-off text: 9,597 instructions / 355,102 bytes on the
      95-unit corpus (the S17 stack the whole alpha series measured on).
   2. THE SWITCH IS WIRED -- AND A SMALL WIN IN COUNT.  The same line with
-     -fopt-ssaemit is 9,626 instructions / 348,091 bytes: 25 instructions and
-     7,011 bytes fewer.  142 of 212 functions are taken (the slice also
+     -fopt-ssaemit is 9,502 instructions / 345,265 bytes: 95 instructions and
+     9,837 bytes fewer.  144 of 212 functions are taken (the slice also
      admits volatile index loads/stores, which alpha5 refused); inside them
      the value optimiser and the shared text passes run.  Pinned so the
      number cannot drift silently and the next slice starts from the truth.
-     The other 70 functions -- any whose value form ends in a join, i.e. an
+     The other 68 functions -- any whose value form ends in a join, i.e. an
      RM_PHI -- are refused outright *here*: the edge copy is wired for
      -fopt-bot2 only (S80), and a phi that names a register nobody writes is
      a miscompile, so the whole function falls back to the stack machine.
   3. THE EMITTER ACCOUNTS FOR ITSELF.  ARKCC_RMEMIT_STATS=1 must print one
-     line per function and the corpus totals are pinned at 142 taken /
-     70 left / 212 seen / 17,540 IR / 3,330 RMIR.  taken + left == seen.
-  4. SEMANTICS DO NOT MOVE.  Seventeen fixtures run on the emulator in both
+     line per function and the corpus totals are pinned at 144 taken /
+     68 left / 212 seen / 17,540 IR / 3,381 RMIR.  taken + left == seen.
+  4. SEMANTICS DO NOT MOVE.  Eighteen fixtures run on the emulator in both
      arms; each arm must return what the C source says and both arms must
      leave the same RAM, so "equal and wrong" cannot pass.
-  5. WHAT IT STILL DOES NOT MODEL IS UNTOUCHED.  Seven shapes the emitter
+  5. WHAT IT STILL DOES NOT MODEL IS UNTOUCHED.  Six shapes the emitter
      refuses by construction -- more than four parameters, varargs, floating
-     point, a struct return, a user label, a load through a pointer parameter,
-     an indirect call -- must have their function's text byte-identical with
-     and without the switch.  Two shapes it does model (a two-parameter leaf
-     and a volatile index load on a plain-value base, newly admitted here)
-     must differ, so the section comparison cannot pass by comparing
-     nothing.
+     point, a struct return, a user label, an indirect call -- must have their
+     function's text byte-identical with and without the switch.  Three shapes
+     it does model (a two-parameter leaf, a volatile index load on a
+     plain-value base, and -- newly admitted by the S81 slot-width
+     normalisation -- a volatile load through a pointer parameter) must
+     differ, so the section comparison cannot pass by comparing nothing.
   6. CROPPED OUT, REFUSED.  A build with -DARKCC_FEATURE_SSA_EMIT=0 links and
      refuses -fopt-ssaemit by name (C3900U) instead of accepting and ignoring
      it, and that same build writes the fixture text the full build writes.
@@ -75,15 +75,15 @@ WANT_OFF_INSNS = 9597
 WANT_OFF_BYTES = 355102
 
 # 2. the switch given: the pinned (worse) measurement.
-WANT_ON_INSNS = 9626
-WANT_ON_BYTES = 348091
+WANT_ON_INSNS = 9502
+WANT_ON_BYTES = 345265
 
 # 3. the emitter's own accounting over the corpus.
-WANT_TAKEN = 142
-WANT_LEFT = 70
+WANT_TAKEN = 144
+WANT_LEFT = 68
 WANT_SEEN = 212
 WANT_IR = 17540
-WANT_RMIR = 3330
+WANT_RMIR = 3381
 
 REFUSED_RE = re.compile(r'C3900U: (\S+) is not compiled into this build')
 
@@ -136,6 +136,8 @@ PROGS = [
     ('bitops', 'int main(void){int a=6,b=3;return (a&b)+(a|b)+(a^b);}', 14),
     ('cmpset', 'int f(int a,int b){return a<b;} '
                'int main(void){return f(1,2)*10+f(2,1);}', 10),
+    ('volptr', 'int vp; int f(volatile int *p){return *p;} '
+               'int main(void){vp=7;return f(&vp);}', 7),
 ]
 
 # Shapes the emitter refuses by construction: (tag, function, body).
@@ -157,13 +159,6 @@ REFUSED = [
                        'int main(void){return f(4);}'),
     ('indirect', 'main', 'int f(int x){return x+1;} '
                          'int main(void){int (*p)(int)=f;return p(41);}'),
-    # a load through a pointer parameter: the address operand is a frame
-    # slot, which the value form does not model, so the function is left
-    # byte-identical.  This is the negative control for the volatile
-    # admission: volatility alone does not buy admission.
-    ('volptr', 'f',
-     'int v; int f(volatile int *p){return *p;} '
-     'int main(void){v=7;return f(&v);}'),
 ]
 
 # Positive control: a shape the emitter does model, so the section comparison
@@ -175,13 +170,22 @@ TAKEN_SHAPE = ('twoparams', 'f',
 # The second positive control is the shape alpha5 refused and this slice
 # admits: a volatile indexed load must now be taken, i.e. its text must
 # differ.  The load goes through an array whose base and index are both
-# plain values, which is exactly the case g_rme_admit_vol opens; a load
-# through a pointer *parameter* stays refused (idx_srcneg: the address
-# operand is a frame slot, and a slot operand is not the value form's
-# business), so that shape is used as a negative control below instead.
+# plain values, which is exactly the case g_rme_admit_vol opens.
 VOL_SHAPE = ('volarr', 'f',
              'volatile int arr[4]; int f(int i){return arr[i];} '
              'int main(void){arr[2]=7;return f(2);}')
+
+# The third positive control was a negative control until S81: a volatile load
+# through a pointer *parameter*.  It used to fall out because the parameter's
+# frame slot carried width 0 and the slot test read width 0 as "not this
+# form's business", so the address stayed a slot and the function was left to
+# the stack machine.  Normalising width 0 to a word (which is what every other
+# reader of that field already does) makes the parameter a value and admits
+# the shape -- so it is now pinned as taken *and* executed below.  If the
+# emitted text were wrong, the execution fixture fails, not just a text diff.
+VOLPTR_SHAPE = ('volptr', 'f',
+                'int v; int f(volatile int *p){return *p;} '
+                'int main(void){v=7;return f(&v);}')
 
 SMALL = r'''
 int leaf(int a, int b) { return a * 3 + b; }
@@ -444,6 +448,17 @@ def main():
         ok = a is not None and b is not None
         check(ok and sections(a).get(fn) != sections(b).get(fn),
               'a volatile index load is now taken (newly admitted shape)')
+
+        tag, fn, body = VOLPTR_SHAPE
+        src = os.path.join(work, 'rx_%s.c' % tag)
+        with open(src, 'w', newline='\n', encoding='utf-8') as fh:
+            fh.write(H.STARTUP + HELPER + body)
+        a, rc, log = compile_to(arkcc, work, src, STACK, 'rx_a_' + tag)
+        b, rc2, log2 = compile_to(arkcc, work, src, STACK + FLAG,
+                                  'rx_b_' + tag)
+        ok = a is not None and b is not None
+        check(ok and sections(a).get(fn) != sections(b).get(fn),
+              'a volatile load through a pointer parameter is now taken')
 
         # --- 6: cropped out, refused -------------------------------------
         print('--- crop -DARKCC_FEATURE_SSA_EMIT=0')

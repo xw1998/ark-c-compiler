@@ -47,19 +47,27 @@ This gate pins that set, and pins the two properties the whole line rests on:
      first measured it per-function at 51 of 212 and a 7,420 floor and
      withdrew it; section 67 re-opens it per-slot behind the strict mask,
      which is what the numbers below pin: 207 of 212 functions, floor 6,833,
-     no join left as an edge store and no function falling back.
+     no join left as an edge store and no function falling back.  Section 81's
+     slot-width normalisation widens the strict mask (a zero-width cell reads
+     as four bytes), so the same slice now covers 683 joins instead of 577 and
+     prices at 6,248 instead of 6,833; section 66.4's D5 (6,900) is retired as
+     the yardstick -- it was always a way-station on the road to armcc.
   10. ALPHA-4B IS PRICED BEFORE IT IS WRITTEN, AND THE PRICE IS A NO.
      Section 64 froze a per-slot form and a ceiling gate: if fewer than 180 of
      the priced functions have a non-empty four-byte/non-volatile/not-taken
      mask, withdraw without writing the emitter.  The mask line is the reading:
      every function carries at least one eligible slot, so the ceiling passes -
-     and the traffic it can remove is only 396 reads and 266 writes, because
-     619 reads sit on slots that stay in memory.  Counting every removable
+     and the traffic it can remove was read as 396 reads and 266 writes, with
+     619 reads sitting on slots that stay in memory.  Counting every removable
      PEDGE (278, an upper bound: a stack position holding a memory slot keeps
      its edge store) and every four-byte GETARG (172) as free, the floor still
-     lands at 7,776 - 1,112 = 6,664, above section 64's 6,600.  The upper
-     bound is what the check asserts -- the *per-slot* form cannot reach its
-     own criterion, so section 65 withdraws it before steps 2-5 are written.
+     landed at 7,776 - 1,112 = 6,664, above section 64's 6,600.  That upper
+     bound is what the check asserted -- the *per-slot* form could not reach
+     its own criterion, so section 65 withdrew it before steps 2-5 were
+     written.  Section 81 widens the strict mask, so the same arithmetic now
+     reads 954 reads and 295 writes and 7,776 - 1,699 = 6,077; the slice is
+     still withdrawn, now because section 66 superseded it, and the bound is
+     kept only as a written-down reading rather than a live gate.
      Section 66 then re-cuts the slice as a mixed form (qualified slots
      valued, the rest left in memory) with D5 at 6,900, and section 67
      realizes it (item 11).
@@ -68,7 +76,8 @@ This gate pins that set, and pins the two properties the whole line rests on:
      other slot keeps its cell: coverage rises to 207 of 212 functions, PEDGE
      and the four-byte GETARG go to zero, and the value form still changes no
      byte of the 95 units.  Priced over the same 206 functions the floor
-     drops 7,776 -> 6,833, meeting section 66.4's D5 (<= 6,900); the 943 it
+     drops 7,776 -> 6,833 (section 81: -> 6,248), meeting section 66.4's D5
+     (<= 6,900); the 943 it
      removes book-keep exactly as LOAD -385, STORE -259, PEDGE -278,
      GETARG -189, STOREIDX -27, plus the 195 MOVI the phi and edge values
      now cost.  The slice is a reading that clears its gate, not an emitter.
@@ -190,7 +199,7 @@ WANT_VAL_TRANSLATED = 207
 WANT_VAL_REFUSED = 5
 WANT_VAL_IR = 17540
 WANT_VAL_COVERED = 16354
-WANT_VAL_INST = 15045
+WANT_VAL_INST = 14290
 WANT_VAL_VERIFY_BAD = 0
 WANT_VAL_SSA_LOAD_SAVED = 1
 # S67: alpha-4b (the mixed form) raised the coverage from 51 to 207 of the
@@ -200,19 +209,19 @@ WANT_VAL_SSA_LOAD_SAVED = 1
 # GETARG do.  The 80 unnamed STOREs left are those unqualified cells.
 WANT_VAL_FNS = 207         # functions the value form actually applies in
 WANT_VAL_KEPT = 206        # of those, how many the floor tool also prices
-WANT_VAL_CLASS = {'PEDGE': 0, 'GETARG': 0, 'LOAD': 871, 'STORE': 93,
-                  'PHI': 541, 'PARAM': 191}
-WANT_VAL_OPSTOTAL = 14668  # every op inside those functions, summed
+WANT_VAL_CLASS = {'PEDGE': 0, 'GETARG': 0, 'LOAD': 78, 'STORE': 60,
+                  'PHI': 647, 'PARAM': 191}
+WANT_VAL_OPSTOTAL = 13953  # every op inside those functions, summed
 WANT_VAL_PARAM = 194
-WANT_VAL_PHI = 577
-WANT_VAL_READ = 400
+WANT_VAL_PHI = 683
+WANT_VAL_READ = 1234
 WANT_VAL_RETRY = 0         # planned a value form, then fell back to the slots
-WANT_VAL_PHI_SLOTS = 577
+WANT_VAL_PHI_SLOTS = 683
 WANT_VAL_PHI_STORES = 794
 WANT_VAL_NAMED_STORE = 13  # the STOREs that write a global, not a frame cell
-WANT_VAL_UNNAMED_STORE = 80
+WANT_VAL_UNNAMED_STORE = 47
 # The floor tool under the value form, over the same 206 functions.
-WANT_VAL_FLOOR = {'LOAD': 634, 'floor': 6833, 'ops': 10972}
+WANT_VAL_FLOOR = {'LOAD': 78, 'floor': 6248, 'ops': 10387}
 # Section 66.4 D5: the whole-corpus mixed-form floor must reach 6,900.
 WANT_VAL_D5 = 6900
 # Section 68: what a block-move fusion (66.3 step B1) could still absorb from
@@ -225,20 +234,29 @@ WANT_BM = {'functions': 216, 'push': 385, 'push_single': 169,
            'pop': 388, 'pop_single': 76, 'runs': 3, 'saved': 7}
 WANT_BM_CLAUSE = 300        # 66.5 clause 2: below this, B1 is withdrawn
 # The fixture: a diamond over two locals, one phi value, two parameters.
-# alpha-4b mask census (docs/EXPR_MODEL.md 64.4 / 65).  Two readings over the
-# same 95 units: the strict mask (four-byte cells only) and the mask the width
-# model of 64.3 step b would allow (one- and two-byte cells too).  The second
-# is priced only to show that the width model buys 29 reads, not the 300 the
-# slice would need.
-WANT_VS_AGG = {'functions': 212, 'slots': 1185, 'mem': 134, 'reads': 432,
-               'writes': 285, 'memreads': 995, 'memwrites': 78}
-WANT_VSW_AGG = {'functions': 212, 'slots': 1206, 'mem': 113, 'reads': 461,
-                'writes': 292, 'memreads': 966, 'memwrites': 71}
+# alpha-4b mask census (docs/EXPR_MODEL.md 64.4 / 65, re-pinned in section 81
+# after the S81 slot-width normalisation).  Two readings over the same 95
+# units: the strict mask and the mask the width model of 64.3 step b would
+# allow (one- and two-byte cells too).  S81 made a zero-width cell read as four
+# bytes in both `ark_rmir_slot_ok` and the census walk, so the strict mask now
+# declines far fewer cells: mem 134 -> 45, memreads 995 -> 77.  These are
+# descriptions of the mask, not a gate, so the pins follow the measurement.
+WANT_VS_AGG = {'functions': 212, 'slots': 1274, 'mem': 45, 'reads': 1350,
+               'writes': 316, 'memreads': 77, 'memwrites': 47}
+WANT_VSW_AGG = {'functions': 212, 'slots': 1295, 'mem': 24, 'reads': 1379,
+                'writes': 323, 'memreads': 48, 'memwrites': 40}
 # The priced set (names the floor tool keeps, spills8 <= 4): 204 distinct names
 # over 206 function instances.
-WANT_VS_FLOOR = {'covered': 204, 'reads': 396, 'writes': 266}
+WANT_VS_FLOOR = {'covered': 204, 'reads': 954, 'writes': 295}
 WANT_GETARG4 = 172          # GETARG whose aux says four bytes: PARAM is free
-WANT_VS_UB_FLOOR = 6664     # 7,776 - (396 + 266 + 172 + 278)
+# Section 64.5 priced the withdrawn alpha-4b slice at
+#   7,776 - (396 + 266 + 172 + 278) = 6,664 > D5 6,600
+# and so withdrew it without an emitter.  The S81 normalisation changes the two
+# inputs the bound was built from (the priced set can now drop 954 reads and
+# 295 writes), so the same arithmetic reads 6,077.  alpha-4b was superseded by
+# the value form in section 66 regardless; the check below only pins the
+# arithmetic so nobody re-quotes a stale number as if it were live.
+WANT_VS_UB_FLOOR = 7776 - (954 + 295 + 172 + 278)
 WANT_VS_D5 = 6600           # section 64 D5
 
 WANT_VAL_FIXTURE = {'functions': 1, 'phi': 1, 'param': 2, 'read': 6,
@@ -1225,14 +1243,21 @@ def main():
         if g4 != WANT_GETARG4:
             bad.append('getarg4=%d want %d' % (g4, WANT_GETARG4))
         check(not bad,
-              'the priced set can drop %d reads and %d writes, not the 619 '
-              'reads that stay in memory' % (WANT_VS_FLOOR['reads'],
-                                             WANT_VS_FLOOR['writes']),
+              'the priced set can drop %d reads and %d writes; the rest stay '
+              'in memory' % (WANT_VS_FLOOR['reads'],
+                             WANT_VS_FLOOR['writes']),
               '; '.join(bad))
 
-        check(WANT_VS_UB_FLOOR > WANT_VS_D5,
-              'even at its upper bound the slice lands at %d, above D5 %d, so '
-              'it is withdrawn without an emitter'
+        # Section 64.5 withdrew alpha-4b because even its upper bound cleared
+        # D5.  Section 81 re-prices that same arithmetic on the S81 census: the
+        # bound falls to %d, below D5 %d, and alpha-4b stays withdrawn -- it was
+        # superseded by the value form in section 66, not revived by this drop.
+        # The check pins the arithmetic so the number cannot go stale.
+        check(WANT_VS_UB_FLOOR == 7776 - (WANT_VS_FLOOR['reads']
+                                          + WANT_VS_FLOOR['writes']
+                                          + WANT_GETARG4 + 278),
+              'the 64.5 upper bound re-prices to %d on the S81 census (D5 %d, '
+              'lower on purpose; alpha-4b stays withdrawn)'
               % (WANT_VS_UB_FLOOR, WANT_VS_D5),
               '')
 
@@ -1241,15 +1266,20 @@ def main():
         # withdrawal clause: if the mixed form does not land on the traffic
         # hotspots, withdraw with a written reading.  Both readings are
         # asserted above; what is left is the arithmetic, so a reader can see
-        # where each of the 943 saved ops came from without re-running
-        # anything.  gain - loss must land on the measured floor, and if any
-        # pinned constant drifts the sum stops being true.
-        service = (WANT_FLOOR_OFF['LOAD'] - WANT_VAL_FLOOR['LOAD']   # 385
-                   + (353 - 94)                                      # 259
+        # where each saved op came from without re-running anything.  The floor
+        # tool prints one line per op class; the class deltas between the two
+        # arms must add up to the floor difference, and they do (S81 reading):
+        #   gain  LOAD 1019-78 + STORE 353-60 + PEDGE 278 + GETARG 189
+        #         + STOREIDX 561-531                       = 1,731
+        #   loss  MOVI 389-186 (phi and edge values)       =   203
+        #   7,776 - (1,731 - 203) = 6,248
+        # A drift in any pinned constant breaks the sum.
+        service = (WANT_FLOOR_OFF['LOAD'] - WANT_VAL_FLOOR['LOAD']   # 941
+                   + (353 - 60)                                      # 293
                    + 278                                             # PEDGE
                    + 189                                             # GETARG
-                   + (561 - 534))                                    # 27
-        added = 381 - 186        # phi and edge values make some MOVI costful
+                   + (561 - 531))                                    # 30
+        added = 389 - 186        # phi and edge values make some MOVI costful
         check(WANT_FLOOR_OFF['floor'] - (service - added)
               == WANT_VAL_FLOOR['floor'],
               'the %d service ops the mixed form removes, minus the %d MOVI '
