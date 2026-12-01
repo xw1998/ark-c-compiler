@@ -791,6 +791,36 @@ static void emit_unary(AsmBuffer *b, int op) {
  *
  * This is a correctness pass, not an optimisation: it runs unconditionally and
  * only touches lines that would otherwise be refused by the encoder. */
+/* May this line's "r6, #n" be a frame offset?  Only a memory access or an
+ * address arithmetic names a base register and a byte offset.  A MOVW/MOVT
+ * immediate is a *constant half*, and a perfectly ordinary address has a high
+ * half above 4095 (0x20000004 is low 4, high 8192).  The walk below used to
+ * match that square, so `MOVT r6, #8192` came back as
+ *     MOVW ip, #8192 / MOVT ip, #0 / MOVT r6, ip
+ * -- MOVT takes only an immediate, so the encoder turned the last line into
+ * some other instruction and the image faulted on the first branch that
+ * reached it (S80: the setjmp case, a static jmp_buf at 0x20000004).
+ * Restricting the walk to instructions that really take [base, #off] fixes it
+ * for both emitters: the register emitter keeps values in r4-r10, so a MOVT
+ * of r6 is ordinary there. */
+static int ark_line_has_frame_base(const char *line) {
+    static const char *const mn[] = {
+        "LDR", "LDRB", "LDRH", "LDRSB", "LDRSH",
+        "STR", "STRB", "STRH", "ADD", "SUB", "ADDW", "SUBW", 0 };
+    const char *s = line;
+    int i;
+    while (*s == ' ' || *s == '\t') s++;
+    for (i = 0; mn[i]; i++) {
+        size_t n = strlen(mn[i]);
+        if (!strncmp(s, mn[i], n)) {
+            const char *t = s + n;      /* a condition suffix: LDREQ, ADDNE */
+            while ((*t >= 'A' && *t <= 'Z') || (*t >= 'a' && *t <= 'z')) t++;
+            if (*t == ' ' || *t == '\t') return 1;
+        }
+    }
+    return 0;
+}
+
 static void ark_fix_far_offset(AsmBuffer *b, int from) {
     AsmBuffer out;
     int pos = from;
@@ -834,6 +864,13 @@ static void ark_fix_far_offset(AsmBuffer *b, int from) {
         }
         for (i = 0; i < len; i++) line[i] = b->buf[pos + i];
         line[len] = 0;
+
+        if (!ark_line_has_frame_base(line)) {
+            for (i = 0; i < len; i++) asmbuf_putc(&out, b->buf[pos + i]);
+            asmbuf_putc(&out, '\n');
+            pos += len + 1;
+            continue;
+        }
 
         /* locate "r6, #<n>" and decide whether n is out of range */
         s = line;
@@ -6019,6 +6056,39 @@ static void rme_mov_imm(AsmBuffer *b, int rd, int imm) {
     asmbuf_puts(b, t);
 }
 
+/* The backend emits a handful of builtins as instructions instead of calling a
+ * runtime helper: the armcc barriers, __clz/__rbit, and the two C11
+ * <stdatomic.h> critical-section primitives.  Nothing in the project defines a
+ * symbol with these names, so a `BL` -- which is what the register emitter used
+ * to emit for every call -- is an undefined symbol at link time.  This mirrors
+ * the stack machine's list line for line, including the reason the critical
+ * section reads PRIMASK instead of hardcoding "enabled": a nested section must
+ * get the outer mask bit back.  Returns 1 when it emitted the body; the caller
+ * then emits no BL and reads the result from r0, as the stack machine does. */
+static int rme_inline_builtin(AsmBuffer *b, const char *name) {
+    if (ark_streq(name, "__nop"))                     asmbuf_puts(b, "    NOP\n");
+    else if (ark_streq(name, "__isb"))                asmbuf_puts(b, "    ISB SY\n");
+    else if (ark_streq(name, "__dsb"))                asmbuf_puts(b, "    DSB SY\n");
+    else if (ark_streq(name, "__dmb"))                asmbuf_puts(b, "    DMB SY\n");
+    else if (ark_streq(name, "__memory_changed") ||
+             ark_streq(name, "__schedule_barrier") ||
+             ark_streq(name, "__force_stores"))       ;   /* compiler barrier */
+    else if (ark_streq(name, "__disable_irq"))        asmbuf_puts(b, "    CPSID i\n");
+    else if (ark_streq(name, "__enable_irq"))         asmbuf_puts(b, "    CPSIE i\n");
+    else if (ark_streq(name, "__wfi"))                asmbuf_puts(b, "    WFI\n");
+    else if (ark_streq(name, "__wfe"))                asmbuf_puts(b, "    WFE\n");
+    else if (ark_streq(name, "__sev"))                asmbuf_puts(b, "    SEV\n");
+    else if (ark_streq(name, "__clz"))                asmbuf_puts(b, "    CLZ r0, r0\n");
+    else if (ark_streq(name, "__rbit"))               asmbuf_puts(b, "    RBIT r0, r0\n");
+    else if (ark_streq(name, "__arkcc_crit_save")) {
+        asmbuf_puts(b, "    MRS r0, PRIMASK\n");
+        asmbuf_puts(b, "    CPSID i\n");
+    }
+    else if (ark_streq(name, "__arkcc_crit_restore")) asmbuf_puts(b, "    MSR PRIMASK, r0\n");
+    else return 0;
+    return 1;
+}
+
 static void rme_ldr_off(AsmBuffer *b, const char *mn, int rd, int off) {
     char t[64];
     snprintf(t, sizeof t, "    %s r%d, [sp, #%d]\n", mn, rd, off);
@@ -6091,6 +6161,10 @@ static void rme_save_list(char *out, size_t cap, int mask, const char *last) {
             if (!(mask & (1 << i))) {
                 n += snprintf(out + n, cap - (size_t)n, "%sr%d",
                               used ? ", " : "", rme_pool[i]);
+                /* the pad is a slot too: without this the list ends
+                 * `{r4lr}` -- one register, no separator, and an assembler
+                 * error at best / a misread list at worst */
+                used++;
                 break;
             }
     }
@@ -6365,7 +6439,16 @@ static int rme_eligible(const IrFunc *f, const RInst *ins, int n) {
     if (f->ret_type && (f->ret_type->kind == TYPE_STRUCT ||
                         f->ret_type->kind == TYPE_UNION ||
                         f->ret_type->kind == TYPE_FLOAT ||
-                        f->ret_type->kind == TYPE_DOUBLE)) return rme_no("rettype");
+                        f->ret_type->kind == TYPE_DOUBLE ||
+                        /* A 64-bit result leaves in r0:r1, and IR_RETURN
+                         * carries no width: the builder would pop one word
+                         * and the caller would read whatever r1 held
+                         * (`long long g(char *q){ return (long long)q; }`
+                         * returned 0 from a value form that materialised
+                         * the low word and nothing else).  The 64-bit IR
+                         * ops are refused below; the return width is not an
+                         * op, so it is refused here. */
+                        f->ret_type->kind == TYPE_LLONG)) return rme_no("rettype");
     if (f->name && ark_streq(f->name, "Reset_Handler")) return rme_no("reset_handler");
     for (i = 0; i < f->param_count; i++) {
         const Type *t = f->param_types ? f->param_types[i] : 0;
@@ -7082,6 +7165,165 @@ static void bot2_count(const char *p, int len, int *ins, int *bytes)
 }
 #endif /* ARKCC_FEATURE_OPT_BOT2 */
 
+#if ARKCC_FEATURE_SSA_EMIT
+/* S80: destroy every value-form phi into one edge copy per predecessor.
+ *
+ * A join carries an RM_PHI with one argument per predecessor.  The emitter
+ * walks blocks in source layout and cannot fork a copy by condition, so the
+ * phi is replaced by one unconditional RM_PEDGE at the end of each
+ * predecessor block.  On a block with two successors the copy for the edge
+ * that is not taken is a dead write: a value is defined once, so the block
+ * the edge does not reach never reads this phi's home.
+ *
+ * Refusals are whole-function and cheap (return -1): a phi whose argument
+ * count disagrees with its block's predecessor count, an argument nobody
+ * filled in, a predecessor with no instruction to hang the copy on, or a
+ * result that does not fit the caller's array.
+ *
+ * The array is then rebuilt in source order (blocks by m->blk[].start, the
+ * order the emitter walks, relative order inside a block preserved):
+ * rme_liveness' defpos/lastuse are array indices, and the builder's worklist
+ * order is not a linearisation.
+ */
+static int rme_phi_edges(RInst *ins, int *pn, int max, const MirFunc *m)
+{
+    int n = *pn, nblk = m->blk_count;
+    int i, b, k, o, nphi = 0, ncopy = 0, nnew;
+    int *pend = 0, *ecnt = 0, *eoff = 0, *efill = 0;
+    int *edst = 0, *esrc = 0, *eblk = 0;
+    RInst *out = 0;
+
+    if (m == 0 || nblk <= 0) return -1;
+    for (i = 0; i < n; i++) if (ins[i].op == RM_PHI) nphi++;
+    if (nphi == 0) return 0;
+    pend = (int *)calloc((size_t)nblk, sizeof(int));
+    ecnt = (int *)calloc((size_t)nblk, sizeof(int));
+    eoff = (int *)calloc((size_t)nblk, sizeof(int));
+    efill = (int *)calloc((size_t)nblk, sizeof(int));
+    if (!pend || !ecnt || !eoff || !efill) goto fail;
+
+    /* Where a copy lands: at the last instruction of the predecessor block,
+     * which is its terminator when it has one (a branch still reads its
+     * operands and the flags, so the copies go in front of it). */
+    for (i = 0; i < nblk; i++) pend[i] = -1;
+    for (i = 0; i < n; i++) {
+        b = ins[i].blk;
+        if (b < 0 || b >= nblk) goto fail;
+        if (ins[i].op != RM_PHI) pend[b] = i;
+    }
+    for (i = 0; i < n; i++) {
+        const RInst *r = &ins[i];
+        if (r->op != RM_PHI) continue;
+        if (r->args == 0 || r->nargs <= 0 ||
+            r->nargs != m->blk[r->blk].pred_count) goto fail;
+        for (k = 0; k < r->nargs; k++) {
+            int pb = m->pred_list[m->blk[r->blk].pred_start + k];
+            if (pb < 0 || pb >= nblk) goto fail;
+            if (pend[pb] < 0) goto fail;      /* nothing to hang it on */
+            if (r->args[k] == RM_PHI_UNSET) goto fail;
+            ecnt[pb]++;
+            ncopy++;
+        }
+    }
+    nnew = n - nphi + ncopy;
+    if (ncopy <= 0 || nnew > max || nnew > 20000) goto fail;
+    edst = (int *)malloc((size_t)ncopy * sizeof(int));
+    esrc = (int *)malloc((size_t)ncopy * sizeof(int));
+    eblk = (int *)malloc((size_t)ncopy * sizeof(int));
+    out  = (RInst *)malloc((size_t)nnew * sizeof(RInst));
+    if (!edst || !esrc || !eblk || !out) goto fail;
+    o = 0;
+    for (b = 0; b < nblk; b++) { eoff[b] = o; o += ecnt[b]; }
+    for (i = 0; i < n; i++) {
+        const RInst *r = &ins[i];
+        if (r->op != RM_PHI) continue;
+        for (k = 0; k < r->nargs; k++) {
+            int pb = m->pred_list[m->blk[r->blk].pred_start + k];
+            int e = eoff[pb] + efill[pb]++;
+            edst[e] = r->dst;
+            esrc[e] = r->args[k];
+            eblk[e] = pb;
+        }
+    }
+
+    /* Rebuild, dropping the phis and slipping each block's copies in front of
+     * the instruction their slot names.  A phi's `args` is freed here: it was
+     * the only owner, and the phi itself does not survive. */
+    o = 0;
+    for (i = 0; i < n; i++) {
+        b = ins[i].blk;
+        if (pend[b] == i) {
+            for (k = 0; k < ecnt[b]; k++) {
+                int e = eoff[b] + k;
+                RInst *d = &out[o++];
+                memset(d, 0, sizeof *d);
+                d->op = RM_PEDGE;
+                d->defs_dst = 1;
+                d->dst = edst[e];
+                d->src[0] = esrc[e];
+                d->nsrc = 1;
+                d->line = ins[i].line;
+                d->blk = eblk[e];
+            }
+            pend[b] = -1;               /* copies of this block are in */
+        }
+        if (ins[i].op == RM_PHI) {
+            if (ins[i].args) free(ins[i].args);
+            continue;
+        }
+        out[o++] = ins[i];
+    }
+    for (b = 0; b < nblk; b++)
+        if (ecnt[b] > 0 && pend[b] >= 0) goto fail;    /* copies never placed */
+    if (o != nnew) goto fail;
+
+    /* Source order.  Each block's instructions are still one contiguous run
+     * (copies were inserted inside the run they belong to); order the runs by
+     * where the block starts in the source. */
+    {
+        int *ord = (int *)malloc((size_t)nblk * sizeof(int));
+        RInst *lin = (RInst *)malloc((size_t)nnew * sizeof(RInst));
+        int t;
+        if (!ord || !lin) {
+            free(ord); free(lin);
+            goto fail;
+        }
+        for (b = 0; b < nblk; b++) ord[b] = b;
+        for (t = 1; t < nblk; t++) {        /* insertion sort by IR start */
+            int v = ord[t], q = t - 1;
+            while (q >= 0 && m->blk[ord[q]].start > m->blk[v].start) {
+                ord[q + 1] = ord[q];
+                q--;
+            }
+            ord[q + 1] = v;
+        }
+        o = 0;
+        for (t = 0; t < nblk && o < nnew; t++) {
+            b = ord[t];
+            for (i = 0; i < nnew; i++)
+                if (out[i].blk == b) { lin[o++] = out[i]; if (o > nnew) break; }
+        }
+        if (o != nnew) {                    /* a block id outside the map */
+            free(ord); free(lin);
+            goto fail;
+        }
+        memcpy(out, lin, (size_t)nnew * sizeof(RInst));
+        free(ord); free(lin);
+    }
+
+    memcpy(ins, out, (size_t)nnew * sizeof(RInst));
+    *pn = nnew;
+    free(out); free(edst); free(esrc); free(eblk);
+    free(pend); free(ecnt); free(eoff); free(efill);
+    return 0;
+
+fail:
+    free(out); free(edst); free(esrc); free(eblk);
+    free(pend); free(ecnt); free(eoff); free(efill);
+    return -1;
+}
+#endif /* ARKCC_FEATURE_SSA_EMIT */
+
 /* Emit one function in register-machine form into `b`.  Returns 1 when the
  * function was taken, 0 when it was left to the stack machine (nothing is
  * written in that case). */
@@ -7122,18 +7364,29 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
         }
         {
             /* The value form merges a join with an RM_PHI that names one
-             * argument per predecessor, and the emitter has no place to put
-             * the copy: it emits in source layout and a predecessor with two
-             * successors cannot fork its copy by condition.  Materialising
-             * those copies needs edge blocks, which this slice does not
-             * build, so a join is refused whole rather than left reading a
-             * register nobody wrote -- the function keeps the stack
-             * machine's text, which is correct by construction. */
+             * argument per predecessor, and the emitter has no register in
+             * which to hold "copy only when this edge is taken".  S80 turns
+             * every phi into one unconditional RM_PEDGE hung at the end of
+             * each predecessor (an untaken edge's copy is a dead write: a
+             * value is defined once, so nobody reads it on the other path).
+             * That rewrite is only taken under -fopt-bot2, where an incumbent
+             * stack text exists to absorb any function the rewrite makes
+             * worse; the bare -fopt-ssaemit arm keeps refusing a join whole,
+             * which is why its gate pins do not move.  A function that
+             * cannot be rewritten (a predecessor with no instruction to hang
+             * the copy on, a phi whose arguments do not match its edges)
+             * keeps the stack machine's text, which is correct by
+             * construction. */
             int q;
             for (q = 0; q < n; q++) if (ins[q].op == RM_PHI) break;
-            if (q < n) {
+            if (q < n && !g_config.enable_opt_bot2) {
                 if (sse_dbg_on())
                     fprintf(stderr, "ssa-refuse %s: value-form phi\n", f->name);
+                goto done;
+            }
+            if (q < n && rme_phi_edges(ins, &n, cap, &m) != 0) {
+                if (sse_dbg_on())
+                    fprintf(stderr, "ssa-refuse %s: phi edges\n", f->name);
                 goto done;
             }
         }
@@ -7264,6 +7517,24 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
         } else if (r->op == RM_PARAM) {
             if (r->dst >= 0 && F.spill[r->dst] >= 0)
                 rme_str_off(&tb, rme_st_mn(w), aren, F.spill[r->dst]);
+            else if (r->val >= 0 && r->val <= 4095) {
+                /* The parameter's *value* got no location (its live range is
+                 * empty) because the body reads the argument image from the
+                 * frame instead -- `int f(int a, int b){ return b; }` after
+                 * copy propagation leaves v_b dead and the read of slot 8 in
+                 * its place.  The incoming register still has to land in that
+                 * slot, or the body loads a word nobody wrote (S80: the C11
+                 * atomic helpers read back argument 2 from [sp,#8] and got
+                 * zero).  Only store when the body really reads the slot, so an
+                 * unused parameter costs nothing. */
+                int k2, reads = 0;
+                for (k2 = 0; k2 < n && !reads; k2++)
+                    if (ins[k2].name == 0 &&
+                        (ins[k2].op == RM_LOAD || ins[k2].op == RM_STORE) &&
+                        (int)ins[k2].val == (int)r->val) reads = 1;
+                if (reads)
+                    rme_str_off(&tb, rme_st_mn(w), aren, (int)r->val);
+            }
         } else if (r->val >= 0 && r->val <= 4095) {
             rme_str_off(&tb, rme_st_mn(w), aren, (int)r->val);
         }
@@ -7509,8 +7780,10 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
                     snprintf(t, sizeof t, "    MOV r%d, #0\n", j);
                 asmbuf_puts(&tb, t);
             }
-            snprintf(t, sizeof t, "    BL %s\n", r->name);
-            asmbuf_puts(&tb, t);
+            if (!rme_inline_builtin(&tb, r->name)) {
+                snprintf(t, sizeof t, "    BL %s\n", r->name);
+                asmbuf_puts(&tb, t);
+            }
             if (r->defs_dst && r->dst >= 0) {
                 if (F.reg[r->dst] >= 0) {
                     snprintf(t, sizeof t, "    MOV r%d, r0\n", rme_pool[F.reg[r->dst]]);
@@ -27440,30 +27713,55 @@ static void pass2_a(ArmAsm *a) {
             int rd = parse_reg_a(&p);
             int imm;
             eat_comma_a(&p);
-            imm = parse_imm_a(&p) & 0xFFFF;
-            {
-                unsigned ii = (imm >> 11) & 1;
-                unsigned imm4 = (imm >> 12) & 0xF;
-                unsigned imm3 = (imm >> 8) & 0x7;
-                unsigned imm8 = imm & 0xFF;
-                unsigned hi = 0xF240u | (ii << 10) | imm4;
-                unsigned lo = (imm3 << 12) | ((rd & 0xF) << 8) | imm8;
-                out16(a, hi); out16(a, lo);
+            if (*p != '#') {
+                /* MOVW writes an immediate into Rd; there is no register form,
+                 * and parsing one as immediate 0 encoded a different
+                 * instruction without a word of complaint. */
+                diag_tool(DIAG_SEV_ERROR, "arkcc",
+                          "MOVW takes an immediate operand, 'MOVW <Rd>, #<imm16>'; "
+                          "a register operand has no MOVW encoding",
+                          0, 0, 0, 0, 0, 0);
+                a->hard_errors++;
+                out16(a, 0xBF00); out16(a, 0xBF00);
+            } else {
+                imm = parse_imm_a(&p) & 0xFFFF;
+                {
+                    unsigned ii = (imm >> 11) & 1;
+                    unsigned imm4 = (imm >> 12) & 0xF;
+                    unsigned imm3 = (imm >> 8) & 0x7;
+                    unsigned imm8 = imm & 0xFF;
+                    unsigned hi = 0xF240u | (ii << 10) | imm4;
+                    unsigned lo = (imm3 << 12) | ((rd & 0xF) << 8) | imm8;
+                    out16(a, hi); out16(a, lo);
+                }
             }
         }
         else if (strieq_a(first, "MOVT")) {
             int rd = parse_reg_a(&p);
             int imm;
             eat_comma_a(&p);
-            imm = parse_imm_a(&p) & 0xFFFF;
-            {
-                unsigned ii = (imm >> 11) & 1;
-                unsigned imm4 = (imm >> 12) & 0xF;
-                unsigned imm3 = (imm >> 8) & 0x7;
-                unsigned imm8 = imm & 0xFF;
-                unsigned hi = 0xF2C0u | (ii << 10) | imm4;
-                unsigned lo = (imm3 << 12) | ((rd & 0xF) << 8) | imm8;
-                out16(a, hi); out16(a, lo);
+            if (*p != '#') {
+                /* Same as MOVW above.  This is the line the far-offset walk
+                 * used to manufacture ('MOVT r6, ip'); the walk no longer
+                 * emits it, and the encoder now refuses it if anything else
+                 * ever does. */
+                diag_tool(DIAG_SEV_ERROR, "arkcc",
+                          "MOVT takes an immediate operand, 'MOVT <Rd>, #<imm16>'; "
+                          "a register operand has no MOVT encoding",
+                          0, 0, 0, 0, 0, 0);
+                a->hard_errors++;
+                out16(a, 0xBF00); out16(a, 0xBF00);
+            } else {
+                imm = parse_imm_a(&p) & 0xFFFF;
+                {
+                    unsigned ii = (imm >> 11) & 1;
+                    unsigned imm4 = (imm >> 12) & 0xF;
+                    unsigned imm3 = (imm >> 8) & 0x7;
+                    unsigned imm8 = imm & 0xFF;
+                    unsigned hi = 0xF2C0u | (ii << 10) | imm4;
+                    unsigned lo = (imm3 << 12) | ((rd & 0xF) << 8) | imm8;
+                    out16(a, hi); out16(a, lo);
+                }
             }
         }
         else if (strieq_a(first, "VLDMIA") || strieq_a(first, "VLDM") ||

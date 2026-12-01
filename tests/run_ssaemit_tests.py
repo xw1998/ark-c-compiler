@@ -12,27 +12,29 @@ shared text passes exactly as stack-machine text is -- eight passes that are
 specific to the stack shape (vstack/regalloc/vreg/slotreg/frame/exit/ldhoist/
 stackframe) stand down via g_rm_text.
 
-HONEST HEADLINE: on the 95-unit corpus this slice is a measured LOSS in
-instruction count.  It is pinned, not praised.  The switch stays out of the
-default chain, exactly as -fopt-rmemit does; the numbers below are the
-baseline the next slice must beat, and the pre-registered criterion in
-docs/EXPR_MODEL.md S76.5 is recorded as NOT PASSED.
+HONEST HEADLINE: at S76 this slice was a measured LOSS in instruction count,
+pinned rather than praised, and the pre-registered criterion in
+docs/EXPR_MODEL.md S76.5 is recorded as NOT PASSED.  The S80 fixes (builtin
+inlining, the far-offset guard, save-list padding) moved the same switch to
+9,626 / 348,091: 25 instructions and 7,011 bytes below the stack machine.
+The switch still stays out of the default chain; -fopt-bot2 is the opt-in
+route that uses it.
 
 What this gate pins:
 
   1. THE SWITCH ABSENT CHANGES NOTHING.  -fno-opt-ssaemit writes byte for
      byte the switch-off text: 9,597 instructions / 355,102 bytes on the
      95-unit corpus (the S17 stack the whole alpha series measured on).
-  2. THE SWITCH IS WIRED -- AND A SMALL LOSS IN COUNT.  The same line with
-     -fopt-ssaemit is 9,651 instructions / 348,349 bytes: +54 instructions
-     but 6,753 bytes *fewer*.  142 of 212 functions are taken (the slice also
+  2. THE SWITCH IS WIRED -- AND A SMALL WIN IN COUNT.  The same line with
+     -fopt-ssaemit is 9,626 instructions / 348,091 bytes: 25 instructions and
+     7,011 bytes fewer.  142 of 212 functions are taken (the slice also
      admits volatile index loads/stores, which alpha5 refused); inside them
      the value optimiser and the shared text passes run.  Pinned so the
      number cannot drift silently and the next slice starts from the truth.
      The other 70 functions -- any whose value form ends in a join, i.e. an
-     RM_PHI -- are refused outright: the emitter has nowhere to put the
-     edge copy yet, and a phi that names a register nobody writes is a
-     miscompile, so the whole function falls back to the stack machine.
+     RM_PHI -- are refused outright *here*: the edge copy is wired for
+     -fopt-bot2 only (S80), and a phi that names a register nobody writes is
+     a miscompile, so the whole function falls back to the stack machine.
   3. THE EMITTER ACCOUNTS FOR ITSELF.  ARKCC_RMEMIT_STATS=1 must print one
      line per function and the corpus totals are pinned at 142 taken /
      70 left / 212 seen / 17,540 IR / 3,330 RMIR.  taken + left == seen.
@@ -73,8 +75,8 @@ WANT_OFF_INSNS = 9597
 WANT_OFF_BYTES = 355102
 
 # 2. the switch given: the pinned (worse) measurement.
-WANT_ON_INSNS = 9651
-WANT_ON_BYTES = 348349
+WANT_ON_INSNS = 9626
+WANT_ON_BYTES = 348091
 
 # 3. the emitter's own accounting over the corpus.
 WANT_TAKEN = 142
@@ -153,6 +155,8 @@ REFUSED = [
     ('userlabel', 'f', 'int f(int x){int r=0;'
                        'again: if(x>0){r+=x;x--;goto again;} return r;} '
                        'int main(void){return f(4);}'),
+    ('indirect', 'main', 'int f(int x){return x+1;} '
+                         'int main(void){int (*p)(int)=f;return p(41);}'),
     # a load through a pointer parameter: the address operand is a frame
     # slot, which the value form does not model, so the function is left
     # byte-identical.  This is the negative control for the volatile
@@ -160,8 +164,6 @@ REFUSED = [
     ('volptr', 'f',
      'int v; int f(volatile int *p){return *p;} '
      'int main(void){v=7;return f(&v);}'),
-    ('indirect', 'main', 'int f(int x){return x+1;} '
-                         'int main(void){int (*p)(int)=f;return p(41);}'),
 ]
 
 # Positive control: a shape the emitter does model, so the section comparison

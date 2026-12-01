@@ -8717,3 +8717,193 @@ edge slots compiled into `MirFunc` or an edge walk); (3) `GETARG` parameter
 promotion; (4) address-chain folding.  No more emission-level micro-optimisation
 until coverage is at least 95%.
 
+
+## 79. S80: phi edge copies wired into best-of-two, and five real defects fixed on the way (2026-12-01, recorded after the run; `-fopt-bot2`)
+
+### 79.1 What this slice did
+
+78.6 fixed the order of the next slices as "coverage first", and the first item
+was **phi edge copies** (fully designed in 77.2).  This slice lands them, but
+**only on the `-fopt-bot2` per-function comparison path** (why, see 79.3).
+
+Along the way five **real defects** surfaced -- not optimisation opportunities --
+each with crash-or-wrong-answer evidence.  All five are fixed at the root cause,
+following "rather report an error than give a wrong answer".  See 79.4.
+One further change that *would* have widened coverage was **measured, rejected
+and reverted**; see 79.5, which is this slice's most important negative result.
+
+### 79.2 Readings (95-unit corpus, whole-text accounting)
+
+| Arm | Instructions | Bytes |
+|---|---:|---:|
+| Stack machine (`-fno-opt-bot2`, = the OFF IS OFF pin) | 9,597 | 355,102 |
+| `-fopt-rmemit` | 9,648 | 354,745 |
+| `-fopt-ssaemit` | 9,626 | 348,091 |
+| **`-fopt-bot2`** | **9,306** | **344,351** |
+
+**-291 instructions (-3.03%), -10,751 bytes**, monotone per function (79.6).
+`-fopt-ssaemit` on its own also moves from S76's 9,651 / 348,349 to
+9,626 / 348,091 (-25 instructions / -7,011 bytes, same coverage: 142 / 212);
+that is the 79.4 fixes paying out.
+
+> **The 9,489 / 349,870 in the 78 table is void.**  Reason in 79.7: that reading
+> was taken on text that the rewrite in 79.4(1) had corrupted, and corrupted
+> code was counted as "shorter".  The table above is the only valid baseline.
+
+### 79.3 Why phi edge copies hang off bot2 only
+
+A phi needs a `MOV dst, src` at the end of **every incoming edge**.  It is
+implemented in `rme_phi_edges()`: each phi becomes an `RM_PEDGE` pseudo-op, the
+copies are reordered onto their owning edge by the target block's
+`m->blk[].start` source order, and any failure **rejects the whole function**
+back to the stack text.
+
+It is only called when `enable_opt_bot2` is set, because:
+
+- bot2 is a **per-function best-of-two**: if the value form comes out longer, or
+  is rejected, it is rolled back byte for byte and the incumbent always holds.
+  A gap in the edge copies on some CFG shape costs that function its **gain**,
+  never its **correctness**;
+- `-fopt-ssaemit` on its own has **no rollback**.  An edge-copy gap there goes
+  straight into the final object, so the ssaemit contract stays exactly as it
+  was: **any function ending in a phi is rejected outright**.
+
+The gate is a deliberate trade, not unfinished work: first run the risky path
+inside a cage that has a safety net, and only then argue about opening it for
+ssaemit on its own.
+
+### 79.4 The five real defects
+
+| # | Defect | Evidence | Fix |
+|---|---|---|---|
+| 1 | The far-offset pass decided "this is a frame offset" from "the text contains `r6, #<n>` with n>4095", so it latched onto `MOVT r6, #8192` (the high half of an address) and rewrote it into something else | `setjmp_longjmp` crashed under `-fopt-bot2` with `UC_ERR_INSN_INVALID pc 0x8000558`; the assembly contained `MOVT r6, ip` | New `ark_line_has_frame_base()`: check first that the mnemonic is a base+offset form (`LDR/LDRB/LDRH/LDRSB/LDRSH/STR/STRB/STRH/ADD/SUB/ADDW/SUBW`); otherwise copy the line through untouched |
+| 2 | The assembler parsed `MOVW`/`MOVT` operands with `parse_imm_a`, read a register operand as 0, and **silently encoded a different instruction** | Same case: `MOVT r6, ip` was accepted while the size pass had already counted the next instruction, so the whole code stream shifted | The operand must start with `#`; otherwise `diag_tool` reports `MOVW/MOVT takes an immediate operand`, bumps `hard_errors`, and emits a `0xBF00` placeholder.  **Accepting an unencodable form is deeper than a miscompile** |
+| 3 | Builtins (`__nop/__isb/__dsb/__dmb/__disable_irq/__enable_irq/__wfi/__wfe/__sev/__clz/__rbit/__arkcc_crit_save/__arkcc_crit_restore`) were recognised as instructions only on the **stack-machine** path; the value form went through `RM_CALL` and emitted a plain `BL` while no symbol of that name exists | Under bot2, `atomic_rmw` / `atomic_nested_mask` failed to link with `unresolved symbol "__arkcc_crit_save"/"__arkcc_crit_restore"` | New `rme_inline_builtin()` called before `RM_CALL`, inlining each one exactly as the stack text does (`CPSID i`, `MRS/MSR PRIMASK`, `CLZ r0,r0`, ...); returns 0 when nothing matches, so a real call still gets its `BL` |
+| 4 | Missing parameter homing: when the value form decides a parameter is dead outside its live range (`reg=-1 spill=-1`), the body reads the parameter image slot `[sp,#8]` -- but **the emitter never stored the incoming r1 into that slot** | `atomic_rmw` returned 1 instead of the fetched value (`__arkcc_fadd_i` read a word nobody had written) | Parameter homing now adds "if there is no location and the body really reads that slot (scan `RM_LOAD/RM_STORE` for `val==slot`), store `STR rN, [sp,#slot]`", so an unused parameter does not get a dead `STR` |
+| 5 | The pad branch of `rme_save_list()` reserved a slot without advancing `used++`, so a later save overwrote the reserved slot | Frame layout did not match the "reserved then used" contract | The pad branch now does `used++` |
+
+Defects 1 and 2 are worth one line together: a **text pass misjudging** and an
+**assembler accepting an unencodable operand** are two halves of the same crash,
+and fixing only one hides the other.  After both, `sj.s` goes from
+`MOVW r6,#4 / MOVW ip,#8192 / MOVT ip,#0 / MOVT r6, ip` to
+`MOVW r6,#4 / MOVT r6,#8192`, and `setjmp_longjmp` turns from a crash to `[ok]`.
+
+### 79.5 The change that was measured, rejected and reverted: width-0 slots (the important negative result)
+
+When `ark_rmir_slot_ok()` decides which frame slots may become values, it
+normalises `aux==0` (width 0) to four bytes for `IR_STORE` but not for
+`IR_PUSH_VAR` / `IR_GETARG`.  So a **pointer parameter or pointer local** -- a
+width-0 access -- was judged "not this form's business", and the whole slot
+stayed in memory.
+
+Extending the normalisation to all three ops does read better:
+
+| | Instructions | Bytes |
+|---|---:|---:|
+| After the revert (current) | 9,306 | 344,351 |
+| With the extension | **9,135** | **337,424** |
+| Difference | **-171** | **-6,927** |
+
+**It was reverted anyway**, because it also rewrites the SSA slot census frozen
+in section 66:
+
+| section 66 pin | After the revert (= the pin) | With the extension |
+|---|---:|---:|
+| phi slots | 577 | 683 |
+| reads the value form elides | 400 | 1,234 |
+| LOADs left | 871 | 78 |
+| paper floor | 6,833 | 6,248 |
+
+Those nine pins are the record of the α4b experiment that was **already
+adjudicated** (its D4/D5 criteria are built on exactly these numbers).  Changing
+them inside an unrelated slice is changing the accounting after the run -- the
+one thing the discipline forbids.  So this slice **reverts**, and records it as
+the next slice's first opportunity: to bank those 171 instructions one must
+**pre-register a new slice that states how the slot census changes and how the
+D5 criterion is re-derived**, and only then touch the code.
+
+### 79.6 Per-function invariant
+
+All 212 functions covered (no missing), compared per function after normalising
+literal-pool label indices:
+
+| Result | Functions |
+|---|---:|
+| shorter | 86 |
+| equal | 126 |
+| **longer** | **0** |
+
+"No function may grow" is still the whole reason the switch exists, and it is
+pinned as a gate (`make test-bot2`).
+
+### 79.7 Why the old baseline must be discarded
+
+The misjudgement in 79.4(1) rewrote every `MOVT rd, #imm16` in value-form text
+into a four-line inflated sequence, one line of which was an illegal
+instruction.  S79's reading was taken after that step:
+
+- on some functions the value-form text was inflated, the per-function
+  comparator judged it worse and **rolled back to the stack machine**;
+- on others it was corrupted without growing, and was **counted as shorter**.
+
+Mixed together they gave a set of numbers that was **both flattering and false**
+(9,489 / 349,870).  After the fix the same accounting gives 9,306 / 344,351.
+
+### 79.8 Semantics
+
+`tests/arm_exec/run_arm_exec.py --extra=-fopt-bot2`: **40 `[ok]` / 0 failure**,
+including the cases this slice touches directly -- `setjmp_longjmp`,
+`atomic_rmw`, `atomic_nested_mask`, `ptr_llong_arg`.  The `--selfcheck` negative
+control passes.
+
+### 79.9 Verdict and the next slice
+
+`-fopt-bot2` **still meets** the S76 pre-registered criterion (a 1% win for the
+slice), and S80 pushes it to **-3.03%**.  It is still a **skeleton**: 3% does
+nothing for a 41% gap.  The value is in **coverage**: those 42 functions are now
+inside the comparator, so every later improvement to either emitter is banked
+automatically, or rolled back automatically.
+
+Next slice, ordered by opportunity: (1) **width-0 slot normalisation** (79.5,
+measured at -171 instructions / -6,927 bytes, needs section 66's census
+re-registered first); (2) `GETARG` parameter promotion; (3) address-chain
+folding; (4) splitting edge blocks (needs a change to the block-layout
+contract).  No emission-level micro-optimisation until coverage is at least 95%.
+
+## 80. S81 pre-registration: normalising slot width 0 (turning the S79.5 negative result positive) (frozen before implementation, 2026-12-01)
+
+### 80.1 Why this is opened again
+
+The change recorded in §79.5 measured **better** (-171 instructions / -6,927 bytes).  It was reverted for one reason only: it rewrote nine pins that §66 had frozen, inside the same slice, which is precisely "changing the criterion after the run".  This slice writes down **how the census will move and how the criterion is redefined** *first*, and only then touches the code.  §79.5 is therefore not an endpoint but an opportunity that needed re-registration.
+
+### 80.2 The single change
+
+`ark_rmir_slot_ok()`: a slot width of `aux & 0xFF == 0` on `IR_PUSH_VAR` / `IR_GETARG` is normalised to 4 bytes, matching what `IR_STORE` already does.  No new switch, no other logic touched.  The normalisation only turns "width unknown" from "refused" into "treated as a word"; the `w != 4 || volatile || complex || slot64` refusals stay exactly as they are.
+
+### 80.3 The criteria (frozen before the run, unchanged after)
+
+1. `-fopt-bot2` must not be longer than **9,306 instructions / 344,351 bytes**, and must save at least **100** instructions; **no function may grow** across the 212 (per-function comparator).
+2. `-fopt-ssaemit` must not be worse than **9,626 / 348,091**; the number of functions it takes over must stay at or above **142**.
+3. `tests/arm_exec/run_arm_exec.py --extra=-fopt-bot2` and the baseline must both be **40 `[ok]` / 0 failure**; `--selfcheck` must still be able to fail.
+4. `make test-bot2`, `test-ssaemit`, `test-rmemit` and `test-rmir` all green.
+5. **The §66 census pins are re-frozen.**  This slice explicitly permits `tests/run_rmir_tests.py`'s slot-census pins to be set to the **measured** values: the census *describes* the current mask, it is not a criterion.  §66.4's D5 threshold (6,900 over a paper floor of 6,833) is **withdrawn**: it was tied to the strict mask's floor and the alpha-4 experiment that depended on it is closed as `not_passed_as_frozen`.  The new paper floor is recorded for the record only and is no longer a gate.
+
+   Point 5 is exactly why §79.5 was reverted.  Registering it here, before the run, is what makes this a re-registration rather than a post-hoc change of criterion.
+
+### 80.4 Predictions (written down before the run, allowed to miss and to be recorded honestly)
+
+| Reading | Now | Predicted |
+|---|---:|---:|
+| bot2 instructions / bytes | 9,306 / 344,351 | **9,135 / 337,424** |
+| ssaemit instructions | 9,626 | **9,502** |
+| ssaemit functions taken | 142 | **144** |
+| census: phi slots | 577 | **683** |
+| census: value-form reads elided | 400 | **1,234** |
+| census: residual LOAD | 871 | **78** |
+| census: paper floor | 6,833 | **6,248** |
+
+All seven come from the same-methodology trial in §79.5.  **If the run disagrees, the run is judged against 80.3 and the prediction is not edited**; a miss gets recorded as a miss.
+
+### 80.5 Semantic risk and what refutes it
+
+Treating width 0 as a word can hide a genuinely non-word object (a bit-field, a struct member, a `long long`).  What refutes it: the `IR_AUX_SLOT64` / `complex` / `volatile` refusals are untouched, the eight value-form semantic fixtures run, and all forty `arm_exec` cases (including `ptr_llong_arg`, `setjmp_longjmp` and the four atomic cases) run in both arms.  One wrong answer reverts the change; a better reading never buys a wrong answer.

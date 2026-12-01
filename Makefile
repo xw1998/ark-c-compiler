@@ -484,7 +484,7 @@ test-ssaemit: $(ARKCC)
 # machine (the incumbent) and the SSA value form.  Emits both, keeps the
 # shorter on final text, keeps the incumbent on a tie -- so the switch cannot
 # regress a function.  Pins OFF IS OFF byte for byte, the corpus measurement
-# (9,597 -> 9,489 instructions, -1.13%), per-function monotonicity over all
+# (9,597 -> 9,306 instructions, -3.03%), per-function monotonicity over all
 # 212 functions, eight executed fixtures in both arms, a user-assembly
 # function left untouched, and the crop.
 test-bot2: $(ARKCC)

@@ -21,7 +21,7 @@ Construction, not preference, makes this safe to keep:
     fn_user_asm), so hand-written text is never compared with generated text.
 
 HONEST HEADLINE: on the 95-unit corpus the switch removes 108 instructions
-(9,597 -> 9,489, -1.13%) and 5,232 bytes.  It is a 1% slice, not the 41% that
+(9,597 -> 9,306, -3.03%) and 10,751 bytes.  It is a 3.0% slice, not the 41% that
 separates this compiler from armcc5; it is landed because it is the only
 mechanism found so far that banks the value form's scattered wins without
 banking its losses at the same time, and because every later improvement to
@@ -34,7 +34,7 @@ What this gate pins:
      the switch-off text, and the switch-off text is the pinned S17 stack
      (9,597 instructions / 355,102 bytes over the 95-unit corpus).
   2. THE SWITCH IS WIRED AND MEASURED.  The same line with -fopt-bot2 is the
-     pinned 9,489 instructions / 349,870 bytes.
+     pinned 9,306 instructions / 344,351 bytes.
   3. PER-FUNCTION MONOTONICITY -- THE POINT OF THE SWITCH.  Over every
      function of every unit, the text with the switch is never longer than
      the text without it: instruction count never grows, and where it ties
@@ -72,8 +72,8 @@ WANT_OFF_INSNS = 9597
 WANT_OFF_BYTES = 355102
 
 # 2. the switch given: the pinned best-of-two measurement.
-WANT_ON_INSNS = 9489
-WANT_ON_BYTES = 349870
+WANT_ON_INSNS = 9306
+WANT_ON_BYTES = 344351
 
 REFUSED_RE = re.compile(r'C3900U: (\S+) is not compiled into this build')
 

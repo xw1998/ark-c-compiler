@@ -21,9 +21,11 @@ machine, and the corpus numbers below say so.  This gate pins five things:
      stack the whole alpha series measured on to.  If the wiring ever leaks,
      this is where it shows.
   2. THE SWITCH IS WIRED -- AND STILL A SMALL LOSS IN COUNT.  The same line
-     with -fopt-rmemit is 9,648 instructions / 354,707 bytes: +51
-     instructions, but 395 bytes *fewer* than the stack machine (the register
-     form trades count for width).  Coverage on this corpus is 23 of 212
+     with -fopt-rmemit is 9,648 instructions / 354,745 bytes: +51
+     instructions, but 357 bytes *fewer* than the stack machine (the register
+     form trades count for width).  (The S80 save-list padding fix moved the
+     byte count from 354,707 to 354,745: the pad slot now advances the slot
+     cursor, so the frame it reserves is the frame it uses.)  Coverage on this corpus is 23 of 212
      functions; inside those the emitter now folds constants into immediates,
      fuses a compare straight into its branch, and pushes only the registers
      the allocation used.  Pinned so the number cannot drift silently and the
@@ -74,7 +76,7 @@ WANT_OFF_BYTES = 355102
 
 # 2. the switch given: the pinned (worse) measurement.
 WANT_ON_INSNS = 9648
-WANT_ON_BYTES = 354707
+WANT_ON_BYTES = 354745
 
 # 3. the emitter's own accounting over the corpus.
 WANT_TAKEN = 23
