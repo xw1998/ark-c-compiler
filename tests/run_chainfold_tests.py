@@ -31,13 +31,13 @@ What this gate pins:
 
   1. OFF IS OFF.  All 95 translation units of the corpus, with the switch
      off, come out byte-identical to the same build with
-     `-fno-opt-chainfold`, and still total 10,106 instructions / 371,771
-     bytes (the S16 figure).
+     `-fno-opt-chainfold`, and still total 10,121 instructions / 372,056
+     bytes (the S16 figure, re-measured after the S83 L2 live-out fix).
   2. IT FIRES, AND ONLY BY THE RULE.  The whole corpus is compared line by
      line against the switch-off arm: every difference is either three lines
      `BNE` / `MOV|MOVW rD, #v` / `B` replaced by one `BEQ .Lcf_*`, or one
      inserted `.Lcf_*:` label line.  Nothing else is added, removed or
-     rewritten.  178 rewrites, 60 labels, 9,750 / 357,713 in total, and one
+     rewritten.  178 rewrites, 60 labels, 9,765 / 357,998 in total, and one
      translation unit affected (stm32f4xx_hal_dma_ex.c, 1,669 -> 1,313).
   3. INDEPENDENT RECONSTRUCTION.  `tests/cf_oracle.py` re-implements the rule
      from the text alone (no shared code, no shared constants with the
@@ -121,10 +121,10 @@ INC_DIRS = [os.path.join(ROOT, p) for p in [
 CORPUS_DIRS = ['examples/ark_test/Core/Src',
                'examples/ark_test/Drivers/STM32F4xx_HAL_Driver/Src']
 
-WANT_OFF_INSNS = 10113
-WANT_OFF_BYTES = 371880
-WANT_ON_INSNS = 9757
-WANT_ON_BYTES = 357822
+WANT_OFF_INSNS = 10121
+WANT_OFF_BYTES = 372056
+WANT_ON_INSNS = 9765
+WANT_ON_BYTES = 357998
 
 WANT_RUNS = 60
 WANT_REWRITE = 178
@@ -139,7 +139,7 @@ WANT_LAYERS = 249
 
 # The one translation unit the fold touches: insns / bytes, off -> on.
 TU_DMA = 'stm32f4xx_hal_dma_ex.c'
-WANT_TU = {TU_DMA: (1669, 70203, 1313, 56145)}
+WANT_TU = {TU_DMA: (1671, 70245, 1315, 56187)}
 
 WORKERS = 4
 

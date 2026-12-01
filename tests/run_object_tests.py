@@ -42,7 +42,7 @@ STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 # The units not listed emit no code at all.
 WANT_BYTES = {
     'stm32f4xx_hal_rcc.c': 4452,
-    'stm32f4xx_hal_dma_ex.c': 3822,
+    'stm32f4xx_hal_dma_ex.c': 3830,
     'stm32f4xx_hal_dma.c': 3722,
     'stm32f4xx_hal_rcc_ex.c': 1940,
     'stm32f4xx_hal_flash.c': 1848,
@@ -55,7 +55,7 @@ WANT_BYTES = {
     'stm32f4xx_hal_pwr.c': 732,
     'stm32f4xx_hal_pwr_ex.c': 716,
     'system_stm32f4xx.c': 380,
-    'main.c': 308,
+    'main.c': 320,
     'gpio.c': 128,
     'stm32f4xx_hal_msp.c': 64,
     'stm32f4xx_it.c': 50,

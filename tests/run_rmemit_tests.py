@@ -71,12 +71,12 @@ NOFLAG = ['-fno-opt-rmemit']
 STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 
 # 1. the switch absent: the pinned stack.
-WANT_OFF_INSNS = 9597
-WANT_OFF_BYTES = 355102
+WANT_OFF_INSNS = 9605
+WANT_OFF_BYTES = 355278
 
 # 2. the switch given: the pinned (worse) measurement.
-WANT_ON_INSNS = 9648
-WANT_ON_BYTES = 354745
+WANT_ON_INSNS = 9656
+WANT_ON_BYTES = 354921
 
 # 3. the emitter's own accounting over the corpus.
 WANT_TAKEN = 23

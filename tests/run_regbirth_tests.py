@@ -21,11 +21,11 @@ What this gate pins:
 
   1. OFF IS OFF.  All 95 translation units of the corpus, with both switches
      off, come out byte-identical to the same build with
-     `-fno-opt-birthdest -fno-opt-basefold`, and still total 10,281
-     instructions / 374,464 bytes (the S15 figure, re-measured after V-4
-     slice 1 widened `-fopt-deadins`).
+     `-fno-opt-birthdest -fno-opt-basefold`, and still total 10,297
+     instructions / 374,764 bytes (the S15 figure, re-measured after the S83
+     L2 live-out fix).
   2. IT FIRES, AND ONLY ON THE TWO SHAPES.  Four arms over the whole corpus
-     (both off / only A / only B / both).  The A arm changes exactly 158
+     (both off / only A / only B / both).  The A arm changes exactly 159
      instruction lines and every change is one `OP r0, ...` + `MOV rD, r0`
      pair collapsed into `OP rD, ...`; the B arm changes exactly 17 and every
      change is one `ADD rB, rX, #imm` + one access whose base moves from `rB`
@@ -45,7 +45,9 @@ What this gate pins:
      would widen a 16-bit encoding, a value that is still live, a base that is
      used again, an index that is rewritten in between, an offset that does
      not fit.  Two hand-written fixtures with the two "must not fire" shapes
-     come out identical in all four arms.
+     come out identical in all four arms (the comparison is scoped to the two
+     functions that carry those shapes; `main` in the same file may hold an
+     ordinary collapsible copy that has nothing to do with them).
   5. THE ANSWER DOES NOT CHANGE.  One emit-and-run fixture that exercises
      both shapes (four A sites, one B site) returns the same value and the
      same RAM snapshot in all four arms for 12 inputs; a sabotaged copy (one
@@ -115,11 +117,11 @@ WANT_TU = {TU_DMA: (1483, 43, 1, 44),
            TU_GPIO: (595, 25, 3, 28),
            TU_CORTEX: (571, 1, 0, 1)}
 
-WANT_OFF_INSNS = 10288
-WANT_OFF_BYTES = 374573
-WANT_A = 158
+WANT_OFF_INSNS = 10297
+WANT_OFF_BYTES = 374764
+WANT_A = 159
 WANT_B = 17
-WANT_BOTH = 175
+WANT_BOTH = 176
 
 WORKERS = 4
 
@@ -237,6 +239,28 @@ def label_line(lines, name):
         if ln.strip() == name + ':':
             return i
     return -1
+
+def func_text(text, name):
+    """The emitted text of one function: `.global <name>` .. `.size <name>`.
+
+    The must-not fixtures are compiled together with `main` and the startup
+    stub, and `main` may legitimately contain an ordinary collapsible copy
+    that has nothing to do with the two shapes under test.  Comparing the
+    whole file would then fail for a legal reason, so the check is scoped to
+    the functions that actually carry the must-not shapes.
+    """
+    lines = text.splitlines(True)
+    start = end = -1
+    for i, ln in enumerate(lines):
+        s = ln.strip()
+        if start < 0 and s == '.global ' + name:
+            start = i
+        elif start >= 0 and s.startswith('.size ' + name + ','):
+            end = i + 1
+            break
+    if start < 0 or end <= start:
+        return None
+    return ''.join(lines[start:end])
 
 def mem_of(ops):
     """(Rd, Rb, off) of `Rd, [Rb]` / `Rd, [Rb, #off]`, else None."""
@@ -825,9 +849,19 @@ def main():
                 break
             texts[tag] = txt
         if texts:
-            check(all(texts[t] == texts['off'] for t in ('a', 'b', 'c')),
+            bodies = {}
+            found = True
+            for t in ('off', 'a', 'b', 'c'):
+                parts = [func_text(texts[t], n) for n in ('fa', 'fb')]
+                if any(p is None for p in parts):
+                    found = False
+                    bodies[t] = ''
+                else:
+                    bodies[t] = ''.join(parts)
+            check(found and all(bodies[t] == bodies['off']
+                                for t in ('a', 'b', 'c')),
                   'the two must-not shapes come out byte-identical in all '
-                  'four arms', '%d bytes' % len(texts['off']))
+                  'four arms', '%d bytes' % len(bodies['off']))
 
         # --- 5. the answer does not change --------------------------------
         if not HAVE_UNICORN:

@@ -108,8 +108,8 @@ QUIET_TUS = [os.path.join(HAL_SRC, 'stm32f4xx_hal_gpio.c'),
 # look idle.  Section 2 also pins what the stack does with deadins on.
 NODI = ['-fno-opt-deadins']
 DI_ON = ['-fopt-deadins']
-WANT_DI_INSNS_OFF = 1786
-WANT_DI_INSNS_BOTH = 1688
+WANT_DI_INSNS_OFF = 1788
+WANT_DI_INSNS_BOTH = 1690
 WANT_DI_INSNS_LOAD_ONLY = 98
 
 WANT_LOAD = 98
@@ -117,8 +117,8 @@ WANT_STAGE = 246
 WANT_BOTH = 344
 WANT_RELOADS = 146                 # `LDR Rd, [Rb]` / `[Rb, #0]`, Rd != Rb
 WANT_RESIDUAL_RELOADS = 48         # 146 in the function, 98 deleted
-WANT_INSNS_OFF = 2052
-WANT_INSNS_ON = 1708
+WANT_INSNS_OFF = 2054
+WANT_INSNS_ON = 1710
 
 STARTUP = """\
 void __arkcc_init_globals(void);

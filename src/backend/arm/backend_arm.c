@@ -2519,7 +2519,20 @@ static int lv_pass(AsmBuffer *b, int from, unsigned retmask, int af_only) {
                     if (cp_mentions(iv[j].op[v], d)) touched = 1;
                 }
                 samej = lv_same(b, ls, ll, &origj, j);
-                if (!(la[j] & lv_bit(d)) && !(wr & lv_bit(d))) {
+                /* rD must also be dead *out of the copy's own block*.
+                 * `la[j]` is the live-after of the consumer, and the consumer
+                 * sits in the same block as the MOV, so it says nothing about
+                 * the other successors of that block.  Measured (S83):
+                 *     PUSH {r4,...} / MOV r5,r1 / CBNZ r6,.L_0
+                 *     LDR r6,[r0,#0] / BEQ .L_1
+                 *   .L_0: LDR r6,[r4,#0]   <- r4 is live in from this edge
+                 * HAL_DMAEx_ChangeMemory: `MOV r4, r0` was deleted because
+                 * nothing later in its block read r4, and .L_0 -- another
+                 * successor of the same block -- then read a register nothing
+                 * wrote.  If rD is live out of the block, some successor reads
+                 * the old value and the definition cannot go. */
+                if (!(la[j] & lv_bit(d)) && !(wr & lv_bit(d)) &&
+                    (bof[i] < 0 || !(blk[bof[i]].out & lv_bit(d)))) {
                     /* L3 first: a zero index disappears from the address. */
                     if (iv[i].op[1][0] == '#' && !strcmp(iv[i].op[1], "#0") &&
                         rd & lv_bit(d)) {

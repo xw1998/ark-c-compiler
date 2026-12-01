@@ -9130,3 +9130,128 @@ One methodology error is recorded honestly as well: earlier in this round I comp
 ### 82.9 The ceiling has to be stated plainly
 
 `-fopt-bot2` 9,135 against armcc 5,619 (+62.5%); the RMIR value-form paper floor of 6,248 is still 629 above. Block placement (-226), literal caching (-181), trampoline/epilogue convergence (~-99 plus 258 related), constant-into-compare (~-190) add up to about **-700, roughly -7.6%**, still short of 5,619. **The conclusion is unchanged: matching armcc ultimately requires changing the IR / register allocation, not saving more instructions in the emitter.**
+
+## 83. S83 recorded: block placement is refuted by measurement; a real L2 miscompile was found and fixed while measuring (2026-12-01, recorded after the run; the miscompile fix stays, the block-placement code is reverted in full)
+
+Section 82.8 froze the criterion for S83 (block placement / trace layout). The work was implemented, then measured, and the measurement failed; and while working out *why* block placement made the text longer, a **pre-existing real miscompile** surfaced. It does not belong to S83, but it decides whether the S83 numbers can be believed at all. Under "rather an error than a wrong answer", the miscompile is fixed first, block placement is measured again, and then block placement is withdrawn under the pre-registration.
+
+### 83.1 The miscompile: L2 deletes a definition that a *different successor block* reads
+
+`HAL_DMAEx_ChangeMemory` used to emit this under `-fopt-ssaemit` (and under `-fopt-bot2`):
+
+```asm
+    PUSH {r4, r5, r6, r7, r8, lr}
+    SUB  sp, sp, #24
+    MOV  r5, r1
+    MOV  r6, r2
+    CBNZ r6, .L_HAL_DMAEx_ChangeMemory_0
+    LDR  r6, [r0, #0]          ; correct
+    ...
+.L_HAL_DMAEx_ChangeMemory_0:
+    LDR  r6, [r4, #0]          ; r4 was never written
+```
+
+so `hdma->Instance->M1AR = Address` stored to a garbage address. **This was not introduced here**: it has nothing to do with block placement and it is present at `e248b7a`.
+
+The cause is rule L2 of the text pass `ark_live_function` (`src/backend/arm/backend_arm.c`, `lv_pass`): the copy `MOV rD, rS` has exactly one consumer `j`, `j` sits in the **same block**, and the rule deleted the copy as soon as nothing after `j` read rD. But `la[j]` is the live-after *inside the block*, and rD had another reader in a *different successor block*:
+
+```
+lvdbg HAL_DMAEx_ChangeMemory: nb=4 nlab=3
+  b0 first=2 last=7 use=61f7 def=2070 in=61f7 out=20b0 succ=2,1
+  b1 first=8 last=12 use=0b0  def=0c4  in=20b0 out=2000 succ=3,-1
+  b2 first=14 last=17 use=0b0  def=0c4  in=20b0 out=2000 succ=3,-1
+```
+
+`MOV r4, r0` is in b0; b0's live-out is `0x20b0` (contains r4) and b2 (`.L_..._0`) has live-in `0x20b0` too. Delete the definition in b0 and b2 reads a register nothing wrote.
+
+Smallest switch combination that reproduces it (greedy minimisation with `tools/_shrink.py`): **`-fopt-cbz -fopt-live -fopt-peep`** — all three are required; no pair of them triggers it.
+
+### 83.2 The fix: rD must also be dead *out of* the copy's own block
+
+```c
+if (!(la[j] & lv_bit(d)) && !(wr & lv_bit(d)) &&
+    (bof[i] < 0 || !(blk[bof[i]].out & lv_bit(d)))) {
+```
+
+The argument needs no extra assumption: the consumer `j` is in the same block as the MOV, so if rD is live out of that block, whoever reads the old value must be in **another block**, and the MOV is its only definition — deleting it must break those reads. The check is conservative and completely reliable; the only cost is a few copies that are no longer removed (83.3).
+
+L3 (the zero-index fold) shares the same admission test and is tightened with it.
+
+Verification (`tools/_chkmis.py`, both arms must pass):
+
+| Arm | `MOV r4, r0` | `[r4, #0]` | `[r0, #0]` | Verdict |
+|---|:-:|---:|---:|:-:|
+| `-fopt-ssaemit` | present | 1 | 0 | correct |
+| `-fopt-bot2` | present | 1 | 0 | correct |
+
+### 83.3 What the fix costs (one build, one corpus, measured per arm)
+
+| Arm | Before | After | Delta |
+|---|---:|---:|---:|
+| Stack machine (chainfold+pushpop+remat) | 9,597 / 355,102 | **9,605 / 355,278** | +8 / +176 |
+| `-fopt-bot2` | 9,135 / 337,424 | **9,138 / 337,493** | +3 / +69 |
+| `-fopt-ssaemit` | 9,502 / 345,265 | **9,507 / 345,376** | +5 / +111 |
+| `-fopt-rmemit` | 9,648 / 354,745 | **9,656 / 354,921** | +8 / +176 |
+| `-fopt-vemit` | 10,459 / 367,757 | **10,467 / 367,933** | +8 / +176 |
+| `-fopt-isel2` (on) | 9,449 / 353,150 | **9,457 / 353,326** | +8 / +176 |
+| `-fopt-remat` (off / stack+S19a / on) | 10,113 · 9,712 · 9,998 | **10,121 · 9,720 · 10,006** | +8 each |
+
+The stack machine's +8 is the unavoidable price of *keeping* those definitions, not a regression. `-fopt-bot2` only pays +3 because some functions are served by the value form, which is shorter and never runs this text pass at all, so they never see the cost.
+
+### 83.4 Block placement against the criterion frozen in 82.8
+
+| # | Criterion from 82.8 | Measured | Verdict |
+|---|---|---|---|
+| 1 | bot2 corpus <= 8,935; no function longer across 212 | bot2-only **9,625** -> with `-fopt-blkplace` **9,800 (+175)**; `B` 1,534 -> 1,595 | **not passed** |
+| 2 | arm_exec 40 ok / 0 failure with the switch on, selfcheck still reports a mismatch | 40 ok / 0 failure; `[SELFCHECK] expectation-mismatch: OK` | passed (it only says "must not be wrong", it is no gain) |
+| 3 | test-bot2 / test-ssaemit / test-rmemit / test-rmir green | all green (after the re-pinning in 83.6) | passed |
+| 4 | With the switch off the four gates read byte-identically to `e248b7a` | the block-placement code is **reverted in full**; the switch no longer exists | no object (83.5) |
+
+Criterion 1 is not close: expected -226, measured **+175**, in the opposite direction.
+
+### 83.5 Why block placement has no gain (readings, not opinions)
+
+| Evidence | Reading |
+|---|---|
+| Total `B` instructions, one file `stm32f4xx_hal_dma_ex.c`, on vs off | 264 = 264, **unchanged** |
+| Direction of the `B`s in the corpus | forward 855 / backward 56 / unlabelled 0 |
+| `B` whose target is the very next instruction | 57 (of 1,456 labels, 1,439 are referenced exactly once) |
+| Collateral of the reordering | mov 1,933 -> 2,003 (+70), branch +61, mem -9 |
+
+In other words: **the text layer has no `B` left to remove**. All a block reordering can save is a "jump to the next instruction", and that shape occurs 57 times in the corpus, mostly on labels referenced once. Whatever it saved, the register-allocation disturbance (values now travel further across blocks) ate whole. To actually remove branches, the fall-through structure has to be built *before* placement — that is IR-layer work (block merging, if-conversion, conditional evaluation), not emission-order work.
+
+### 83.6 Withdrawal and code revert
+
+- `-fopt-blkplace` is removed from `include/config.h`, `src/config.c`, `src/main.c`, `include/arkcc_config.h` and `src/backend/arm/backend_arm.c`; `git diff --stat` now shows only the miscompile fix (14 lines).
+- Criterion 4 ("byte-identical with the switch off") therefore has no object left: the switch does not exist, and `-fopt-blkplace` goes down the existing unknown-option path and is refused. That is what a withdrawal looks like; it is not a way around the criterion.
+- The part that failed the pre-registration (the expected gain) was not accommodated by editing the criterion; the criterion stands in this section verbatim and the readings are recorded against it.
+
+### 83.7 Gate pins re-pinned (caused by the fix in 83.2, item by item)
+
+| Gate | Constants | Old -> new |
+|---|---|---|
+| `test-bot2` | OFF / ON | 9,597·355,102 / 9,135·337,424 -> **9,605·355,278 / 9,138·337,493** |
+| `test-ssaemit` | OFF / ON | same / 9,502·345,265 -> **9,507·345,376** |
+| `test-rmemit` | OFF / ON | same / 9,648·354,745 -> **9,656·354,921** |
+| `test-vemit` | OFF / ON | same / 10,459·367,757 -> **10,467·367,933** |
+| `test-isel2` | OFF / ON | same / 9,449·353,150 -> **9,457·353,326** |
+| `test-remat` | off / stack+S19a / on / stack+S19a(on) | 10,113·371,880 -> **10,121·372,056**; 9,712·357,409 -> **9,720·357,585**; 9,998·369,573 -> **10,006·369,749**; 9,597·355,102 -> **9,605·355,278** |
+| `test-alloc` / `test-vregemit` / `test-rmir` | stack corpus | 9,597·355,102 -> **9,605·355,278** |
+| `test-regbirth` | off / A / both | 10,288·374,573 -> **10,297·374,764**; A 158 -> **159**; both 175 -> **176** |
+| `test-chainfold` | off / on / dma_ex TU | 10,113·371,880 -> **10,121·372,056**; 9,757·357,822 -> **9,765·357,998**; 1,669·70,203->1,313·56,145 -> **1,671·70,245->1,315·56,187** |
+| `test-movtpair` | on / `-fno-opt-birthdest` / rename count | 10,113·371,880 -> **10,121·372,056**; 10,271·374,250 -> **10,280·374,441**; 158 -> **159** |
+| `test-pushpop` | off / on / object bytes | 10,113·371,880 -> **10,121·372,056**; 10,068·371,467 -> **10,076·371,643**; 27,970 -> **27,986** |
+| `test-addrfold` | off / stack / on / stack+on | 10,113·371,880 -> **10,121·372,056**; 9,712·357,409 -> **9,720·357,585**; 10,075·371,149 -> **10,083·371,325**; 9,674·356,678 -> **9,682·356,854** |
+| `test-objects` | main.c / dma_ex.c / total | 308 / 3,822 / 26,666 -> **320 / 3,830 / 26,686** |
+| `test-rstack` | `--reg-top` arm / `-fopt-rstack` arm / net saving / growth table | 16,245·299,991 (mov-rr 1,379) -> **16,396·302,129 (1,526)**; 15,901·295,993 (985) -> **16,080·298,535 (1,161)**; -344 -> **-316**; dma_ex +3 -> **+16**, rcc_ex +3 -> **+4** |
+
+Two of these changed in substance, not just in digits, and are recorded separately:
+
+- **The birthdest site count moves 158 -> 159 (`test-movtpair`, `test-regbirth`).** The fix keeps a definition alive that used to be deleted, so the corpus text changes and one **additional** collapse appears that passes every guard; `rb_oracle` still rebuilds all three non-off arms byte for byte from the plain text alone (`test-regbirth` check 3), so the new site obeys the frozen rule instead of a widened one.
+- **The rstack growth bound moves +3 -> +16, on `stm32f4xx_hal_dma_ex.c` only.** That gate asserts the depth-2 model is never a net loss on a unit it cannot help; after the fix the register pressure of dma_ex changed and its delta went from +3 to +16, while the corpus still saves 316 instructions. This is a **recorded cost**, not a relaxed rule: the other three units stay at +1/+3/+4 and no new unit may appear.
+
+Every number comes from **the same build**; nothing was chosen to make a gate pass — each FAIL's measured value is the new pin, and the deltas match the table in 83.3 one for one.
+
+### 83.8 The ceiling is unchanged
+
+`-fopt-bot2` **9,138** against armcc 5,619 (+62.6%). The block-placement direction is now measured to the bottom: it is not that a better implementation would clear it, it is that the text layer has no `B` left to save. The conclusion of 82.9 stands — matching armcc requires changing the IR / register allocator.

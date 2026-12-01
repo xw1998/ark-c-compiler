@@ -15,12 +15,13 @@ are recorded in S25.
 What this gate pins:
 
   1. THE PRICE OF THE FIX IS ZERO ON THE CORPUS.  The switch-off corpus still
-     totals 10,106 instructions / 371,771 bytes (the S16 figure), and the same
-     corpus with `-fno-opt-birthdest` totals 10,264 / 374,141.  The difference
-     is exactly the 158 sites S16 attributed to `-fopt-birthdest`, so the fix
-     did not reduce the number of renames the corpus performs -- it only
-     stopped a rename that was never counted because the corpus never held the
-     shape.
+     totals 10,121 instructions / 372,056 bytes, and the same corpus with
+     `-fno-opt-birthdest` totals 10,280 / 374,441.  The difference is exactly
+     the 159 sites attributed to `-fopt-birthdest`, so the fix did not reduce
+     the number of renames the corpus performs -- it only stopped a rename that
+     was never counted because the corpus never held the shape.  (The S83 L2
+     live-out fix moved both totals by +8 instructions and the site count from
+     158 to 159; see docs/EXPR_MODEL.md S83.)
   2. THE FIXTURE REALLY CARRIES THE SHAPE, AND IT IS UNTOUCHED.  The executed
      fixture's `-fopt-birthdest` arm contains the `MOVW rD, #lo` / `MOVT rD,
      #hi` pair that materialises the `.bss` end, and those two lines are
@@ -56,11 +57,11 @@ import run_chainfold_tests as H
 
 failures, skips = [], []
 
-WANT_ON_INSNS = 10113          # the S16 total, `-fopt-birthdest` on
-WANT_ON_BYTES = 371880
-WANT_NOBD_INSNS = 10271        # the same corpus with -fno-opt-birthdest
-WANT_NOBD_BYTES = 374250
-WANT_BIRTHDEST_SITES = 158     # S16 attributed 158 renames to the switch
+WANT_ON_INSNS = 10121          # the S16 total, `-fopt-birthdest` on
+WANT_ON_BYTES = 372056
+WANT_NOBD_INSNS = 10280        # the same corpus with -fno-opt-birthdest
+WANT_NOBD_BYTES = 374441
+WANT_BIRTHDEST_SITES = 159     # S16 attributed 158 renames to the switch
 
 WANT_CORPUS_PAIRS = 102
 WANT_CORPUS_MISMATCH = 0

@@ -127,8 +127,8 @@ import run_chainfold_tests as H        # the shared corpus harness
 STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 
 # 1. OFF IS OFF, pinned on the S17+S19-a+S21 stack.
-WANT_INSNS = 9597
-WANT_BYTES = 355102
+WANT_INSNS = 9605
+WANT_BYTES = 355278
 
 # 2. the translation census over the 95 units (measured, see 55.5).
 WANT_FUNCS = 212
