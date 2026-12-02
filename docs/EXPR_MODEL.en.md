@@ -9416,3 +9416,139 @@ Tactical consequence: `-fopt-deadblk` ships off by default (like every other new
 arm it takes 8,985 / 5,625 = **1.597x** and removes another 3.58%. What it deletes is text already emitted but
 never reached, so it makes no IR decision, composes with any later IR-level optimisation, and needs no re-run
 of those gates.
+
+## 85. S85 pre-registration: delete branches to the next instruction (`-fopt-brclean`) (frozen before implementation, 2026-12-02)
+
+### 85.1 Measure the candidate pool first, then pick the slice
+
+After S84 the text layer still looked like it had meat, but picking by intuition is not allowed. Four
+candidates were each measured on the 95-TU corpus (best-arm text):
+
+| candidate | tool | removable | share of that class |
+|---|---|---|---|
+| text-layer copy propagation (`MOV rd,rs` with `rs` unchanged) | `tools/_movan.py` | 2 | 0.1% of 1,459 MOVs |
+| redundant reloads (same base, same offset `LDR`) | `tools/_loadcse.py` / `_loadcse2.py` | 14 / 27 | every hit each of the two cuts finds; a very thin class |
+| redundant stack-slot traffic | `tools/_slotcse.py` | 0 store / 5 load | -- |
+| **branches to the next instruction** | `tools/_bcse.py` + `tools/_nextb.py` | **226** | 20.3% of 1,114 branches |
+
+The first three add up to roughly twenty lines (under 0.5%), the fourth to 226. So S85 does only the
+fourth: one flag, one meaning, nothing else mixed in.
+
+### 85.2 Rule and safety boundary
+
+The rule in one sentence: the operand of a `B` / `Bcc` is a **label** that resolves inside the function,
+and starting at the line after the branch, skipping blank lines, comments (`;` `@`), `.arkdatasym` and
+debug directives, that label appears **before the first real instruction** -- i.e. the branch jumps to the
+immediately following instruction, so the branch line is deleted.
+
+The implementation is `ark_brclean_function()` in `src/backend/arm/backend_arm.c`, entirely inside
+`#if ARKCC_FEATURE_OPT_BRCLEAN`; input and output are both text line tables, no IR decision is touched.
+
+Safety boundary (any failure skips the line, or bails the whole function):
+
+1. Only `ld_plain_b` / `ld_cond_br` lines with exactly one operand are considered (the `.n` / `.w` suffix
+   is recognised by the same classifier).
+2. The forward scan stops at the first real instruction, data directive or unrecognised line -- it only
+   collects blank lines / comments / `.arkdatasym` and debug directives / consecutive labels.
+3. **Nothing inside an IT block is deleted** (`itleft` is maintained; once inside IT the block is skipped).
+4. A function containing inline asm (`fn_user_asm`) is left alone entirely.
+5. A label that does not resolve inside the function (external symbol, out of range) skips the line.
+
+One property that only holds for deletion: removing an instruction can only shorten distances, it can
+never push another branch out of range -- unlike an inserting pass, no extra range check is needed.
+
+### 85.3 Frozen criteria (written before the run, not changed after)
+
+1. Default arm 10,337 -> **<=10,160**; best arm 8,985 -> **<=8,780** (i.e. at least 205 deletions).
+2. Deletions **>=150**; below 150 the slice is withdrawn and the code reverted (candidate pool 226).
+3. No function grows.
+4. OFF IS OFF: without the flag the text is byte-identical to `-fno-opt-brclean`, and the corpus total is
+   still 10,121 instructions / 372,056 bytes.
+5. `tests/br_oracle.py` rebuilds the delete set independently and matches the rewritten text **95/95 TUs
+   byte for byte**.
+6. Execution equivalence: both fixture arms return the same value and leave the same RAM snapshot; on the
+   live-branch fixture only the lines the oracle names move.
+7. A build cropped with `-DARKCC_FEATURE_OPT_BRCLEAN=0` refuses `-fopt-brclean` by name (`C3900U`,
+   EXIT!=0).
+
+### 85.4 Readings (after implementation, 2026-12-02)
+
+| arm | off | on | delta |
+|---|---|---|---|
+| default arm (`tools/_ark_corpus.py`) | 10,337 | 10,145 | -192 (-1.86%) |
+| best arm | 8,985 | **8,759** | -226 (-2.52%) |
+| armcc `-O2`, same corpus | 5,625 | 5,625 | ratio 1.597x -> **1.557x** |
+
+The gate口径 (`H.BASE` flags + `H.insn_count`) is a second, different set of numbers: off 10,121
+instructions / 372,056 bytes, on 9,929 / 365,884, 192 deleted. The difference is the flag set (the best arm
+also enables `-fopt-ldhoist`, `-fopt-spill`, ...), not a contradiction.
+
+### 85.5 Per TU (gate flags, 14 TUs change)
+
+| TU | off -> on | deleted |
+|---|---|---|
+| `stm32f4xx_hal_dma.c` | 1,439 -> 1,395 | 44 |
+| `stm32f4xx_ll_utils.c` | 563 -> 530 | 33 |
+| `stm32f4xx_hal_rcc.c` | 1,686 -> 1,665 | 21 |
+| `stm32f4xx_hal_flash.c` | 665 -> 646 | 19 |
+| `stm32f4xx_hal_flash_ex.c` | 681 -> 664 | 17 |
+| `stm32f4xx_hal_gpio.c` | 567 -> 554 | 13 |
+| `stm32f4xx_hal_exti.c` | 435 -> 423 | 12 |
+| `stm32f4xx_hal_pwr.c` | 238 -> 230 | 8 |
+| `stm32f4xx_hal_rcc_ex.c` | 695 -> 688 | 7 |
+| `stm32f4xx_hal_cortex.c` | 570 -> 563 | 7 |
+| `stm32f4xx_hal.c` | 294 -> 287 | 7 |
+| `main.c` | 134 -> 132 | 2 |
+| `system_stm32f4xx.c` | 126 -> 125 | 1 |
+| `stm32f4xx_hal_dma_ex.c` | 1,671 -> 1,670 | 1 |
+| total (95 TUs) | 10,121 -> 9,929 | 192 |
+
+None of the 212 functions grows (gate item 12 compares the function set and every per-function count).
+
+### 85.6 Gates (`make test-brclean`, 15 items green)
+
+1. With the switch off the text is byte-identical to `-fno-opt-brclean`.
+2. With the switch off the corpus still totals 10,121 instructions / 372,056 bytes.
+3. `br_oracle` reproduces the switch-on text **95/95 byte for byte** (the oracle recomputes the delete set
+   from the rule in 85.2 instead of reading the implementation's result).
+4. Deletion count equals 192.
+5. Switch-on total is 9,929 instructions / 365,884 bytes.
+6. Every removed instruction is one the oracle named.
+7. The changed-TU table equals the 14 pinned rows.
+8. The function set is unchanged and no function grows.
+9. Both fixture arms build and execute.
+10. The trimmed arm is never longer than the untrimmed one.
+11. Both arms return the value the C source yields (40).
+12. Both arms leave the same 256-byte RAM snapshot.
+13. On the live-branch fixture only the lines the oracle names move.
+14. Both arms of that fixture return the same value and leave the same RAM.
+15. The cropped build refuses the flag by name (`C3900U`) and still produces the same text without it.
+
+### 85.7 Three platforms
+
+| platform | toolchain | result |
+|---|---|---|
+| Windows | mingw gcc | `ARKCC_FEATURE_OPT_BRCLEAN=1` EXIT=0; `=0` EXIT=0; the on build accepts the flag, the 0 build answers `C3900U` |
+| MCU | `armcc.exe --cpu Cortex-M4 --c99 -O2 -c` over `src/**` + `port/stm32/**`, 38 TUs | 38/38 succeeded |
+| Linux | no Linux host and no WSL distribution on this machine | **not run** (recorded as such) |
+
+Linux note: every line of this pass is plain C99 text handling inside `ark_brclean_function()`; no POSIX or
+Win32 call is made and the build surface (`Makefile` `else` branch + the same `src/`) is identical to S84.
+It was still not executed this round, so it is not claimed as passed.
+
+### 85.8 Verdict
+
+**`passed_as_frozen`.** Criterion 1: best arm 8,759 (<=8,780) and default arm 10,145 (<=10,160) both met.
+Criterion 2: 226 / 192 deletions, far above the floor of 150. Criterion 3: no function grows. Criterion 4:
+OFF IS OFF byte for byte. Criterion 5: oracle 95/95. Criterion 6: all 15 gate items green. Criterion 7:
+cropped build answers `C3900U`. The note worth keeping: **all 226 candidates materialised in the best arm**,
+none was eaten by IT blocks or a bail -- the survey had already excluded those two classes, so
+"prediction equals measurement" is not luck, it is the survey being strict enough.
+
+The tactical conclusion (and the premise of the next step): the text layer is now essentially exhausted.
+What remains is **27 redundant reloads + 2 redundant MOVs + about 60 finer branch patterns, roughly 90 lines
+(0.9%)**; another pass costs more in maintenance and acceptance than it yields. The remaining gap of
+8,759 / 5,625 = **1.557x** (3,134 lines) is structural: ten-instruction function-pointer calls, the
+`LDR/LDR/AND` chain repeated at every `if` level, and `B` / empty-label chain noise. Only IR-level CSE and
+constant folding plus a register-machine emitter can remove them. `-fopt-brclean` does not conflict with
+any of that: it deletes text lines and stacks on top of any IR change without re-acceptance.

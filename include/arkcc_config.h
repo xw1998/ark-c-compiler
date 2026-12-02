@@ -407,6 +407,20 @@
 # endif
 #endif
 
+/* ARKCC_FEATURE_OPT_BRCLEAN: -fopt-brclean, text-level removal of branches to
+ * the immediately following label -- the stack emitter closes every structured
+ * statement with a `B` to its join label and the join label is very often the
+ * next thing in the text, so the branch is a no-op (docs/EXPR_MODEL.md
+ * section 85).  Same line tables as the other text passes, so it is off the
+ * STM32 profile for the same reason. */
+#ifndef ARKCC_FEATURE_OPT_BRCLEAN
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN
+#   define ARKCC_FEATURE_OPT_BRCLEAN  0   /* 板上裁掉：只在宿主/交叉编译用 */
+# else
+#   define ARKCC_FEATURE_OPT_BRCLEAN  1
+# endif
+#endif
+
 /* ARKCC_FEATURE_OPT_FRAME: -fopt-frame, callee-saved list trimming.
  * A slot the body never mentions is deleted from PUSH/POP; when that
  * empties the frame the four instructions that build it go too, and the

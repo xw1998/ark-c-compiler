@@ -14597,7 +14597,7 @@ static void ark_deadins_function(AsmBuffer *b, int from) {
 }
 #endif /* ARKCC_FEATURE_OPT_DEADINS */
 
-#if ARKCC_FEATURE_OPT_LADDER || ARKCC_FEATURE_OPT_REGBIRTH || ARKCC_FEATURE_OPT_CHAINFOLD || ARKCC_FEATURE_OPT_DEADBLK
+#if ARKCC_FEATURE_OPT_LADDER || ARKCC_FEATURE_OPT_REGBIRTH || ARKCC_FEATURE_OPT_CHAINFOLD || ARKCC_FEATURE_OPT_DEADBLK || ARKCC_FEATURE_OPT_BRCLEAN
 /* ---------------------------------------------------------------------------
  * S15: ladder-local redundancy (docs/EXPR_MODEL.md section 17)
  *
@@ -15834,7 +15834,85 @@ static void ark_deadblk_function(AsmBuffer *b, int from) {
 }
 #undef DB_PUSH
 #endif /* ARKCC_FEATURE_OPT_DEADBLK */
-#endif /* ARKCC_FEATURE_OPT_LADDER || ARKCC_FEATURE_OPT_REGBIRTH || ARKCC_FEATURE_OPT_DEADBLK */
+
+#if ARKCC_FEATURE_OPT_BRCLEAN
+/* ---------------------------------------------------------------------------
+ * S85: text-level branch-to-the-next-instruction removal (-fopt-brclean)
+ * docs/EXPR_MODEL.md section 85.
+ *
+ * The stack emitter closes every structured statement with a `B` to the
+ * statement's join label, and the join label is very often the next thing in
+ * the text (`.L_x4:` / `.L_x5:` label runs right after the branch).  Such a
+ * branch is a no-op: taken or not, control reaches the same instruction.
+ * 226 of the 1,114 branches in the STM32F4 corpus are of this shape.
+ *
+ * Safety rules, all "rather miss than miscompile":
+ *   - only `B .Lx` and `Bcc .Lx` with a single local-label operand qualify;
+ *   - the branch is deleted only when the very next thing executed -- after
+ *     skipping blank lines, `.loc`/`.cfi`/marker directives and any run of
+ *     labels -- is that same label;
+ *   - a data directive between the branch and the label stops the search;
+ *   - a branch inside an IT block is left alone: removing it would change
+ *     which instruction the IT mnemonic conditions;
+ *   - labels are never deleted.
+ * ------------------------------------------------------------------------- */
+static void ark_brclean_function(AsmBuffer *b, int from) {
+    int n, i, fend = -1, ndel = 0, itleft = 0;
+    AsmBuffer out;
+    char t[256];
+
+    n = ld_scan(b, from);
+    if (n < 2) return;
+
+    for (i = 0; i < n; i++) {
+        if (ld_ll[i] >= (int)sizeof t) return;
+        if (pp_trim(b->buf + ld_ls[i], ld_ll[i], t, sizeof t) < 0) return;
+        if (!strncmp(t, ".size", (size_t)5)) { fend = i; break; }
+    }
+    if (fend < 2) return;
+
+    memset(ld_del, 0, (size_t)n);
+    for (i = 0; i < fend; i++) {
+        int c, j, hit = 0;
+        char tgt[64];
+
+        if (ld_kd[i] != 1) continue;
+        c = db_it_count(ld_iv[i].mn);
+        if (c >= 0) { itleft = c; continue; }
+        if (itleft > 0) { itleft--; continue; }
+        if (ld_iv[i].nops != 1) continue;
+        if (!ld_plain_b(&ld_iv[i], tgt, (int)sizeof tgt) &&
+            !ld_cond_br(&ld_iv[i], tgt, (int)sizeof tgt)) continue;
+        if (ld_find_label(tgt) < 0) continue;
+
+        for (j = i + 1; j < fend; j++) {
+            if (ld_kd[j] == 2) {
+                if (!strcmp(ld_lname[ld_lidx[j]], tgt)) { hit = 1; break; }
+                continue;                       /* a different label: keep looking */
+            }
+            if (ld_kd[j] == 1) break;           /* a real instruction: not a no-op */
+            if (ld_ll[j] >= (int)sizeof t) break;
+            if (pp_trim(b->buf + ld_ls[j], ld_ll[j], t, sizeof t) < 0) { hit = 0; break; }
+            if (!t[0] || t[0] == ';' || t[0] == '@') continue;
+            if (t[0] == '.') {
+                if (db_thru_dir(t) || db_mark_dir(t)) continue;
+                break;                          /* data or unknown directive */
+            }
+            break;
+        }
+        if (hit) { ld_del[i] = 1; ndel++; }
+    }
+    if (ndel <= 0) return;
+
+    asmbuf_init(&out);
+    for (i = 0; i < n; i++) {
+        if (i < fend && ld_del[i]) continue;
+        pp_copy_line(&out, b->buf + ld_ls[i], ld_ll[i]);
+    }
+    pp_splice(b, from, &out);
+}
+#endif /* ARKCC_FEATURE_OPT_BRCLEAN */
+#endif /* ARKCC_FEATURE_OPT_LADDER || ARKCC_FEATURE_OPT_REGBIRTH || ARKCC_FEATURE_OPT_DEADBLK || ARKCC_FEATURE_OPT_BRCLEAN */
 
 #if ARKCC_FEATURE_OPT_PUSHPOP
 /* ------------------- value-stack round trip elimination -------------------
@@ -24880,6 +24958,14 @@ arm_skip_text_opts:
          * docs/EXPR_MODEL.md section 84. */
         if (g_config.enable_opt_deadblk && !fn_user_asm)
             ark_deadblk_function(&buf, fstart);
+#endif
+#if ARKCC_FEATURE_OPT_BRCLEAN
+        /* S85, branch-to-the-next-label removal: a `B .Lx` whose target label
+         * is the next thing executed is a no-op, and S84 has already dropped
+         * the blocks that used to make some of them real -- see
+         * docs/EXPR_MODEL.md section 85. */
+        if (g_config.enable_opt_brclean && !fn_user_asm)
+            ark_brclean_function(&buf, fstart);
 #endif
 
 arm_skip_frame_opts:
