@@ -75,15 +75,15 @@ WANT_OFF_INSNS = 9591
 WANT_OFF_BYTES = 355012
 
 # 2. the switch given: the pinned (worse) measurement.
-WANT_ON_INSNS = 9389
-WANT_ON_BYTES = 343090
+WANT_ON_INSNS = 9250
+WANT_ON_BYTES = 338336
 
 # 3. the emitter's own accounting over the corpus.
-WANT_TAKEN = 144
-WANT_LEFT = 68
+WANT_TAKEN = 147
+WANT_LEFT = 65
 WANT_SEEN = 212
 WANT_IR = 17540
-WANT_RMIR = 3381
+WANT_RMIR = 3410
 
 REFUSED_RE = re.compile(r'C3900U: (\S+) is not compiled into this build')
 

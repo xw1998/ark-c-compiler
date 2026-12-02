@@ -4156,14 +4156,21 @@ typedef struct RmPhiPlan {
     int *sent;     /* nblk * ns entry slot values, plan numbering        */
     int *sphi;     /* nblk * ns: 0, or the phi slot value id             */
     unsigned char *sok;  /* ns: 1 when the slot may become a value (S66)  */
+    /* S88: the width and signedness the value form normalises a slot to.
+     * A promoted cell keeps its own width, not four bytes: a `uint16_t`
+     * local lives in a register exactly as it lives in memory -- the low
+     * 16 bits, zero extended.  `sw` is 1/2/4 (0 when the slot is not
+     * promoted), `suns` is 1 when reads of the cell are unsigned. */
+    unsigned char *sw;
+    unsigned char *suns;
 } RmPhiPlan;
 
 static void rm_plan_free(RmPhiPlan *p) {
     if (p == 0) return;
     free(p->depth); free(p->ent); free(p->phi);
     p->depth = 0; p->ent = 0; p->phi = 0;
-    free(p->sent); free(p->sphi); free(p->sok);
-    p->sent = 0; p->sphi = 0; p->sok = 0; p->ns = 0;
+    free(p->sent); free(p->sphi); free(p->sok); free(p->sw); free(p->suns);
+    p->sent = 0; p->sphi = 0; p->sok = 0; p->sw = 0; p->suns = 0; p->ns = 0;
 }
 
 /* One IR instruction's effect on the abstract value stack, in the numbering the
@@ -4188,9 +4195,10 @@ static int rm_plan_step(const IrInst *I, int idx, int *stk, int *d,
     case IR_PUSH_VAR: {
         int si = (int)(I->val >> 2);
         if (*d >= RMIR_MAX_STK) return -1;
-        /* the value form: a four-byte, non-volatile cell the block map
-         * already holds needs no memory read at all */
-        if (nsl > 0 && si >= 0 && si < nsl && (I->aux & 0xFF) == 4 &&
+        /* the value form: a promoted, non-volatile cell the block map
+         * already holds needs no memory read at all.  S88 admits a cell of
+         * any one-byte width here; `sok` already carries that decision. */
+        if (nsl > 0 && si >= 0 && si < nsl && (I->aux & 0xFF) <= 4 &&
             !(I->aux & (IR_AUX_VOLATILE | IR_AUX_COMPLEX)) &&
             sok != 0 && sok[si] && slot[si] > 0) {
             stk[(*d)++] = slot[si];
@@ -4219,7 +4227,7 @@ static int rm_plan_step(const IrInst *I, int idx, int *stk, int *d,
             int sw = I->aux & ~IR_AUX_VOLATILE;
             if (sw == 0) sw = 4;
             if (si >= 0 && si < nsl) {
-                if (sw == 4 && sok != 0 && sok[si] &&
+                if (sw <= 4 && sok != 0 && sok[si] &&
                     !(I->aux & (IR_AUX_VOLATILE | IR_AUX_COMPLEX)))
                     /* only a temporary can name the cell's value; a store of
                      * something that is itself a slot read leaves the cell
@@ -4292,12 +4300,27 @@ static int rm_plan_step(const IrInst *I, int idx, int *stk, int *d,
  * object), whose type is _Complex, or whose width is not four bytes (a byte
  * store leaves three bytes no value can name) stays in memory.  Returns an
  * array of `ns` bytes, 1 = eligible, or 0 when allocation fails. */
-static unsigned char *ark_rmir_slot_ok(const IrFunc *f, int ns) {
-    unsigned char *sok;
+/* S88: a promoted cell's width and signedness.  A cell nobody ever reads
+ * (write only) needs neither: it is promoted at width four with an unsigned
+ * normalisation, which is invisible because no read ever names it. */
+static void ans_normalise_slot(unsigned char *pw, unsigned char *puns, int seenuns) {
+    if (*pw == 0) *pw = 4;
+    if (*pw == 4) { *puns = 1; return; }
+    if (!seenuns) *puns = 1;
+}
+
+static unsigned char *ark_rmir_slot_ok(const IrFunc *f, int ns,
+                                      unsigned char *sw, unsigned char *suns) {
+    unsigned char *sok, *seenw, *seenuns;
     int i;
     if (ns <= 0) return 0;
     sok = (unsigned char *)calloc((size_t)ns, 1);
-    if (sok == 0) return 0;
+    seenw = (unsigned char *)calloc((size_t)ns, 1);
+    seenuns = (unsigned char *)calloc((size_t)ns, 1);
+    if (sok == 0 || seenw == 0 || seenuns == 0) {
+        free(sok); free(seenw); free(seenuns); return 0;
+    }
+    for (i = 0; i < ns; i++) { sw[i] = 0; suns[i] = 0; }
     for (i = 0; i < f->code_count; i++) {
         const IrInst *I = &f->code[i];
         int s, w;
@@ -4323,11 +4346,30 @@ static unsigned char *ark_rmir_slot_ok(const IrFunc *f, int ns) {
          * "unknown"; a word is exactly what they are.  Registered before
          * the change in docs/EXPR_MODEL.md S80. */
         if (w == 0) w = 4;
-        if (w != 4 || (I->aux & (IR_AUX_VOLATILE | IR_AUX_COMPLEX)) ||
-            (I->aux & IR_AUX_SLOT64))
+        if (w != 1 && w != 2 && w != 4) sok[s] = 1;
+        if (I->aux & (IR_AUX_VOLATILE | IR_AUX_COMPLEX | IR_AUX_SLOT64))
             sok[s] = 1;
+        if (w == 1 || w == 2 || w == 4) {
+            /* every access to the cell must name the same width: the value
+             * form keeps one register for the cell, so a byte store into a
+             * word slot would leave bits no value can name (this is exactly
+             * why the old rule demanded width four everywhere). */
+            if (seenw[s] && sw[s] != (unsigned char)w) sok[s] = 1;
+            seenw[s] = 1;
+            sw[s] = (unsigned char)w;
+        }
+        if (I->op == IR_PUSH_VAR) {
+            int u = (I->aux & 0x100) ? 1 : 0;
+            if (seenuns[s] && suns[s] != (unsigned char)u) sok[s] = 1;
+            seenuns[s] = 1;
+            suns[s] = (unsigned char)u;
+        }
     }
-    for (i = 0; i < ns; i++) sok[i] = sok[i] ? 0 : 1;
+    for (i = 0; i < ns; i++) {
+        sok[i] = sok[i] ? 0 : 1;
+        if (sok[i]) ans_normalise_slot(&sw[i], &suns[i], seenuns[i]);
+    }
+    free(seenw); free(seenuns);
     return sok;
 }
 
@@ -4350,7 +4392,10 @@ static int ark_rmir_plan(const IrFunc *f, const MirFunc *m, RmPhiPlan *p,
     if (p->ns > 0) {
         p->sent = (int *)calloc((size_t)p->nblk * p->ns, sizeof(int));
         p->sphi = (int *)calloc((size_t)p->nblk * p->ns, sizeof(int));
-        p->sok = ark_rmir_slot_ok(f, p->ns);
+        p->sw = (unsigned char *)calloc((size_t)p->ns, 1);
+        p->suns = (unsigned char *)calloc((size_t)p->ns, 1);
+        p->sok = (p->sw && p->suns)
+                 ? ark_rmir_slot_ok(f, p->ns, p->sw, p->suns) : 0;
         slot = (int *)calloc((size_t)p->ns, sizeof(int));
     }
     if (!p->depth || !p->ent || !p->phi || !dirty ||
@@ -4830,7 +4875,22 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
                     si = (int)(I->val >> 2);
                     if (val && si >= 0 && si < nsv && plan->sok[si] &&
                         stk[d] >= 0) {
-                        cur[si] = stk[d];   /* the cell becomes the value */
+                        /* S88: a narrow cell keeps its own width.  The value
+                         * the register holds must be exactly what a load of
+                         * the cell would produce -- the low 8/16 bits, sign
+                         * or zero extended per the cell's own type -- so the
+                         * narrowing is emitted once, here, and every read of
+                         * the cell is just a register. */
+                        int pw = plan->sw ? plan->sw[si] : 4;
+                        if (pw > 0 && pw < 4) {
+                            int f2 = nv++;
+                            if (rm_put(ins, &n, max, RM_TRUNC, 1, f2, stk[d], 0,
+                                       pw == 1 ? 8 : 16, 0,
+                                       plan->suns[si] ? 1 : 0, I->line,
+                                       b) != 0) { rc = RM_R_ROOM; break; }
+                            cur[si] = f2;
+                        } else
+                            cur[si] = stk[d];   /* the cell becomes the value */
                         break;
                     }
                     slot = -1 - (int)(I->val >> 2);
@@ -4974,10 +5034,17 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
                      * first read of it needs no LOAD.  A parameter of any
                      * other width is two words or a pointer to a struct and
                      * is refused above or left to memory. */
-                    if (ssa && cur != 0 && ((I->aux >> 8) & 0xFFFFFF) == 4) {
+                    if ((ssa || val) && cur != 0 &&
+                        (((I->aux >> 8) & 0xFFFFFF) == 4 ||
+                         (val && (int)((I->aux >> 8) & 0xFFFFFF) <= 4))) {
                         int si = (int)(I->val >> 2);
                         if (I->val >= 0 && si >= 0 && si < ns &&
                             (!val || (si < nsv && plan->sok[si])))
+                            /* S88: the incoming register already holds the
+                             * cell's value in the shape a load of it would
+                             * produce (AAPCS extends a narrow argument), so a
+                             * narrow parameter starts life as this value too
+                             * and needs no narrowing instruction of its own. */
                             cur[si] = fresh;
                     }
                     if (d >= RMIR_MAX_STK) { rc = RM_R_STACK; break; }
@@ -6051,6 +6118,18 @@ typedef struct RmeFn {
                           * -1 when this block is the last in the source   */
     int nspill;
     int frame;
+    /* S89: which physical registers the allocator may hand out.  A leaf that
+     * makes no call and needs no scratch of its own can live entirely in
+     * r0-r3, so it neither saves nor restores anything and its incoming
+     * arguments are already in place.  `pool`/`np` name that set; `tp` is a
+     * register outside it, used where the emitter needs one temporary (MOD,
+     * a constant that is not a modified immediate, a global's address). */
+    const int *pool;
+    int np;
+    int tp;
+    int leaf;            /* 1: pool is caller-saved, prologue may vanish    */
+    int leafplan;        /* the call-free half of the leaf choice, known
+                          * before allocation (see rme_constprep)           */
 } RmeFn;
 
 /* --- emitting helpers ---------------------------------------------------- */
@@ -6174,19 +6253,20 @@ static int rme_used_mask(const RmeFn *F) {
  * the two, and the list is padded with a spare pool register when its length
  * would leave sp 4-byte misaligned -- a register in the list is free, a
  * misaligned sp across a BL is not. */
-static void rme_save_list(char *out, size_t cap, int mask, const char *last) {
+static void rme_save_list(char *out, size_t cap, const int *pool, int np,
+                           int mask, const char *last) {
     int i, n = 0, used = 0;
     out[0] = '\0';
-    for (i = 0; i < RME_NREG; i++) {
+    for (i = 0; i < np; i++) {
         if (!(mask & (1 << i))) continue;
-        n += snprintf(out + n, cap - (size_t)n, "%sr%d", used ? ", " : "", rme_pool[i]);
+        n += snprintf(out + n, cap - (size_t)n, "%sr%d", used ? ", " : "", pool[i]);
         used++;
     }
     if (used % 2 == 0) {            /* used + last is odd: pad with a spare */
-        for (i = 0; i < RME_NREG; i++)
+        for (i = 0; i < np; i++)
             if (!(mask & (1 << i))) {
                 n += snprintf(out + n, cap - (size_t)n, "%sr%d",
-                              used ? ", " : "", rme_pool[i]);
+                              used ? ", " : "", pool[i]);
                 /* the pad is a slot too: without this the list ends
                  * `{r4lr}` -- one register, no separator, and an assembler
                  * error at best / a misread list at worst */
@@ -6196,26 +6276,83 @@ static void rme_save_list(char *out, size_t cap, int mask, const char *last) {
     }
     snprintf(out + n, cap - (size_t)n, "%s%s", used ? ", " : "", last);
 }
-static void rme_prologue(AsmBuffer *b, int mask, int frame) {
+/* A leaf lives in r0-r3: caller-saved, so nothing has to be pushed, the
+ * return address is still in lr, and sp never moves unless the function has
+ * a frame -- and a function that makes no call cannot break the 8-byte
+ * alignment of an sp it does not move.  Its epilogue is `BX lr`.  Padding a
+ * POP with an unused pool register must never happen here: for the caller
+ * pool the spare is r0 itself, and `POP {r0, r1, lr}` would reload the
+ * return value with the argument that was pushed at entry. */
+static void rme_prologue(const RmeFn *F, AsmBuffer *b, int mask) {
     char list[96], line[128];
-    rme_save_list(list, sizeof list, mask, "lr");
+    if (F->leaf) {
+        if (F->frame > 0) emit_sp_adjust(b, F->frame, 1);
+        return;
+    }
+    rme_save_list(list, sizeof list, F->pool, F->np, mask, "lr");
     snprintf(line, sizeof line, "    PUSH {%s}\n", list);
     asmbuf_puts(b, line);
-    if (frame > 0) emit_sp_adjust(b, frame, 1);
+    if (F->frame > 0) emit_sp_adjust(b, F->frame, 1);
 }
-static void rme_epilogue(AsmBuffer *b, int mask, int frame) {
+static void rme_epilogue(const RmeFn *F, AsmBuffer *b, int mask) {
     char list[96], line[128];
-    if (frame > 0) emit_sp_adjust(b, frame, 0);
-    rme_save_list(list, sizeof list, mask, "pc");
+    if (F->leaf) {
+        if (F->frame > 0) emit_sp_adjust(b, F->frame, 0);
+        asmbuf_puts(b, "    BX lr\n");
+        return;
+    }
+    if (F->frame > 0) emit_sp_adjust(b, F->frame, 0);
+    rme_save_list(list, sizeof list, F->pool, F->np, mask, "pc");
     snprintf(line, sizeof line, "    POP {%s}\n", list);
     asmbuf_puts(b, line);
+}
+
+/* Parallel copy: `dst[i] = src[i]` for all i at once.  A leaf homes its
+ * parameters straight into r0-r3, so `a` arriving in r1 and `b` in r0 is a
+ * swap that two sequential MOVs get wrong.  Emit every move whose target is
+ * no remaining source; when only a cycle is left, break it through the leaf
+ * temp register (r12, which the pool never holds). */
+static void rme_parcopy(AsmBuffer *b, int *dst, int *src, int n) {
+    int done[8], i, left = n;
+    if (n > 8) return;
+    for (i = 0; i < n; i++) done[i] = 0;
+    while (left > 0) {
+        int progress = 0;
+        for (i = 0; i < n; i++) {
+            int j, clash = 0;
+            char t[32];
+            if (done[i]) continue;
+            if (dst[i] == src[i]) { done[i] = 1; left--; continue; }
+            for (j = 0; j < n; j++)
+                if (!done[j] && j != i && src[j] == dst[i]) { clash = 1; break; }
+            if (clash) continue;
+            snprintf(t, sizeof t, "    MOV r%d, r%d\n", dst[i], src[i]);
+            asmbuf_puts(b, t);
+            done[i] = 1; left--; progress = 1;
+        }
+        if (!progress) {
+            for (i = 0; i < n; i++) if (!done[i]) break;
+            if (i >= n) break;
+            {
+                char t[32];
+                int j;
+                snprintf(t, sizeof t, "    MOV r12, r%d\n", src[i]);
+                asmbuf_puts(b, t);
+                for (j = 0; j < n; j++)
+                    if (!done[j] && src[j] == src[i]) src[j] = 12;
+            }
+        }
+    }
 }
 
 /* Register that a definition of `v` should be written into: its own pool
  * register, or r2 when the value is spilled (the caller then stores r2). */
 static int rme_def_reg(RmeFn *F, int v) {
-    if (v >= 0 && v < F->nv && F->reg[v] >= 0) return rme_pool[F->reg[v]];
-    return 2;
+    if (v >= 0 && v < F->nv && F->reg[v] >= 0) return F->pool[F->reg[v]];
+    /* no home: the write is dropped by rme_store_dst, so any register outside
+     * the pool will do -- 2 in the callee-saved pool, the temp in a leaf
+     * (r2 may hold a live value there). */
+    return F->leaf ? F->tp : 2;
 }
 static void rme_store_dst(RmeFn *F, AsmBuffer *b, int v, int rd) {
     if (v < 0 || v >= F->nv) return;
@@ -6225,7 +6362,7 @@ static void rme_store_dst(RmeFn *F, AsmBuffer *b, int v, int rd) {
  * a live value (a negative id never reaches here after rme_slotize). */
 static int rme_use_reg(RmeFn *F, AsmBuffer *b, int v, int scratch) {
     if (v < 0 || v >= F->nv) return -1;
-    if (F->reg[v] >= 0) return rme_pool[F->reg[v]];
+    if (F->reg[v] >= 0) return F->pool[F->reg[v]];
     if (F->spill[v] < 0) return -1;
     rme_ldr_off(b, "LDR", scratch, F->spill[v]);
     return scratch;
@@ -6233,7 +6370,7 @@ static int rme_use_reg(RmeFn *F, AsmBuffer *b, int v, int scratch) {
 
 /* `d = a <op> c`.  Every shape here is a real three-operand Thumb-2 form, so
  * d == a and d == c need no temp except for MOD, which uses r3. */
-static void rme_alu(AsmBuffer *b, int tok, int uns, int d, int a, int c) {
+static void rme_alu(AsmBuffer *b, int tok, int uns, int d, int a, int c, int tmp) {
     char t[128];
     switch (tok) {
     case (int)TOK_PLUS:  snprintf(t, sizeof t, "    ADD r%d, r%d, r%d\n", d, a, c); break;
@@ -6250,9 +6387,9 @@ static void rme_alu(AsmBuffer *b, int tok, int uns, int d, int a, int c) {
          * assembler keeps it behind --asm-extra, and a remainder is not
          * worth a build variant. */
         snprintf(t, sizeof t,
-                 "    %s r3, r%d, r%d\n    MUL r3, r3, r%d\n"
-                 "    SUB r%d, r%d, r3\n",
-                 uns ? "UDIV" : "SDIV", a, c, c, d, a);
+                 "    %s r%d, r%d, r%d\n    MUL r%d, r%d, r%d\n"
+                 "    SUB r%d, r%d, r%d\n",
+                 uns ? "UDIV" : "SDIV", tmp, a, c, tmp, tmp, c, d, a, tmp);
         break;
     case (int)TOK_SHL:   snprintf(t, sizeof t, "    LSL r%d, r%d, r%d\n", d, a, c); break;
     case (int)TOK_SHR:
@@ -6432,8 +6569,14 @@ static void rme_constprep(RmeFn *F, int *kid, int *kuse, int *kisconst,
             off = (long long)cvv * (int)r->val;
             if (off >= 0 && off <= 4095) skip[kid[r->src[1]]] = 1;
         } else if (r->op == RM_RET || r->op == RM_STORE || r->op == RM_PEDGE) {
-            /* a lone constant can be materialised straight into the consumer */
-            if (r->nsrc > 0 &&
+            /* A lone constant can be materialised straight into the consumer.
+             * Not into a store to a named global in a leaf: the emitter there
+             * has a single scratch (r12) and needs it twice, once for the
+             * address and once for the value.  Refusing the fold here (rather
+             * than at emission) matters: the folded definition is skipped, so
+             * a late refusal would leave the store reading a register nobody
+             * wrote and silently drop it (S89: `g_a=11` vanished). */
+            if (!(F->leafplan && r->op == RM_STORE && r->name) && r->nsrc > 0 &&
                 rme_foldable_const(kid, kuse, kisconst, kval, nv, r->src[0], &cvv))
                 skip[kid[r->src[0]]] = 1;
         }
@@ -7089,6 +7232,7 @@ static int rme_alloc(RmeFn *F, int local_size) {
     int *order = 0, *active = 0;
     int nv = F->nv, i, j, na = 0;
     int used[RME_NREG];
+    int np = F->np ? F->np : RME_NREG;
     if (nv <= 0) return 0;
     order = (int *)malloc((size_t)(nv > 0 ? nv : 1) * sizeof(int));
     active = (int *)malloc((size_t)(nv + 1) * sizeof(int));
@@ -7111,7 +7255,7 @@ static int rme_alloc(RmeFn *F, int local_size) {
     }
     for (i = 0; i < nv; i++) {
         int v = order[i], pick = -1;
-        for (j = 0; j < RME_NREG; j++) used[j] = 0;
+        for (j = 0; j < np; j++) used[j] = 0;
         {
             int w = 0;
             for (j = 0; j < na; j++) {
@@ -7122,7 +7266,7 @@ static int rme_alloc(RmeFn *F, int local_size) {
             }
             na = w;
         }
-        for (j = 0; j < RME_NREG; j++) if (!used[j]) { pick = j; break; }
+        for (j = 0; j < np; j++) if (!used[j]) { pick = j; break; }
         if (pick < 0) {
             int victim = -1;
             for (j = 0; j < na; j++)
@@ -7143,10 +7287,10 @@ static int rme_alloc(RmeFn *F, int local_size) {
                     }
                     na = w;
                 }
-                for (j = 0; j < RME_NREG; j++) used[j] = 0;
+                for (j = 0; j < np; j++) used[j] = 0;
                 for (j = 0; j < na; j++)
                     if (F->reg[active[j]] >= 0) used[F->reg[active[j]]] = 1;
-                for (j = 0; j < RME_NREG; j++) if (!used[j]) { pick = j; break; }
+                for (j = 0; j < np; j++) if (!used[j]) { pick = j; break; }
             }
             if (pick < 0) {
                 F->spill[v] = local_size + 4 * F->nspill++;
@@ -7277,8 +7421,23 @@ static int rme_phi_edges(RInst *ins, int *pn, int max, const MirFunc *m)
      * the only owner, and the phi itself does not survive. */
     o = 0;
     for (i = 0; i < n; i++) {
+        int at, term = 0;
         b = ins[i].blk;
-        if (pend[b] == i) {
+        at = (pend[b] == i);
+        if (at) {
+            int op = ins[i].op;
+            term = (op == RM_BR || op == RM_CMPBR || op == RM_JMP ||
+                    op == RM_RET);
+        }
+        /* In front of a terminator, because the branch still reads its
+         * operands and its flags.  Behind anything else: an edge copy that
+         * lands in front of the block's own last definition would read a
+         * value that has not been computed yet -- `bitstatus = 0;` as the
+         * else-block's only instruction is exactly that shape, and a phi
+         * hanging the copy of the other arm's value there copies rubbish.
+         * The block's run stays contiguous either way, so the source-order
+         * sort below is still a valid linearisation. */
+        if (at && term) {
             for (k = 0; k < ecnt[b]; k++) {
                 int e = eoff[b] + k;
                 RInst *d = &out[o++];
@@ -7298,6 +7457,21 @@ static int rme_phi_edges(RInst *ins, int *pn, int max, const MirFunc *m)
             continue;
         }
         out[o++] = ins[i];
+        if (at && !term) {
+            for (k = 0; k < ecnt[b]; k++) {
+                int e = eoff[b] + k;
+                RInst *d = &out[o++];
+                memset(d, 0, sizeof *d);
+                d->op = RM_PEDGE;
+                d->defs_dst = 1;
+                d->dst = edst[e];
+                d->src[0] = esrc[e];
+                d->nsrc = 1;
+                d->line = ins[i].line;
+                d->blk = eblk[e];
+            }
+            pend[b] = -1;
+        }
     }
     for (b = 0; b < nblk; b++)
         if (ecnt[b] > 0 && pend[b] >= 0) goto fail;    /* copies never placed */
@@ -7369,7 +7543,11 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
     if (local_size < 0 || local_size > 4000) return 0;
     if (mir_build(f, &m) != 0 || m.blk_count <= 0) goto done;
     if (ark_rmir_plan(f, &m, &plan, 1) != 0) goto done;
-    cap = (int)f->code_count * 2 + 16 + plan.nstores;
+    /* S88: the value form now emits one RM_TRUNC for every store into a
+     * promoted narrow cell, so an IR instruction can name three RMIR ones
+     * (MOVI + TRUNC + ...).  Room for it, or the translation reports
+     * RM_R_ROOM and the function falls back to the stack machine. */
+    cap = (int)f->code_count * 3 + 16 + plan.nstores;
     ins = (RInst *)calloc((size_t)cap, sizeof(RInst));
     if (ins == 0) goto done;
     /* S79: -fopt-bot2 compares against the same value form -fopt-ssaemit
@@ -7515,9 +7693,71 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
     skip = (int *)calloc((size_t)n, sizeof(int));
     nreg = (int *)calloc((size_t)(nv > 0 ? nv : 1), sizeof(int));
     if (!kid || !kuse || !kisconst || !kval || !skip || !nreg) goto done;
+    /* The leaf choice is only final after allocation, but one consequence of it
+     * has to be known here: a store to a named global cannot take a folded
+     * constant, because the leaf emitter has one scratch register and needs it
+     * for the address too.  The call-free half of the choice is known now; a
+     * function that then spills simply keeps the constant in a register, which
+     * is correct on either path. */
+    {
+        const char *lfp = getenv("ARKCC_RMIR_LEAF");
+        int z3;
+        F.leafplan = !(lfp && *lfp == '0');
+        for (z3 = 0; z3 < n && F.leafplan; z3++)
+            if (ins[z3].op == RM_CALL) F.leafplan = 0;
+    }
     rme_constprep(&F, kid, kuse, kisconst, kval, skip, nreg);
-    nspill = rme_alloc(&F, local_size);
-    if (nspill < 0) goto done;
+    /* S88: under the value form a promoted cell never touches memory, so the
+     * frame only has to cover the cells that still do.  The footprint is read
+     * off the stream itself (every local access is an RM_LOAD/RM_STORE whose
+     * `val` is the byte offset), so nothing is assumed about which slots the
+     * translation promoted: a cell with no access left needs no bytes. */
+    if (valform) {
+        int hi = 0, z2;
+        for (z2 = 0; z2 < n; z2++) {
+            const RInst *r2 = &ins[z2];
+            int w2, e2;
+            if ((r2->op != RM_LOAD && r2->op != RM_STORE) || r2->name != 0 ||
+                r2->val < 0)
+                continue;
+            w2 = (int)(r2->aux & 0xFF);
+            if (w2 == 0) w2 = 4;
+            e2 = (int)r2->val + w2;
+            if (e2 > hi) hi = e2;
+        }
+        if (hi < local_size) local_size = hi;
+    }
+    /* S89: pick the register set.  A function that makes no call, needs no
+     * scratch of its own (global address in r0/r1, remainder in r3, a folded
+     * constant in r2, or a widened compare) and spills nothing can live
+     * entirely in r0-r3: nothing has to be saved, its incoming arguments are
+     * already in the registers the body wants, and a leaf that needs no frame
+     * gets no prologue at all.  Everything else keeps the callee-saved pool and
+     * the text it had.  Allocation decides: if r0-r3 does not hold the live
+     * values, the callee-saved pool is used and the answer is exactly the old
+     * one. */
+    {
+        static const int rme_caller_pool[4] = { 0, 1, 2, 3 };
+        /* A call is the one thing that rules the caller pool out: it clobbers
+         * r0-r3 and needs the return address.  Everything else the emitter
+         * needs a temporary for -- a global's address, a remainder, a constant
+         * that is not a modified immediate, a wide compare -- goes to r12 here
+         * (F.tp), which the pool never holds, so it costs the caller pool
+         * nothing.  That half of the choice was settled before the constant
+         * fold ran; allocation now decides the rest. */
+        int cand = F.leafplan;
+        if (cand) {
+            F.pool = rme_caller_pool; F.np = 4; F.tp = 12; F.leaf = 1;
+            nspill = rme_alloc(&F, local_size);
+            if (nspill < 0) goto done;
+            if (nspill > 0) cand = 0;           /* the spill scratch is r0/r1 */
+        }
+        if (!cand) {
+            F.pool = rme_pool; F.np = RME_NREG; F.tp = 2; F.leaf = 0;
+            nspill = rme_alloc(&F, local_size);
+            if (nspill < 0) goto done;
+        }
+    }
     F.nspill = nspill;
     F.frame = (local_size + 4 * nspill + 7) & ~7;
     if (F.frame > 4000) goto done;
@@ -7527,8 +7767,10 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
     asmbuf_puts(&tb, f->name);
     asmbuf_puts(&tb, ":\n");
     if (dbg) asmbuf_puts(&tb, "    .cfi_startproc\n");
-    rme_prologue(&tb, rme_used_mask(&F), F.frame);
+    rme_prologue(&F, &tb, rme_used_mask(&F));
     /* home the incoming argument registers before anything reads them */
+    {
+    int mv_d[8], mv_s[8], nmv = 0;
     for (i = 0; i < n; i++) {
         const RInst *r = &ins[i];
         int w, aren;
@@ -7538,8 +7780,14 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
         if (w == 0) w = 4;
         aren = (int)(r->aux & 0xFF);
         if (r->op == RM_PARAM && r->dst >= 0 && F.reg[r->dst] >= 0) {
-            snprintf(t, sizeof t, "    MOV r%d, r%d\n", rme_pool[F.reg[r->dst]], aren);
-            asmbuf_puts(&tb, t);
+            if (F.leaf) {
+                /* r0-r3 are both sources and targets: defer to a parallel
+                 * copy (emitted after every store, which reads them raw) */
+                if (nmv < 8) { mv_d[nmv] = F.pool[F.reg[r->dst]]; mv_s[nmv] = aren; nmv++; }
+            } else {
+                snprintf(t, sizeof t, "    MOV r%d, r%d\n", rme_pool[F.reg[r->dst]], aren);
+                asmbuf_puts(&tb, t);
+            }
         } else if (r->op == RM_PARAM) {
             if (r->dst >= 0 && F.spill[r->dst] >= 0)
                 rme_str_off(&tb, rme_st_mn(w), aren, F.spill[r->dst]);
@@ -7564,6 +7812,8 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
         } else if (r->val >= 0 && r->val <= 4095) {
             rme_str_off(&tb, rme_st_mn(w), aren, (int)r->val);
         }
+    }
+    if (nmv > 0) rme_parcopy(&tb, mv_d, mv_s, nmv);
     }
     {
     int li;
@@ -7610,25 +7860,37 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
         case RM_STORE:
             w = (int)(r->aux & 0xFF);
             if (w == 0) w = 4;
-            if (rme_foldable_const(kid, kuse, kisconst, kval, nv, r->src[0], &c) &&
-                skip[kid[r->src[0]]]) { rme_mov_imm(&tb, 2, c); a = 2; }
+            if (!(F.leaf && r->name) &&
+                rme_foldable_const(kid, kuse, kisconst, kval, nv, r->src[0], &c) &&
+                skip[kid[r->src[0]]]) {
+                /* A global store needs the temp for the address as well, and a
+                 * leaf has only one (r12); folding the constant into it too
+                 * would put the address and the value in the same register
+                 * (`STR r12,[r12]`).  The fold is skipped there, not the
+                 * store. */
+                int ct = F.leaf ? F.tp : 2;
+                rme_mov_imm(&tb, ct, c); a = ct;
+            }
             else a = rme_use_reg(&F, &tb, r->src[0], 0);
             if (a < 0) break;
             if (r->name) {
-                emit_gvar_addr32(&tb, 1, r->name);
-                snprintf(t, sizeof t, "    %s r%d, [r1]\n", rme_st_mn(w), a);
+                int gt = F.leaf ? F.tp : 1;
+                emit_gvar_addr32(&tb, gt, r->name);
+                snprintf(t, sizeof t, "    %s r%d, [r%d]\n", rme_st_mn(w), a, gt);
                 asmbuf_puts(&tb, t);
             } else {
                 rme_str_off(&tb, rme_st_mn(w), a, (int)r->val);
             }
             break;
-        case RM_LOADSYM:
-            emit_gvar_addr32(&tb, 0, r->name);
+        case RM_LOADSYM: {
+            int gt = F.leaf ? F.tp : 0;
+            emit_gvar_addr32(&tb, gt, r->name);
             d = rme_def_reg(&F, r->dst);
-            snprintf(t, sizeof t, "    LDR r%d, [r0]\n", d);
+            snprintf(t, sizeof t, "    LDR r%d, [r%d]\n", d, gt);
             asmbuf_puts(&tb, t);
             rme_store_dst(&F, &tb, r->dst, d);
             break;
+        }
         case RM_LEASYMBOL:
             d = rme_def_reg(&F, r->dst);
             emit_gvar_addr32(&tb, d, r->name);
@@ -7701,7 +7963,7 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
             a = rme_use_reg(&F, &tb, r->src[0], 0);
             c = rme_use_reg(&F, &tb, r->src[1], 1);
             if (a < 0 || c < 0) break;
-            rme_alu(&tb, tok, us, d, a, c);
+            rme_alu(&tb, tok, us, d, a, c, F.leaf ? F.tp : 3);
             rme_store_dst(&F, &tb, r->dst, d);
             break;
         }
@@ -7720,7 +7982,7 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
             a = rme_use_reg(&F, &tb, r->src[0], 0);
             c = rme_use_reg(&F, &tb, r->src[1], 1);
             if (a < 0 || c < 0) break;
-            rme_alu(&tb, (int)TOK_MOD, r->aux != 0, d, a, c);
+            rme_alu(&tb, (int)TOK_MOD, r->aux != 0, d, a, c, F.leaf ? F.tp : 3);
             rme_store_dst(&F, &tb, r->dst, d);
             break;
         case RM_ALU1:
@@ -7747,12 +8009,14 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
             d = rme_def_reg(&F, r->dst);
             a = rme_use_reg(&F, &tb, r->src[0], 0);
             if (a < 0) break;
+            /* `aux` bit 0 is the unsigned flag, the same bit IR_TRUNC carries
+             * and the same bit sse_opt folds on. */
             if (r->val == 8)
                 snprintf(t, sizeof t, "    %s r%d, r%d\n",
-                         r->aux ? "UXTB" : "SXTB", d, a);
+                         (r->aux & 1) ? "UXTB" : "SXTB", d, a);
             else if (r->val == 16)
                 snprintf(t, sizeof t, "    %s r%d, r%d\n",
-                         r->aux ? "UXTH" : "SXTH", d, a);
+                         (r->aux & 1) ? "UXTH" : "SXTH", d, a);
             else
                 snprintf(t, sizeof t, "    MOV r%d, r%d\n", d, a);
             asmbuf_puts(&tb, t);
@@ -7799,7 +8063,7 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
             for (j = 0; j < r->nargs; j++) {
                 int v = r->args[j];
                 if (v >= 0 && v < nv && F.reg[v] >= 0)
-                    snprintf(t, sizeof t, "    MOV r%d, r%d\n", j, rme_pool[F.reg[v]]);
+                    snprintf(t, sizeof t, "    MOV r%d, r%d\n", j, F.pool[F.reg[v]]);
                 else if (v >= 0 && v < nv && F.spill[v] >= 0)
                     snprintf(t, sizeof t, "    LDR r%d, [sp, #%d]\n", j, F.spill[v]);
                 else
@@ -7812,7 +8076,7 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
             }
             if (r->defs_dst && r->dst >= 0) {
                 if (F.reg[r->dst] >= 0) {
-                    snprintf(t, sizeof t, "    MOV r%d, r0\n", rme_pool[F.reg[r->dst]]);
+                    snprintf(t, sizeof t, "    MOV r%d, r0\n", F.pool[F.reg[r->dst]]);
                     asmbuf_puts(&tb, t);
                 } else if (F.spill[r->dst] >= 0) {
                     rme_str_off(&tb, "STR", 0, F.spill[r->dst]);
@@ -7838,9 +8102,10 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
                 snprintf(t, sizeof t, "    CMP r%d, #%u\n    BEQ .L_%s_%d\n",
                          a, (unsigned)(int)r->val, f->name, r->aux);
             } else {
-                rme_mov_imm(&tb, 3, (int)r->val);
-                snprintf(t, sizeof t, "    CMP r%d, r3\n    BEQ .L_%s_%d\n",
-                         a, f->name, r->aux);
+                int ct = F.leaf ? F.tp : 3;
+                rme_mov_imm(&tb, ct, (int)r->val);
+                snprintf(t, sizeof t, "    CMP r%d, r%d\n    BEQ .L_%s_%d\n",
+                         a, ct, f->name, r->aux);
             }
             asmbuf_puts(&tb, t);
             break;
@@ -7878,7 +8143,7 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
             } else {
                 asmbuf_puts(&tb, "    MOV r0, #0\n");
             }
-            rme_epilogue(&tb, rme_used_mask(&F), F.frame);
+            rme_epilogue(&F, &tb, rme_used_mask(&F));
             break;
         case RM_GETARG:
         case RM_PARAM:
@@ -7893,7 +8158,7 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
      * when it does, this one is unreachable but harmless. */
     if (ins[n - 1].op != RM_RET) {
         asmbuf_puts(&tb, "    MOV r0, #0\n");
-        rme_epilogue(&tb, rme_used_mask(&F), F.frame);
+        rme_epilogue(&F, &tb, rme_used_mask(&F));
     }
     if (dbg) {
         asmbuf_puts(&tb, "    .cfi_endproc\n");
@@ -7909,9 +8174,10 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
 done_emit:
 done:
     if (g_rme_stats) {
-        fprintf(stderr, "rmemit %s %s ir=%d rmir=%d\n",
+        fprintf(stderr, "rmemit %s %s ir=%d rmir=%d pool=%s\n",
                 taken ? "taken" : "left", f && f->name ? f->name : "?",
-                f ? (int)f->code_count : 0, taken ? n : 0);
+                f ? (int)f->code_count : 0, taken ? n : 0,
+                taken ? (F.leaf ? "caller" : "callee") : "-");
     }
     free(F.bof); free(F.tgt); free(F.bstart); free(F.bend);
     free(F.defpos); free(F.lastuse); free(F.reg); free(F.spill);

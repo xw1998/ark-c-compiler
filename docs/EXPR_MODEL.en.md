@@ -9802,3 +9802,205 @@ This section pins that judgement on readings; no code changed.
 `python tests/run_live_tests.py ./arkcc.exe` -> **all green** (the previously recorded "5 FAIL" no longer
 reproduces; the 13 `-fopt-live` checks all pass).  The one `FAIL selftest` line inside S86's full run is
 soft-float's **negative self-check** ("the comparator must reject a wrong answer") and is expected output.
+
+## 88. S88 landed: narrow-slot value promotion (one- and two-byte frame cells enter registers too) (2026-12-02, landed after measuring)
+
+### 88.1 The criterion (fixed before the work, unchanged afterwards)
+
+A frame cell may be promoted to a "value" if and only if:
+
+1. every one of its accesses (the `IR_PUSH_VAR` read, the `IR_STORE` write, the `IR_GETARG` copy) names
+   **the same width** w, and w is one of 1, 2, 4;
+2. none of those accesses is volatile, `_Complex` or SLOT64;
+3. its address is never taken (no `IR_PUSH_ADDR` lands on it or on the cell above it).
+
+For width 1 or 2 the store has to **narrow the register word once** (`SXTB`/`UXTB`/`SXTH`/`UXTH`), because
+the value is four bytes while the cell holds only one or two -- and the narrowed value is exactly what
+re-reading that cell would yield.  That equivalence is the whole justification.
+
+### 88.2 Implementation
+
+1. The width test in `ark_rmir_slot_ok()` moved from `w != 4` to `w != 1 && w != 2 && w != 4`, and every
+   cell now records its width `sw[]` and its signedness `suns[]` (a cell named with two different widths is
+   rejected as a whole, see 88.4).
+2. `ans_normalise_slot()`: a write-only cell defaults to `w=4`, unsigned; a width-4 cell is always treated
+   as unsigned (four bytes fill the cell, so extension is a no-op).
+3. In `ark_rmir_build()`, the `IR_STORE` value path inserts one `RM_TRUNC` (`val = 8|16`, the `aux` unsigned
+   bit comes from the cell type) when the width is below 4 -- **inserted once only**; every later read of
+   that cell reads the register directly.
+4. In value mode the frame shrink accounts for the narrow cells (scan `RM_LOAD`/`RM_STORE` of the RMIR and
+   take the maximum of `val + width`).
+5. `cap = code_count * 3 + 16 + plan.nstores`: the `RM_TRUNC` instructions raise the ceiling to three times
+   the code count.
+
+### 88.3 A pinned example (outside the 95 TUs)
+
+```c
+unsigned char g;  unsigned short h;
+void f(unsigned char a, unsigned char b) {
+    unsigned char  t = (unsigned char)(a + b);
+    unsigned short u = (unsigned short)(a * b);
+    g = t; h = u;
+}
+```
+
+`-O2 -mcpu Cortex-M4 -fopt-ssaemit`: S87 emitted **68** instructions (parameters spilled, every operand
+`LDRB`-ed back, every assignment `STRB`-ed out); after this section it is **32** (the parameters stay in
+r0/r1 and both narrowings happen inside registers).
+
+### 88.4 Side effects and the trade-off (recorded honestly)
+
+"One cell, one width" is a **restriction** introduced here: a cell written both as one byte and as four
+bytes used to have its four-byte accesses promoted by S87 and is now rejected as a whole.  On this corpus
+that case is more common than the extra narrow cells, so the RMIR census moves
+**LOAD 78->99 / STORE 60->62 / PHI 683->601 / ops 10,387->10,418** -- not all in the same direction.
+The net is still positive: best arm **8,415->8,390** (`ARKCC_RMIR_LEAF=0`, i.e. this section plus the
+three bug fixes only), -25 instructions.
+
+### 88.5 Gate re-pinning (the readings this section moved)
+
+| Gate | Old | New |
+| --- | --- | ---: |
+| `test-rmemit` `-fopt-rmemit` corpus | 9,648 / 354,769 | 9,624 / 354,144 |
+| `test-ssaemit` corpus | 9,389 / 343,090 | 9,250 / 338,336 |
+| `test-ssaemit` routing census | taken 144 / left 68 | taken 147 / left 65 |
+| `test-ssaemit` IR/RMIR totals | 17,540 / 3,381 | 17,540 / 3,410 |
+| `test-bot2` corpus | 9,014 / 335,058 | 8,890 / 327,283 |
+| `test-rmir` value-form inst / ops | 14,290 / 13,953 | 14,239 / 13,902 |
+| `test-rmir` PHI / read | 683 / 1,234 | 601 / 1,215 |
+| `test-rmir` floor (LOAD) | 6,248 (78) | 6,273 (99) |
+
+The D4 check in `test-rmir` had to change its criterion as well: it used to require "the cells the plan
+leaves in memory == the narrow census", and once the plan may keep one- and two-byte cells that equality no
+longer measures one rule.  It now asserts a **one-sided inequality on the safe side**: the number of cells
+the plan keeps in memory is **>=** the number the wide census keeps (wide = rejected only for safety: width
+not 1/2/4, volatile, `_Complex`, SLOT64, address taken).  The plan may be more conservative (it also
+demands one width per cell and holds the phi cells itself) but must **never promote something the wide
+census calls unsafe**.  The floor arithmetic was rewritten from the measurement too, and now counts the
+`TRUNC 360->367` term -- one extra narrowing per promoted narrow cell.
+
+## 89. S89 landed: caller-saved pool + zero prologue for leaf functions (2026-12-02, landed after measuring)
+
+### 89.1 The criterion
+
+Matching the armcc shape (`LDR/ANDS/BEQ/MOVS/BX lr` -- five instructions for a pin-read function): a function
+that **calls nothing** can keep its live registers in r0-r3 (caller-saved), so
+
+- the prologue emits **nothing** (no r4-r7 to save, no 8-byte stack alignment);
+- the epilogue emits only `BX lr` (the return address is still in lr, there is nothing to POP);
+- the single scratch register becomes **r12** (outside the pool, caller-saved, and a leaf needs no veneer).
+
+The criterion is "emitting this function needs zero spills"; the moment there is a spill we fall back to the
+old r4-r10 pool and emit the prologue as before.
+
+### 89.2 Implementation notes
+
+1. `RmeFn` gains `pool / np / tp / leaf / leafplan`; `rme_save_list` / `rme_prologue` / `rme_epilogue` /
+   `rme_def_reg` / `rme_use_reg` / `rme_alu` / `rme_alloc` are all parameterised, and the callee path is
+   textually unchanged (verified byte-for-byte by the `-fno-opt-rmemit` gate).
+2. Parameter placement: a leaf moves parameters straight into r0-r3; swaps and cycles such as `a->r1, b->r0`
+   go through the classic parallel-copy loop ("emit when the destination is none of the remaining sources,
+   otherwise break the cycle with r12"), and `dst == src` is skipped.
+3. `RM_STORE` with a global name, `RM_LOADSYM`, constant materialisation, non-modimm comparisons and the MOD
+   case of `rme_alu` all take their scratch from `F.tp` (r12 for a leaf, 2 for a callee).
+4. `ARKCC_RMIR_LEAF=0` turns this half off (for baseline measurement); with `ARKCC_RMEMIT_STATS=1` each
+   per-function line gains `pool=caller|callee`.
+
+### 89.3 Measurements
+
+- Of the 206 functions that reach the emitter, **185 became leaves** (caller pool 85 / callee 100).
+- Best arm **8,390->8,312** (-78, -0.93%).  Against armcc's 5,625 that is still **1.478x**.
+
+### 89.4 Five real defects this section exposed and fixed (each with evidence)
+
+S88 and S89 together put value-form emission on 147+ functions of the corpus, and five previously hidden
+problems surfaced at once:
+
+1. **PEDGE inserted at the wrong point** (exposed by S88).  `rme_phi_edges()` always inserted the phi
+   argument store *before the last instruction* of the predecessor block; when that last instruction was the
+   definition of the phi argument itself (`bitstatus = 0;` being the only statement of the else block), the
+   PEDGE then read an undefined value.  Evidence: `HAL_GPIO_ReadPin`'s return value became the raw IDR word
+   and the whole `MOV r0,#1/#0` vanished; `ARKCC_SSE_DUMP` shows `PEDGE d=11 s<-9` placed *before*
+   `MOVI d=9`.  Fix: insert before the last instruction only when it is `RM_BR/RM_CMPBR/RM_JMP/RM_RET`,
+   otherwise insert after it.
+2. **A leaf epilogue `POP {r0,r1,r2,pc}` overwrote the return value.**  `rme_save_list` padded the stack
+   alignment with unused registers of the pool, and in the caller pool the spare register is exactly r0.
+   Fix: a leaf emits no PUSH/POP at all.
+3. **A leaf global store became `STR r12,[r12]`.**  The address and the value fought over the same scratch
+   register.  Fix: a leaf never folds a constant into a global store; the value must go through a register.
+4. **A leaf's constant global store was silently dropped.**  Constant folding happens in `rme_constprep`
+   (before allocation) while "is this a leaf" is only known after allocation; the definition was marked
+   `skip`, the emitter then refused to fold, `rme_use_reg` returned -1 and the whole `RM_STORE` `break`-ed
+   out -- `g_a = 11` simply disappeared, `globals` returned 1 instead of 45.  Fix: the new `RmeFn.leafplan`
+   (the "no call" half of the choice) is decided before folding and folding is refused accordingly;
+   functions that cannot fold still get a `MOVI` on the callee path, so both routes are correct.
+5. **`TRUNC`'s unsigned bit had two meanings.**  The narrowing `TRUNC` inserted by S88 used `aux = 0x100`
+   for unsigned while the constant folding in `sse_opt` tested `aux & 1`, so `unsigned char u = 255` folded
+   to -1 and the `trunc` case reported `got 118 want 374`.  Fix: unify on **bit 0 = unsigned** (as with
+   `IR_TRUNC`), synchronised across generation, folding and emission.
+
+The lesson is the same shape as S83: **the moment a new path covers more functions, old assumptions that only
+held on a few functions get exposed.**  Three of the five were introduced by S89 itself; two (1 and 5) were
+pre-existing defects opened up by the wider coverage.
+
+### 89.5 Conclusion
+
+Of `MOV +790 / LDR +728 / STR +308 / PUSH+POP +486`, the PUSH/POP part has largely been taken by this
+section (leaves no longer have any).  What remains is the residue of "every value goes through a frame cell
+first": 25 functions still use the stack machine, and functions with calls cannot use the caller pool yet.
+Those two are the entry point of the next section.
+
+## 90. S90 wrap-up: re-pinning the S86 gate (stale readings surfaced by the full regression)
+
+### 90.1 What happened
+
+The first full `make test` after S88/S89 failed `test-orphanframe` (the S86 gate) with eight
+mismatches: the off arm totalled 8,337 (pinned 8,595), the on arm 8,312 (pinned 8,415), the deletion
+count 25 (pinned 180), both sha256 digests and the per-unit table disagreed, and
+`fixture orphan really loses its frame` failed as well.
+
+### 90.2 Why (a changed premise, not a regression)
+
+1. **The totals moved.** 8,595/8,415 were the readings *before* S88/S89. S88 promoted one- and
+   two-byte frame cells into registers and S89 gave leaves the caller pool with no prologue, so the
+   corpus went from 8,415 to 8,312 and the off arm with it, 8,595 to 8,337.  "180" was an
+   **arm-to-arm difference**, and both arms shrank together; the pass did not weaken.
+2. **The fixture's frame is gone.** The S86 `FIXTURE` (locals living entirely in registers) used to
+   make the emitter open a frame which this pass then removed.  After S88/S89 such a function opens
+   **no frame at all** (zero-prologue leaves, no memory cells), so both arms are byte-identical and
+   `t_off != t_on` cannot hold.  The pass is fine; its input no longer exists.
+3. **The arm difference was never the pass delta** (S86 said so itself): the off arm also switches
+   S13 off, so the two arms' `SUB sp`/`ADD sp` totals are not "before/after the pass".  S86 used
+   `dsub > 0 and dadd > 0` as a proxy; after S88/S89 the proxy flips sign (off 47/89, on 49/92) and
+   stops measuring anything.
+
+### 90.3 The handling (re-pin, plus two proxy criteria replaced with stated reasons)
+
+| Item | Old | New |
+| --- | --- | ---: |
+| off-arm instructions | 8,595 | 8,337 |
+| on-arm instructions / bytes | 8,415 / 33,660 | 8,312 / 33,248 |
+| arm difference | 180 | 25 |
+| sha off / on (first 16) | `edd66fe4d8b910d3` / `33c0b86ff9a26066` | `6d2a989fd0a49d7f` / `c85b47943621c6e4` |
+| translation units touched | 14 | 10 (table in the test file) |
+
+Two criteria changed, and both replace a *proxy*, never a *conclusion*:
+
+1. `dsub > 0 and dadd > 0` -> **pin the absolute on-arm counts** `(on_sub, on_add) == (49, 92)`.
+   Reason above: an arm-to-arm difference was never the pass delta between these two arms (S86 wrote
+   that itself); an absolute pin is just as sensitive to the pass deleting too much or too little and
+   does not depend on the S13 difference between the arms.  "The pass really removes the pair" is
+   still carried by "the on text is a fixed point of the oracle on all 95 units" -- the oracle is an
+   independent rewrite of the rule and shares no code with the compiler.
+2. The orphan fixture went from "the two arms must differ" to "the two arms must be identical **and**
+   the on text must contain no `SUB sp`".  Reason above: that fixture's premise (register-only locals
+   still open a frame) was cancelled by S88/S89, and keeping the old assertion would only ask for the
+   emitter to be made worse again.  The new assertion pins "there is no frame here after S88/S89",
+   while the second fixture (which really uses an array) keeps its over-deletion guard: both arms
+   byte-identical.
+
+### 90.4 Conclusion
+
+The S86 pass itself needs no change: the oracle still finds zero candidates across the 95 units, the
+on text is still a fixed point, and the `-DARKCC_FEATURE_OPT_STACKFRAME=0` build still refuses the
+flag by name.  Only the pins and the shape of the input under test moved.

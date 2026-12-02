@@ -72,8 +72,8 @@ WANT_OFF_INSNS = 9591
 WANT_OFF_BYTES = 355012
 
 # 2. the switch given: the pinned best-of-two measurement.
-WANT_ON_INSNS = 9014
-WANT_ON_BYTES = 335058
+WANT_ON_INSNS = 8890
+WANT_ON_BYTES = 327283
 
 REFUSED_RE = re.compile(r'C3900U: (\S+) is not compiled into this build')
 

@@ -199,7 +199,7 @@ WANT_VAL_TRANSLATED = 207
 WANT_VAL_REFUSED = 5
 WANT_VAL_IR = 17540
 WANT_VAL_COVERED = 16354
-WANT_VAL_INST = 14290
+WANT_VAL_INST = 14239
 WANT_VAL_VERIFY_BAD = 0
 WANT_VAL_SSA_LOAD_SAVED = 1
 # S67: alpha-4b (the mixed form) raised the coverage from 51 to 207 of the
@@ -209,19 +209,19 @@ WANT_VAL_SSA_LOAD_SAVED = 1
 # GETARG do.  The 80 unnamed STOREs left are those unqualified cells.
 WANT_VAL_FNS = 207         # functions the value form actually applies in
 WANT_VAL_KEPT = 206        # of those, how many the floor tool also prices
-WANT_VAL_CLASS = {'PEDGE': 0, 'GETARG': 0, 'LOAD': 78, 'STORE': 60,
-                  'PHI': 647, 'PARAM': 191}
-WANT_VAL_OPSTOTAL = 13953  # every op inside those functions, summed
+WANT_VAL_CLASS = {'PEDGE': 0, 'GETARG': 0, 'LOAD': 99, 'STORE': 62,
+                  'PHI': 565, 'PARAM': 191}
+WANT_VAL_OPSTOTAL = 13902  # every op inside those functions, summed
 WANT_VAL_PARAM = 194
-WANT_VAL_PHI = 683
-WANT_VAL_READ = 1234
+WANT_VAL_PHI = 601
+WANT_VAL_READ = 1215
 WANT_VAL_RETRY = 0         # planned a value form, then fell back to the slots
-WANT_VAL_PHI_SLOTS = 683
+WANT_VAL_PHI_SLOTS = 601
 WANT_VAL_PHI_STORES = 794
 WANT_VAL_NAMED_STORE = 13  # the STOREs that write a global, not a frame cell
-WANT_VAL_UNNAMED_STORE = 47
+WANT_VAL_UNNAMED_STORE = 49
 # The floor tool under the value form, over the same 206 functions.
-WANT_VAL_FLOOR = {'LOAD': 78, 'floor': 6248, 'ops': 10387}
+WANT_VAL_FLOOR = {'LOAD': 99, 'floor': 6273, 'ops': 10418}
 # Section 66.4 D5: the whole-corpus mixed-form floor must reach 6,900.
 WANT_VAL_D5 = 6900
 # Section 68: what a block-move fusion (66.3 step B1) could still absorb from
@@ -914,6 +914,7 @@ def main():
         named_store = [0, 0]      # [named, unnamed]
         valmem_n = {}             # rmir-valmem: RM_LOAD left per function
         valsot_mem = {}           # rmir-valslot 'mem' per function
+        valsw_mem = {}            # rmir-valslotw 'mem' per function
         n_valmem = 0
         opstotal = 0
         line_re = re.compile(r'^\s*\d+ \S+ ([A-Z0-9_]+)\s+\S+ \S+'
@@ -968,6 +969,11 @@ def main():
                     dd = dict((k, int(v)) for k, v in
                               (kv.split('=') for kv in rest.split()))
                     valsot_mem[nm] = dd['mem']
+                elif ln.startswith('rmir-valslotw '):
+                    nm, rest = ln[len('rmir-valslotw '):].split(': ', 1)
+                    dd = dict((k, int(v)) for k, v in
+                              (kv.split('=') for kv in rest.split()))
+                    valsw_mem[nm] = dd['mem']
                 elif ln.startswith('rmir ') and ' n=' in ln:
                     cur = ln.strip()[len('rmir '):].split(' n=')[0]
                 else:
@@ -994,14 +1000,32 @@ def main():
                                 % (base, ' '.join(l2.splitlines()[:1])))
             elif read_text(out) != off[base]:
                 val_diff.append(base)
-        d4 = ['%s valmem=%d valsot.mem=%d' % (n, valmem_n[n], valsot_mem[n])
+        # S88: the plan now admits one- and two-byte cells, so the census it
+        # has to agree with is the wide one (`rmir-valslotw`).  The narrow
+        # census keeps counting a byte cell as memory, which is what it is
+        # for -- the pinned D5 reading -- but it is no longer the rule the
+        # plan applies.
+        # S88 put the plan's admission rule between the two censuses: it takes
+        # every cell the wide census takes (widths 1, 2 and 4) and adds one
+        # rule of its own -- a cell must name one width everywhere, because the
+        # value form keeps one register and one normalisation for it.  So the
+        # honest invariant is the one-sided bound that carries the safety:
+        #
+        #     valmem  >=  valsotw.mem
+        #
+        # every cell the wide (safety) rule keeps in memory, the plan keeps too.
+        # The plan may keep *more*: it also demands one width per cell, and it
+        # holds its own phi slots, which no IR census can see.  An equality
+        # against either census now measures a rule that is not the rule; what
+        # must never happen is the plan promoting a cell the wide rule refuses.
+        d4 = ['%s valmem=%d < valsotw.mem=%d' % (n, valmem_n[n], valsw_mem[n])
               for n in sorted(valmem_n)
-              if n in valsot_mem and valmem_n[n] != valsot_mem[n]]
+              if n in valsw_mem and valmem_n[n] < valsw_mem[n]]
         if n_valmem != WANT_VAL_FNS:
             d4.insert(0, 'valmem lines=%d want %d' % (n_valmem, WANT_VAL_FNS))
         check(not d4,
-              'D4: the %d value-formed functions report a remaining-slot '
-              'count identical to the slot census' % WANT_VAL_FNS, d4[:2])
+              'D4: the %d value-formed functions keep at least what the wide '
+              'slot census keeps in memory' % WANT_VAL_FNS, d4[:2])
         check(not val_errs, 'every unit builds with ARKCC_RMIR_VAL',
               val_errs[:1])
         check(not val_diff,
@@ -1269,23 +1293,26 @@ def main():
         # where each saved op came from without re-running anything.  The floor
         # tool prints one line per op class; the class deltas between the two
         # arms must add up to the floor difference, and they do (S81 reading):
-        #   gain  LOAD 1019-78 + STORE 353-60 + PEDGE 278 + GETARG 189
-        #         + STOREIDX 561-531                       = 1,731
-        #   loss  MOVI 389-186 (phi and edge values)       =   203
-        #   7,776 - (1,731 - 203) = 6,248
+        #   gain  LOAD 1019-99 + STORE 353-62 + PEDGE 278 + GETARG 189
+        #         + STOREIDX 561-529                       = 1,710
+        #   loss  MOVI floor 386-186 (phi and edge values) =   200
+        #   loss  TRUNC 367-360 (S88 narrow cells narrow once) =   7
+        #   7,776 - (1,710 - 200 - 7) = 6,273
         # A drift in any pinned constant breaks the sum.
-        service = (WANT_FLOOR_OFF['LOAD'] - WANT_VAL_FLOOR['LOAD']   # 941
-                   + (353 - 60)                                      # 293
+        service = (WANT_FLOOR_OFF['LOAD'] - WANT_VAL_FLOOR['LOAD']   # 920
+                   + (353 - 62)                                      # 291
                    + 278                                             # PEDGE
                    + 189                                             # GETARG
-                   + (561 - 531))                                    # 30
-        added = 389 - 186        # phi and edge values make some MOVI costful
-        check(WANT_FLOOR_OFF['floor'] - (service - added)
+                   + (561 - 529))                                    # 32
+        added = 386 - 186        # MOVI floor: phi and edge values cost more MOVI
+        trunc = 367 - 360        # one narrowing per promoted narrow cell
+        check(WANT_FLOOR_OFF['floor'] - (service - added - trunc)
               == WANT_VAL_FLOOR['floor'],
-              'the %d service ops the mixed form removes, minus the %d MOVI '
-              'it adds, take 7,776 to %d'
-              % (service, added, WANT_VAL_FLOOR['floor']),
-              '%d - (%d - %d)' % (WANT_FLOOR_OFF['floor'], service, added))
+              'the %d service ops the mixed form removes, minus the %d MOVI and '
+              '%d TRUNC it adds, take 7,776 to %d'
+              % (service, added, trunc, WANT_VAL_FLOOR['floor']),
+              '%d - (%d - %d - %d)' % (WANT_FLOOR_OFF['floor'], service, added,
+                                      trunc))
         check(WANT_VAL_FLOOR['floor'] <= WANT_VAL_D5 and WANT_VAL_FNS >= 180,
               'D5 is met (%d <= %d) and coverage clears its floor (%d >= 180)'
               % (WANT_VAL_FLOOR['floor'], WANT_VAL_D5, WANT_VAL_FNS), '')

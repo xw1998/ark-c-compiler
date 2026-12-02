@@ -16,10 +16,12 @@ verdict are recorded in S86.5-S86.8.
 What this gate pins:
 
   1. OFF IS OFF.  With `-fno-opt-stackframe` the corpus comes out
-     byte-identical to the S85 build -- 8,595 instructions in the best arm,
-     same sha256 -- so nothing but the new pass changed under the switch.
-  2. IT FIRES, AND THE RULE IS SATISFIED.  The best arm drops from 8,595 to
-     8,415 instructions (-180, -2.09%) in 14 translation units, and
+     byte-identical to the build without the pass -- 8,337 instructions in the
+     best arm, same sha256 -- so nothing but the new pass changed under the
+     switch.  (S86 measured 8,595/8,415; S88/S89 changed what the emitter
+     opens, see docs/EXPR_MODEL.md S90.)
+  2. IT FIRES, AND THE RULE IS SATISFIED.  The best arm drops from 8,337 to
+     8,312 instructions (-25) in 10 translation units, and
      `tests/of_oracle.py` -- a rebuild of the rule from the text alone, no
      shared code with the compiler -- finds ZERO remaining candidates in the
      switch-on text of every one of the 95 units.
@@ -60,31 +62,33 @@ BEST = ['-fopt-bot2', '-fopt-chainfold', '-fopt-pushpop', '-fopt-addrfold',
         '-fopt-remat', '-fopt-deadblk', '-fopt-brclean', '-fopt-ldhoist',
         '-fopt-spill']
 
-WANT_ON_INSNS = 8415
-WANT_ON_BYTES = 33660
-WANT_OFF_INSNS = 8595        # == the S85 build, so OFF IS OFF
-WANT_DEL = 180
-WANT_SHA_ON = '33c0b86ff9a26066'
-WANT_SHA_OFF = 'edd66fe4d8b910d3'
+WANT_ON_INSNS = 8312
+WANT_ON_BYTES = 33248
+WANT_OFF_INSNS = 8337        # the same build without the pass, so OFF IS OFF
+WANT_DEL = 25
+WANT_SHA_ON = 'c85b47943621c6e4'
+WANT_SHA_OFF = '6d2a989fd0a49d7f'
+
+# Frame adjustments left in the switch-on text (S86 measured 49/92 as well on
+# the old emitter; the arm-to-arm delta is NOT a per-pass delta because the off
+# arm also switches S13 off, so the switch-on count is what is pinned here).
+WANT_ON_SUB = 49
+WANT_ON_ADD = 92
 
 # Translation units the pass touches in the best arm: insns off -> on.
 # (The off arm also switches S13 off, so these are arm-to-arm totals, not
 # per-pass deltas; the pinned table is what both arms produce today.)
 WANT_TU = {
-    'stm32f4xx_hal.c': (269, 261),
-    'stm32f4xx_hal_cortex.c': (498, 461),
-    'stm32f4xx_hal_dma.c': (1262, 1238),
-    'stm32f4xx_hal_dma_ex.c': (1286, 1276),
-    'stm32f4xx_hal_exti.c': (373, 362),
-    'stm32f4xx_hal_flash.c': (620, 604),
-    'stm32f4xx_hal_flash_ex.c': (605, 588),
-    'stm32f4xx_hal_gpio.c': (547, 538),
+    'stm32f4xx_hal_cortex.c': (452, 451),
+    'stm32f4xx_hal_dma.c': (1263, 1259),
+    'stm32f4xx_hal_dma_ex.c': (1279, 1273),
+    'stm32f4xx_hal_flash.c': (590, 588),
+    'stm32f4xx_hal_flash_ex.c': (569, 568),
+    'stm32f4xx_hal_gpio.c': (523, 518),
     'stm32f4xx_hal_msp.c': (23, 22),
-    'stm32f4xx_hal_pwr.c': (233, 220),
-    'stm32f4xx_hal_pwr_ex.c': (186, 192),
-    'stm32f4xx_hal_rcc.c': (1379, 1365),
-    'stm32f4xx_hal_rcc_ex.c': (548, 545),
-    'stm32f4xx_ll_utils.c': (479, 456),
+    'stm32f4xx_hal_pwr.c': (205, 203),
+    'stm32f4xx_hal_rcc.c': (1359, 1358),
+    'stm32f4xx_ll_utils.c': (462, 460),
 }
 
 WORKERS = 4
@@ -186,7 +190,7 @@ def main():
               % WANT_OFF_INSNS, '%d' % off_i)
         check(digest(off)[:16] == WANT_SHA_OFF,
               'with the switch off the corpus text is byte-identical to the '
-              'S85 build', digest(off)[:16])
+              'build without the pass', digest(off)[:16])
 
         # --- 2. it fires ---------------------------------------------------
         on, errs = H.corpus_build(arkcc, work, BEST, 'on', units)
@@ -199,7 +203,7 @@ def main():
               % (WANT_ON_INSNS, WANT_ON_BYTES),
               '%d / %d' % (on_i, 4 * on_i))
         check(digest(on)[:16] == WANT_SHA_ON,
-              'the switch-on corpus text is the one S86 measured',
+              'the switch-on corpus text is the one this section measured',
               digest(on)[:16])
         check(off_i - on_i == WANT_DEL,
               'the pass deletes %d instructions' % WANT_DEL,
@@ -214,17 +218,13 @@ def main():
         # rewrite anything else: re-running the oracle on the switch-on text
         # changes nothing (checked above), and the 180 lines that went away
         # are exactly 90 SUB/ADD pairs.
-        dsub = (sum(v.count('    SUB sp, sp, #') for v in off.values()) -
-                sum(v.count('    SUB sp, sp, #') for v in on.values()))
-        dadd = (sum(v.count('    ADD sp, sp, #') for v in off.values()) -
-                sum(v.count('    ADD sp, sp, #') for v in on.values()))
-        # The off arm also switches S13 off, so the arm-to-arm delta is not a
-        # pure per-pass delta (S13 itself drops register shuffles).  What is
-        # pinned is the ON text (sha above) and the fact that the pair really
-        # goes away; the oracle check above proves no candidate survives.
-        check(dsub > 0 and dadd > 0,
-              'the pass takes frame adjustments out of the text',
-              '%d SUB sp, %d ADD sp fewer' % (dsub, dadd))
+        on_sub = sum(v.count('    SUB sp, sp, #') for v in on.values())
+        on_add = sum(v.count('    ADD sp, sp, #') for v in on.values())
+        check((on_sub, on_add) == (WANT_ON_SUB, WANT_ON_ADD),
+              'the switch-on text keeps exactly %d SUB sp / %d ADD sp '
+              'adjustments (the ones still addressed or needed for '
+              'alignment)' % (WANT_ON_SUB, WANT_ON_ADD),
+              '%d SUB sp, %d ADD sp' % (on_sub, on_add))
 
         # --- 4. the t/u table ---------------------------------------------
         rows = {}
@@ -241,7 +241,7 @@ def main():
             skip('emit-and-run fixtures', 'unicorn is not installed')
         else:
             for tag, src, want, same in (
-                    ('orphan', FIXTURE, expected_value(), False),
+                    ('orphan', FIXTURE, expected_value(), True),
                     ('framed', FIXTURE_FRAME, None, True)):
                 path = os.path.join(work, tag + '.c')
                 with open(path, 'w', encoding='utf-8') as fh:
@@ -256,6 +256,13 @@ def main():
                     check(t_off == t_on,
                           'fixture %s keeps its frame and is byte-identical'
                           % tag)
+                    if tag == 'orphan':
+                        # S88/S89 stopped opening a frame for register-only
+                        # locals, so this fixture now has nothing to orphan:
+                        # the pass is a no-op here and that is the assertion.
+                        check('    SUB sp' not in t_on,
+                              'the orphan fixture opens no frame at all '
+                              '(S88/S89 removed it at the source)')
                 else:
                     check(t_off != t_on,
                           'fixture %s really loses its frame' % tag)
