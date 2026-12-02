@@ -68,10 +68,10 @@ FLAG = ['-fopt-isel2']
 NOFLAG = ['-fno-opt-isel2']
 STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 
-WANT_OFF_INSNS = 9605
-WANT_OFF_BYTES = 355278
-WANT_ON_INSNS = 9457
-WANT_ON_BYTES = 353326
+WANT_OFF_INSNS = 9591
+WANT_OFF_BYTES = 355012
+WANT_ON_INSNS = 9443
+WANT_ON_BYTES = 353060
 
 WANT_SITES = 148
 WANT_RULES = {'R1': 35, 'R2': 24, 'R3': 70, 'R4': 19}

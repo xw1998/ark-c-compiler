@@ -110,15 +110,15 @@ CORPUS_DIRS = ['examples/ark_test/Core/Src',
                'examples/ark_test/Drivers/STM32F4xx_HAL_Driver/Src']
 
 # The three translation units whose per-TU counts are pinned.
-TU_DMA = 'stm32f4xx_hal_dma.c'          # 1483 / A 43 / B 1 / both 44
-TU_GPIO = 'stm32f4xx_hal_gpio.c'        #  595 / A 25 / B 3 / both 28
+TU_DMA = 'stm32f4xx_hal_dma.c'          # 1477 / A 43 / B 1 / both 44
+TU_GPIO = 'stm32f4xx_hal_gpio.c'        #  593 / A 25 / B 3 / both 28
 TU_CORTEX = 'stm32f4xx_hal_cortex.c'    #  571 / A  1 / B 0 / both  1
-WANT_TU = {TU_DMA: (1483, 43, 1, 44),
-           TU_GPIO: (595, 25, 3, 28),
+WANT_TU = {TU_DMA: (1477, 43, 1, 44),
+           TU_GPIO: (593, 25, 3, 28),
            TU_CORTEX: (571, 1, 0, 1)}
 
-WANT_OFF_INSNS = 10297
-WANT_OFF_BYTES = 374764
+WANT_OFF_INSNS = 10283
+WANT_OFF_BYTES = 374498
 WANT_A = 159
 WANT_B = 17
 WANT_BOTH = 176

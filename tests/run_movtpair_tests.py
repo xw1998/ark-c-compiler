@@ -57,10 +57,10 @@ import run_chainfold_tests as H
 
 failures, skips = [], []
 
-WANT_ON_INSNS = 10121          # the S16 total, `-fopt-birthdest` on
-WANT_ON_BYTES = 372056
-WANT_NOBD_INSNS = 10280        # the same corpus with -fno-opt-birthdest
-WANT_NOBD_BYTES = 374441
+WANT_ON_INSNS = 10107          # the S16 total, `-fopt-birthdest` on
+WANT_ON_BYTES = 371790
+WANT_NOBD_INSNS = 10266        # the same corpus with -fno-opt-birthdest
+WANT_NOBD_BYTES = 374175
 WANT_BIRTHDEST_SITES = 159     # S16 attributed 158 renames to the switch
 
 WANT_CORPUS_PAIRS = 102

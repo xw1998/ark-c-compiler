@@ -35,20 +35,22 @@ import run_chainfold_tests as H        # the shared corpus harness
 
 STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 
-# Code-section bytes per unit, `H.BASE` + STACK, as measured in S70 and
-# re-pinned after S73.  S73 fixed -fopt-cmat losing a CBZ/CBNZ branch edge
-# and therefore deleting a live definition; keeping that definition costs
-# exactly 4 bytes in stm32f4xx_hal_dma.c and stm32f4xx_ll_utils.c (+8 total).
-# The units not listed emit no code at all.
+# Code-section bytes per unit, `H.BASE` + STACK, as measured in S70,
+# re-pinned after S73 and again after S86.  S73 fixed -fopt-cmat losing a
+# CBZ/CBNZ branch edge and therefore deleting a live definition; keeping that
+# definition costs exactly 4 bytes in stm32f4xx_hal_dma.c and
+# stm32f4xx_ll_utils.c (+8 total).  S86 deletes stack frames nothing
+# addresses, which takes 28 bytes back out (dma -12, flash -8, gpio -4,
+# ll_utils -4).  The units not listed emit no code at all.
 WANT_BYTES = {
     'stm32f4xx_hal_rcc.c': 4452,
     'stm32f4xx_hal_dma_ex.c': 3830,
-    'stm32f4xx_hal_dma.c': 3722,
+    'stm32f4xx_hal_dma.c': 3710,
     'stm32f4xx_hal_rcc_ex.c': 1940,
-    'stm32f4xx_hal_flash.c': 1848,
+    'stm32f4xx_hal_flash.c': 1840,
     'stm32f4xx_hal_flash_ex.c': 1796,
-    'stm32f4xx_ll_utils.c': 1592,
-    'stm32f4xx_hal_gpio.c': 1536,
+    'stm32f4xx_ll_utils.c': 1588,
+    'stm32f4xx_hal_gpio.c': 1532,
     'stm32f4xx_hal_cortex.c': 1526,
     'stm32f4xx_hal_exti.c': 1164,
     'stm32f4xx_hal.c': 890,
@@ -119,7 +121,7 @@ def main():
         wrong = sorted(b for b in WANT_BYTES
                        if b in got_nz and got_nz[b] != WANT_BYTES[b])
         H.check(not extra and not missing and not wrong,
-                'the code sections are byte-identical to the S70 reading '
+                'the code sections are byte-identical to the S86 reading '
                 '(%d units, %d bytes)' % (len(WANT_BYTES), WANT_TOTAL),
                 (('extra=%s missing=%s wrong=%s'
                   % (extra[:3], missing[:3],

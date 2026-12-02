@@ -68,12 +68,12 @@ NOFLAG = ['-fno-opt-bot2']
 STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 
 # 1. the switch absent: the pinned stack (the S17 line, as in S76).
-WANT_OFF_INSNS = 9605
-WANT_OFF_BYTES = 355278
+WANT_OFF_INSNS = 9591
+WANT_OFF_BYTES = 355012
 
 # 2. the switch given: the pinned best-of-two measurement.
-WANT_ON_INSNS = 9138
-WANT_ON_BYTES = 337493
+WANT_ON_INSNS = 9014
+WANT_ON_BYTES = 335058
 
 REFUSED_RE = re.compile(r'C3900U: (\S+) is not compiled into this build')
 

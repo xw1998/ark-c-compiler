@@ -121,10 +121,10 @@ INC_DIRS = [os.path.join(ROOT, p) for p in [
 CORPUS_DIRS = ['examples/ark_test/Core/Src',
                'examples/ark_test/Drivers/STM32F4xx_HAL_Driver/Src']
 
-WANT_OFF_INSNS = 10121
-WANT_OFF_BYTES = 372056
-WANT_ON_INSNS = 9765
-WANT_ON_BYTES = 357998
+WANT_OFF_INSNS = 10107
+WANT_OFF_BYTES = 371790
+WANT_ON_INSNS = 9751
+WANT_ON_BYTES = 357732
 
 WANT_RUNS = 60
 WANT_REWRITE = 178

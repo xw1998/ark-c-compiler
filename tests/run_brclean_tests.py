@@ -49,20 +49,20 @@ import run_chainfold_tests as H
 FLAG = ['-fopt-brclean']
 NOFLAG = ['-fno-opt-brclean']
 
-WANT_OFF_INSNS = 10121
-WANT_OFF_BYTES = 372056
-WANT_ON_INSNS = 9929
-WANT_ON_BYTES = 365884
+WANT_OFF_INSNS = 10107
+WANT_OFF_BYTES = 371790
+WANT_ON_INSNS = 9915
+WANT_ON_BYTES = 365618
 WANT_DEL = 192
 
 # The 14 translation units the pass touches: insns off -> on.
 WANT_TU = {
-    'stm32f4xx_hal_dma.c': (1439, 1395),
-    'stm32f4xx_ll_utils.c': (563, 530),
+    'stm32f4xx_hal_dma.c': (1433, 1389),
+    'stm32f4xx_ll_utils.c': (561, 528),
     'stm32f4xx_hal_rcc.c': (1686, 1665),
-    'stm32f4xx_hal_flash.c': (665, 646),
+    'stm32f4xx_hal_flash.c': (661, 642),
     'stm32f4xx_hal_flash_ex.c': (681, 664),
-    'stm32f4xx_hal_gpio.c': (567, 554),
+    'stm32f4xx_hal_gpio.c': (565, 552),
     'stm32f4xx_hal_exti.c': (435, 423),
     'stm32f4xx_hal_pwr.c': (238, 230),
     'stm32f4xx_hal_rcc_ex.c': (695, 688),

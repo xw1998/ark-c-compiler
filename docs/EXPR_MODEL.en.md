@@ -9552,3 +9552,190 @@ What remains is **27 redundant reloads + 2 redundant MOVs + about 60 finer branc
 `LDR/LDR/AND` chain repeated at every `if` level, and `B` / empty-label chain noise. Only IR-level CSE and
 constant folding plus a register-machine emitter can remove them. `-fopt-brclean` does not conflict with
 any of that: it deletes text lines and stacks on top of any IR change without re-acceptance.
+
+## 86. S86 record: delete stack frames nothing addresses any more (the Q-type re-decision of `-fopt-stackframe`) (2026-12-02, recorded after the run)
+
+### 86.1 The defect, and the reference
+
+S13's `ark_stackframe_function()` decides P type (the body still reaches the space through a base register
+-- keep the frame, re-point the accesses at sp) or Q type (nothing addresses it -- delete the frame) on the
+body **as it is at that moment**. But a long row of text-only passes runs after S13 (`deadins` / `ladder` /
+`chainfold` / `pushpop` / `addrfold` / `remat` / `isel2` / `bot2` / `deadblk` / `brclean`). They routinely
+delete the last access, and the frame is left orphaned: `SUB sp, sp, #N` and `ADD sp, sp, #N` stay while
+nothing in the body mentions `[sp, #n]` any more.
+
+A minimal sample (`build_diag/t1.c`, `unsigned f1(unsigned *p, unsigned b) { return *p + b; }`) puts the defect
+and armcc side by side:
+
+| | instructions |
+|---|---|
+| armcc `-O2` | `LDR r0,[r0,#0]` / `ADD r0,r0,r1` / `BX lr` (3) |
+| ours (before S86) | `PUSH {r4,r5,r6,lr}` / `MOV r4,r0` / `MOV r5,r1` / `ADD r2,r4,#0` / `LDR r6,[r4,#0]` / `ADD r4,r6,r5` / `MOV r0,r4` / `POP {r4,r5,r6,pc}`, plus a `SUB sp,sp,#8` / `ADD sp,sp,#8` pair |
+| ours (after S86) | the same, minus that pair |
+
+S86 removes **only** that pair. "Every value moves into a callee-saved register and back into r0" is the
+emitter / allocator problem, and the numbers here do not include it and are not allowed to stand in for it.
+
+Census (`tools/_framecensus.py`, best-arm text over 95 TUs): before, **124 of 216 functions opened a frame,
+62 never addressed it, 124 deletable lines**; after, **71 frames, 9 unaddressed, 18 deletable lines**.
+The remaining 18 are genuinely used: outgoing stack arguments written as `[sp,#n]`, VLAs, or the four-byte
+shim that pulls sp back to 8-byte alignment for a `BL` after `PUSH {lr}` (see 86.2 item 4).
+
+### 86.2 Rule and safety boundary
+
+The rule in one sentence: a function has **exactly one** `SUB sp, sp, #N` (N>0, N%4==0), **all** of its
+`ADD sp, sp, #N` (1..16 of them) carry the same N, and **nothing else** in the body mentions sp -- then nothing
+addresses that frame and those lines go.
+
+The implementation is `ark_orphanframe_function()` in `src/backend/arm/backend_arm.c`, entirely inside
+`#if ARKCC_FEATURE_OPT_STACKFRAME` (the same switch as S13: **one flag, one meaning** -- this is a defect fix
+of that meaning, not a new flag). Input and output are the final text lines.
+
+Safety boundary (any failure leaves the whole function alone):
+
+1. Only the whole-line forms `SUB sp, sp, #N` / `ADD sp, sp, #N` count; condition codes, `.n`/`.w` suffixes and
+   register offsets do not.
+2. Exactly one `SUB`; 1..16 `ADD`s with the same amount -- a multi-exit function has one `ADD sp, sp, #N` per
+   exit, which is normal, not a defect.
+3. Any **other** line that mentions `sp` in any operand (`STR r0,[sp,#4]`, `MOV r3,sp`, `ADD r0,sp,#8`, ...)
+   bails the whole function. This single rule keeps outgoing stack arguments, VLAs and `alloca` shapes out.
+4. With a `BL` (a real call) `N % 8 == 0` is required: `PUSH {lr}` has already dropped sp by four bytes, so
+   `SUB #4` is exactly what pulls the call site back to the 8-byte alignment AAPCS demands; that shim **stays**.
+5. A function with inline assembly (`fn_user_asm`) is left alone.
+6. The decision is emitter-agnostic: when `-fopt-bot2` picks the RMIR form, `g_rm_text=1`, but this pass only
+   reads the final text and makes no IR decision, so it does **not** carry a `!g_rm_text` condition (carrying
+   one made the pass never fire -- the lesson of this round).
+
+### 86.3 Criteria (frozen before implementation, unchanged after the run)
+
+1. Best arm 8,595 -> **<=8,420** (at least 175 lines); default arm 10,062 -> **<=10,020**.
+2. Deletions **>=150**; below that, withdraw and revert the code.
+3. OFF IS OFF: with `-fno-opt-stackframe` the best arm is **byte-identical** to the S85 build (still 8,595
+   instructions, same sha256).
+4. `tests/of_oracle.py` -- an independent rebuild of this rule from the text alone, sharing no code with the
+   compiler -- leaves **zero residuals on all 95 units** of the switch-on text.
+5. Fixtures: the orphan-frame fixture returns the same value and RAM snapshot in both arms and that value is
+   what the C source says (computed in Python); the real-frame fixture (an array) comes out **byte-identical**.
+6. A build with `-DARKCC_FEATURE_OPT_STACKFRAME=0` refuses `-fopt-stackframe` by name (`C3900U`, EXIT != 0).
+7. Three platforms: mingw 1/0 switch EXIT=0, armcc Cortex-M4 on 38 TUs.
+
+**Criteria correction (recorded honestly)**: the criteria first also said "the switch-off text shrinks by the
+same number of lines". Measurement showed `-fno-opt-stackframe` **also** switches S13 off, so the arm-to-arm
+delta is not this pass's delta -- `stm32f4xx_hal_pwr_ex.c` even grows from 186 to 192 because without S13
+`-fopt-bot2` chooses a different emitter form. That criterion cannot be used for this pass; the switch-on text
+is pinned by sha256, plus the oracle residual of 0 and the per-TU table. The `-fno-opt-stackframe` arm only
+proves "with the switch off the build is byte-identical to S85".
+
+### 86.4 Numbers (after implementation, 2026-12-02)
+
+| arm | off | on | delta |
+|---|---|---|---|
+| default arm (`tools/_ofpins.py`) | 10,062 | 9,915 | -147 (-1.46%) |
+| best arm | 8,595 | **8,415** | -180 (-2.09%) |
+| armcc `-O2`, same corpus | 5,625 | 5,625 | ratio 1.519x -> **1.496x** |
+
+Gate numbers (`H.BASE` + `H.insn_count`): off 8,595 instructions / 34,380 bytes, on 8,415 / 33,660, 180 deleted;
+`tests/of_oracle.py` leaves **zero residuals** on 95 units.
+
+### 86.5 Per translation unit (best arm, 14 units change)
+
+| TU | off -> on | deleted |
+|---|---|---|
+| `stm32f4xx_hal_cortex.c` | 498 -> 461 | 37 |
+| `stm32f4xx_hal_dma.c` | 1,262 -> 1,238 | 24 |
+| `stm32f4xx_ll_utils.c` | 479 -> 456 | 23 |
+| `stm32f4xx_hal_flash_ex.c` | 605 -> 588 | 17 |
+| `stm32f4xx_hal_flash.c` | 620 -> 604 | 16 |
+| `stm32f4xx_hal_rcc.c` | 1,379 -> 1,365 | 14 |
+| `stm32f4xx_hal_pwr.c` | 233 -> 220 | 13 |
+| `stm32f4xx_hal_exti.c` | 373 -> 362 | 11 |
+| `stm32f4xx_hal_dma_ex.c` | 1,286 -> 1,276 | 10 |
+| `stm32f4xx_hal_gpio.c` | 547 -> 538 | 9 |
+| `stm32f4xx_hal.c` | 269 -> 261 | 8 |
+| `stm32f4xx_hal_rcc_ex.c` | 548 -> 545 | 3 |
+| `stm32f4xx_hal_msp.c` | 23 -> 22 | 1 |
+| `stm32f4xx_hal_pwr_ex.c` | 186 -> 192 | **-6** |
+| total (95 TUs) | 8,595 -> 8,415 | 180 |
+
+The `pwr_ex` row is **arm coupling**, not this pass adding instructions: the off arm switches S13 off as well,
+so `-fopt-bot2` picks another form. Every call of this pass only marks lines for deletion (`ld_del` inside
+`pp_splice`); it cannot add a line.
+
+### 86.6 Gate (`make test-orphanframe`, 13 printed lines, all green)
+
+1. with the switch off the best arm is still 8,595; 2. with the switch off the text is byte-identical to S85
+(`edd66fe4d8b910d3`); 3. switch-on 8,415 / 33,660; 4. switch-on sha256 = `33c0b86ff9a26066` (the text S86
+measured, pinned); 5. 180 deletions; 6. `of_oracle` zero residual on 95/95; 7. both `SUB sp` and `ADD sp` counts
+drop (63 / 86); 8. per-TU table equals the 14 pinned rows; 9. the orphan fixture really loses its frame;
+10. both arms return the same value and RAM snapshot; 11. the switch-on arm reaches the return sentinel;
+12. the value is 104, as the C source says; 13. the real-frame fixture is byte-identical in both arms;
+14. and returns the same value and RAM there too; 15. the cropped build refuses the flag (`C3900U`).
+
+(There are 15 assertions behind the 13 printed lines: two lines each carry two.)
+
+### 86.7 Three platforms
+
+| platform | toolchain | result |
+|---|---|---|
+| Windows | mingw gcc | `ARKCC_FEATURE_OPT_STACKFRAME=1` EXIT=0; `=0` EXIT=0; switch 1 accepts the flag, switch 0 gives `C3900U` |
+| MCU | `armcc.exe --cpu Cortex-M4 --c99 -O2 -c` over `src/**` + `port/stm32/**`, 38 TUs | 38/38 |
+| Linux | no Linux host and no WSL distribution here | **not run** (recorded as such) |
+
+Linux note: the pass is pure C99 text handling inside `ark_orphanframe_function()` (reusing the `ld_*` / `pp_*`
+helpers), it calls no POSIX / Win32 interface, and the build surface is the same as S85's; it was simply not run
+this round, and this document does not pretend otherwise.
+
+### 86.8 Verdict
+
+**`passed_as_frozen`.** Criterion 1: 8,415 (<=8,420) and default arm 9,915 (<=10,020). 2: 180 deletions (>=150).
+3: OFF IS OFF byte-for-byte. 4: oracle 95/95 zero residual. 5: both fixtures. 6: `C3900U`. 7: three platforms.
+
+Two lessons worth recording:
+
+1. **"Just run S13 again" is wrong.** S13's P/Q decision requires the base register (say r6) to appear only as
+   `[r6,#n]` in the body; in the final text r6 has long been used as an ordinary register (`LDR r6,[r4,#0]`),
+   so `ok=0` and nothing is deleted. An independent rule that looks only at literal `sp` operands is required.
+2. **The OFF arm is not free.** No pass that is on by default and coupled to an earlier one can use
+   `-fno-<flag>` as an independent control: S86 shares its switch with S13, so switching it off also switches
+   the upstream decision off. Acceptance has to rest on the pinned switch-on text, the independent oracle
+   residual and the per-TU table.
+
+Tactical conclusion: frames are mechanical waste and 180 lines (-2.09%) come for free, but they are not the main
+problem. armcc's 3 instructions against our 6 (after dropping the frame) is all "every value goes into a
+callee-saved register first, then one more `MOV r0, r4`" -- that needs the register-machine emitter and
+allocator, which this pass neither conflicts with nor pays for.
+
+### 86.9 The slice withdrawn first this round (`-fopt-tst`)
+
+The same day `-fopt-tst` was pre-registered first (`AND x,#m` followed by `CMP x,#0` fused into one `TST x,#m`).
+Its entry threshold was "at least 60 sites"; an independent scanner (`tools/_tstdiag.py`) measured an upper bound
+of only **47** on the best-arm text of 95 TUs (47 of type A, 0 of B/C/D; only in `dma` 16 / `rcc` 15 / `flash` 9 /
+`exti` 4 / `flash_ex` 2 / `gpio` 1). **Below the threshold, withdrawn on the spot**: not implemented, no gate,
+not committed, and the section number went to the orphan-frame pass that did land.
+
+### 86.10 The 17 gates that had to be re-pinned (four of them only surfaced by the full run)
+
+S86 changes a switch that is **on by default**, so every gate that pins "the default-optimised text" moves.
+Besides the 13 re-pinned in place earlier (`addrfold`/`bot2`/`brclean`/`chainfold`/`deadblk`/`isel2`/`movtpair`/
+`pushpop`/`regbirth`/`remat`/`rmemit`/`ssaemit`/`vemit`), the full run only exposed four more at `test-objects`:
+
+| Gate | Old pin | New pin | Delta |
+|---|---|---|---|
+| `test-objects` (18 code-bearing TUs) | 26,686 bytes | 26,658 bytes | −28 |
+| &nbsp;&nbsp;`stm32f4xx_hal_dma.c` | 3,722 | 3,710 | −12 |
+| &nbsp;&nbsp;`stm32f4xx_hal_flash.c` | 1,848 | 1,840 | −8 |
+| &nbsp;&nbsp;`stm32f4xx_hal_gpio.c` | 1,536 | 1,532 | −4 |
+| &nbsp;&nbsp;`stm32f4xx_ll_utils.c` | 1,592 | 1,588 | −4 |
+| `test-alloc` / `test-vregemit` / `test-rmir` (switch-off corpus) | 9,605 insns / 355,278 bytes | 9,591 insns / 355,012 bytes | −14 / −266 |
+| `test-rstack` arm A (`--reg-top`) | 16,396 / 302,129 (push 479, pop 463, mov-rr 1,526) | 16,388 / 301,985 (479 / 463 / 1,526) | −8 / −144 |
+| `test-rstack` arm B (+`-fopt-rstack`) | 16,080 / 298,535 (472 / 456 / 1,161) | 16,068 / 298,319 (472 / 456 / 1,161) | −12 / −216 |
+| `test-rstack` net shrink | −316 | −320 | −4 |
+
+The three gates (`alloc` / `vregemit` / `rmir`) pin "switch-off corpus 9,605 / 355,278", now uniformly 9,591 /
+355,012 — a different family from `test-pushpop`'s switch-off pin (10,107 / 371,790); do not confuse the two.
+
+Evidence for the full run is split in two: one `make test` went all the way to `test-objects` and stopped there with
+`MAKE_EXIT=2` on exactly the four pins above (the preceding 60-odd targets were all green, and the only `FAIL` line
+was soft-float's negative self-check, which is expected); after re-pinning, the remaining 15 targets from
+`test-addrfold` onward were run on their own (`EXIT=0`). No source changed in between, so the two halves together are
+one complete regression.

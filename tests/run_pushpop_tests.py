@@ -90,10 +90,10 @@ except ImportError:                                    # pragma: no cover
 FLAG = ['-fopt-pushpop']
 NOFLAG = ['-fno-opt-pushpop']
 
-WANT_OFF_INSNS = 10121
-WANT_OFF_BYTES = 372056
-WANT_ON_INSNS = 10076
-WANT_ON_BYTES = 371643
+WANT_OFF_INSNS = 10107
+WANT_OFF_BYTES = 371790
+WANT_ON_INSNS = 10062
+WANT_ON_BYTES = 371377
 
 WANT_SITES = 33
 WANT_PAIR = 12
@@ -109,7 +109,7 @@ WANT_PUSHES = sum(WANT_CENSUS.values())
 WANT_PUSHES_ON = WANT_PUSHES - WANT_SITES
 
 # Code-section bytes of the switch-on arm, summed over the objects.
-WANT_OBJ_BYTES = 27986
+WANT_OBJ_BYTES = 27958
 WANT_OBJ_UNITS = 18
 
 TU_DMA = 'stm32f4xx_hal_dma.c'

@@ -25,7 +25,7 @@ The rule is frozen in docs/EXPR_MODEL.md section 49.4.  This gate pins:
      alone (without --reg-top, i.e. without the model it extends) changes not
      one byte either.
   2. IT FIRES.  On the arm where it exists (BASE + --reg-top) the corpus drops
-     from 16,396 to 16,080 instructions (-316), PUSH 479 -> 472, POP 463 -> 456,
+     from 16,388 to 16,068 instructions (-320), PUSH 479 -> 472, POP 463 -> 456,
      register-to-register MOVs 1,526 -> 1,161.  Growth is bounded: exactly four
      translation units grow (stm32f4xx_hal.c +1, stm32f4xx_hal_dma_ex.c +16,
      stm32f4xx_hal_pwr_ex.c +3, stm32f4xx_hal_rcc_ex.c +4), and every other
@@ -74,15 +74,15 @@ TEXT = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 ARM_A = TEXT + ['--reg-top']
 ARM_B = ARM_A + FLAG
 
-WANT_A = (16396, 302129, 479, 463, 1526)     # insns, bytes, push, pop, mov rr
-WANT_B = (16080, 298535, 472, 456, 1161)
+WANT_A = (16388, 301985, 479, 463, 1526)     # insns, bytes, push, pop, mov rr
+WANT_B = (16068, 298319, 472, 456, 1161)
 WANT_BODY_A, WANT_BODY_B = 496, 482          # body push/pop (outside pro/epi)
 WANT_SITES = 1573
 # The exact units that grow, with their measured delta.  Anything outside this
 # set, or any unit above its pinned delta, is a regression: the depth-2 model
 # must not be a net loss on any translation unit it cannot help.  (S83: the L2
 # live-out fix rewrote the register pressure in stm32f4xx_hal_dma_ex.c, whose
-# delta moved from +3 to +16 while the corpus as a whole still shrinks by 316.)
+# delta moved from +3 to +16 while the corpus as a whole still shrinks by 320.)
 WANT_GROW = {
     'stm32f4xx_hal.c': 1,
     'stm32f4xx_hal_dma_ex.c': 16,
@@ -313,8 +313,8 @@ def main():
                 'exactly four units grow, each by at most its pinned delta '
                 '(%s)' % WANT_GROW,
                 'measured %s' % grow)
-        H.check(ta[0] - tb[0] == 316,
-              'the corpus shrinks by 316 instructions', '%d'
+        H.check(ta[0] - tb[0] == 320,
+              'the corpus shrinks by 320 instructions', '%d'
               % (ta[0] - tb[0]))
         ba, bb = body_pushpop(a), body_pushpop(b)
         H.check(ba == (942, WANT_BODY_A) and bb == (928, WANT_BODY_B),

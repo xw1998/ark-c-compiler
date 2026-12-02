@@ -14597,7 +14597,7 @@ static void ark_deadins_function(AsmBuffer *b, int from) {
 }
 #endif /* ARKCC_FEATURE_OPT_DEADINS */
 
-#if ARKCC_FEATURE_OPT_LADDER || ARKCC_FEATURE_OPT_REGBIRTH || ARKCC_FEATURE_OPT_CHAINFOLD || ARKCC_FEATURE_OPT_DEADBLK || ARKCC_FEATURE_OPT_BRCLEAN
+#if ARKCC_FEATURE_OPT_LADDER || ARKCC_FEATURE_OPT_REGBIRTH || ARKCC_FEATURE_OPT_CHAINFOLD || ARKCC_FEATURE_OPT_DEADBLK || ARKCC_FEATURE_OPT_BRCLEAN || ARKCC_FEATURE_OPT_STACKFRAME
 /* ---------------------------------------------------------------------------
  * S15: ladder-local redundancy (docs/EXPR_MODEL.md section 17)
  *
@@ -15912,7 +15912,117 @@ static void ark_brclean_function(AsmBuffer *b, int from) {
     pp_splice(b, from, &out);
 }
 #endif /* ARKCC_FEATURE_OPT_BRCLEAN */
-#endif /* ARKCC_FEATURE_OPT_LADDER || ARKCC_FEATURE_OPT_REGBIRTH || ARKCC_FEATURE_OPT_DEADBLK || ARKCC_FEATURE_OPT_BRCLEAN */
+#if ARKCC_FEATURE_OPT_STACKFRAME
+/* ---------------------------------------------------------------------------
+ * S86: orphan frame removal (-fopt-stackframe, decided on the final text)
+ * docs/EXPR_MODEL.md section 86.
+ *
+ * The S13 frame rewrite (ark_stackframe_function, above) picks between its two
+ * shapes on the text it is handed.  When the body still reads slots through
+ * the frame base it must keep the frame and only re-point the accesses at sp
+ * (P type); only a body that never touches the frame at all gets the frame
+ * deleted (Q type).  Every text pass that runs after it can then delete the
+ * accesses -- -fopt-slotreg, -fopt-vreg, -fopt-live, -fopt-pushpop -- which
+ * leaves `SUB sp, sp, #N` / `ADD sp, sp, #N` around a frame that nothing
+ * addresses any more.  A census before this pass (tools/_framecensus.py)
+ * found 124 such lines in 62 of the 216 corpus functions.
+ *
+ * This pass is the Q-type decision, re-made on the final text.  It deletes
+ * the pair only when ALL of the following hold ("rather miss than
+ * miscompile"):
+ *   - exactly one `SUB sp, sp, #N` with N > 0 and N a multiple of 4, and
+ *     1..OF_MAX_ADDS `ADD sp, sp, #N` restores that all give back the same
+ *     N (a function with several exits restores the frame once per exit);
+ *   - no other instruction in the function mentions sp in any operand
+ *     (an addressing mode `[sp, #k]`, `MOV rX, sp`, `ADD rX, sp, #k` or a
+ *     second sp adjustment all disqualify it);
+ *   - a body that calls out also needs N a multiple of 8, so that removing
+ *     the adjustment leaves sp as 8-byte aligned at every call as it was
+ *     (`PUSH {lr}` already dropped sp by 4, so the `SUB #4` shim stays).
+ *
+ * The pass is emitter-agnostic: it reads the final text and makes no IR
+ * decision, so it runs whether or not -fopt-bot2 picked the RMIR form (there
+ * is deliberately no !g_rm_text guard; carrying one made it never fire).  On
+ * the STM32F4 corpus it deletes 180 lines in 14 units of the best arm
+ * (8,595 -> 8,415 instructions, -2.09%).
+ * ------------------------------------------------------------------------- */
+static int of_is_sp(const char *op) {
+    return (lv_regs(op) & lv_bit(13)) != 0;
+}
+
+static int of_is_imm(const char *op, int *v) {
+    int n = 0;
+    if (op[0] != '#' || !op[1]) return 0;
+    op++;
+    if (*op < '0' || *op > '9') return 0;
+    while (*op >= '0' && *op <= '9') { n = n * 10 + (*op - '0'); op++; }
+    if (*op) return 0;
+    *v = n;
+    return 1;
+}
+
+#define OF_MAX_ADDS 16
+
+static void ark_orphanframe_function(AsmBuffer *b, int from) {
+    int n, i, fend = -1, sub_i = -1, sub_amt = 0, nsub = 0, other_sp = 0;
+    int add_at[OF_MAX_ADDS], nadd = 0, add_amt = -1, has_bl = 0, k;
+    AsmBuffer out;
+    char t[256];
+
+    n = ld_scan(b, from);
+    if (n < 2) return;
+
+    for (i = 0; i < n; i++) {
+        if (ld_kd[i] == 1) continue;
+        if (ld_ll[i] >= (int)sizeof t) return;
+        if (pp_trim(b->buf + ld_ls[i], ld_ll[i], t, (int)sizeof t) < 0) return;
+        if (!strncmp(t, ".size", (size_t)5)) { fend = i; break; }
+    }
+    if (fend < 3) return;
+
+    for (i = 0; i < fend; i++) {
+        cp_ins *o = &ld_iv[i];
+        int q, v;
+        if (ld_kd[i] != 1) continue;
+        if (!strcmp(o->mn, "SUB") && o->nops == 3 && of_is_sp(o->op[0]) &&
+            of_is_sp(o->op[1]) && of_is_imm(o->op[2], &v)) {
+            nsub++;
+            sub_i = i; sub_amt = v;
+            continue;
+        }
+        if (!strcmp(o->mn, "ADD") && o->nops == 3 && of_is_sp(o->op[0]) &&
+            of_is_sp(o->op[1]) && of_is_imm(o->op[2], &v)) {
+            /* A function with more than one exit restores the frame once per
+             * exit; every restore has to give back what the prologue took. */
+            if (nadd == 0) add_amt = v;
+            else if (v != add_amt) add_amt = -1;
+            if (nadd < OF_MAX_ADDS) add_at[nadd] = i;
+            nadd++;
+            continue;
+        }
+        if (!strcmp(o->mn, "BL") || !strcmp(o->mn, "BLX")) has_bl = 1;
+        for (q = 0; q < o->nops; q++)
+            if (of_is_sp(o->op[q])) { other_sp = 1; break; }
+    }
+    if (nsub != 1 || nadd < 1 || nadd > OF_MAX_ADDS) return;
+    if (add_amt < 0 || add_amt != sub_amt) return;
+    if (sub_amt <= 0 || (sub_amt & 3)) return;
+    if (other_sp) return;
+    if (has_bl && (sub_amt & 7)) return;
+
+    memset(ld_del, 0, (size_t)n);
+    ld_del[sub_i] = 1;
+    for (k = 0; k < nadd; k++) ld_del[add_at[k]] = 1;
+
+    asmbuf_init(&out);
+    for (i = 0; i < n; i++) {
+        if (i < fend && ld_del[i]) continue;
+        pp_copy_line(&out, b->buf + ld_ls[i], ld_ll[i]);
+    }
+    pp_splice(b, from, &out);
+}
+#endif /* ARKCC_FEATURE_OPT_STACKFRAME */
+#endif /* ARKCC_FEATURE_OPT_LADDER || ARKCC_FEATURE_OPT_REGBIRTH || ARKCC_FEATURE_OPT_DEADBLK || ARKCC_FEATURE_OPT_BRCLEAN || ARKCC_FEATURE_OPT_STACKFRAME */
 
 #if ARKCC_FEATURE_OPT_PUSHPOP
 /* ------------------- value-stack round trip elimination -------------------
@@ -24966,6 +25076,21 @@ arm_skip_text_opts:
          * docs/EXPR_MODEL.md section 85. */
         if (g_config.enable_opt_brclean && !fn_user_asm)
             ark_brclean_function(&buf, fstart);
+#endif
+#if ARKCC_FEATURE_OPT_STACKFRAME
+        /* S86, orphan frame removal, last of all.  The S13 frame rewrite above
+         * decides between its two shapes on the text it is handed: while the
+         * body still reads slots through the frame base it must keep the frame
+         * (P type) and only re-point the accesses at sp.  The text passes that
+         * run through -fopt-pushpop / -fopt-slotreg afterwards can then delete
+         * every one of those accesses, which leaves `SUB sp, sp, #N` and
+         * `ADD sp, sp, #N` around a frame nothing addresses any more.  Running
+         * the same analysis once more, on the final text, sees the empty frame
+         * and takes the Q-type path -- the pass is idempotent on a body that
+         * still uses sp, it simply refuses (either the P-type rewrite repeats
+         * or an `[sp, #n]` operand trips the "any other sp use" guard). */
+        if (g_config.enable_opt_stackframe && !fn_user_asm)
+            ark_orphanframe_function(&buf, fstart);
 #endif
 
 arm_skip_frame_opts:
