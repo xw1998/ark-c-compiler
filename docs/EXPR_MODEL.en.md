@@ -9739,3 +9739,66 @@ Evidence for the full run is split in two: one `make test` went all the way to `
 was soft-float's negative self-check, which is expected); after re-pinning, the remaining 15 targets from
 `test-addrfold` onward were run on their own (`EXIT=0`). No source changed in between, so the two halves together are
 one complete regression.
+
+## 87. S87 census: the text layer has no slice of 40 instructions left (2026-12-02, landed after measuring; **no code changed**)
+
+After S86 the ratio is 1.496x.  Before spending effort on the emitter/allocator, measure what the text layer
+still has, so that this does not become another section-82 style refutation.
+
+### 87.1 Per-mnemonic census (95 TUs, best arm vs armcc Cortex-M4 `-O2`)
+
+`python tools/_mncmp.py` (armcc side: `armcc --cpu Cortex-M4 --c99 -O2 -c` + `fromelf -c`):
+
+| Mnemonic | armcc | ours | delta |
+| --- | ---: | ---: | ---: |
+| MOV | 603 | 1,393 | **+790** |
+| LDR | 979 | 1,707 | **+728** |
+| AND | 91 | 407 | +316 |
+| STR | 491 | 799 | +308 |
+| POP | 88 | 352 | +264 |
+| PUSH | 66 | 288 | +222 |
+| ADD | 194 | 376 | +182 |
+| MOVW | 0 | 170 | +170 |
+| CMP | 458 | 600 | +142 |
+| MOVT | 0 | 102 | +102 |
+| MVN | 4 | 96 | +92 |
+| **total** | **5,625** | **8,415** | **+2,790** |
+
+Where armcc beats us: `BX` 355 (it returns with `BX lr`, we use `POP {.., pc}`), `BIC` +98, `LDRB` +74,
+`REV16`/`REVSH`/`RRX` +78 each (its `__rev16`-family builtins) and `LSL` +54 -- all under a hundred.
+
+### 87.2 Measured ceilings of four candidate slices (all below the 40-instruction bar, none implemented)
+
+1. **`MVN` + `AND` -> `BIC`** (armcc emits `BIC` 122 times, we emit it 24).  `tools/_biccensus.py`, counting
+   "an `MVN rT,rS` whose next mention is an `AND rD,rA,rT` and whose next appearance after that is a pure
+   definition": the corpus has only **40** register-form `MVN`s and only **8** of them qualify (all in
+   `exti`).  Withdrawn.
+2. **`MOV` chain collapse** (`MOV a,b` directly followed by `MOV c,a`).  `tools/_movpairs.py`: 142 adjacent
+   `MOV` pairs, of which only **8** are chains, 10 are swaps and **87 are unrelated** (`MOV r4,r0 /
+   MOV r5,r1` -- argument or return staging).  Withdrawn.
+3. **Same-register reload deletion** (`STR rA,[sp,#k]` followed by `LDR rA,[sp,#k]` with rA untouched and no
+   other store to that slot in between).  `tools/_stld.py`: **4** candidates.  Withdrawn.
+4. **Pooling more 32-bit constants.**  `-fopt-litpool` is already in `H.BASE` (on by default); adding it a
+   second time measures **zero change** (8,415 instructions / 319,562 bytes, byte-identical).  The 170 `MOVW`
+   / 102 `MOVT` left are all **single-use**, and pooling saves `4(c-1)` bytes, i.e. nothing at c=1.  It would
+   save the odd instruction at the cost of moving data into `.text`, which is the wrong trade on an MCU.
+
+### 87.3 Conclusion
+
+The four mechanical text-layer wastes (constant materialisation, dead blocks/frames, branches, barrel
+shifts) are consumed by S86.  What is left -- `MOV +790` / `LDR +728` / `STR +308` / `PUSH+POP +486` -- has
+one root cause: **every value is written to a frame cell once and read back for each use**.  No further
+`-fopt-*` fixes that; it is what the alpha-4 of sections 62/63 and the alpha-5 of sections 74-77 exist for,
+and those already showed that a register machine over the *current* IR floors at 5,937 (ideal) / 6,334 (one
+MOV per phi), with shipped text landing at 9.3k-9.6k -- above armcc's 5,625 because the IR itself already
+costs at least one machine instruction per op (of `-fopt-ssaemit`'s 9,389, CALL 81 and LOAD/STORE remain).
+
+So the next step is not another text pass but replacing the "IR -> machine instruction" layer (the alpha-5
+plan of 62.4: alpha-4 takes the text to <=6,200, alpha-5 eats ~600 more through instruction selection).
+This section pins that judgement on readings; no code changed.
+
+### 87.4 A historical debt, re-checked
+
+`python tests/run_live_tests.py ./arkcc.exe` -> **all green** (the previously recorded "5 FAIL" no longer
+reproduces; the 13 `-fopt-live` checks all pass).  The one `FAIL selftest` line inside S86's full run is
+soft-float's **negative self-check** ("the comparator must reject a wrong answer") and is expected output.
