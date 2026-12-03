@@ -62,33 +62,33 @@ BEST = ['-fopt-bot2', '-fopt-chainfold', '-fopt-pushpop', '-fopt-addrfold',
         '-fopt-remat', '-fopt-deadblk', '-fopt-brclean', '-fopt-ldhoist',
         '-fopt-spill']
 
-WANT_ON_INSNS = 8312
-WANT_ON_BYTES = 33248
-WANT_OFF_INSNS = 8337        # the same build without the pass, so OFF IS OFF
-WANT_DEL = 25
-WANT_SHA_ON = 'c85b47943621c6e4'
-WANT_SHA_OFF = '6d2a989fd0a49d7f'
+WANT_ON_INSNS = 8128
+WANT_ON_BYTES = 32512
+WANT_OFF_INSNS = 8151        # the same build without the pass, so OFF IS OFF
+WANT_DEL = 23
+WANT_SHA_ON = '096bd29c5685e8d0'
+WANT_SHA_OFF = '6d242d3aff41ff55'
 
 # Frame adjustments left in the switch-on text (S86 measured 49/92 as well on
 # the old emitter; the arm-to-arm delta is NOT a per-pass delta because the off
 # arm also switches S13 off, so the switch-on count is what is pinned here).
-WANT_ON_SUB = 49
-WANT_ON_ADD = 92
+WANT_ON_SUB = 48
+WANT_ON_ADD = 90
 
 # Translation units the pass touches in the best arm: insns off -> on.
 # (The off arm also switches S13 off, so these are arm-to-arm totals, not
 # per-pass deltas; the pinned table is what both arms produce today.)
 WANT_TU = {
-    'stm32f4xx_hal_cortex.c': (452, 451),
-    'stm32f4xx_hal_dma.c': (1263, 1259),
-    'stm32f4xx_hal_dma_ex.c': (1279, 1273),
-    'stm32f4xx_hal_flash.c': (590, 588),
-    'stm32f4xx_hal_flash_ex.c': (569, 568),
-    'stm32f4xx_hal_gpio.c': (523, 518),
+    'stm32f4xx_hal_cortex.c': (439, 438),
+    'stm32f4xx_hal_dma.c': (1197, 1195),
+    'stm32f4xx_hal_dma_ex.c': (1278, 1272),
+    'stm32f4xx_hal_flash.c': (582, 580),
+    'stm32f4xx_hal_flash_ex.c': (536, 535),
+    'stm32f4xx_hal_gpio.c': (520, 515),
     'stm32f4xx_hal_msp.c': (23, 22),
     'stm32f4xx_hal_pwr.c': (205, 203),
-    'stm32f4xx_hal_rcc.c': (1359, 1358),
-    'stm32f4xx_ll_utils.c': (462, 460),
+    'stm32f4xx_hal_rcc.c': (1338, 1337),
+    'stm32f4xx_ll_utils.c': (450, 448),
 }
 
 WORKERS = 4

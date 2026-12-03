@@ -4552,6 +4552,77 @@ static int rm_pred_index(const MirFunc *m, int to, int from) {
 #define RMVDBG(...) do { const char *v_ = getenv("ARKCC_RMIR_VALDBG"); \
         if (v_ && *v_ && *v_ != '0') fprintf(stderr, __VA_ARGS__); } while (0)
 
+/* S92: index of the instruction that defines `id` between nb0 and n-1.
+ * Values are single-assignment in this IR, so the last match is the
+ * definition; -1 means "not in this block" and the caller folds nothing. */
+static int rm_def_index(const RInst *ins, int nb0, int n, int id) {
+    int i;
+    if (id < 0) return -1;
+    for (i = n - 1; i >= nb0; i--)
+        if (ins[i].dst == id) return i;
+    return -1;
+}
+
+/* S92: `(x + k) + i*w` -- the base of an indexed LOAD is a constant addition
+ * whose constant is known, so the constant moves into the scaled offset the
+ * load already has and the emitter can use `LDR d,[x,#k]` instead of
+ * materialising the address in a register first (armcc emits the former:
+ * `LDR r0,[r0,#0x10]`).  Returns 1 and rewrites *base/*idx when the fold
+ * applies; the ADD is left in place and dies as dead code.  Needs k % w == 0,
+ * or the element index could not carry the whole byte offset. */
+static int rm_rebase_load(const RInst *ins, int nb0, int n, int width,
+                          int *base, int *idx, int *nv_io,
+                          RInst *out, int *nout, int max, int line, int blk,
+                          int *rc_io) {
+    int di, ci, ii, nbase, newidx;
+    long w = (long)width, k, tot;
+    if (width != 1 && width != 2 && width != 4) return 0;
+    if (*base < 0 || *idx < 0) return 0;
+    di = rm_def_index(ins, nb0, n, *base);
+    if (di < 0 || ins[di].op != RM_ALU ||
+        (ins[di].aux & ~0x100) != (int)TOK_PLUS) return 0;
+    ci = rm_def_index(ins, nb0, di, ins[di].src[1]);
+    ii = rm_def_index(ins, nb0, n, *idx);
+    if (ci < 0 || ii < 0) return 0;
+    if (ins[ci].op != RM_MOVI || ins[ii].op != RM_MOVI) return 0;
+    k = (long)ins[ci].val;
+    if (k < 0 || k % w != 0) return 0;
+    tot = k + (long)ins[ii].val * w;
+    if (tot < 0 || tot > 4095L) return 0;
+    nbase = ins[di].src[0];
+    if (nbase < 0) return 0;
+    newidx = (*nv_io)++;
+    if (rm_put(out, nout, max, RM_MOVI, 1, newidx, 0, 0,
+               (int)(tot / w), 0, 0, line, blk) != 0) {
+        *rc_io = RM_R_ROOM;
+        return 0;
+    }
+    *base = nbase;
+    *idx = newidx;
+    return 1;
+}
+
+/* S92: `*(x + k) = v` -- the byte offset rides in the high half of `val`, so
+ * the emitter writes `STR c,[x,#k]`.  Byte offsets, no scaling: the address
+ * operand of IR_STORE_IDX is already a byte address.  Returns 1 when the
+ * fold applied, with the offset in `*off`. */
+static int rm_rebase_store(const RInst *ins, int nb0, int n,
+                           int *addr, long *off) {
+    int di, ci, nbase;
+    if (*addr < 0) return 0;
+    di = rm_def_index(ins, nb0, n, *addr);
+    if (di < 0 || ins[di].op != RM_ALU ||
+        (ins[di].aux & ~0x100) != (int)TOK_PLUS) return 0;
+    ci = rm_def_index(ins, nb0, di, ins[di].src[1]);
+    if (ci < 0 || ins[ci].op != RM_MOVI) return 0;
+    if (ins[ci].val < 0 || ins[ci].val > 4095) return 0;
+    nbase = ins[di].src[0];
+    if (nbase < 0) return 0;
+    *off = (long)ins[ci].val;
+    *addr = nbase;
+    return 1;
+}
+
 static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
                           int max, int *n_out, int *nvreg_out,
                           const RmPhiPlan *plan, int allow_val) {
@@ -4564,6 +4635,7 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
     int val = 0, nsv = 0;       /* alpha-4: the value form is on     */
     int *phistk = 0, *phis = 0; /* phi instruction index per site    */
     int *vout = 0, *sout = 0;   /* exit vreg per stack pos / slot    */
+    int *trcode = 0;            /* S91: truncation already applied per value */
     unsigned char *vdone = 0;   /* block's exit maps are valid       */
 
     *n_out = 0;
@@ -4576,6 +4648,12 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
     queued = (unsigned char *)calloc((size_t)m->blk_count, 1);
     if (!ent || !dep || !q || !queued) { rc = RM_R_ROOM; goto done; }
     for (blk = 0; blk < m->blk_count; blk++) dep[blk] = -1;
+    if (max > 0) {
+        int t;
+        trcode = (int *)malloc((size_t)max * sizeof(int));
+        if (trcode == 0) { rc = RM_R_ROOM; goto done; }
+        for (t = 0; t < max; t++) trcode[t] = -1;
+    }
 
     if (ark_rmir_ssa() || ark_rmir_val()) {
         ns = (int)(f->local_size / 4) + 2;
@@ -4883,11 +4961,31 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
                          * the cell is just a register. */
                         int pw = plan->sw ? plan->sw[si] : 4;
                         if (pw > 0 && pw < 4) {
-                            int f2 = nv++;
+                            int f2, tcode;
+                            /* S91: narrowing is idempotent.  `unsigned char
+                             * t = (unsigned char)(a + b);` reaches here with
+                             * the value already produced by an identical
+                             * RM_TRUNC (the cast), and a second UXTB of a
+                             * UXTB is the first one.  trcode[] remembers, per
+                             * value, the (width, signedness) it was truncated
+                             * to, so the store reuses the value instead of
+                             * emitting a duplicate.  Only the exact same
+                             * width and signedness is folded: SXTB of UXTH is
+                             * not UXTB, and nothing here guesses. */
+                            tcode = ((pw == 1 ? 8 : 16) << 1)
+                                    | (plan->suns[si] ? 1 : 0);
+                            if (trcode != 0 && stk[d] >= 0 && stk[d] < max &&
+                                trcode[stk[d]] == tcode) {
+                                cur[si] = stk[d];
+                                break;
+                            }
+                            f2 = nv++;
                             if (rm_put(ins, &n, max, RM_TRUNC, 1, f2, stk[d], 0,
                                        pw == 1 ? 8 : 16, 0,
                                        plan->suns[si] ? 1 : 0, I->line,
                                        b) != 0) { rc = RM_R_ROOM; break; }
+                            if (trcode != 0 && f2 >= 0 && f2 < max)
+                                trcode[f2] = tcode;
                             cur[si] = f2;
                         } else
                             cur[si] = stk[d];   /* the cell becomes the value */
@@ -4921,6 +5019,9 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
                     if (I->val >= 8) { rc = RM_R_64; break; }
                     if (d < 2) { rc = RM_R_STACK; break; }
                     c = stk[d - 1]; a = stk[d - 2];
+                    rm_rebase_load(ins, nb0, n, (int)I->val, &a, &c, &nv,
+                                   ins, &n, max, I->line, b, &rc);
+                    if (rc != RM_OK) break;
                     d -= 1;
                     fresh = nv++;
                     if (rm_put(ins, &n, max, RM_LOADIDX, 1, fresh, a, c,
@@ -4940,8 +5041,14 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
                     }
                     v = stk[d - 1]; ad = stk[d - 2];
                     d -= 1;
-                    if (rm_put(ins, &n, max, RM_STOREIDX, 0, -1, ad, v,
-                               I->val, 0, I->aux, I->line, b) != 0) rc = RM_R_ROOM;
+                    {
+                        long soff = 0, vval = I->val;
+                        if (rm_rebase_store(ins, nb0, n, &ad, &soff))
+                            vval = (long)I->val | (soff << 8);
+                        if (rm_put(ins, &n, max, RM_STOREIDX, 0, -1, ad, v,
+                                   vval, 0, I->aux, I->line, b) != 0)
+                            rc = RM_R_ROOM;
+                    }
                     stk[d - 1] = v;         /* the value stays as the result */
                     break;
                 }
@@ -4999,9 +5106,14 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
 
                 case IR_TRUNC:
                     if (d < 1) { rc = RM_R_STACK; break; }
+                    /* S91: a truncation to 32 bits is a MOV, i.e. the value
+                     * itself; keep it and emit nothing. */
+                    if (I->val == 32) break;
                     fresh = nv++;
                     if (rm_put(ins, &n, max, RM_TRUNC, 1, fresh, stk[d - 1], 0,
                                I->val, 0, I->aux, I->line, b) != 0) rc = RM_R_ROOM;
+                    else if (trcode != 0 && fresh >= 0 && fresh < max)
+                        trcode[fresh] = ((int)I->val << 1) | (int)(I->aux & 1);
                     stk[d - 1] = fresh;
                     break;
 
@@ -5302,6 +5414,7 @@ done:
     free(ent); free(dep); free(q); free(queued);
     free(smap); free(sready);
     free(phistk); free(phis); free(vout); free(sout); free(vdone);
+    free(trcode);
     if (rc != RM_OK) return rc;
     *n_out = n;
     *nvreg_out = nv;
@@ -6505,6 +6618,64 @@ static int rme_foldable_const(const int *kid, const int *kuse, const int *kiscon
     *out = kval[v];
     return 1;
 }
+/* S92: drop pure definitions nobody reads.
+ *
+ * A fold that rewrites the one instruction reading an address leaves the
+ * address itself behind: `(x+16)` was materialised by an ALU whose only reader
+ * was the load that has since taken the offset into its own immediate field.
+ * The builder cannot delete it in place (indices are positional), so the
+ * instruction is marked RM_NOP here, before liveness and allocation, which
+ * takes the definition out of the register graph as well.  Only a definition
+ * with a vreg destination and no side effect is eligible; a volatile load is a
+ * read of memory and stays, and so does anything that writes memory, calls,
+ * branches or labels the code. */
+static int rme_pure_def(const RInst *r) {
+    switch (r->op) {
+    case RM_MOVI: case RM_LEA: case RM_ALU: case RM_ALU1: case RM_TRUNC:
+    case RM_LOADSYM: case RM_LEASYMBOL: case RM_LEAFUNC: case RM_LEASTR:
+        return 1;
+    case RM_LOAD:
+    case RM_LOADIDX:
+        return !(r->aux & IR_AUX_VOLATILE);
+    default:
+        return 0;
+    }
+}
+
+static void rme_dce(RInst *ins, int n, int nv) {
+    int *use, i, j, pass, changed;
+    if (n <= 0 || nv <= 0) return;
+    use = (int *)malloc((size_t)nv * sizeof(int));
+    if (use == 0) return;
+    for (pass = 0; pass < 8; pass++) {
+        for (i = 0; i < nv; i++) use[i] = 0;
+        for (i = 0; i < n; i++) {
+            const RInst *r = &ins[i];
+            for (j = 0; j < r->nsrc && j < 2; j++)
+                if (r->src[j] >= 0 && r->src[j] < nv) use[r->src[j]]++;
+            if (r->args)
+                for (j = 0; j < r->nargs; j++)
+                    if (r->args[j] >= 0 && r->args[j] < nv) use[r->args[j]]++;
+        }
+        changed = 0;
+        for (i = 0; i < n; i++) {
+            RInst *r = &ins[i];
+            if (r->op == RM_NOP || !r->defs_dst) continue;
+            if (r->dst < 0 || r->dst >= nv) continue;
+            if (use[r->dst] != 0) continue;
+            if (!rme_pure_def(r)) continue;
+            r->op = RM_NOP;
+            r->defs_dst = 0;
+            r->nsrc = 0;
+            r->args = 0;
+            r->nargs = 0;
+            changed = 1;
+        }
+        if (!changed) break;
+    }
+    free(use);
+}
+
 /* Build the def/use tables and mark every MOVI that folds into the single
  * instruction that reads it.  A folded (or wholly dead) constant needs no
  * register, so its live range is dropped before the allocator sees it. */
@@ -6667,7 +6838,8 @@ static int rme_eligible(const IrFunc *f, const RInst *ins, int n) {
             if (r->aux & 0x400u) return rme_no("idx_packed");
             if ((r->aux & IR_AUX_VOLATILE) && !g_rme_admit_vol)
                 return rme_no("idx_volatile");
-            if (r->val != 1 && r->val != 2 && r->val != 4) return rme_no("idx_size");
+            if ((r->val & 0xFF) != 1 && (r->val & 0xFF) != 2 &&
+                (r->val & 0xFF) != 4) return rme_no("idx_size");
             if (r->src[0] < 0 || r->src[1] < 0) return rme_no("idx_srcneg");
         }
         if (r->op == RM_PARAM || r->op == RM_GETARG) {
@@ -7541,15 +7713,15 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
     if (g_rme_stats < 0) rme_stats_init();
     if (f == 0 || f->code_count <= 0) return 0;
     if (local_size < 0 || local_size > 4000) return 0;
-    if (mir_build(f, &m) != 0 || m.blk_count <= 0) goto done;
-    if (ark_rmir_plan(f, &m, &plan, 1) != 0) goto done;
+    if (mir_build(f, &m) != 0 || m.blk_count <= 0) { s_rme_why="mir"; goto done; }
+    if (ark_rmir_plan(f, &m, &plan, 1) != 0) { s_rme_why="plan"; goto done; }
     /* S88: the value form now emits one RM_TRUNC for every store into a
      * promoted narrow cell, so an IR instruction can name three RMIR ones
      * (MOVI + TRUNC + ...).  Room for it, or the translation reports
      * RM_R_ROOM and the function falls back to the stack machine. */
     cap = (int)f->code_count * 3 + 16 + plan.nstores;
     ins = (RInst *)calloc((size_t)cap, sizeof(RInst));
-    if (ins == 0) goto done;
+    if (ins == 0) { s_rme_why="ins"; goto done; }
     /* S79: -fopt-bot2 compares against the same value form -fopt-ssaemit
      * emits, so it asks the RMIR builder for it the same way. */
     valform = (g_config.enable_opt_ssaemit || g_config.enable_opt_bot2) ? 1 : 0;
@@ -7557,7 +7729,7 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
     if (valform) g_rmir_val_force = 1;
     rc = ark_rmir_build(f, &m, ins, cap, &n, &nv, &plan, 1);
     g_rmir_val_force = 0;
-    if (rc != RM_OK || n <= 0) goto done;
+    if (rc != RM_OK || n <= 0) { s_rme_why=(rc>0&&rc<RM_R_COUNT)?rm_reason[rc]:"none"; goto done; }
 #if ARKCC_FEATURE_SSA_EMIT
     if (valform) {
         /* The value form is the point of this route: without it the emitter
@@ -7612,6 +7784,7 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
         if (rme_slotize(ins, n, &nv, local_size) != 0) goto done;
     }
     if (nv > 8192 || n > 20000) goto done;
+    rme_dce(ins, n, nv);   /* S92: drop pure definitions with no reader */
 
     F.ins = ins; F.n = n; F.nv = nv;
     F.bof = (int *)calloc((size_t)n, sizeof(int));
@@ -8052,11 +8225,19 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
             break;
         }
         case RM_STOREIDX:
-            w = (int)r->val;
-            a = rme_use_reg(&F, &tb, r->src[0], 0);   /* address */
-            c = rme_use_reg(&F, &tb, r->src[1], 1);   /* value   */
-            if (a < 0 || c < 0) break;
-            snprintf(t, sizeof t, "    %s r%d, [r%d]\n", rme_st_mn(w), c, a);
+            w = (int)(r->val & 0xFF);
+            {
+                int soff = (int)(r->val >> 8);
+                a = rme_use_reg(&F, &tb, r->src[0], 0);   /* address */
+                c = rme_use_reg(&F, &tb, r->src[1], 1);   /* value   */
+                if (a < 0 || c < 0) break;
+                if (soff != 0)
+                    snprintf(t, sizeof t, "    %s r%d, [r%d, #%d]\n",
+                             rme_st_mn(w), c, a, soff);
+                else
+                    snprintf(t, sizeof t, "    %s r%d, [r%d]\n",
+                             rme_st_mn(w), c, a);
+            }
             asmbuf_puts(&tb, t);
             break;
         case RM_CALL:
@@ -8174,10 +8355,11 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
 done_emit:
 done:
     if (g_rme_stats) {
-        fprintf(stderr, "rmemit %s %s ir=%d rmir=%d pool=%s\n",
+        fprintf(stderr, "rmemit %s %s ir=%d rmir=%d pool=%s why=%s\n",
                 taken ? "taken" : "left", f && f->name ? f->name : "?",
                 f ? (int)f->code_count : 0, taken ? n : 0,
-                taken ? (F.leaf ? "caller" : "callee") : "-");
+                taken ? (F.leaf ? "caller" : "callee") : "-",
+                s_rme_why ? s_rme_why : "-");
     }
     free(F.bof); free(F.tgt); free(F.bstart); free(F.bend);
     free(F.defpos); free(F.lastuse); free(F.reg); free(F.spill);

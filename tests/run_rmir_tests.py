@@ -136,14 +136,14 @@ WANT_TRANSLATED = 181
 WANT_REFUSED = 31
 WANT_IR = 17540
 WANT_COVERED = 6884
-WANT_INST = 5942
+WANT_INST = 5920
 WANT_VERIFY_BAD = 0
 WANT_REFUSE = {'join': 27, '64-bit': 4}
 
 # 6. alpha-2: live intervals + linear scan over the translated set.
-WANT_LS_VALUES = 3869
+WANT_LS_VALUES = 3685
 WANT_LS_PEAK_MAX = 8
-WANT_LS_HIST = {0: 6, 1: 27, 2: 5, 3: 30, 4: 65, 5: 21, 6: 19, 7: 7, 8: 1}
+WANT_LS_HIST = {0: 6, 1: 27, 2: 17, 3: 18, 4: 65, 5: 21, 6: 19, 7: 7, 8: 1}
 WANT_LS_UNDER5 = 154          # functions whose peak interval overlap is <= 5
 WANT_LS_SPILL5 = 36
 WANT_LS_SPILL5_FNS = 27
@@ -156,13 +156,13 @@ WANT_PHI_TRANSLATED = 207
 WANT_PHI_REFUSED = 5
 WANT_PHI_IR = 17540
 WANT_PHI_COVERED = 16354
-WANT_PHI_INST = 15906
+WANT_PHI_INST = 15873
 WANT_PHI_VERIFY_BAD = 0
 WANT_PHI_REFUSE = {'join': 1, '64-bit': 4}
 WANT_PHI_SLOTS = 397
 WANT_PHI_STORES = 794
 WANT_PHI_MULTI = 0
-WANT_PHI_LS_VALUES = 9957
+WANT_PHI_LS_VALUES = 9667
 WANT_PHI_LS_PEAK_MAX = 19
 WANT_PHI_LS_UNDER5 = 162
 WANT_PHI_LS_SPILL5 = 316
@@ -180,7 +180,7 @@ WANT_SSA_TRANSLATED = 207
 WANT_SSA_REFUSED = 5
 WANT_SSA_IR = 17540
 WANT_SSA_COVERED = 16354
-WANT_SSA_INST = 15668
+WANT_SSA_INST = 15635
 WANT_SSA_VERIFY_BAD = 0
 WANT_SSA_LOAD_SAVED = 239
 # The emitted set (206 functions, spills8 <= 4), read by
@@ -189,8 +189,8 @@ WANT_SSA_LOAD_SAVED = 239
 # regex required the line to end after `aux=N`, so every CALL and every PHI
 # dump (both print a trailing `[args]`) was silently dropped.  Section 63.2
 # records the correction; 145 is exactly the CALL count of the emitted set.
-WANT_FLOOR_OFF = {'LOAD': 1019, 'floor': 7776, 'ops': 11887}
-WANT_FLOOR_ON = {'LOAD': 781, 'floor': 7532, 'ops': 11649}
+WANT_FLOOR_OFF = {'LOAD': 1019, 'floor': 7737, 'ops': 11848}
+WANT_FLOOR_ON = {'LOAD': 781, 'floor': 7493, 'ops': 11610}
 # alpha-4 (S63): the value form.  Section 62.6 step 1 is "turn the slot into
 # a value, make the join a phi over values"; this is that step at the census
 # level, with no emitter behind it.  Whole-corpus census with ARKCC_RMIR_VAL=1.
@@ -199,7 +199,7 @@ WANT_VAL_TRANSLATED = 207
 WANT_VAL_REFUSED = 5
 WANT_VAL_IR = 17540
 WANT_VAL_COVERED = 16354
-WANT_VAL_INST = 14239
+WANT_VAL_INST = 14711
 WANT_VAL_VERIFY_BAD = 0
 WANT_VAL_SSA_LOAD_SAVED = 1
 # S67: alpha-4b (the mixed form) raised the coverage from 51 to 207 of the
@@ -208,10 +208,10 @@ WANT_VAL_SSA_LOAD_SAVED = 1
 # its memory cell, so LOAD and STORE do not vanish -- PEDGE and the four-byte
 # GETARG do.  The 80 unnamed STOREs left are those unqualified cells.
 WANT_VAL_FNS = 207         # functions the value form actually applies in
-WANT_VAL_KEPT = 206        # of those, how many the floor tool also prices
+WANT_VAL_KEPT = 207        # of those, how many the floor tool also prices
 WANT_VAL_CLASS = {'PEDGE': 0, 'GETARG': 0, 'LOAD': 99, 'STORE': 62,
-                  'PHI': 565, 'PARAM': 191}
-WANT_VAL_OPSTOTAL = 13902  # every op inside those functions, summed
+                  'PHI': 601, 'PARAM': 194}
+WANT_VAL_OPSTOTAL = 14711  # every op inside those functions, summed
 WANT_VAL_PARAM = 194
 WANT_VAL_PHI = 601
 WANT_VAL_READ = 1215
@@ -221,7 +221,7 @@ WANT_VAL_PHI_STORES = 794
 WANT_VAL_NAMED_STORE = 13  # the STOREs that write a global, not a frame cell
 WANT_VAL_UNNAMED_STORE = 49
 # The floor tool under the value form, over the same 206 functions.
-WANT_VAL_FLOOR = {'LOAD': 99, 'floor': 6273, 'ops': 10418}
+WANT_VAL_FLOOR = {'LOAD': 99, 'floor': 6471, 'ops': 10616}
 # Section 66.4 D5: the whole-corpus mixed-form floor must reach 6,900.
 WANT_VAL_D5 = 6900
 # Section 68: what a block-move fusion (66.3 step B1) could still absorb from
@@ -1295,21 +1295,21 @@ def main():
         # arms must add up to the floor difference, and they do (S81 reading):
         #   gain  LOAD 1019-99 + STORE 353-62 + PEDGE 278 + GETARG 189
         #         + STOREIDX 561-529                       = 1,710
-        #   loss  MOVI floor 386-186 (phi and edge values) =   200
-        #   loss  TRUNC 367-360 (S88 narrow cells narrow once) =   7
-        #   7,776 - (1,710 - 200 - 7) = 6,273
+        #   loss  MOVI floor 717-273 (phi/edge + S92 index values) = 444
+        #   loss  TRUNC 234-234 (S91 emits no 32-bit truncation)   =   0
+        #   7,737 - (1,710 - 444 - 0) = 6,471
         # A drift in any pinned constant breaks the sum.
         service = (WANT_FLOOR_OFF['LOAD'] - WANT_VAL_FLOOR['LOAD']   # 920
                    + (353 - 62)                                      # 291
                    + 278                                             # PEDGE
                    + 189                                             # GETARG
                    + (561 - 529))                                    # 32
-        added = 386 - 186        # MOVI floor: phi and edge values cost more MOVI
-        trunc = 367 - 360        # one narrowing per promoted narrow cell
+        added = 717 - 273        # MOVI floor: phi/edge and S92 index values
+        trunc = 0                # S91: 32-bit truncation emits nothing
         check(WANT_FLOOR_OFF['floor'] - (service - added - trunc)
               == WANT_VAL_FLOOR['floor'],
               'the %d service ops the mixed form removes, minus the %d MOVI and '
-              '%d TRUNC it adds, take 7,776 to %d'
+              '%d TRUNC it adds, take 7,737 to %d'
               % (service, added, trunc, WANT_VAL_FLOOR['floor']),
               '%d - (%d - %d - %d)' % (WANT_FLOOR_OFF['floor'], service, added,
                                       trunc))

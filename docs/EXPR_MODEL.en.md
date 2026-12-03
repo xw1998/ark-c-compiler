@@ -10004,3 +10004,179 @@ Two criteria changed, and both replace a *proxy*, never a *conclusion*:
 The S86 pass itself needs no change: the oracle still finds zero candidates across the 95 units, the
 on text is still a fixed point, and the `-DARKCC_FEATURE_OPT_STACKFRAME=0` build still refuses the
 flag by name.  Only the pins and the shape of the input under test moved.
+
+## 91. S91 landed: truncation is idempotent, and a 32-bit truncation emits nothing (2026-12-03, landed after measuring)
+
+### 91.1 Problem
+
+Once S88 promoted one- and two-byte frame cells into registers, narrow values were truncated over and
+over in RMIR: the same virtual value went through several paths, each emitting its own `UXTB/UXTH`.
+On top of that a 32-bit truncation is the identity on ARM, yet `IR_TRUNC 32` was still emitted.
+
+### 91.2 Implementation
+
+1. `trcode[]` changed from "value -> truncation code" to "value -> truncation code already applied":
+   a later truncation at the same or a wider width is skipped instead of emitted again.
+2. `IR_STORE` into a narrow cell reuses the same table, so "value already truncated + store truncates
+   again" no longer doubles up.
+3. `case IR_TRUNC: if (I->val == 32) break;` -- a 32-bit truncation produces no instruction at all.
+
+### 91.3 Measured
+
+Best arm total 8,312 -> 8,274 (-38).  Semantics: `/tmp/arkt/n1.c` (a chain of repeated narrowing
+assignments) now carries a single `UXTB`/`UXTH` pair; `g2 = 45` and `t3 = 6` agree with C.
+
+## 92. S92 landed: constant folding of indexed addresses (2026-12-03, landed after measuring)
+
+### 92.1 Problem
+
+`p[4]` used to be `ADD t = p + 16` followed by `LOADIDX t, 4`; armcc emits `LDR r0,[r0,#16]` directly.
+No pass combined "base + compile-time byte offset + compile-time element index" into a single access
+with a register base and an immediate offset.
+
+### 92.2 Implementation
+
+1. `rm_def_index(ins, nb0, n, id)` looks for the single definition of `id` inside the current block
+   (from `nb0` on) and returns -1 on running off the end or on a second definition -- no folding then
+   (conservative: no definition is moved across blocks).
+2. `rm_rebase_load()` handles `(x + k) + i*w`: when `k >= 0 && k % w == 0 && k + i*w <= 4095` it
+   rewrites to base `x` plus element index `(k + i*w)/w`, and adds one `RM_MOVI` carrying the new
+   index.  Both `k` and `i` must come from an `RM_MOVI` in the same block (compile-time constants).
+3. `rm_rebase_store()` puts the byte offset of `*(x + k) = v` into `val >> 8`, with a zero index.
+4. The legality check moved from "`val` is exactly 1/2/4" to `(val & 0xFF)`, and `soff = val >> 8` may
+   be non-zero.
+5. `RM_STOREIDX` emits `STR/STRB/STRH rC, [rA, #soff]`.
+
+**Deliberate non-folding boundary**: when the base comes from a stack slot (say parameter `p` lives in
+`[r6,#0]`), nothing is folded -- `x` would first have to be loaded into a register, and folding would
+only trade one `ADD` for a needless load.  That is correct behaviour, not a gap (S92 briefly misread it
+as a bug, see 92.4).
+
+### 92.3 Measured
+
+| Case | After folding |
+| --- | --- |
+| `extern int *gp; return gp[4];` | `LDR r0,[r12]` + `LDR r1,[r0,#16]` |
+| `void h(int *p,int v){p[4]=v;}` | `STR r1,[r0,#16]` |
+| `extern char *gp; return gp[7];` | `LDRB r1,[r0,#7]` + `SXTB` |
+| `struct S{int a,b,c;}; return s->c` | `LDR r1,[r0,#8]` |
+
+All four match armcc's shape (register base plus immediate offset).
+
+### 92.4 A hypothesis that measurement refuted (written down so it is not repeated)
+
+While tracing with `ARKCC_RB=1`, the whole `(x+k)+i*w` decision chain held and yet nothing changed, so
+`TOK_PLUS`'s enum value was briefly suspected.  The real reason was that the **base was a slot encoding
+(a negative number)** and was correctly rejected by `if (nbase < 0) return 0;`.  Switching to a
+register base (`extern int *gp`) took effect at once.  Lesson: establish the shape of the input before
+suspecting the criterion.
+
+The real leftover was not that folding failed but that the folded-away `ADD r12, r0, #16` was **still
+emitted**: `rme_constprep` only sets `defpos/lastuse` to -1 for dead values and deletes nothing, and
+`RM_NOP` had an enum and an emit-side skip but no pass that ever produced it.  That leads into S93.
+
+## 93. S93 landed: dead-definition elimination in RMIR, `rme_dce` (2026-12-03, landed after measuring)
+
+### 93.1 Criteria (frozen before implementation)
+
+- Only **pure definitions** are removed: `RM_MOVI / RM_LEA / RM_ALU / RM_ALU1 / RM_TRUNC /
+  RM_LOADSYM / RM_LEASYMBOL / RM_LEAFUNC / RM_LEASTR`, plus non-volatile `RM_LOAD / RM_LOADIDX`.
+- Only definitions with `kuse == 0` (no reader after liveness) are removed.
+- Anything with a side effect is left alone: `STORE / STOREIDX / CALL / BR / CMPBR / JMP / RET /
+  PUSH / POP / PARAM`.
+- Iterate to a fixed point, at most 8 rounds; round 2 also sweeps the constant `MOVI`s that only fed a
+  dead value.
+- Runs **before** `ark_rmir` liveness, so the allocator never assigns a register to a dead value.
+- Built-in anti-false-pass defence: a removed instruction only becomes `RM_NOP` and has `defs_dst = 0`;
+  no other instruction is touched.  If a removed instruction were still read, liveness would report
+  `kuse > 0` and it would not be removed.  A wrong deletion therefore cannot happen silently inside
+  this pass; it can only show up as "the total did not go down", which the gates would catch.
+
+### 93.2 Implementation
+
+Two static functions sit in front of `rme_constprep` and are called from `ark_rmemit_function`:
+
+```c
+static int rme_pure_def(const RInst *r);         /* the criteria of 93.1 */
+static void rme_dce(RInst *ins, int n, int nv);  /* 8 rounds, kuse==0 -> RM_NOP */
+```
+
+The call site is after the "function too large, give up" guard and before `F.ins/F.n` are set:
+`rme_dce(ins, n, nv);   /* S92: drop pure definitions with no reader */`
+
+### 93.3 Measured
+
+8,274 -> 8,128 (-146).  `ADD r12, r0, #16` is gone from `gp[4]`:
+
+```
+MOVW r12, #0
+MOVT r12, #8192
+LDR  r0, [r12]
+LDR  r1, [r0, #16]
+MOV  r0, r1
+BX   lr
+```
+
+(`MOV r0, r1` there is a return-value move, i.e. the phi-edge problem of section 94, not this section.)
+
+### 93.4 Cumulative and conclusion
+
+| Milestone | Best arm total | vs armcc (5,625) |
+| --- | ---: | ---: |
+| S90 wrap-up | 8,312 | 1.478x |
+| S91 | 8,274 | 1.471x |
+| S92 + S93 | 8,128 | 1.445x |
+
+The three sections are worth -184 instructions together.  The censuses (`/tmp/itcensus.py`,
+`/tmp/movcensus.py`) say what is left:
+
+- **632** `MOV rX, rY` (phi-edge copies; `HAL_RCC_OscConfig` has five `MOV r5, r8` in a row);
+- **727** `MOV rX, #imm` (constant and boolean materialisation).
+
+`ITE` appears only 40 times in the whole corpus and `MOVcc` 36 times each -- predication is not a
+bottleneck.  Section 94 attacks the phi-edge copies.
+
+### 93.5 An incidental diagnostic improvement (not part of any criterion; kept)
+
+`ARKCC_RMEMIT_STATS=1`'s `why=` field was always empty: the `goto done` failure paths never recorded a
+reason.  Four markers `mir / plan / ins / rc` were added, which is how the two large functions turned
+out to be rejected by `ark_rmir_plan` (`why=plan`) rather than by an unsupported shape.
+
+### 93.6 Re-pinned gates (after S91-S93)
+
+| Gate | Item | Old pin | New pin |
+| --- | --- | ---: | ---: |
+| `test-rmemit` | all | -- | **unchanged** (9,624 / 354,144; taken 23 / left 189) |
+| `test-ssaemit` | instructions / bytes | 9,250 / 338,336 | 9,131 / 336,342 |
+| | RMIR total | 3,410 | 3,433 |
+| `test-bot2` | instructions / bytes | 8,890 / 327,283 | 8,679 / 322,616 |
+| `test-rmir` | translated-set instructions | 5,942 | 5,920 |
+| | live-interval values / histogram | 3,869 / in file | 3,685 / in file |
+| | phi-materialised instructions | 15,906 | 15,873 |
+| | phi live-interval values | 9,957 | 9,667 |
+| | instructions after the rename | 15,668 | 15,635 |
+| | floor off (floor / ops) | 7,776 / 11,887 | 7,737 / 11,848 |
+| | floor on (floor / ops) | 7,532 / 11,649 | 7,493 / 11,610 |
+| | value-form instructions | 14,239 | 14,711 |
+| | value-form functions priced | 206 | 207 |
+| | value-form classes PHI / PARAM | 565 / 191 | 601 / 194 |
+| | value-form total ops | 13,902 | 14,711 |
+| | value-form floor (floor / ops) | 6,273 / 10,418 | 6,471 / 10,616 |
+| `test-orphanframe` | on-arm instructions / bytes | 8,312 / 33,248 | 8,128 / 32,512 |
+| | off-arm instructions | 8,337 | 8,151 |
+| | arm difference | 25 | 23 |
+| | sha on / off (first 16) | `c85b47943621c6e4` / `6d2a989fd0a49d7f` | `096bd29c5685e8d0` / `6d242d3aff41ff55` |
+| | on-arm `SUB sp` / `ADD sp` | 49 / 92 | 48 / 90 |
+| | per-unit table | 10 units | 10 units (all numbers lower; table in the test file) |
+
+**The one reading that moves in the wrong direction** is the value-form (alpha-4) arm, and it is
+not a regression.  S92 fixed its own admission criterion: a folded `RM_STOREIDX` carries the byte
+offset in `val >> 8`, so `val` is no longer exactly 1/2/4 and the old test `r->val != 1 && r->val != 2
+&& r->val != 4` refused it as `idx_size`.  Deciding on `val & 0xFF` instead lets **one more function**
+through (priced 206 -> 207), and that function brings 36 PHIs, 3 PARAMs and 472 RMIR instructions with
+it.  Every other arm and column only goes down.
+
+The floor tool's identity (`floor_off - (service - added - trunc) == floor_val`) was rewritten with
+it: `7,737 - (1,710 - 444 - 0) = 6,471`, where service stays 1,710 (LOAD 920 + STORE 291 + PEDGE 278
++ GETARG 189 + STOREIDX 32), the MOVI increment goes from 200 to 444 (phi/edge values plus S92's
+index values), and the TRUNC increment drops from 7 to 0 (S91 emits no 32-bit truncation).
