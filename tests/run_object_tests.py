@@ -43,22 +43,22 @@ STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 # addresses, which takes 28 bytes back out (dma -12, flash -8, gpio -4,
 # ll_utils -4).  The units not listed emit no code at all.
 WANT_BYTES = {
-    'stm32f4xx_hal_rcc.c': 4452,
+    'stm32f4xx_hal_rcc.c': 4220,
     'stm32f4xx_hal_dma_ex.c': 3830,
     'stm32f4xx_hal_dma.c': 3710,
-    'stm32f4xx_hal_rcc_ex.c': 1940,
-    'stm32f4xx_hal_flash.c': 1840,
-    'stm32f4xx_hal_flash_ex.c': 1796,
+    'stm32f4xx_hal_rcc_ex.c': 1848,
+    'stm32f4xx_hal_flash.c': 1836,
+    'stm32f4xx_hal_flash_ex.c': 1776,
     'stm32f4xx_ll_utils.c': 1588,
-    'stm32f4xx_hal_gpio.c': 1532,
+    'stm32f4xx_hal_gpio.c': 1528,
     'stm32f4xx_hal_cortex.c': 1526,
     'stm32f4xx_hal_exti.c': 1164,
     'stm32f4xx_hal.c': 890,
-    'stm32f4xx_hal_pwr.c': 732,
-    'stm32f4xx_hal_pwr_ex.c': 716,
+    'stm32f4xx_hal_pwr.c': 720,
+    'stm32f4xx_hal_pwr_ex.c': 676,
     'system_stm32f4xx.c': 380,
-    'main.c': 320,
-    'gpio.c': 128,
+    'main.c': 316,
+    'gpio.c': 124,
     'stm32f4xx_hal_msp.c': 64,
     'stm32f4xx_it.c': 50,
 }
@@ -121,7 +121,7 @@ def main():
         wrong = sorted(b for b in WANT_BYTES
                        if b in got_nz and got_nz[b] != WANT_BYTES[b])
         H.check(not extra and not missing and not wrong,
-                'the code sections are byte-identical to the S86 reading '
+                'the code sections match the pinned per-unit sizes '
                 '(%d units, %d bytes)' % (len(WANT_BYTES), WANT_TOTAL),
                 (('extra=%s missing=%s wrong=%s'
                   % (extra[:3], missing[:3],

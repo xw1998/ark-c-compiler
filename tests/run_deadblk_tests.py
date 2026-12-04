@@ -56,23 +56,23 @@ import run_chainfold_tests as H
 FLAG = ['-fopt-deadblk']
 NOFLAG = ['-fno-opt-deadblk']
 
-WANT_OFF_INSNS = 10107
-WANT_OFF_BYTES = 371790
-WANT_ON_INSNS = 9785
-WANT_ON_BYTES = 364341
-WANT_DEL = 322
+WANT_OFF_INSNS = 9945
+WANT_OFF_BYTES = 368188
+WANT_ON_INSNS = 9542
+WANT_ON_BYTES = 360619
+WANT_DEL = 403
 
 # The 9 translation units the pass touches: insns off -> on.
 WANT_TU = {
-    'stm32f4xx_hal_rcc.c': (1686, 1499),
-    'stm32f4xx_hal_rcc_ex.c': (695, 631),
-    'stm32f4xx_hal_pwr_ex.c': (254, 228),
+    'stm32f4xx_hal_rcc.c': (1594, 1349),
+    'stm32f4xx_hal_rcc_ex.c': (663, 582),
+    'stm32f4xx_hal_pwr_ex.c': (240, 208),
     'stm32f4xx_hal_dma.c': (1433, 1412),
     'stm32f4xx_hal_cortex.c': (570, 560),
     'stm32f4xx_it.c': (24, 19),
-    'main.c': (134, 131),
+    'main.c': (132, 129),
     'stm32f4xx_hal_exti.c': (435, 432),
-    'stm32f4xx_hal_gpio.c': (565, 562),
+    'stm32f4xx_hal_gpio.c': (563, 560),
 }
 
 WORKERS = 4

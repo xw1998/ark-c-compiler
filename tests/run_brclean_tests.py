@@ -49,26 +49,26 @@ import run_chainfold_tests as H
 FLAG = ['-fopt-brclean']
 NOFLAG = ['-fno-opt-brclean']
 
-WANT_OFF_INSNS = 10107
-WANT_OFF_BYTES = 371790
-WANT_ON_INSNS = 9915
-WANT_ON_BYTES = 365618
+WANT_OFF_INSNS = 9945
+WANT_OFF_BYTES = 368188
+WANT_ON_INSNS = 9753
+WANT_ON_BYTES = 362016
 WANT_DEL = 192
 
 # The 14 translation units the pass touches: insns off -> on.
 WANT_TU = {
     'stm32f4xx_hal_dma.c': (1433, 1389),
     'stm32f4xx_ll_utils.c': (561, 528),
-    'stm32f4xx_hal_rcc.c': (1686, 1665),
-    'stm32f4xx_hal_flash.c': (661, 642),
-    'stm32f4xx_hal_flash_ex.c': (681, 664),
-    'stm32f4xx_hal_gpio.c': (565, 552),
+    'stm32f4xx_hal_rcc.c': (1594, 1573),
+    'stm32f4xx_hal_flash.c': (658, 639),
+    'stm32f4xx_hal_flash_ex.c': (669, 652),
+    'stm32f4xx_hal_gpio.c': (563, 550),
     'stm32f4xx_hal_exti.c': (435, 423),
-    'stm32f4xx_hal_pwr.c': (238, 230),
-    'stm32f4xx_hal_rcc_ex.c': (695, 688),
+    'stm32f4xx_hal_pwr.c': (235, 227),
+    'stm32f4xx_hal_rcc_ex.c': (663, 656),
     'stm32f4xx_hal_cortex.c': (570, 563),
     'stm32f4xx_hal.c': (294, 287),
-    'main.c': (134, 132),
+    'main.c': (132, 130),
     'system_stm32f4xx.c': (126, 125),
     'stm32f4xx_hal_dma_ex.c': (1671, 1670),
 }

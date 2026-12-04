@@ -692,6 +692,14 @@ int main(int argc, char **argv) {
             return 1;
         }
 #endif
+#if !ARKCC_FEATURE_OPT_BITTEST
+        else if (strcmp(a, "-fopt-bittest") == 0) {
+            fprintf(stderr,
+                    "Fatal error: C3900U: -fopt-bittest is not compiled into "
+                    "this build (rebuild with -DARKCC_FEATURE_OPT_BITTEST=1)\n");
+            return 1;
+        }
+#endif
 #if !ARKCC_FEATURE_OPT_PUSHPOP
         else if (strcmp(a, "-fopt-pushpop") == 0) {
             fprintf(stderr,

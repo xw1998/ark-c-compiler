@@ -15045,7 +15045,7 @@ static void ark_deadins_function(AsmBuffer *b, int from) {
 }
 #endif /* ARKCC_FEATURE_OPT_DEADINS */
 
-#if ARKCC_FEATURE_OPT_LADDER || ARKCC_FEATURE_OPT_REGBIRTH || ARKCC_FEATURE_OPT_CHAINFOLD || ARKCC_FEATURE_OPT_DEADBLK || ARKCC_FEATURE_OPT_BRCLEAN || ARKCC_FEATURE_OPT_STACKFRAME
+#if ARKCC_FEATURE_OPT_LADDER || ARKCC_FEATURE_OPT_REGBIRTH || ARKCC_FEATURE_OPT_CHAINFOLD || ARKCC_FEATURE_OPT_DEADBLK || ARKCC_FEATURE_OPT_BRCLEAN || ARKCC_FEATURE_OPT_STACKFRAME || ARKCC_FEATURE_OPT_BITTEST
 /* ---------------------------------------------------------------------------
  * S15: ladder-local redundancy (docs/EXPR_MODEL.md section 17)
  *
@@ -16029,6 +16029,36 @@ static void ark_chainfold_function(AsmBuffer *b, int from) {
     pp_splice(b, from, &out);
 }
 #endif /* ARKCC_FEATURE_OPT_CHAINFOLD */
+/* A directive that carries no data and no control flow. */
+static int db_thru_dir(const char *t) {
+    static const char *D[] = {
+        ".loc", ".cfi_", ".align", ".p2align", ".balign", ".thumb_func",
+        ".global", ".globl", ".type", ".file", ".section", ".text", ".syntax",
+        ".arch", ".fpu", ".eabi_attribute", ".code", ".thumb", ".arm",
+        ".weak", ".equ", ".set", ".skip", ".ident", ".symver",
+        ".bss", ".data", ".arkdata", ".arktext", ".ark_buf",
+        ".init_array", ".fini_array", NULL
+    };
+    int i;
+    for (i = 0; D[i]; i++) {
+        int L = ark_strlen(D[i]);
+        if (!strncmp(t, D[i], (size_t)L)) return 1;
+    }
+    return 0;
+}
+/* `.arkdatasym NAME` tags the address materialisation that follows it, so the
+ * marker line stays and the instruction it tags is never deleted. */
+static int db_mark_dir(const char *t) {
+    return !strncmp(t, ".arkdatasym", (size_t)11);
+}
+/* `IT`, `ITE`, `ITT`, `ITET`, ... -> number of masked instructions, else -1. */
+static int db_it_count(const char *mn) {
+    int i;
+    if (mn[0] != 'I' || mn[1] != 'T') return -1;
+    for (i = 0; mn[i]; i++)
+        if (mn[i] != 'I' && mn[i] != 'T') return -1;
+    return ark_strlen(mn) - 2;
+}
 #if ARKCC_FEATURE_OPT_DEADBLK
 /* ---------------------------------------------------------------------------
  * S84: text-level dead block deletion (-fopt-deadblk)
@@ -16089,38 +16119,8 @@ static int db_data_dir(const char *t) {
     return 0;
 }
 
-/* A directive that carries no data and no control flow. */
-static int db_thru_dir(const char *t) {
-    static const char *D[] = {
-        ".loc", ".cfi_", ".align", ".p2align", ".balign", ".thumb_func",
-        ".global", ".globl", ".type", ".file", ".section", ".text", ".syntax",
-        ".arch", ".fpu", ".eabi_attribute", ".code", ".thumb", ".arm",
-        ".weak", ".equ", ".set", ".skip", ".ident", ".symver",
-        ".bss", ".data", ".arkdata", ".arktext", ".ark_buf",
-        ".init_array", ".fini_array", NULL
-    };
-    int i;
-    for (i = 0; D[i]; i++) {
-        int L = ark_strlen(D[i]);
-        if (!strncmp(t, D[i], (size_t)L)) return 1;
-    }
-    return 0;
-}
 
-/* `.arkdatasym NAME` tags the address materialisation that follows it, so the
- * marker line stays and the instruction it tags is never deleted. */
-static int db_mark_dir(const char *t) {
-    return !strncmp(t, ".arkdatasym", (size_t)11);
-}
 
-/* `IT`, `ITE`, `ITT`, `ITET`, ... -> number of masked instructions, else -1. */
-static int db_it_count(const char *mn) {
-    int i;
-    if (mn[0] != 'I' || mn[1] != 'T') return -1;
-    for (i = 0; mn[i]; i++)
-        if (mn[i] != 'I' && mn[i] != 'T') return -1;
-    return ark_strlen(mn) - 2;
-}
 
 /* A mnemonic that is a control transfer, so nothing may fall into its
  * fall-through slot without this pass understanding it. */
@@ -16360,6 +16360,153 @@ static void ark_brclean_function(AsmBuffer *b, int from) {
     pp_splice(b, from, &out);
 }
 #endif /* ARKCC_FEATURE_OPT_BRCLEAN */
+#if ARKCC_FEATURE_OPT_BITTEST
+/* ---------------------------------------------------------------------------
+ * S96: bit-test fusion (-fopt-bittest) -- docs/EXPR_MODEL.md section 96.
+ *
+ * A vendor header spells "is this bit set" as `(reg & MASK) == MASK`, and the
+ * stack emitter turns that into
+ *
+ *     AND  rX, rY, #M
+ *     CMP  rX, #M          (or #0 for the `(reg & MASK) != 0` spelling)
+ *     BEQ/BNE .Lx
+ *
+ * armcc tests the bit in one instruction: `TST rY, #M` / `ANDS rY, ...`.  Both
+ * consumers need the AND's *value* here (the emitter reuses rX), so the join
+ * lands on ANDS rather than TST: the three-operand AND gains a flag result and
+ * the CMP disappears.  rX still holds `rY & M`, so nothing downstream can
+ * notice; only the flags change owner.
+ *
+ * Safety rules, all "rather miss than miscompile":
+ *   - the AND is `AND rX, rY, #imm` with all three operands plain (a register
+ *     and a literal), and the CMP is `CMP rX, #imm` naming the same rX;
+ *   - the flags are consumed by the very next instruction, an EQ/NE branch to
+ *     a local label -- those read Z only, which is the one flag the identity
+ *     below preserves;
+ *   - `CMP #0` keeps the branch: ANDS leaves Z = (value == 0), exactly what
+ *     CMP #0 gives.  `CMP #M` with M a single bit keeps the branch too, because
+ *     ANDS leaves Z = (value == 0) while CMP leaves Z = (value == M), and for
+ *     a one-bit M those are complements -- so the branch is inverted instead;
+ *   - a multi-bit mask is left alone (`0x0000F000` has values that are neither
+ *     0 nor M, so Z alone cannot separate them);
+ *   - nothing inside an IT block is touched: there the mnemonic is already
+ *     conditional and the CMP may be the one the IT guards.
+ * ------------------------------------------------------------------------- */
+static int bt_imm(const char *s, unsigned *out) {
+    unsigned v = 0;
+    int nd = 0;
+    if (!s || s[0] != '#') return 0;
+    s++;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        s += 2;
+        while (1) {
+            int d;
+            if (*s >= '0' && *s <= '9') d = *s - '0';
+            else if (*s >= 'a' && *s <= 'f') d = *s - 'a' + 10;
+            else if (*s >= 'A' && *s <= 'F') d = *s - 'A' + 10;
+            else break;
+            v = v * 16u + (unsigned)d;
+            s++;
+            nd++;
+        }
+    } else {
+        while (*s >= '0' && *s <= '9') {
+            v = v * 10u + (unsigned)(*s - '0');
+            s++;
+            nd++;
+        }
+    }
+    if (!nd || *s) return 0;
+    *out = v;
+    return 1;
+}
+
+static void ark_bittest_function(AsmBuffer *b, int from) {
+    static char ld_rep[LD_MAX_LINES][64];
+    int n, i, fend = -1, nrep = 0, itleft = 0;
+    AsmBuffer out;
+    char t[256];
+
+    n = ld_scan(b, from);
+    if (n < 3) return;
+    for (i = 0; i < n; i++) {
+        if (ld_ll[i] >= (int)sizeof t) return;
+        if (pp_trim(b->buf + ld_ls[i], ld_ll[i], t, sizeof t) < 0) return;
+        if (!strncmp(t, ".size", (size_t)5)) { fend = i; break; }
+    }
+    if (fend < 3) return;
+
+    memset(ld_del, 0, (size_t)n);
+    for (i = 0; i < n; i++) ld_rep[i][0] = 0;
+    for (i = 0; i < fend; i++) {
+        int dx, sy, j, k;
+        unsigned m, c;
+        const char *inv;
+
+        if (ld_kd[i] != 1) continue;
+        {
+            int ic = db_it_count(ld_iv[i].mn);
+            if (ic >= 0) { itleft = ic; continue; }
+            if (itleft > 0) { itleft--; continue; }
+        }
+        if (strcmp(ld_iv[i].mn, "AND") != 0 || ld_iv[i].nops != 3) continue;
+        if (!cp_reg(ld_iv[i].op[0], &dx) || !cp_reg(ld_iv[i].op[1], &sy)) continue;
+        if (dx > 12 || sy > 12) continue;
+        if (!bt_imm(ld_iv[i].op[2], &m) || m == 0) continue;
+
+        for (j = i + 1; j < fend; j++) {
+            if (ld_kd[j] == 1) break;
+            if (ld_kd[j] == 2) { j = -1; break; }
+        }
+        if (j < 0 || j >= fend) continue;
+        if (strcmp(ld_iv[j].mn, "CMP") != 0 || ld_iv[j].nops != 2) continue;
+        if (strcmp(ld_iv[j].op[0], ld_iv[i].op[0]) != 0) continue;
+        if (!bt_imm(ld_iv[j].op[1], &c)) continue;
+
+        for (k = j + 1; k < fend; k++) {
+            if (ld_kd[k] == 1) break;
+            if (ld_kd[k] == 2) { k = -1; break; }
+        }
+        if (k < 0 || k >= fend) continue;
+        if (ld_iv[k].nops != 1) continue;
+        if (strcmp(ld_iv[k].mn, "BEQ") == 0) inv = "BNE";
+        else if (strcmp(ld_iv[k].mn, "BNE") == 0) inv = "BEQ";
+        else continue;
+
+        if (c == 0) {
+            if (m & (m - 1)) continue;       /* multi-bit mask: Z is not the test */
+            /* Z from ANDS is (value == 0), same as CMP #0: keep the branch. */
+        } else if (c == m) {
+            if (m & (m - 1)) continue;       /* multi-bit mask: values between */
+        } else {
+            continue;                        /* not the bit-test spelling */
+        }
+
+        /* The rewrite: AND gains its flag result, the CMP goes, and for the
+         * one-bit mask the branch flips to the complement of the Z test. */
+        snprintf(ld_rep[i], sizeof ld_rep[i], "    ANDS %s, %s, %s",
+                 ld_iv[i].op[0], ld_iv[i].op[1], ld_iv[i].op[2]);
+        ld_del[j] = 1;
+        snprintf(ld_rep[k], sizeof ld_rep[k], "    %s %s",
+                 (c == 0) ? ld_iv[k].mn : inv, ld_iv[k].op[0]);
+        nrep++;
+        i = k;
+    }
+    if (nrep <= 0) return;
+
+    asmbuf_init(&out);
+    for (i = 0; i < n; i++) {
+        if (i < fend && ld_del[i]) continue;
+        if (i < fend && ld_rep[i][0]) {
+            asmbuf_puts(&out, ld_rep[i]);
+            asmbuf_putc(&out, '\n');
+            continue;
+        }
+        pp_copy_line(&out, b->buf + ld_ls[i], ld_ll[i]);
+    }
+    pp_splice(b, from, &out);
+}
+#endif /* ARKCC_FEATURE_OPT_BITTEST */
 #if ARKCC_FEATURE_OPT_STACKFRAME
 /* ---------------------------------------------------------------------------
  * S86: orphan frame removal (-fopt-stackframe, decided on the final text)
@@ -16470,7 +16617,7 @@ static void ark_orphanframe_function(AsmBuffer *b, int from) {
     pp_splice(b, from, &out);
 }
 #endif /* ARKCC_FEATURE_OPT_STACKFRAME */
-#endif /* ARKCC_FEATURE_OPT_LADDER || ARKCC_FEATURE_OPT_REGBIRTH || ARKCC_FEATURE_OPT_DEADBLK || ARKCC_FEATURE_OPT_BRCLEAN || ARKCC_FEATURE_OPT_STACKFRAME */
+#endif /* ARKCC_FEATURE_OPT_LADDER || ARKCC_FEATURE_OPT_REGBIRTH || ARKCC_FEATURE_OPT_DEADBLK || ARKCC_FEATURE_OPT_BRCLEAN || ARKCC_FEATURE_OPT_STACKFRAME || ARKCC_FEATURE_OPT_BITTEST */
 
 #if ARKCC_FEATURE_OPT_PUSHPOP
 /* ------------------- value-stack round trip elimination -------------------
@@ -25524,6 +25671,13 @@ arm_skip_text_opts:
          * docs/EXPR_MODEL.md section 85. */
         if (g_config.enable_opt_brclean && !fn_user_asm)
             ark_brclean_function(&buf, fstart);
+#endif
+#if ARKCC_FEATURE_OPT_BITTEST
+        /* S96, bit-test fusion: `AND + CMP + Bcc` becomes `ANDS + Bcc` -- see
+         * docs/EXPR_MODEL.md section 96.  Runs on the final text, so it also
+         * sees the shapes the RMIR emitter leaves behind. */
+        if (g_config.enable_opt_bittest && !fn_user_asm)
+            ark_bittest_function(&buf, fstart);
 #endif
 #if ARKCC_FEATURE_OPT_STACKFRAME
         /* S86, orphan frame removal, last of all.  The S13 frame rewrite above

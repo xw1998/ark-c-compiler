@@ -463,12 +463,22 @@ def main():
                   'M4: the folded values are the right ones (16, 50)',
                   '%d / %d' % (count_sub('MOV r0, #16', tc_on),
                                count_sub('MOV r0, #50', tc_on)))
+            # S95 folds a constant through a truncation at IR level, before
+            # any assembly exists, so the shape M5 used to fold no longer
+            # reaches this pass at -O2 (reading: 0 extends in both arms, the
+            # constant materialised in both).  The check keeps the part that
+            # still has to hold -- the value arrives as the constant itself --
+            # and pins the interaction, so a regression on either side shows.
             u_off = count_sub('UXTB r0, r0', tc_off)
             u_on = count_sub('UXTB r0, r0', tc_on)
-            check(u_off > u_on and count_sub('MOV r0, #128', tc_on) > 0,
-                  'M5: a known 128 through UXTB becomes the constant itself',
-                  'UXTB %d -> %d, MOV r0, #128 %d'
-                  % (u_off, u_on, count_sub('MOV r0, #128', tc_on)))
+            check(u_off == 0 and u_on == 0 and
+                  count_sub('MOV r0, #128', tc_off) > 0 and
+                  count_sub('MOV r0, #128', tc_on) > 0,
+                  'M5 (now S95): a known 128 through UXTB is folded before this '
+                  'pass runs, so the constant is materialised in both arms',
+                  'UXTB %d -> %d, MOV r0, #128 %d -> %d'
+                  % (u_off, u_on, count_sub('MOV r0, #128', tc_off),
+                     count_sub('MOV r0, #128', tc_on)))
             b_off = count_sub('BNE .L_cm_clk_0', tc_off)
             b_on = count_sub('BNE .L_cm_clk_0', tc_on)
             check(b_off > 0 and b_on == 0,
@@ -494,11 +504,22 @@ def main():
                 check(a > 0 and a == b,
                       'no over-fold: `%s` (result > 255) is left alone' % pat,
                       '%d -> %d' % (a, b))
-            check(count_sub('UXTB r0, r0', tn_off) >
-                  count_sub('UXTB r0, r0', tn_on),
-                  'no over-fold: the file is still being processed',
-                  'UXTB %d -> %d' % (count_sub('UXTB r0, r0', tn_off),
-                                     count_sub('UXTB r0, r0', tn_on)))
+            # The oversize shifts above are the anti-over-fire half.  For the
+            # "the file was really looked at" half: the same file still has
+            # two other shapes this pass owns -- the `MOV r0, #1 / MOV r5, r0`
+            # copy becomes `MOV r5, #1`, and the push/pop around a join is
+            # dropped -- so the file is demonstrably processed while both
+            # oversize shifts survive untouched.
+            check(count_sub('MOV r5, #1', tn_on) > count_sub('MOV r5, #1', tn_off)
+                  and count_sub('PUSH {r0}', tn_off) >
+                  count_sub('PUSH {r0}', tn_on),
+                  'no over-fold: the file is still processed (the copy folds, '
+                  'the join push/pop goes) while both oversize shifts stay',
+                  'MOV r5, #1 %d -> %d, PUSH {r0} %d -> %d'
+                  % (count_sub('MOV r5, #1', tn_off),
+                     count_sub('MOV r5, #1', tn_on),
+                     count_sub('PUSH {r0}', tn_off),
+                     count_sub('PUSH {r0}', tn_on)))
 
         # --- 5c. M7: the value-stack PUSH/POP dance -------------------------
         # The shape the value stack leaves behind on a real driver: the base

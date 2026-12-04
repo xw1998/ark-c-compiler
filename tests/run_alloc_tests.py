@@ -62,14 +62,14 @@ FLAG = ['-fopt-alloc']
 STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 
 # 1. OFF IS OFF, pinned on the S17+S19-a+S21 stack.
-WANT_INSNS = 9591
-WANT_BYTES = 355012
+WANT_INSNS = 9424
+WANT_BYTES = 351352
 
 # 2. the routing census over the 95 units (measured, see 43.8).
 WANT_FUNCS = 212
-WANT_IR = 17116
+WANT_IR = 16274
 WANT_ELIG_FUNCS = 167
-WANT_ELIG_IR = 6064
+WANT_ELIG_IR = 6002
 WANT_CALL = 47
 WANT_STACKARG = 1
 WANT_LOOP = 10
@@ -78,7 +78,7 @@ WANT_LOOP = 10
 # real allocator would serve, the MOVs its joins would cost, and the widest
 # simultaneous live-value count anywhere in the corpus.
 WANT_JOIN_FUNCS = 188
-WANT_JOIN_MOVES = 399
+WANT_JOIN_MOVES = 330
 WANT_PEAK = 5
 # S47 slot census: how much of the frame a register could hold for a whole live
 # range.  `promotable_*` is the single-block subset (no phi needed); the rest of

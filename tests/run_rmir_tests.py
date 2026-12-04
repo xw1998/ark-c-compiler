@@ -127,21 +127,21 @@ import run_chainfold_tests as H        # the shared corpus harness
 STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 
 # 1. OFF IS OFF, pinned on the S17+S19-a+S21 stack.
-WANT_INSNS = 9591
-WANT_BYTES = 355012
+WANT_INSNS = 9424
+WANT_BYTES = 351352
 
 # 2. the translation census over the 95 units (measured, see 55.5).
 WANT_FUNCS = 212
 WANT_TRANSLATED = 181
 WANT_REFUSED = 31
-WANT_IR = 17540
-WANT_COVERED = 6884
-WANT_INST = 5920
+WANT_IR = 16698
+WANT_COVERED = 6811
+WANT_INST = 5882
 WANT_VERIFY_BAD = 0
 WANT_REFUSE = {'join': 27, '64-bit': 4}
 
 # 6. alpha-2: live intervals + linear scan over the translated set.
-WANT_LS_VALUES = 3685
+WANT_LS_VALUES = 3647
 WANT_LS_PEAK_MAX = 8
 WANT_LS_HIST = {0: 6, 1: 27, 2: 17, 3: 18, 4: 65, 5: 21, 6: 19, 7: 7, 8: 1}
 WANT_LS_UNDER5 = 154          # functions whose peak interval overlap is <= 5
@@ -154,21 +154,21 @@ WANT_LS_ACROSS_CALL = 43
 WANT_PHI_FUNCS = 212
 WANT_PHI_TRANSLATED = 207
 WANT_PHI_REFUSED = 5
-WANT_PHI_IR = 17540
-WANT_PHI_COVERED = 16354
-WANT_PHI_INST = 15873
+WANT_PHI_IR = 16698
+WANT_PHI_COVERED = 15512
+WANT_PHI_INST = 14719
 WANT_PHI_VERIFY_BAD = 0
 WANT_PHI_REFUSE = {'join': 1, '64-bit': 4}
-WANT_PHI_SLOTS = 397
-WANT_PHI_STORES = 794
+WANT_PHI_SLOTS = 328
+WANT_PHI_STORES = 656
 WANT_PHI_MULTI = 0
-WANT_PHI_LS_VALUES = 9667
+WANT_PHI_LS_VALUES = 8791
 WANT_PHI_LS_PEAK_MAX = 19
-WANT_PHI_LS_UNDER5 = 162
-WANT_PHI_LS_SPILL5 = 316
-WANT_PHI_LS_SPILL5_FNS = 45
-WANT_PHI_LS_SPILL8 = 161
-WANT_PHI_LS_SPILL8_FNS = 6
+WANT_PHI_LS_UNDER5 = 163
+WANT_PHI_LS_SPILL5 = 291
+WANT_PHI_LS_SPILL5_FNS = 44
+WANT_PHI_LS_SPILL8 = 159
+WANT_PHI_LS_SPILL8_FNS = 4
 WANT_PHI_LS_ACROSS_CALL = 111
 WANT_PHI_JOIN_REFUSED = {'HAL_DMA_IRQHandler'}
 # alpha-3' (S61): the slot rename.  The frozen target (docs/EXPR_MODEL.md
@@ -178,9 +178,9 @@ WANT_PHI_JOIN_REFUSED = {'HAL_DMA_IRQHandler'}
 WANT_SSA_FUNCS = 212
 WANT_SSA_TRANSLATED = 207
 WANT_SSA_REFUSED = 5
-WANT_SSA_IR = 17540
-WANT_SSA_COVERED = 16354
-WANT_SSA_INST = 15635
+WANT_SSA_IR = 16698
+WANT_SSA_COVERED = 15512
+WANT_SSA_INST = 14481
 WANT_SSA_VERIFY_BAD = 0
 WANT_SSA_LOAD_SAVED = 239
 # The emitted set (206 functions, spills8 <= 4), read by
@@ -189,17 +189,17 @@ WANT_SSA_LOAD_SAVED = 239
 # regex required the line to end after `aux=N`, so every CALL and every PHI
 # dump (both print a trailing `[args]`) was silently dropped.  Section 63.2
 # records the correction; 145 is exactly the CALL count of the emitted set.
-WANT_FLOOR_OFF = {'LOAD': 1019, 'floor': 7737, 'ops': 11848}
-WANT_FLOOR_ON = {'LOAD': 781, 'floor': 7493, 'ops': 11610}
+WANT_FLOOR_OFF = {'LOAD': 1019, 'floor': 7118, 'ops': 10694}
+WANT_FLOOR_ON = {'LOAD': 781, 'floor': 6874, 'ops': 10456}
 # alpha-4 (S63): the value form.  Section 62.6 step 1 is "turn the slot into
 # a value, make the join a phi over values"; this is that step at the census
 # level, with no emitter behind it.  Whole-corpus census with ARKCC_RMIR_VAL=1.
 WANT_VAL_FUNCS = 212
 WANT_VAL_TRANSLATED = 207
 WANT_VAL_REFUSED = 5
-WANT_VAL_IR = 17540
-WANT_VAL_COVERED = 16354
-WANT_VAL_INST = 14711
+WANT_VAL_IR = 16698
+WANT_VAL_COVERED = 15512
+WANT_VAL_INST = 13630
 WANT_VAL_VERIFY_BAD = 0
 WANT_VAL_SSA_LOAD_SAVED = 1
 # S67: alpha-4b (the mixed form) raised the coverage from 51 to 207 of the
@@ -210,18 +210,18 @@ WANT_VAL_SSA_LOAD_SAVED = 1
 WANT_VAL_FNS = 207         # functions the value form actually applies in
 WANT_VAL_KEPT = 207        # of those, how many the floor tool also prices
 WANT_VAL_CLASS = {'PEDGE': 0, 'GETARG': 0, 'LOAD': 99, 'STORE': 62,
-                  'PHI': 601, 'PARAM': 194}
-WANT_VAL_OPSTOTAL = 14711  # every op inside those functions, summed
+                  'PHI': 532, 'PARAM': 194}
+WANT_VAL_OPSTOTAL = 13630  # every op inside those functions, summed
 WANT_VAL_PARAM = 194
-WANT_VAL_PHI = 601
+WANT_VAL_PHI = 532
 WANT_VAL_READ = 1215
 WANT_VAL_RETRY = 0         # planned a value form, then fell back to the slots
-WANT_VAL_PHI_SLOTS = 601
-WANT_VAL_PHI_STORES = 794
+WANT_VAL_PHI_SLOTS = 532
+WANT_VAL_PHI_STORES = 656
 WANT_VAL_NAMED_STORE = 13  # the STOREs that write a global, not a frame cell
 WANT_VAL_UNNAMED_STORE = 49
 # The floor tool under the value form, over the same 206 functions.
-WANT_VAL_FLOOR = {'LOAD': 99, 'floor': 6471, 'ops': 10616}
+WANT_VAL_FLOOR = {'LOAD': 99, 'floor': 5994, 'ops': 9604}
 # Section 66.4 D5: the whole-corpus mixed-form floor must reach 6,900.
 WANT_VAL_D5 = 6900
 # Section 68: what a block-move fusion (66.3 step B1) could still absorb from
@@ -230,8 +230,8 @@ WANT_VAL_D5 = 6900
 # the adjacent patterns, so the single-register forms that remain are
 # data-dependent (a value pushed, a MOV, another push) and no block move can
 # touch them.  The pinned reading is the answer to 66.5's second clause.
-WANT_BM = {'functions': 216, 'push': 385, 'push_single': 169,
-           'pop': 388, 'pop_single': 76, 'runs': 3, 'saved': 7}
+WANT_BM = {'functions': 216, 'push': 372, 'push_single': 156,
+           'pop': 467, 'pop_single': 155, 'runs': 8, 'saved': 53}
 WANT_BM_CLAUSE = 300        # 66.5 clause 2: below this, B1 is withdrawn
 # The fixture: a diamond over two locals, one phi value, two parameters.
 # alpha-4b mask census (docs/EXPR_MODEL.md 64.4 / 65, re-pinned in section 81
@@ -1293,23 +1293,23 @@ def main():
         # where each saved op came from without re-running anything.  The floor
         # tool prints one line per op class; the class deltas between the two
         # arms must add up to the floor difference, and they do (S81 reading):
-        #   gain  LOAD 1019-99 + STORE 353-62 + PEDGE 278 + GETARG 189
-        #         + STOREIDX 561-529                       = 1,710
-        #   loss  MOVI floor 717-273 (phi/edge + S92 index values) = 444
-        #   loss  TRUNC 234-234 (S91 emits no 32-bit truncation)   =   0
-        #   7,737 - (1,710 - 444 - 0) = 6,471
+        #   gain  LOAD 1019-99 + STORE 353-62 + PEDGE 140 + GETARG 189
+        #         + STOREIDX 561-529                       = 1,572
+        #   loss  MOVI floor 720-276 (phi/edge + S92 index values) = 444
+        #   loss  TRUNC 75-71 (the value form re-forms 4 truncations) = 4
+        #   7,118 - (1,572 - 444 - 4) = 5,994
         # A drift in any pinned constant breaks the sum.
         service = (WANT_FLOOR_OFF['LOAD'] - WANT_VAL_FLOOR['LOAD']   # 920
                    + (353 - 62)                                      # 291
-                   + 278                                             # PEDGE
+                   + 140                                             # PEDGE
                    + 189                                             # GETARG
                    + (561 - 529))                                    # 32
-        added = 717 - 273        # MOVI floor: phi/edge and S92 index values
-        trunc = 0                # S91: 32-bit truncation emits nothing
+        added = 720 - 276        # MOVI floor: phi/edge and S92 index values
+        trunc = 75 - 71          # the value form re-forms 4 truncations
         check(WANT_FLOOR_OFF['floor'] - (service - added - trunc)
               == WANT_VAL_FLOOR['floor'],
               'the %d service ops the mixed form removes, minus the %d MOVI and '
-              '%d TRUNC it adds, take 7,737 to %d'
+              '%d TRUNC it adds, take 7,118 to %d'
               % (service, added, trunc, WANT_VAL_FLOOR['floor']),
               '%d - (%d - %d - %d)' % (WANT_FLOOR_OFF['floor'], service, added,
                                       trunc))

@@ -10180,3 +10180,342 @@ The floor tool's identity (`floor_off - (service - added - trunc) == floor_val`)
 it: `7,737 - (1,710 - 444 - 0) = 6,471`, where service stays 1,710 (LOAD 920 + STORE 291 + PEDGE 278
 + GETARG 189 + STOREIDX 32), the MOVI increment goes from 200 to 444 (phi/edge values plus S92's
 index values), and the TRUNC increment drops from 7 to 0 (S91 emits no 32-bit truncation).
+
+## 94. S94 evidence: where the 632 `MOV rX, rY` actually come from (2026-12-04, recorded after the run; **no code changed**)
+
+§93.4 laid the remaining big item at the door of `MOV rX, rY` (632 instructions, described as phi edge
+copies).  This section checks that claim the way §92 taught us to -- confirm the shape of the input
+before suspecting a criterion -- and the answer is that **those MOVs are mostly a difference between
+the two emitters' text, not missing phi-edge work**, so adding another MOV-deletion pass cannot eat them.
+
+### 94.1 Fact one: the 778 instructions in `HAL_RCC_OscConfig` are stack-machine text
+
+`ARKCC_RMEMIT_STATS=1` reports `taken ... ir=1711 rmir=1772` for that function: the RMIR route produces
+**1,772** instructions, longer than the stack machine's text, so `-fopt-bot2` picks the stack text by
+"instructions first, bytes second" and keeps it (778).  The `MOV r5, sp` / `MOV r6, sp` frame-base idiom
+we were looking at therefore belongs to the **stack machine**, not to rmemit.
+
+### 94.2 Fact two: the 734/56 measured with `-fopt-imm` off is a different text
+
+With `-fopt-imm` off the same function becomes 734 instructions / 56 bytes (a 384-byte frame, an r4-r10
+pool, no `.loc` idiom) -- that is the text **after rmemit wins**.  The two shapes are not "one pass more
+or less"; they are two entirely different bodies of code and their difference must not be read as a delta.
+
+### 94.3 Fact three: the apparent coupling of `-fopt-imm/-addr/-peep` is a spurious correlation
+
+The three switches look coupled on `HAL_RCC_OscConfig`, but all they do is **change the relative length
+of the two candidate texts**, which flips `bot2`'s choice.  Reading that flip as "a missing pass" points
+optimisation in the wrong direction.
+
+### 94.4 Conclusion and where it goes
+
+- The genuinely phi-edge part of those 632 `MOV rX, rY` needs **cross-block liveness and a global
+  allocator** (the pool is only r8-r11 and r4-r11 are all taken in a big function).  That is alpha-5
+  territory -- replacing instruction selection and emission wholesale -- not a text-layer slice.
+- No code changes here.  The section exists to point §93.4's follow-up at alpha-5 instead of letting the
+  text layer keep hunting for a slice that is not there.
+
+## 95. S95 landed: fold constants straight through a truncation (2026-12-04, landed after measuring; IR level, no flag)
+
+### 95.1 Criteria (frozen before implementation)
+
+- Fold only `IR_PUSH_INT k` immediately followed by `IR_TRUNC`, with nothing in between.
+- Anything carrying `IR_AUX_VOLATILE` (either side) is skipped: folding must not change the timing or the
+  observability of a volatile read.
+- Refuse when `k` is outside the int32 range (such literals take a different materialisation path, and
+  folding would move where the modulo semantics land).
+- Only widths 8 / 16 / 32 are handled: 8 -> `unsigned char` / `signed char`, 16 -> `unsigned short` /
+  `short`, 32 -> the value itself (matching both backends, where a 32-bit truncation is a no-op).
+- The folded value must match `IR_TRUNC`'s own definition word for word: **truncate the top-of-stack
+  integer to `val` bits and re-extend, `aux bit0 == 1` meaning zero extension and otherwise sign
+  extension**.
+- The scan runs at the top of every iteration of `opt_constfold_func`, before the existing
+  `PUSH_INT + PUSH_INT + BINARY` triple rule, so it cascades (a truncated constant then takes part in
+  arithmetic folding).
+
+This is an **equivalence simplification**, not a selectable optimisation, so it has no flag, does not join
+the `-fopt-*` ladder, and is always on.
+
+### 95.2 Implementation
+
+`src/opt.c` gains:
+
+```c
+static int eval_trunc(long long k, int bits, int is_unsigned, long long *out);
+```
+
+Each iteration of `opt_constfold_func` first scans for `IR_PUSH_INT + IR_TRUNC`, writes the constant back
+into `code[i].val`, sets `code[i+1].op` to `IR_NOP` and `changed = 1`; the original triple rule then runs
+as before.
+
+### 95.3 Semantic verification
+
+`/tmp/arkt/tr.c` covers the four combinations and every one matches the hand computation:
+
+| Expression | Expected | Measured |
+| --- | --- | --- |
+| `(unsigned char)0x1234` | 52 | 52 |
+| `(signed char)0xFF` | -1 | -1 |
+| `(short)0x8001` | 0xFFFF8001 | 0xFFFF8001 |
+| `1 << ((unsigned char)49 & 31)` | 0x20000 | 0x20000 |
+
+After the change the corpus contains **0** remaining `PUSH_INT + TRUNC` pairs.
+
+### 95.4 Measurements
+
+| Corpus | Before | After | Delta |
+| --- | ---: | ---: | ---: |
+| all 95 translation units | 8,128 | **8,066** | -62 |
+| `rcc.c` | 1,337 | 1,281 | -56 |
+
+`rcc.c` carries most of it because `HAL_RCC_OscConfig` is full of `(uint8_t)`/`(uint16_t)` casts on
+bit-field constants.
+
+## 96. S96 landed: bit-test fusion into `ANDS` (`-fopt-bittest`) (2026-12-04, landed after measuring)
+
+### 96.1 Criteria (frozen before implementation)
+
+At the text layer, fuse the three-instruction "mask, then compare with zero or with the mask" sequence
+into two:
+
+```
+    AND rX, rY, #M        ; three operands, rX/rY <= r12, M a literal
+    CMP rX, #C
+    BEQ/BNE <label>
+```
+
+- The mask must be a **single bit** (`M` has exactly one bit set); a multi-bit mask asks "all zero or all
+  ones", and `ANDS` only offers the Z flag, so it is **always skipped**.
+- `C == 0` keeps the branch direction; `C == M` flips it (`BEQ <-> BNE`); any other `C` is skipped.
+- Directives (`.loc` etc.) and blank lines may sit between the instructions, other instructions may not;
+  nothing inside an `IT` block takes part.
+- The rewrite is `ANDS rX, rY, #M`, the `CMP` line is deleted, and the branch line is replaced when needed.
+- Why this is safe: `ANDS` keeps the value in `rX` and only takes over the flags, so no register's data
+  changes and no cross-block liveness proof is needed.  That is exactly where it beats `TST`, which would
+  delete the `AND`'s definition of `rX` -- something the text layer cannot prove safe conservatively.
+- Off by default; with `-DARKCC_FEATURE_OPT_BITTEST=0` the pass is cropped out and the switch is refused
+  with C3900U.
+
+### 96.2 Implementation
+
+`src/backend/arm/backend_arm.c` gains:
+
+```c
+static int  bt_imm(const char *s, unsigned *out);         /* parse #<dec|0xhex> */
+static void ark_bittest_function(AsmBuffer *b, int from); /* ld_scan windows, matched line by line */
+```
+
+- It reuses the existing `ld_scan` / `.size` delimiting / `ld_del`+`ld_rep` rebuild, the same template as
+  `ark_brclean_function`.
+- It runs **after** `brclean` in the pipeline, so the direction flip never races the branch cleaner.
+- Both `#if ARKCC_FEATURE_OPT_LADDER || ... ` feature guards got `|| ARKCC_FEATURE_OPT_BITTEST`, otherwise
+  the STM32_MIN build would crop the pass away while still accepting the switch -- and "accepted but
+  ignored" is forbidden.
+
+### 96.3 Semantic verification
+
+`/tmp/arkt/bt/bt.c` is `pat(i)` plus six bit tests whose hand-computed result is 252.  The image is built
+with `-c --vector-table -o a.obj` then `-link a.obj --vector-table -o out.bin`, and executed on unicorn
+through `run_case_image` in `tests/arm_exec/run_arm_exec.py`:
+
+| Arm | Return value |
+| --- | --- |
+| `-fno-opt-bittest` | 252 |
+| `-fopt-bittest` | 252 |
+
+Both arms agree and both equal the hand computation, so this is not "equal and wrong".
+
+### 96.4 Measurements
+
+Best arm = the 33 BASE flags + the best 7 flags + `-fopt-bittest`:
+
+| Configuration | Total | `ANDS` produced |
+| --- | ---: | ---: |
+| without `-fopt-bittest` | 8,066 | 0 |
+| with `-fopt-bittest` | **8,006** | 60 |
+
+The -60 and the 60 `ANDS` correspond one to one; nothing else in the text moved (every other line is
+byte-identical).
+
+## 97. Re-pinning the gates for S95/S96 (2026-12-04, recorded after the run)
+
+Once S95 (IR-level constant-through-truncation folding, no flag, active in every build) and
+S96 (`-fopt-bittest`, off by default) landed, the pins of the 19 corpus gates had to follow the
+measurements. **The pins changed; the criteria did not.** The meaning of every assertion and every
+anti-false-pass self-check is untouched -- only "what the number should be" was replaced by the
+figure the gate itself printed (the `[ok ]` detail lines). No assertion was relaxed, merged or
+removed. `test-bittest` is the 20th gate, new with S96; its pins are in §96.4.
+
+### 97.1 Why an IR-level fold moves every gate
+
+`opt_constfold_func` first scans for `IR_PUSH_INT + IR_TRUNC` on each round and, on a hit, writes the
+constant back into `code[i].val` and turns the `IR_TRUNC` into `IR_NOP`. Every gate that counts
+**IR instructions** (`WANT_IR` and friends) therefore drops from 17,540 to 16,698 in one step: the
+842 missing entries are exactly the folded truncations. The back-end text moves down with them, so
+`WANT_*_INSNS / WANT_*_BYTES` are re-pinned across all 19 gates.
+
+`test-rstack`'s `WANT_BODY_A/B` (496 / 482 -> 772 / 688) moves the other way: the fold changes the
+lifetime shape of temporaries, so body-level push/pop grows while `MOV rX,rY` falls from 1,526 to
+1,372; the total still drops (16,388 -> 15,730). These are readings only -- no criterion is bent and
+no causal claim is made.
+
+### 97.2 Re-pinned table
+
+| Gate | Item | Old pin | New pin |
+| --- | --- | ---: | ---: |
+| `test-addrfold` | off instructions / bytes | 10,107 / 371,790 | 9,945 / 368,188 |
+| | on instructions / bytes | 10,069 / 371,059 | 9,907 / 367,457 |
+| | stack instructions / bytes | 9,706 / 357,319 | 9,541 / 353,708 |
+| | stack+on instructions / bytes | 9,668 / 356,588 | 9,503 / 352,977 |
+| | consumers | 606 | 587 |
+| `test-alloc` | instructions / bytes | 9,591 / 355,012 | 9,424 / 351,352 |
+| | IR instructions | 17,116 | 16,274 |
+| | allocatable IR | 6,064 | 6,002 |
+| | joins moved | 399 | 330 |
+| `test-bot2` | off instructions / bytes | 9,591 / 355,012 | 9,424 / 351,352 |
+| | on instructions / bytes | 8,679 / 322,616 | 8,323 / 311,268 |
+| `test-brclean` | off instructions / bytes | 10,107 / 371,790 | 9,945 / 368,188 |
+| | on instructions / bytes | 9,915 / 365,618 | 9,753 / 362,016 |
+| `test-chainfold` | off instructions / bytes | 10,107 / 371,790 | 9,945 / 368,188 |
+| | on instructions / bytes | 9,751 / 357,732 | 9,589 / 354,130 |
+| `test-deadblk` | off instructions / bytes | 10,107 / 371,790 | 9,945 / 368,188 |
+| | on instructions / bytes | 9,785 / 364,341 | 9,542 / 360,619 |
+| | blocks deleted | 322 | 403 |
+| `test-isel2` | off instructions / bytes | 9,591 / 355,012 | 9,424 / 351,352 |
+| | on instructions / bytes | 9,443 / 353,060 | 9,273 / 349,317 |
+| | sites | 148 | 151 |
+| | rule mix R1/R2/R3/R4 | 35 / 24 / 70 / 19 | 36 / 24 / 63 / 28 |
+| `test-objects` | per-TU code bytes, 18 TUs in total | 26,658 | 26,246 |
+| | TUs that moved (9) | — | rcc 4,452->4,220, rcc_ex 1,940->1,848, flash 1,840->1,836, flash_ex 1,796->1,776, hal_gpio 1,532->1,528, pwr 732->720, pwr_ex 716->676, main 320->316, gpio 128->124 |
+| `test-movtpair` | on instructions / bytes | 10,107 / 371,790 | 9,945 / 368,188 |
+| | no-birthdest instructions / bytes | 10,266 / 374,175 | 10,097 / 370,468 |
+| | renames | 159 | 152 |
+| `test-orphanframe` | on-arm instructions / bytes | 8,128 / 32,512 | 8,066 / 32,264 |
+| | off-arm instructions | 8,151 | 8,089 |
+| | arm difference | 23 | 23 |
+| | sha on / off (first 16) | `096bd29c5685e8d0` / `6d242d3aff41ff55` | `a80e795d815d55c6` / `28ab07bb8a0022a1` |
+| | on-arm `SUB sp` / `ADD sp` | 48 / 90 | 49 / 98 |
+| | per-TU table | 10 TUs | 10 TUs (table in the test file) |
+| `test-pushpop` | off instructions / bytes | 10,107 / 371,790 | 9,945 / 368,188 |
+| | on instructions / bytes | 10,062 / 371,377 | 9,897 / 367,766 |
+| | sites / remats | 33 / 21 | 36 / 24 |
+| `test-regbirth` | gpio TU instructions | 593 | 591 |
+| | instructions / bytes | 10,283 / 374,498 | 10,114 / 370,791 |
+| | one-arm / both-arms | 159 / 176 | 152 / 169 |
+| `test-remat` | off instructions / bytes | 10,107 / 371,790 | 9,945 / 368,188 |
+| | on instructions / bytes | 9,992 / 369,483 | 9,828 / 365,832 |
+| | stack instructions / bytes | 9,706 / 357,319 | 9,541 / 353,708 |
+| | stack+on instructions / bytes | 9,591 / 355,012 | 9,424 / 351,352 |
+| | sites / LDR | 115 / 62 | 117 / 64 |
+| `test-rmemit` | instructions / bytes | 9,591 / 355,012 | 9,424 / 351,352 |
+| | on instructions / bytes | 9,624 / 354,144 | 9,457 / 350,484 |
+| | IR / RMIR | 17,540 / 158 | 16,698 / 156 |
+| `test-rmir` | instructions / bytes | 9,591 / 355,012 | 9,424 / 351,352 |
+| | IR / covered / inst | 17,540 / 6,884 / 5,920 | 16,698 / 6,811 / 5,882 |
+| | live-interval values | 3,685 | 3,647 |
+| | phi covered / inst | 16,354 / 15,873 | 15,512 / 14,719 |
+| | phi slots / phi stores | 397 / 794 | 328 / 656 |
+| | phi live-interval values | 9,667 | 8,791 |
+| | phi <5 / spill5 / spill5 fns | 162 / 316 / 45 | 163 / 291 / 44 |
+| | phi spill8 / spill8 fns | 161 / 6 | 159 / 4 |
+| | SSA covered / inst | 16,354 / 15,635 | 15,512 / 14,481 |
+| | floor off (floor / ops) | 7,737 / 11,848 | 7,118 / 10,694 |
+| | floor on (floor / ops) | 7,493 / 11,610 | 6,874 / 10,456 |
+| | value-form inst / total ops | 14,711 / 14,711 | 13,630 / 13,630 |
+| | value-form PHI / slots / stores | 601 / 601 / 794 | 532 / 532 / 656 |
+| | value-form floor (floor / ops) | 6,471 / 10,616 | 5,994 / 9,604 |
+| | block-tail push / push_single | 385 / 169 | 372 / 156 |
+| `test-rstack` | arm A (insns, bytes, push, pop, mov rr) | 16,388, 301,985, 479, 463, 1,526 | 15,730, 290,587, 571, 647, 1,372 |
+| | arm B (same fields) | 16,068, 298,319, 472, 456, 1,161 | 15,373, 286,227, 529, 605, 1,052 |
+| | body push/pop | 496 / 482 | 772 / 688 |
+| | sites | 1,573 | 1,451 |
+| | body split (A / B) | 942 / 928 | 1,218 / 1,134 |
+| `test-ssaemit` | instructions / bytes | 9,591 / 355,012 | 9,424 / 351,352 |
+| | on instructions / bytes | 9,131 / 336,342 | 8,982 / 332,977 |
+| | IR / RMIR | 17,540 / 3,433 | 16,698 / 3,405 |
+| `test-vemit` | instructions / bytes | 9,591 / 355,012 | 9,424 / 351,352 |
+| | on instructions / bytes | 10,451 / 367,629 | 10,292 / 364,079 |
+| | taken IR | 3,857 | 3,818 |
+| `test-vregemit` | instructions / bytes | 9,591 / 355,012 | 9,424 / 351,352 |
+| | emittable instructions | 11,782 | 11,689 |
+| | total instructions | 35,438 | 33,750 |
+
+### 97.3 Verification
+
+All 19 gates were re-run one by one against the `arkcc.exe` that carries S95/S96: **every gate
+passes, zero FAILs**; `test-bittest` itself passes all 19 of its checks (pins in §96.4).
+
+`test-rmir`'s eleventh group ("the mixed form clears its gate") needed more than pins:
+its class-detail literals were refreshed to the new readings -- PEDGE 278 -> 140,
+MOVI delta 717-273 -> 720-276, TRUNC delta 234-234 -> 75-71. The arithmetic itself is
+unchanged (`7,118 - (1,572 - 444 - 4) = 5,994`); only the three inputs became measured
+values, so the self-check still breaks the moment any pin drifts.
+
+The full `make test` runs once at wrap-up. Its first attempt stopped at `test-objects`, whose
+assertion still read "the code sections are byte-identical to the S86 reading" -- and S95/S96
+necessarily shrink code (S95 drops an extension instruction, S96 drops a `CMP`), so 9 of the
+18 TUs legitimately moved and the total went 26,658 -> 26,246. The assertion's meaning was
+reworded to what it had always actually tested -- "the code sections match the pinned per-TU
+sizes" -- and the pins became the measured values, with `WANT_TOTAL` following by summation.
+The 15 gates that came after `test-objects` were then run to completion: all PASS.
+
+## 98. S95 folds cmat's M5 shape first (2026-12-04, recorded after the run)
+
+The full regression stopped at `test-cmat` for the first time, with two failed checks. The
+diagnosis and the readings (`arkcc.exe` carries S95/S96; the arms are `-fopt-cmat` off / on with
+the rest of the gate's `FULL` set):
+
+| Item | Off | On |
+| --- | ---: | ---: |
+| `UXTB r0, r0` for `cm_uxtb` (`unsigned char c = 128; return c;`) | 0 | 0 |
+| `MOV r0, #128` in the same file | 2 | 2 |
+| `NOFIT`'s `MOV r5, #1` (constant straight into the register) | 0 | 1 |
+| `NOFIT`'s `PUSH {r0}` / `POP {r0}` | 7 / 5 | 6 / 4 |
+| `NOFIT`'s oversize shifts `LSL r0, r0, #5` / `#1` | 2 / 2 | 2 / 2 |
+
+S95 folds `PUSH_INT + TRUNC` at IR level, so at `-O2` the assembly never shows the
+"`MOV rX,#C` immediately followed by `UXTB rX,rX`" shape that cmat's M5 wants: `300`, `-2` and `7`
+become constants in the IR as well. **This is an equivalent simplification, not a regression** --
+the value is the same constant, only the extend instruction is gone -- so the pass itself is not
+touched (OFF IS OFF); what changed is the fact the gate pins:
+
+- M5 goes from "a 128 through UXTB becomes the constant" to "the 128 is folded before this pass
+  runs: 0 `UXTB` in both arms, `MOV r0, #128` present in both". The assertion still breaks -- a
+  regression in S95 or an extra fold in cmat turns it red.
+- The "the file was really processed" half of the anti-over-fire check used to ride on `cm_big3`'s
+  `UXTB`, which is gone for the same reason. It now uses shapes in the same file that cmat still
+  owns: `MOV r0,#1 / MOV r5,r0` folds to `MOV r5, #1` (0 -> 1) and the join's `PUSH {r0}` is
+  dropped (7 -> 6).
+
+The "must not fold" criterion for the two oversize shifts (`200 << 5 = 6,400`, `200 << 1 = 400`) is
+unchanged: 2 -> 2 in both arms.
+## 99. A cropping defect fixed along the way: the shared text helpers (2026-12-04, recorded after the run)
+
+The last check in `test-deadblk` ("the cropped build refuses the flag") has been reported as
+`[skip]` ever since S84 landed: a build with `-DARKCC_FEATURE_OPT_DEADBLK=0` **fails to link**,
+and the gate treated the build failure as "this environment cannot do it" and skipped. This
+round it was dragged into the light, because that is exactly the shape "report an error rather
+than a wrong answer" exists to prevent — a skip is an admission that something was cropped but
+nobody verified it still crops.
+
+Root cause: three pure-text helpers, `db_thru_dir`, `db_mark_dir` and `db_it_count`, are
+defined inside the `#if ARKCC_FEATURE_OPT_DEADBLK` block (introduced by S84), but deadblk was
+never their only caller:
+
+- `ark_brclean_function` uses `db_it_count` to measure IT-block length and `db_thru_dir` /
+  `db_mark_dir` to skip directives;
+- S96's `ark_bittest_function` also uses `db_it_count` to skip IT blocks.
+
+With deadblk cropped out those call sites degrade into implicit declarations and the link fails
+on undefined symbols, which makes the whole cropped build useless. S96 added the third caller,
+widening a latent defect from "only brclean" to "brclean and bittest".
+
+Fix: the three functions are hoisted verbatim into the common guard layer
+(`ARKCC_FEATURE_OPT_LADDER || … || ARKCC_FEATURE_OPT_BITTEST`, line 15048) ahead of the S84
+section. Not one character of their bodies changed.
+
+The impact is zero, and that is verified byte for byte: `test-orphanframe`'s `WANT_SHA_ON` /
+`WANT_SHA_OFF` (`a80e795d815d55c6` / `28ab07bb8a0022a1`) still hit on the new build, so the
+whole text pipeline emits exactly the same bytes; `test-deadblk` goes from "18 ok + 1 skip" to
+**19 ok**, and the cropped build is now genuinely run and its text genuinely compared.
+

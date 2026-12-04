@@ -80,14 +80,14 @@ FLAG = ['-fopt-addrfold']
 NOFLAG = ['-fno-opt-addrfold']
 STACK = ['-fopt-chainfold', '-fopt-pushpop']
 
-WANT_OFF_INSNS = 10107
-WANT_OFF_BYTES = 371790
-WANT_ON_INSNS = 10069
-WANT_ON_BYTES = 371059
-WANT_STACK_INSNS = 9706
-WANT_STACK_BYTES = 357319
-WANT_STACK_ON_INSNS = 9668
-WANT_STACK_ON_BYTES = 356588
+WANT_OFF_INSNS = 9945
+WANT_OFF_BYTES = 368188
+WANT_ON_INSNS = 9907
+WANT_ON_BYTES = 367457
+WANT_STACK_INSNS = 9541
+WANT_STACK_BYTES = 353708
+WANT_STACK_ON_INSNS = 9503
+WANT_STACK_ON_BYTES = 352977
 
 WANT_SITES = 38
 WANT_A = 24
@@ -97,7 +97,7 @@ WANT_TU = {'main.c': 3, 'stm32f4xx_hal_dma.c': 21,
            'stm32f4xx_hal_dma_ex.c': 3, 'stm32f4xx_hal_flash.c': 1,
            'stm32f4xx_hal_rcc.c': 10}
 # Every flag consumer of the 31-flag corpus, and what provides its flags.
-WANT_CONSUMERS = 606
+WANT_CONSUMERS = 587
 
 TU_DMA = 'stm32f4xx_hal_dma.c'
 

@@ -61,16 +61,16 @@ FLAG = ['-fopt-vemit']
 STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 
 # 1. the switch absent: the pinned stack.
-WANT_OFF_INSNS = 9591
-WANT_OFF_BYTES = 355012
+WANT_OFF_INSNS = 9424
+WANT_OFF_BYTES = 351352
 
 # 2. the switch given: the pinned (worse) measurement.
-WANT_ON_INSNS = 10451
-WANT_ON_BYTES = 367629
+WANT_ON_INSNS = 10292
+WANT_ON_BYTES = 364079
 
 # 3. the emitter's own accounting over the corpus.
 WANT_TAKEN = 120
-WANT_TAKEN_IR = 3857
+WANT_TAKEN_IR = 3818
 WANT_SEEN = 212
 
 REFUSED_RE = re.compile(r'C3900U: (\S+) is not compiled into this build')

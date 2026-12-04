@@ -421,6 +421,19 @@
 # endif
 #endif
 
+/* ARKCC_FEATURE_OPT_BITTEST: -fopt-bittest, text-level fusion of
+ * `AND rX, rY, #M ; CMP rX, #C` into `ANDS rX, rY, #M` when the compare only
+ * feeds an EQ/NE branch -- the bit test armcc emits (docs/EXPR_MODEL.md
+ * section 96).  Same line tables as the other text passes, so it is off the
+ * STM32 profile for the same reason. */
+#ifndef ARKCC_FEATURE_OPT_BITTEST
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN
+#   define ARKCC_FEATURE_OPT_BITTEST  0   /* 板上裁掉：只在宿主/交叉编译用 */
+# else
+#   define ARKCC_FEATURE_OPT_BITTEST  1
+# endif
+#endif
+
 /* ARKCC_FEATURE_OPT_FRAME: -fopt-frame, callee-saved list trimming.
  * A slot the body never mentions is deleted from PUSH/POP; when that
  * empties the frame the four instructions that build it go too, and the

@@ -52,14 +52,14 @@ FLAG = ['-fopt-vregemit']
 STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 
 # 1. OFF IS OFF, pinned on the S17+S19-a+S21 stack.
-WANT_INSNS = 9591
-WANT_BYTES = 355012
+WANT_INSNS = 9424
+WANT_BYTES = 351352
 
 # 2. routing census over the 95 units (pre-pass text: what the router sees).
 WANT_ELIG_FUNCS = 137
-WANT_ELIG_INSNS = 11782
+WANT_ELIG_INSNS = 11689
 WANT_FUNCS = 212
-WANT_INSNS_TOTAL = 35438
+WANT_INSNS_TOTAL = 33750
 
 check = H.check
 skip = H.skip

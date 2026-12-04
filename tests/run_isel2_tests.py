@@ -68,19 +68,19 @@ FLAG = ['-fopt-isel2']
 NOFLAG = ['-fno-opt-isel2']
 STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 
-WANT_OFF_INSNS = 9591
-WANT_OFF_BYTES = 355012
-WANT_ON_INSNS = 9443
-WANT_ON_BYTES = 353060
+WANT_OFF_INSNS = 9424
+WANT_OFF_BYTES = 351352
+WANT_ON_INSNS = 9273
+WANT_ON_BYTES = 349317
 
-WANT_SITES = 148
-WANT_RULES = {'R1': 35, 'R2': 24, 'R3': 70, 'R4': 19}
+WANT_SITES = 151
+WANT_RULES = {'R1': 36, 'R2': 24, 'R3': 63, 'R4': 28}
 # Sites per translation unit (only the units that carry one).
 WANT_TU = {'stm32f4xx_hal.c': 1, 'stm32f4xx_hal_cortex.c': 25,
            'stm32f4xx_hal_dma.c': 21, 'stm32f4xx_hal_exti.c': 7,
-           'stm32f4xx_hal_flash.c': 9, 'stm32f4xx_hal_flash_ex.c': 14,
+           'stm32f4xx_hal_flash.c': 10, 'stm32f4xx_hal_flash_ex.c': 19,
            'stm32f4xx_hal_gpio.c': 13, 'stm32f4xx_hal_pwr.c': 5,
-           'stm32f4xx_hal_pwr_ex.c': 2, 'stm32f4xx_hal_rcc.c': 37,
+           'stm32f4xx_hal_pwr_ex.c': 2, 'stm32f4xx_hal_rcc.c': 34,
            'stm32f4xx_hal_rcc_ex.c': 8, 'stm32f4xx_ll_utils.c': 3,
            'system_stm32f4xx.c': 3}
 

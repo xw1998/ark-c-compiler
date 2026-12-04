@@ -105,10 +105,38 @@ static int eval_binary(long long a, long long b, int aux, long long *out) {
  * IR_PUSH_VAR / IR_PUSH_GLOBAL / IR_STORE / IR_STORE_GLOBAL / IR_LOAD_IDX /
  * IR_STORE_IDX with bit 0x10000 (IR_AUX_VOLATILE) in aux must NOT be
  * eliminated, folded, or combined by any optimization pass. The constfold
- * pass below only folds PUSH_INT+PUSH_INT+BINARY patterns and is inherently
- * safe. The DCE pass only removes unreachable code after RETURN/JMP. Future
+ * pass below only folds PUSH_INT+PUSH_INT+BINARY (and, since S95, a literal
+ * through IR_TRUNC) and is inherently safe. The DCE pass only removes unreachable code after RETURN/JMP. Future
  * optimization passes (load combining, dead store elimination, etc.) MUST
  * check (I->aux & IR_AUX_VOLATILE) before removing any memory access. */
+/* S95: truncation of a literal.  `irgen` narrows a value to its declared
+ * type with IR_TRUNC after every store into a narrow cell and after every
+ * load of one, so a vendor macro that spells its mask through a `uint8_t`
+ * cast hands the folder `PUSH_INT k ; TRUNC 8` instead of a plain literal.
+ * The pair is invisible to the triple rule below, which is why a constant
+ * expression such as `(FLAG & 0x1FU)` reached the emitter as two materialised
+ * literals and a runtime AND.  Folding it here is exact: TRUNC pops one word
+ * and pushes one word, so the stack effect is unchanged, and the result is
+ * the value the backend's UXTB/SXTB would have produced.
+ *
+ * Only the 8/16/32-bit widths exist (see IR_TRUNC's declaration); 32 bits is
+ * a no-op in both backends and folds to the literal itself.  A value that
+ * does not fit in 32 bits is left alone: IR_PUSH_INT is a one-word push and a
+ * wider literal cannot be folded into it. */
+static int eval_trunc(long long k, int bits, int is_unsigned, long long *out) {
+    if (k < -2147483647LL - 1 || k > 2147483647LL) return 0;
+    switch (bits) {
+    case 32: *out = k; return 1;
+    case 8:
+        *out = is_unsigned ? (long long)(unsigned char)k : (long long)(signed char)k;
+        return 1;
+    case 16:
+        *out = is_unsigned ? (long long)(unsigned short)k : (long long)(short)k;
+        return 1;
+    }
+    return 0;   /* an unknown width never folds */
+}
+
 void opt_constfold_func(IrFunc *f) {
     int changed = 1;
     int iter = 0;
@@ -116,6 +144,20 @@ void opt_constfold_func(IrFunc *f) {
         int i;
         changed = 0;
         iter++;
+        /* S95: fold `PUSH_INT k ; TRUNC w` first, so the literal/triple rule
+         * below sees the narrowed constant and can cascade. */
+        for (i = 0; i + 1 < f->code_count; i++) {
+            if (f->code[i].op == IR_PUSH_INT && f->code[i + 1].op == IR_TRUNC &&
+                !((f->code[i].aux | f->code[i + 1].aux) & IR_AUX_VOLATILE)) {
+                long long tv;
+                if (eval_trunc(f->code[i].val, (int)f->code[i + 1].val,
+                               (int)(f->code[i + 1].aux & 1), &tv)) {
+                    f->code[i].val = tv;
+                    f->code[i + 1].op = IR_NOP;
+                    changed = 1;
+                }
+            }
+        }
         for (i = 0; i + 2 < f->code_count; i++) {
             IrInst *a = &f->code[i];
             IrInst *b = &f->code[i + 1];
@@ -145,7 +187,8 @@ void opt_constfold_func(IrFunc *f) {
  * Why this exists: vendor HAL macros are wrapped in `do { ... } while (0U)`, and
  * `assert_param()` becomes a comparison against a literal, so irgen really does
  * hand the emitter branches whose condition is a constant.  Constant folding
- * cannot touch them -- it only folds PUSH_INT + PUSH_INT + BINARY -- so the
+ * cannot touch them -- it only folds PUSH_INT + PUSH_INT + BINARY (and a
+ * literal through TRUNC) -- so the
  * emission faithfully materialises the constant, compares it with zero and
  * jumps, and only afterwards does the text layer notice that the jump goes to
  * the very next label.  What survives into the .s file is the pair
