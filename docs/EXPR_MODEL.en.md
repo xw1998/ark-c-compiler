@@ -10519,3 +10519,90 @@ The impact is zero, and that is verified byte for byte: `test-orphanframe`'s `WA
 whole text pipeline emits exactly the same bytes; `test-deadblk` goes from "18 ok + 1 skip" to
 **19 ok**, and the cropped build is now genuinely run and its text genuinely compared.
 
+
+## 100. S97 withdrawn: the value-form allocator picks its spill victim by use count (2026-12-05, withdrawn after measuring; code reverted)
+
+### 100.1 What was changed
+
+The linear-scan allocator `rme_alloc()` of the value-form emitter (the second leg of
+`-fopt-ssaemit` / `-fopt-bot2`) used to evict the value whose live interval ends farthest away,
+which means a parameter -- live across the whole function -- was always the first thing pushed
+back to memory, and every later use degraded to one `LDR`. It was changed to the textbook
+"pick by reload cost" rule:
+
+1. `RmeFn` gained `int *nuse`, filled in `rme_liveness()` while it already walks the uses;
+2. the victim is the active value with the smallest `nuse[]` (ties broken by `lastuse`);
+3. the victim is only evicted when it is genuinely cheaper than the value being placed
+   (`nuse[victim] < nuse[v]`); otherwise `v` spills as before.
+
+All three edits only affect builds with `-fopt-bot2` / `-fopt-ssaemit` on. The default build
+(both switches are off by default) is byte-for-byte unchanged.
+
+### 100.2 Measured: 9 fewer instructions, 2,049 more bytes
+
+| Arm | Instructions | Bytes |
+|---|---:|---:|
+| `bot2` off (`test-bittest`'s OFF arm) | 8,066 -> **8,057** (-9) | 303,645 -> **305,694** (+2,049) |
+| `bot2` on (`test-orphanframe`'s ON arm) | 8,066 -> **8,057** (-9) | 32,264 -> **32,228** (-36) |
+
+Note the second row: the single-function corpus of `test-orphanframe` gets *smaller*, while the
+full 95-unit corpus gets **2,049 bytes larger**. The same text cannot go both ways, so the
+allocator change must have made `bot2` pick the value form for **a few large functions**: there
+the value form is one instruction shorter but encodes longer (it materializes many values as
+4-byte `LDR`/`STR`/`MOV`, while the stack machine uses more 16-bit Thumb forms). `bot2`'s
+selection rule is "compare instruction count first, bytes only on a tie" (see the S79 comment),
+so "one instruction fewer, several hundred bytes more" counts as a win -- and it won 9
+functions, paying 2 KB of flash for it.
+
+For a compiler whose goal is **code density**, that is a net loss. Under the pre-registration
+discipline (do not change the yardstick after the run, withdraw anything that misses, and a
+withdrawal means reverting the code), the whole change was reverted with `git checkout`,
+the binary rebuilt, and all 19 `test-bittest` checks went back to ok.
+
+### 100.3 The diagnostics this round actually produced
+
+**Flag sweep**: the `BASE` set in `tests/run_chainfold_tests.py` already turns on all 31
+`-fopt-*` flags, and `BEST` adds 9 more. So in a sweep of "`BEST` + one `-fopt-*`", everything
+except the two rows below equals **8,066** -- those passes already run inside `BASE`, so adding
+the flag obviously buys nothing:
+
+- `-fopt-isel2`: 8,066 -> 7,982 (-84)
+- `-fopt-regalloc-near`: 8,066 -> 8,048 (-18)
+
+**Instruction histogram** (same 95-unit corpus, `BEST` vs `armcc --cpu Cortex-M4 -O2`):
+
+| Mnemonic | Ours | armcc | Delta |
+|---|---:|---:|---:|
+| MOV | 1,312 | 293 | +1,019 |
+| LDR | 1,720 | 979 | +741 |
+| AND | 412 | 73 | +339 |
+| STR | 776 | 491 | +285 |
+| ADD | 262 | 86 | +176 |
+| POP | 260 | 88 | +172 |
+| MOVW | 168 | 0 | +168 |
+| CMP | 593 | 458 | +135 |
+| PUSH | 199 | 66 | +133 |
+| LSL | 131 | 17 | +114 |
+
+(The armcc column comes from line-by-line counting of `fromelf -c` executable sections; a few
+lines were dropped because their ASCII column contains spaces, so it reads low. Use the 5,625
+total from `tools/_armcc_corpus.py` as the reference.)
+
+**Census of the remaining redundancy** (all counted on the final text, nothing inferred):
+
+- duplicated literal loads within a block (`LDR rX, .Llit_N` where the last write of rX in the
+  block is the very same instruction): **only 5**, so an "address cache" optimization has no meat;
+- frame round-trips: `STR [sp,#n]` 156, `LDR [sp,#n]` 135;
+- `MOV rX, rY`: 584 (plus 690 `MOV imm`);
+- `BL __aeabi_lmul` / `__aeabi_uldivmod`: 2 each (64-bit multiply/divide), not the bulk.
+
+**Conclusion, written down so the next round can pick it up directly**: the text layer is
+exhausted -- every remaining class above is in the tens to hundreds, and together they cannot
+eat 2,400 instructions. The bulk of the 1,262 `MOV` and 1,720 `LDR` is not redundancy, it is the
+inevitable product of **having no register allocation**: the stack machine keeps every parameter
+and local in the frame and reloads it for every statement. The value-form emitter looks like a
+second leg, but its C locals are still modelled in memory (`HAL_RCC_OscConfig`: a 608-byte
+frame, nearly every value is a `STR` immediately followed by an `LDR`, 917 instructions vs 659
+for the stack machine), so it is not one. To really beat armcc (5,625) there is only alpha-5:
+replace the IR-to-machine-instruction stage with an emitter where **values really do live in
+registers**, instead of continuing to rewrite the final text locally.
