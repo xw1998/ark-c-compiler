@@ -6788,7 +6788,6 @@ static int rme_eligible(const IrFunc *f, const RInst *ins, int n) {
     int i, j;
     if (f->is_variadic || f->is_naked || f->is_irq || f->is_asm_func) return rme_no("variadic/naked/irq/asm");
     if (f->alias_target || f->global_reg >= 0 || f->smc_num > 0) return rme_no("alias/greg/smc");
-    if (f->param_count > 4) return rme_no("paramc");
     if (f->is_value_in_regs) return rme_no("value_in_regs");
     if (f->ret_type && (f->ret_type->kind == TYPE_STRUCT ||
                         f->ret_type->kind == TYPE_UNION ||
@@ -6860,7 +6859,12 @@ static int rme_eligible(const IrFunc *f, const RInst *ins, int n) {
             int w = (int)((r->aux >> 8) & 0xFF);
             if (w == 0) w = 4;
             if (!rme_ok_width(w)) return rme_no("param_width");
-            if ((int)(r->aux & 0xFF) > 3) return rme_no("param_areg");
+            /* S106: an argument past the fourth travels on the caller's
+             * stack as one word; the prologue loads it from
+             * [sp, #(pushed + frame + 4*(slot-4))].  Only the 4-byte form is
+             * modelled -- a narrower or 64-bit stacked word would need the
+             * same narrowing/pairing the register path does not have. */
+            if ((int)(r->aux & 0xFF) > 3 && w != 4) return rme_no("param_areg");
         }
         if (r->op == RM_TRUNC && r->val != 8 && r->val != 16 && r->val != 32)
             return rme_no("trunc_val");
@@ -7958,6 +7962,20 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
     /* home the incoming argument registers before anything reads them */
     {
     int mv_d[8], mv_s[8], nmv = 0;
+    /* S106: the words past the fourth are on the caller's stack.  After
+     * rme_prologue has run, sp sits below every word it pushed (the list is
+     * padded to an even count and always ends with lr) and below the frame,
+     * so argument slot s >= 4 lives at
+     *     [sp, #(4 * pushed + F.frame + 4 * (s - 4))].
+     * A leaf pushes nothing; it still owns its frame. */
+    int save_words = 0;
+    if (!F.leaf) {
+        int q, nm = 0, mk = rme_used_mask(&F);
+        for (q = 0; q < F.np; q++) if (mk & (1 << q)) nm++;
+        if (nm % 2 == 0) nm++;          /* the pad rme_save_list adds */
+        nm++;                            /* lr */
+        save_words = 4 * nm;
+    }
     for (i = 0; i < n; i++) {
         const RInst *r = &ins[i];
         int w, aren;
@@ -7966,6 +7984,31 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
         w = (int)((r->aux >> 8) & 0xFF);
         if (w == 0) w = 4;
         aren = (int)(r->aux & 0xFF);
+        if (aren >= 4) {
+            /* S106: one stacked word, read once, forwarded to wherever the
+             * value lives.  `w` is 4 (rme_eligible refuses any other width),
+             * so a plain LDR is the whole narrowing. */
+            int off = save_words + F.frame + 4 * (aren - 4);
+            int rd = -1, t2 = F.leaf ? F.tp : 2;
+            if (r->dst >= 0 && F.reg[r->dst] >= 0) rd = F.pool[F.reg[r->dst]];
+            if (rd >= 0) {
+                rme_ldr_off(&tb, "LDR", rd, off);
+            } else {
+                rme_ldr_off(&tb, "LDR", t2, off);
+                if (r->dst >= 0 && F.spill[r->dst] >= 0)
+                    rme_str_off(&tb, rme_st_mn(w), t2, F.spill[r->dst]);
+                else if (r->val >= 0 && r->val <= 4095) {
+                    int k2, reads = 0;
+                    for (k2 = 0; k2 < n && !reads; k2++)
+                        if (ins[k2].name == 0 &&
+                            (ins[k2].op == RM_LOAD || ins[k2].op == RM_STORE) &&
+                            (int)ins[k2].val == (int)r->val) reads = 1;
+                    if (reads)
+                        rme_str_off(&tb, rme_st_mn(w), t2, (int)r->val);
+                }
+            }
+            continue;
+        }
         if (r->op == RM_PARAM && r->dst >= 0 && F.reg[r->dst] >= 0) {
             if (F.leaf) {
                 /* r0-r3 are both sources and targets: defer to a parallel

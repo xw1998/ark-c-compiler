@@ -136,13 +136,16 @@ PROGS = [
     ('bitops', 'int main(void){int a=6,b=3;return (a&b)+(a|b)+(a^b);}', 14),
     ('cmpset', 'int f(int a,int b){return a<b;} '
                'int main(void){return f(1,2)*10+f(2,1);}', 10),
+    # S106: the fifth and later arguments travel on the caller's stack; the
+    # value form homes them from [sp, #(pushed + frame + 4*(slot-4))].  This
+    # used to be refused wholesale because of `param_count > 4`.
+    ('manyargs', 'int f(int a,int b,int c,int d,int e)'
+                 '{return a+b+c+d+e;} '
+                 'int main(void){return f(1,2,3,4,5);}', 15),
 ]
 
 # Shapes the emitter refuses by construction: (tag, function, body).
 REFUSED = [
-    ('manyargs', 'f', 'int f(int a,int b,int c,int d,int e)'
-                      '{return a+b+c+d+e;} '
-                      'int main(void){return f(1,2,3,4,5);}'),
     ('variadic', 'f', 'int f(int n,...){return n;} '
                       'int main(void){return f(1,2,3);}'),
     ('volptr', 'f', 'int v; int f(volatile int *p){return *p;} '

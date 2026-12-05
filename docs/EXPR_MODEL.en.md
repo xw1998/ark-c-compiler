@@ -11163,13 +11163,13 @@ switch-on arm really is shorter.
 
 | Metric | off | on | delta |
 |---|---|---|---|
-| instructions | 7,848 | **7,666** | -182 (-2.32%) |
-| text bytes | 300,023 | **295,502** | -4,521 (-1.51%) |
+| instructions | 7,845 | **7,663** | -182 (-2.32%) |
+| text bytes | 299,855 | **295,334** | -4,521 (-1.51%) |
 | `ITE` blocks | 40 | **10** | -30 |
 | TUs shorter | -- | 8 | none larger |
 | functions shorter | -- | 12 | -182 in total, none larger |
 
-Per TU (off -> on): `hal_rcc` 1,231 -> 1,153, `hal_dma` 1,139 -> 1,115, `hal_dma_ex` 1,272 -> 1,263,
+Per TU (off -> on): `hal_rcc` 1,231 -> 1,153, `hal_dma` 1,139 -> 1,115, `hal_dma_ex` 1,269 -> 1,260,
 `hal_flash` 570 -> 564, `hal_gpio` 515 -> 508, `hal_rcc_ex` 508 -> 490, `hal_exti` 308 -> 294,
 `ll_utils` 435 -> 409. Largest functions: `HAL_RCC_OscConfig` 677 -> 605 (-72),
 `LL_SetFlashLatency` -26, `HAL_RCCEx_PeriphCLKConfig` -18.
@@ -11178,12 +11178,17 @@ Following the pre-registration discipline of section 104.4, the criterion frozen
 "net saving >= 150 instructions and no byte growth". Measured -182 / -4,521, so it **passes** and is
 wired into the default-off chain behind `-fopt-bittest`.
 
+The table above is re-pinned after S106 landed (the first S105 measurement was 7,848 / 7,666): S106
+hands `HAL_DMAEx_MultiBufferStart` to the value form, which takes 3 instructions off both arms, so
+`hal_dma_ex` moves from 1,272 / 1,263 to 1,269 / 1,260 and nothing else changes. The gate pins the
+re-pinned set.
+
 ### 105.5 Gate
 
 `make test-logbranch` -> `tests/run_logbranch_tests.py` (16 checks):
 
-1. `-fno-opt-logbranch` is byte-identical to the default arm, which is still 7,848 / 300,023;
-2. the switch-on arm is 7,666 / 295,502, `ITE` 40 -> 10, **exactly the 8 declared TUs change**,
+1. `-fno-opt-logbranch` is byte-identical to the default arm, which is still 7,845 / 299,855;
+2. the switch-on arm is 7,663 / 295,334, `ITE` 40 -> 10, **exactly the 8 declared TUs change**,
    none grows;
 3. per function: **no function grows**, exactly 12 shrink, by 182 in total;
 4. decline surface: `int x = a && b;` (value context), `if (a)` and `if (a & b)` are byte-identical
@@ -11207,3 +11212,105 @@ and shifts every label number, so line-by-line classification is neither stable 
 semantic evidence for this section is item 5, execution equivalence on a real image inside QEMU --
 a different form of proof from the text-rebuild oracle in `docs/BOOLMAT.md`, each fit for its own
 kind of change.
+
+## 106. S106: the value form homes the arguments past the fourth (2026-12-05)
+
+### 106.1 Symptom: a whole-function refusal, not a local fallback
+
+`rme_eligible()`, the gate of `-fopt-ssaemit`, carried a blunt restriction:
+`if (f->param_count > 4) return rme_no("paramc");`. It treated "more than four parameters" as
+unmodellable, so the entire function fell back to the stack machine. The `ARKCC_RMEMIT_STATS=1`
+census over the corpus pinned this reason to 2 functions and 3,461 IR operations, and the big one,
+`HAL_DMAEx_MultiBufferStart_IT` (six parameters), is the largest function in the whole corpus.
+
+But AAPCS says nothing mysterious about the fifth and later arguments: the caller pushes them on the
+stack as words, and the callee reads them at
+`[sp, #(pushed register words * 4 + frame size + 4*(slot-4))]`. The stack machine has always used
+that address; the value form simply had not implemented it.
+
+### 106.2 Implementation (`src/backend/arm/backend_arm.c`)
+
+Three places, all on the value-form side:
+
+1. the blanket `param_count > 4` refusal is gone;
+2. the width check narrows from "every parameter must be four bytes" to "parameters 0..3 are four
+   bytes, parameters 4 and up must be exactly four bytes": the register path only models a 4-byte
+   word, so a narrower or wider word (a `char` parameter, a split `long long`) is still refused as
+   `param_areg` -- **rather an error than a wrong answer**;
+3. the homing loop grows a stacked-argument branch. It first counts the words the callee pushes:
+
+   ```c
+   int save_words = 0;
+   if (!F.leaf) {
+       int q, nm = 0, mk = rme_used_mask(&F);
+       for (q = 0; q < F.np; q++) if (mk & (1 << q)) nm++;
+       if (nm % 2 == 0) nm++;   /* the pad word rme_save_list adds */
+       nm++;                    /* lr */
+       save_words = 4 * nm;
+   }
+   ```
+
+   A leaf pushes nothing, so `save_words = 0` and the fifth argument sits at `[sp, #frame+0]`.
+   The non-leaf branch mirrors the register path: if the destination virtual register already owns
+   a pool register, emit `LDR rd, [sp, #off]`; otherwise load via the temporary and reuse the two
+   existing fallbacks (store to the spill slot, or write back the frame slot when the value is dead
+   but the body still reads that slot), then `continue;` past the register homing.
+
+### 106.3 Measurement
+
+| Metric | before S106 | after S106 | delta |
+|---|---|---|---|
+| headline instructions (`-fopt-bot2` + `-fopt-bittest` + `-fopt-logbranch` + BEST) | 7,666 | **7,663** | -3 |
+| text bytes | 295,502 | **295,334** | -168 |
+| stack-machine arm (`-fno-opt-bot2`) | 8,513 | 8,513 | 0 |
+| forced value-form arm (`-fopt-ssaemit`) | 8,045 | 8,045 | 0 |
+| refusal census | taken 187 / left 25 / ir 11,394 | taken 189 / left 23 / ir 14,855 | `paramc` reaches zero |
+
+The 3 instructions come from `HAL_DMAEx_MultiBufferStart` (six parameters): 61 instructions on the
+stack machine, 58 in the value form, and bot2 picks the value form.
+`HAL_DMAEx_MultiBufferStart_IT` stops at 1,175 instructions in both arms, and the bot2 tie rule
+(same instructions and same bytes keep the stack machine) leaves it untouched -- no gain, no
+regression.
+
+**Why it is wired with only 3 instructions saved**: the pre-registered threshold (net >= 150) is not
+met this round, but this change is not a counting optimisation, it **removes a whole class of
+function-level refusal** -- the most ordinary C shape, `int f(a,b,c,d,e)`, no longer degrades to the
+stack machine. bot2 guarantees "keep the incumbent unless the candidate is better", so the default
+build only moves one way; this is also the stepping stone for letting the value form share the
+frame/slot text passes. Recorded honestly per section 104.4: **below the threshold, wired for
+coverage, not for count**.
+
+### 106.4 Structural finding: the value form's real opponent is its own text passes
+
+In the same translation unit, `HAL_DMAEx_MultiBufferStart_IT` without `H.BASE` is
+**stack machine 9,266 instructions vs value form 2,893** -- a wide win for the value form. With
+`H.BASE` (`-fopt-vstack -fopt-vreg -fopt-slotreg -fopt-frame -fopt-pair ...`) the stack machine drops
+to **1,175** and the value form lands at 1,175 as well: `g_rm_text` disables all eight frame/slot
+text passes (`vstack / regalloc / vreg / slotreg / frame / exit / ldhoist / stackframe`,
+`backend_arm.c` around lines 25419-25586), so the value form never sees that cleanup.
+
+That decides the next stage: to reach armcc's 5,625, the work is not another text peephole
+(section 104.2 already showed the layer is nearly dry) but making those eight frame/slot passes
+valid on value-form output, or strengthening the stack-machine passes.
+
+### 106.5 Gate (`tests/run_ssaemit_tests.py`)
+
+1. the corpus pins are unchanged: 9,400 / 350,966 with the switch off, 8,945 / 332,364 with it on,
+   and the routing census 147 taken / 65 left / 212 seen, IR 16,697 / RMIR 3,405;
+2. `manyargs` moves out of the "refused shapes" list and becomes a positive control: functions with
+   five, six and seven parameters must really be taken by the value form;
+3. four new QEMU execution fixtures `p5` (55), `p6call` (22), `p7` (280), `p5spill` (27): both arms
+   must return the same value with identical RAM snapshots, matching what C says;
+4. a new text-reading positive control: the six-parameter function's text must differ from the stack
+   machine and must contain `LDR rX, [sp, #40]` (ten pushed words put slot 4 at offset 40) --
+   comparing return values alone is not enough, because a refusal returns the same answer;
+5. the cropped build (`-DARKCC_FEATURE_SSA_EMIT=0`) still refuses the flag by name (`C3900U`) and
+   writes byte-identical text for the same fixtures.
+
+### 106.6 How to reproduce
+
+```
+make test-ssaemit
+env -u PYTHONPATH python -X utf8 tests/run_ssaemit_tests.py ./arkcc.exe
+ARKCC_RMEMIT_STATS=1 arkcc.exe -target arm -O2 -mcpu Cortex-M4 ... -fopt-bot2 -S x.c
+```

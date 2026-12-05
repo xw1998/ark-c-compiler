@@ -138,13 +138,28 @@ PROGS = [
                'int main(void){return f(1,2)*10+f(2,1);}', 10),
     ('volptr', 'int vp; int f(volatile int *p){return *p;} '
                'int main(void){vp=7;return f(&vp);}', 7),
+    # S106: arguments past the fourth are homed from the caller's stack, so a
+    # five-, six- and seven-parameter function is now modelled.  The shapes
+    # below cover the three places a stacked word can land: straight into its
+    # own register (p5), into the pool of a function that also makes a call and
+    # so pushes ten words before reading it (p6call), and into a spill slot when
+    # the value form runs out of registers (p5spill).
+    ('p5', 'int f(int a,int b,int c,int d,int e){return a+2*b+3*c+4*d+5*e;} '
+           'int main(void){return f(1,2,3,4,5);}', 55),
+    ('p6call', 'int h(int x){return x*2;} '
+               'int f(int a,int b,int c,int d,int e,int f6)'
+               '{return h(a)+b+c+d+e+f6;} '
+               'int main(void){return f(1,2,3,4,5,6);}', 22),
+    ('p7', 'int f(int a,int b,int c,int d,int e,int g,int h2)'
+           '{return a+b+c+d+e+g+h2;} '
+           'int main(void){return f(10,20,30,40,50,60,70);}', 280),
+    ('p5spill', 'int f(int a,int b,int c,int d,int e){int t=a;t=t*b;t=t+c;t=t*d;'
+                't=t+e;t=t*a;t=t-b;t=t+c;t=t-d;t=t+e;return t;} '
+                'int main(void){return f(1,2,3,4,5);}', 27),
 ]
 
 # Shapes the emitter refuses by construction: (tag, function, body).
 REFUSED = [
-    ('manyargs', 'f', 'int f(int a,int b,int c,int d,int e)'
-                      '{return a+b+c+d+e;} '
-                      'int main(void){return f(1,2,3,4,5);}'),
     ('variadic', 'f', 'int f(int n,...){return n;} '
                       'int main(void){return f(1,2,3);}'),
     ('floats', 'g', 'float g(float a){return a*2.0f;} '
@@ -459,6 +474,29 @@ def main():
         ok = a is not None and b is not None
         check(ok and sections(a).get(fn) != sections(b).get(fn),
               'a volatile load through a pointer parameter is now taken')
+
+        # --- 5b: the stacked-parameter path really fires (S106) ---------
+        # The four fixtures above only prove the answers agree; a refusal
+        # would agree too.  This one reads the 6-parameter function's text:
+        # it must differ from the incumbent -- and the value form must load
+        # its fifth word from the frame the prologue built (ten pushed
+        # words, so slot 4 is at [sp, #40]).
+        import re as _re
+        body = ('int h(int x){return x*2;} '
+                'int f(int a,int b,int c,int d,int e,int f6)'
+                '{return h(a)+b+c+d+e+f6;} '
+                'int main(void){return f(1,2,3,4,5,6);}')
+        src = os.path.join(work, 'rx_stackarg.c')
+        with open(src, 'w', newline='\n', encoding='utf-8') as fh:
+            fh.write(H.STARTUP + HELPER + body)
+        a, _, _ = compile_to(arkcc, work, src, STACK, 'rx_sa_a')
+        b, _, _ = compile_to(arkcc, work, src, STACK + FLAG, 'rx_sa_b')
+        fa = sections(a).get('f', '') if a else ''
+        fb = sections(b).get('f', '') if b else ''
+        check(bool(fa) and bool(fb) and fa != fb,
+              'a five-argument function is now taken by the value form')
+        check(bool(_re.search(r'LDR r\d+, \[sp, #40\]', fb)),
+              'the fifth word is homed from the caller stack at [sp, #40]')
 
         # --- 6: cropped out, refused -------------------------------------
         print('--- crop -DARKCC_FEATURE_SSA_EMIT=0')

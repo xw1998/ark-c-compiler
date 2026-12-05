@@ -43,9 +43,9 @@ operand is evaluated at most once.
 What this gate pins:
 
   1. OFF IS OFF.  `-fno-opt-logbranch` writes byte for byte the switch-off
-     text of all 95 units (7,848 instructions).  The default is off, so this
+     text of all 95 units (7,845 instructions).  The default is off, so this
      also proves the flag has to be asked for.
-  2. IT FIRES, AND ONLY WHERE DECLARED.  The switch-on arm is 7,666
+  2. IT FIRES, AND ONLY WHERE DECLARED.  The switch-on arm is 7,663
      instructions / minus 182, exactly the 8 units below change, no unit grows,
      the ITE count falls from 40 to 10, and 12 functions shrink while none
      grows.
@@ -90,10 +90,10 @@ BEST = ['-fopt-bot2', '-fopt-chainfold', '-fopt-pushpop', '-fopt-addrfold',
 OFFARM = BEST + ['-fopt-bittest']
 ONARM = OFFARM + [FLAG]
 
-WANT_OFF_INSNS = 7848
-WANT_OFF_BYTES = 300023
-WANT_ON_INSNS = 7666
-WANT_ON_BYTES = 295502
+WANT_OFF_INSNS = 7845
+WANT_OFF_BYTES = 299855
+WANT_ON_INSNS = 7663
+WANT_ON_BYTES = 295334
 WANT_SAVED = 182
 WANT_ITE_OFF = 40
 WANT_ITE_ON = 10
@@ -103,7 +103,7 @@ WANT_SHRUNK_FUNCS = 12
 # without being listed here, or a listed unit that stops changing, fails.
 WANT_TU = {
     'stm32f4xx_hal_dma.c': (1139, 1115),
-    'stm32f4xx_hal_dma_ex.c': (1272, 1263),
+    'stm32f4xx_hal_dma_ex.c': (1269, 1260),
     'stm32f4xx_hal_exti.c': (308, 294),
     'stm32f4xx_hal_flash.c': (570, 564),
     'stm32f4xx_hal_gpio.c': (515, 508),

@@ -65,10 +65,10 @@ BEST = ['-fopt-bot2', '-fopt-chainfold', '-fopt-pushpop', '-fopt-addrfold',
         '-fopt-remat', '-fopt-deadblk', '-fopt-brclean', '-fopt-ldhoist',
         '-fopt-spill']
 
-WANT_OFF_INSNS = 7907
-WANT_OFF_BYTES = 300907
-WANT_ON_INSNS = 7848
-WANT_ON_BYTES = 300023
+WANT_OFF_INSNS = 7904
+WANT_OFF_BYTES = 300739
+WANT_ON_INSNS = 7845
+WANT_ON_BYTES = 299855
 
 WANT_FUSED = 59
 WANT_ANDS = 59
