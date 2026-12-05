@@ -127,14 +127,14 @@ import run_chainfold_tests as H        # the shared corpus harness
 STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 
 # 1. OFF IS OFF, pinned on the S17+S19-a+S21 stack.
-WANT_INSNS = 9424
-WANT_BYTES = 351352
+WANT_INSNS = 9400
+WANT_BYTES = 350966
 
 # 2. the translation census over the 95 units (measured, see 55.5).
 WANT_FUNCS = 212
 WANT_TRANSLATED = 181
 WANT_REFUSED = 31
-WANT_IR = 16698
+WANT_IR = 16697
 WANT_COVERED = 6811
 WANT_INST = 5882
 WANT_VERIFY_BAD = 0
@@ -154,7 +154,7 @@ WANT_LS_ACROSS_CALL = 43
 WANT_PHI_FUNCS = 212
 WANT_PHI_TRANSLATED = 207
 WANT_PHI_REFUSED = 5
-WANT_PHI_IR = 16698
+WANT_PHI_IR = 16697
 WANT_PHI_COVERED = 15512
 WANT_PHI_INST = 14719
 WANT_PHI_VERIFY_BAD = 0
@@ -178,7 +178,7 @@ WANT_PHI_JOIN_REFUSED = {'HAL_DMA_IRQHandler'}
 WANT_SSA_FUNCS = 212
 WANT_SSA_TRANSLATED = 207
 WANT_SSA_REFUSED = 5
-WANT_SSA_IR = 16698
+WANT_SSA_IR = 16697
 WANT_SSA_COVERED = 15512
 WANT_SSA_INST = 14481
 WANT_SSA_VERIFY_BAD = 0
@@ -197,7 +197,7 @@ WANT_FLOOR_ON = {'LOAD': 781, 'floor': 6874, 'ops': 10456}
 WANT_VAL_FUNCS = 212
 WANT_VAL_TRANSLATED = 207
 WANT_VAL_REFUSED = 5
-WANT_VAL_IR = 16698
+WANT_VAL_IR = 16697
 WANT_VAL_COVERED = 15512
 WANT_VAL_INST = 13630
 WANT_VAL_VERIFY_BAD = 0
@@ -230,8 +230,8 @@ WANT_VAL_D5 = 6900
 # the adjacent patterns, so the single-register forms that remain are
 # data-dependent (a value pushed, a MOV, another push) and no block move can
 # touch them.  The pinned reading is the answer to 66.5's second clause.
-WANT_BM = {'functions': 216, 'push': 372, 'push_single': 156,
-           'pop': 467, 'pop_single': 155, 'runs': 8, 'saved': 53}
+WANT_BM = {'functions': 216, 'push': 367, 'push_single': 151,
+           'pop': 461, 'pop_single': 149, 'runs': 8, 'saved': 53}
 WANT_BM_CLAUSE = 300        # 66.5 clause 2: below this, B1 is withdrawn
 # The fixture: a diamond over two locals, one phi value, two parameters.
 # alpha-4b mask census (docs/EXPR_MODEL.md 64.4 / 65, re-pinned in section 81

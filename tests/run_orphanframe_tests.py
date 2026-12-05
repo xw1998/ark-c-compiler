@@ -62,12 +62,12 @@ BEST = ['-fopt-bot2', '-fopt-chainfold', '-fopt-pushpop', '-fopt-addrfold',
         '-fopt-remat', '-fopt-deadblk', '-fopt-brclean', '-fopt-ldhoist',
         '-fopt-spill']
 
-WANT_ON_INSNS = 7930
-WANT_ON_BYTES = 31720
-WANT_OFF_INSNS = 7952        # the same build without the pass, so OFF IS OFF
+WANT_ON_INSNS = 7907
+WANT_ON_BYTES = 31628
+WANT_OFF_INSNS = 7929        # the same build without the pass, so OFF IS OFF
 WANT_DEL = 22
-WANT_SHA_ON = 'dc34b8e80d49192b'
-WANT_SHA_OFF = 'e562d2e0ad92b1bc'
+WANT_SHA_ON = '50aa28d266973098'
+WANT_SHA_OFF = '6fa02f088232015f'
 
 # Frame adjustments left in the switch-on text (S86 measured 49/92 as well on
 # the old emitter; the arm-to-arm delta is NOT a per-pass delta because the off
@@ -80,7 +80,7 @@ WANT_ON_ADD = 84
 # per-pass deltas; the pinned table is what both arms produce today.)
 WANT_TU = {
     'stm32f4xx_hal_cortex.c': (434, 433),
-    'stm32f4xx_hal_dma.c': (1170, 1169),
+    'stm32f4xx_hal_dma.c': (1147, 1146),
     'stm32f4xx_hal_dma_ex.c': (1278, 1272),
     'stm32f4xx_hal_flash.c': (580, 578),
     'stm32f4xx_hal_flash_ex.c': (530, 529),

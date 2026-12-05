@@ -45,7 +45,7 @@ STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 WANT_BYTES = {
     'stm32f4xx_hal_rcc.c': 4220,
     'stm32f4xx_hal_dma_ex.c': 3830,
-    'stm32f4xx_hal_dma.c': 3710,
+    'stm32f4xx_hal_dma.c': 3676,
     'stm32f4xx_hal_rcc_ex.c': 1848,
     'stm32f4xx_hal_flash.c': 1836,
     'stm32f4xx_hal_flash_ex.c': 1776,

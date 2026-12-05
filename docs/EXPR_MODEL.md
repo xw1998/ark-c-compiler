@@ -9243,3 +9243,125 @@ static const int rme_pool[RME_NREG] = { 4, 5, 6, 7, 8, 9, 10 };
 但量级只有 134 条。§100.3 的诊断仍然成立：1,262 条 `MOV`、1,720 条 `LDR` 的大头不是冗余，
 是**没有寄存器分配**的必然产物。要真的打过 armcc，还得是 α5 的正题：让 C 局部变量确实住在
 寄存器里（含调用约定），而不是继续在最终文本上做局部改写。当前 7,848 vs 5,625，差 2,223 条。
+
+## 102. S102 落档：结构体/联合体成员的 const/volatile/atomic 既不按成员隔离、也不向外交还（2026-12-05，无旗标，默认构建改变）
+
+### 102.1 缺陷是什么
+
+`parse_struct_or_union()`（`src/parser.c`，成员循环原在 1414 行附近）用**三个全局变量**
+`g_decl_is_const / g_decl_is_volatile / g_decl_is_atomic` 把「这条声明要带的限定符」从
+`parse_declspec()` 传给后续的声明符。成员循环把 `g_decl_is_atomic` 清零，却：
+
+1. **不按成员隔离 `const` 与 `volatile`**：上一个成员带了 `volatile`，下一个成员就被当成
+   `volatile`——C11 6.7.2.1 规定每个成员有自己的 specifier-qualifier-list，二者无关。
+2. **不向外交还**：循环结束后三个全局量没有恢复成「外层这条声明自己的限定符」。
+   `sv_atomic` 原本保存了却**从不恢复**，属于同一类缺陷的另一半。
+3. 后果双向：
+   - **向内泄漏**：一个带 `volatile` 成员的结构体，会让同一条声明里所有成员都变成 volatile；
+   - **向外泄漏（更严重）**：`sal_volatile` 保持为 1，于是**该翻译单元后续的声明**全部
+     继承 `volatile`（`parse_declspec` 只在该次解析遇到关键字时才置位，不会自动清）；
+   - **抹掉外壳**：`volatile struct U uu;` 这种写法，外层自己的 `volatile` 被成员循环清掉、
+     循环后又不还回去，`uu` 反而**丢了** `volatile`。
+
+### 102.2 为什么一整轮全语料只有 dma 受影响
+
+`stm32f4xx_hal_dma.c` 是唯一在**函数体内、局部变量声明之前**出现「带 volatile 成员的结构体
+定义」的单元（HAL 的 `DMA_HandleTypeDef` 前有 `typedef ... NVIC` 一类片段），于是它整个文件
+后面的局部变量都成了 volatile：
+
+- 每个局部变量读写都带 `aux=0x10000` 负载位（`ARKCC_DUMP_IR=1` 可直接看到 `LOAD_IDX`）；
+- 值形式发射器、RMIR、remat、pushpop 等「只对非 volatile 负载生效」的改写全部退避。
+
+这正是「一条语义 bug 直接把优化器的可用面积砍掉一大块」。
+
+### 102.3 三步修法（保存 / 清零 / 归还）
+
+```c
+int sv_atomic = 0;      /* 已有 */
+int sv_const = 0;       /* 新增 */
+int sv_volatile = 0;    /* 新增 */
+...
+sv_atomic   = g_decl_is_atomic;     /* 成员循环之前：存下外层这条声明的限定符 */
+sv_const    = g_decl_is_const;
+sv_volatile = g_decl_is_volatile;
+for (...) {
+    g_decl_is_atomic = 0;           /* 每个成员从干净的限定符表开始 */
+    g_decl_is_const = 0;
+    g_decl_is_volatile = 0;
+    ...
+}
+lexer_expect(p->lex, TOK_RBRACE);
+g_decl_is_atomic   = sv_atomic;     /* 归还：外壳自己的限定符不能被成员循环吃掉 */
+g_decl_is_const    = sv_const;
+g_decl_is_volatile = sv_volatile;
+```
+
+三元组同时修掉了「向内泄漏」「向外泄漏」「抹掉外壳」三个方向，也顺手补上了 `sv_atomic`
+只存不还的老洞。
+
+### 102.4 观测手段与门禁
+
+`const` 在本后端的 IR 里没有可见位（它只影响语义诊断），`volatile` 有：`ARKCC_DUMP_IR=1`
+打印的每个 `LOAD_IDX` 带 `aux`，`aux & 0x10000` 即 volatile 负载位。新门禁
+`tests/run_cvmember_tests.py` 只断言这一位，9 个用例：
+
+| 用例 | 源码 | 期望 |
+|---|---|---|
+| A | `struct A { volatile int v; int plain; };` 两个字段各读一次 | `[True, False]` |
+| B | `struct B { volatile int only; };` | `[True]`（**反空洞控制**：位真的会亮） |
+| E | `volatile int a, b;`（逗号声明） | `[True, True]`（不被成员循环误清） |
+| O | 匿名嵌套结构体 | `[True, False, False]` |
+| G | `volatile struct U uu;` 之后读 `uu` 成员 | `[True, True]`（**验证归还**，而非只清零） |
+| H | 结构体之后的普通 struct 实例 | `[False]`（**验证不向外泄漏**） |
+| C | `const int k; int after;` | `[False, False]`（const 无位，防止误判） |
+
+门禁本身可失败：用 S101 之前的二进制 `arkcc_r11d.exe` 跑同一套用例，A、O 两项 **FAIL**
+（旧代码把 `plain` 也标成 volatile，并把嵌套成员全标 volatile）。
+
+### 102.5 实测
+
+同一 95 单元语料、同一计数器：
+
+| 臂 | 修前 | 修后 | Δ |
+|---|---:|---:|---:|
+| BASE（31 + birthdest + basefold） | 9,945 / 368,188 | **9,911 / 367,667** | −34 |
+| BEST 臂（在 BASE 上再叠 9 个开关） | 9,424 / 351,352 | **9,400 / 350,966** | −24 |
+| `-fopt-bittest` OFF / ON | 7,930 / 7,871 | **7,907 / 7,848** | −23 / −23 |
+
+全部 34 条集中在 `stm32f4xx_hal_dma.c`（BASE 口径 1,433 → 1,399），且是**真改善**：
+`HAL_DMA_IRQHandler` 里原来「存回栈槽再读回来」的往返被寄存器直出取代，
+`PUSH {r1} ... POP {r0}` 一类栈机残留消失，还顺带把一条死载（`LDR` 后立刻被覆盖）删掉。
+
+### 102.6 下游普查的连带变化（不是回归，是同一个原因）
+
+限定符位解除误标后，所有「只对非 volatile 负载生效」的改写都多看见了一批站点：
+
+| 普查项 | 修前 | 修后 |
+|---|---:|---:|
+| RMIR 指令总数（`ARKCC_RMIR_COV`） | 156 | **384** |
+| birthdest 重命名站点 | 152 | **153** |
+| isel2 融合站点 | 151 | **150** |
+| pushpop 站点（pair / remat） | 36（12 / 24） | **31（7 / 24）** |
+| pushpop 单寄存器 PUSH 总数 | 192 | **182** |
+| addrfold 站点 | 38（24 A / 14 B） | **39（24 A / 15 B）** |
+| deadblk 删除条目 | 403 | **402** |
+| IR 指令总数 | 16,698 | **16,697** |
+
+RMIR 从 156 跳到 384 是最有说服力的证据：dma 一整个文件里被误标 volatile 的内存负载，
+正是值形式最想吃的那些。
+
+### 102.7 门禁重钉
+
+这一刀**没有旗标**（修语义，不走开关），所以默认构建必然改变，"OFF IS OFF" 不适用；
+受影响的门禁按实测值全量重钉，共 19 个目标：
+
+`test-addrfold`、`test-alloc`、`test-bot2`、`test-brclean`、`test-chainfold`、
+`test-deadblk`、`test-isel2`、`test-movtpair`、`test-objects`、`test-orphanframe`、
+`test-pushpop`、`test-regbirth`、`test-remat`、`test-rmemit`、`test-rmir`、
+`test-rstack`、`test-ssaemit`、`test-vemit`、`test-vregemit`，
+另加新增的 `test-cvmember`（已进 `make test`）。
+
+### 102.8 结论
+
+这是本仓库第一次靠**修语义**而不是加开关换到代码密度：−34 条虽然不大，但它把 dma 的优化
+面积还给了优化器（RMIR 156 → 384），后续 α5 的收益会建立在这个被修好的地基上。

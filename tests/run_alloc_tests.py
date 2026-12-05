@@ -62,12 +62,12 @@ FLAG = ['-fopt-alloc']
 STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 
 # 1. OFF IS OFF, pinned on the S17+S19-a+S21 stack.
-WANT_INSNS = 9424
-WANT_BYTES = 351352
+WANT_INSNS = 9400
+WANT_BYTES = 350966
 
 # 2. the routing census over the 95 units (measured, see 43.8).
 WANT_FUNCS = 212
-WANT_IR = 16274
+WANT_IR = 16273
 WANT_ELIG_FUNCS = 167
 WANT_ELIG_IR = 6002
 WANT_CALL = 47

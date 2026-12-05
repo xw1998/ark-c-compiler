@@ -74,9 +74,9 @@ TEXT = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 ARM_A = TEXT + ['--reg-top']
 ARM_B = ARM_A + FLAG
 
-WANT_A = (15730, 290587, 571, 647, 1372)     # insns, bytes, push, pop, mov rr
-WANT_B = (15373, 286227, 529, 605, 1052)
-WANT_BODY_A, WANT_BODY_B = 772, 688          # body push/pop (outside pro/epi)
+WANT_A = (15692, 290076, 562, 637, 1361)     # insns, bytes, push, pop, mov rr
+WANT_B = (15357, 286028, 520, 595, 1061)
+WANT_BODY_A, WANT_BODY_B = 753, 669          # body push/pop (outside pro/epi)
 WANT_SITES = 1451
 # The exact units that grow, with their measured delta.  Anything outside this
 # set, or any unit above its pinned delta, is a regression: the depth-2 model
@@ -311,11 +311,11 @@ def main():
                 'exactly four units grow, each by at most its pinned delta '
                 '(%s)' % WANT_GROW,
                 'measured %s' % grow)
-        H.check(ta[0] - tb[0] == 357,
-              'the corpus shrinks by 357 instructions', '%d'
+        H.check(ta[0] - tb[0] == 335,
+              'the corpus shrinks by 335 instructions', '%d'
               % (ta[0] - tb[0]))
         ba, bb = body_pushpop(a), body_pushpop(b)
-        H.check(ba == (1218, WANT_BODY_A) and bb == (1134, WANT_BODY_B),
+        H.check(ba == (1199, WANT_BODY_A) and bb == (1115, WANT_BODY_B),
                 'body push/pop goes %d -> %d (out of %d / %d total)'
                 % (WANT_BODY_A, WANT_BODY_B, ba[0], bb[0]), '%s %s' % (ba, bb))
 

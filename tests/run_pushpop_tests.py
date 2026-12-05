@@ -90,26 +90,26 @@ except ImportError:                                    # pragma: no cover
 FLAG = ['-fopt-pushpop']
 NOFLAG = ['-fno-opt-pushpop']
 
-WANT_OFF_INSNS = 9945
-WANT_OFF_BYTES = 368188
-WANT_ON_INSNS = 9897
-WANT_ON_BYTES = 367766
+WANT_OFF_INSNS = 9911
+WANT_OFF_BYTES = 367667
+WANT_ON_INSNS = 9873
+WANT_ON_BYTES = 367380
 
-WANT_SITES = 36
-WANT_PAIR = 12
+WANT_SITES = 31
+WANT_PAIR = 7
 WANT_REMAT = 24
 WANT_REMOVED = 2 * WANT_PAIR + WANT_REMAT
 # Sites per translation unit.
-WANT_TU = {'stm32f4xx_hal_dma.c': 9, 'stm32f4xx_hal_dma_ex.c': 20,
+WANT_TU = {'stm32f4xx_hal_dma.c': 4, 'stm32f4xx_hal_dma_ex.c': 20,
            'stm32f4xx_hal_exti.c': 4, 'stm32f4xx_hal_rcc.c': 3}
 # Every single-register PUSH of the corpus, classified.
-WANT_CENSUS = {'site': 36, 'no_definition': 127, 'nested_push': 14,
+WANT_CENSUS = {'site': 31, 'no_definition': 122, 'nested_push': 14,
                'sp_in_span': 8, 'call_in_span': 5, 'pool_behind': 2}
 WANT_PUSHES = sum(WANT_CENSUS.values())
 WANT_PUSHES_ON = WANT_PUSHES - WANT_SITES
 
 # Code-section bytes of the switch-on arm, summed over the objects.
-WANT_OBJ_BYTES = 27554
+WANT_OBJ_BYTES = 27520
 WANT_OBJ_UNITS = 18
 
 TU_DMA = 'stm32f4xx_hal_dma.c'

@@ -1369,6 +1369,10 @@ static AstNode *parse_struct_or_union(Parser *p, int is_union) {
     Type *t = 0;
     Type *attr_tmp = 0;   /* Temp type to carry leading __attribute__ */
     int   sv_atomic = 0;  /* enclosing declaration's _Atomic flag, saved across members */
+    int   sv_const = 0;   /* S102: the same for const/volatile -- a member's own
+                           * cv-qualifiers must not leak into its neighbours, and
+                           * the enclosing declaration's must survive the loop */
+    int   sv_volatile = 0;
     int   has_attr = 0;
     Token tk;
     int line = lexer_peek(p->lex).line;
@@ -1411,12 +1415,16 @@ static AstNode *parse_struct_or_union(Parser *p, int is_union) {
         /* A member's _Atomic belongs to that member, not to the enclosing
          * `struct S {...}` declaration: save the outer flag, clear it for each
          * member, and put it back before returning. */
-        sv_atomic = g_decl_is_atomic;
+        sv_atomic   = g_decl_is_atomic;
+        sv_const    = g_decl_is_const;
+        sv_volatile = g_decl_is_volatile;
         while (lexer_peek(p->lex).kind != TOK_RBRACE &&
                lexer_peek(p->lex).kind != TOK_EOF) {
             int sto = 0; int td = 0;
             Type *ft_base;
             g_decl_is_atomic = 0;
+            g_decl_is_const = 0;
+            g_decl_is_volatile = 0;
             /* C11 6.7.10 allows a static assertion among the members. */
             if (lexer_peek(p->lex).kind == TOK_STATIC_ASSERT) {
                 parse_static_assert(p);
@@ -1502,6 +1510,9 @@ static AstNode *parse_struct_or_union(Parser *p, int is_union) {
             lexer_expect(p->lex, TOK_SEMICOLON);
         }
         lexer_expect(p->lex, TOK_RBRACE);
+        g_decl_is_atomic   = sv_atomic;
+        g_decl_is_const    = sv_const;
+        g_decl_is_volatile = sv_volatile;
         /* Merge trailing __attribute__((packed/aligned)) */
         while (lexer_peek(p->lex).kind == TOK_ATTRIBUTE) parse_attribute(p, t);
     } else if (!t) {

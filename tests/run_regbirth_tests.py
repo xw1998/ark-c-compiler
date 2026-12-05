@@ -113,15 +113,15 @@ CORPUS_DIRS = ['examples/ark_test/Core/Src',
 TU_DMA = 'stm32f4xx_hal_dma.c'          # 1477 / A 43 / B 1 / both 44
 TU_GPIO = 'stm32f4xx_hal_gpio.c'        #  593 / A 25 / B 3 / both 28
 TU_CORTEX = 'stm32f4xx_hal_cortex.c'    #  571 / A  1 / B 0 / both  1
-WANT_TU = {TU_DMA: (1477, 43, 1, 44),
+WANT_TU = {TU_DMA: (1444, 44, 1, 45),
            TU_GPIO: (591, 25, 3, 28),
            TU_CORTEX: (571, 1, 0, 1)}
 
-WANT_OFF_INSNS = 10114
-WANT_OFF_BYTES = 370791
-WANT_A = 152
+WANT_OFF_INSNS = 10081
+WANT_OFF_BYTES = 370285
+WANT_A = 153
 WANT_B = 17
-WANT_BOTH = 169
+WANT_BOTH = 170
 
 WORKERS = 4
 

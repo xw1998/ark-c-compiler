@@ -10718,3 +10718,137 @@ diagnosis still holds: the bulk of the 1,262 `MOV`s and 1,720 `LDR`s is not redu
 inevitable output of **having no register allocation**. To actually beat armcc, alpha-5 has to
 tackle its real subject: make C locals genuinely live in registers (calling convention included),
 instead of continuing to rewrite the final text locally. Currently 7,848 vs 5,625, a gap of 2,223.
+
+## 102. S102 filed: struct/union member const/volatile/atomic qualifiers are neither isolated per member nor handed back outwards (2026-12-05, no flag, default build changes)
+
+### 102.1 What the defect is
+
+`parse_struct_or_union()` (`src/parser.c`, the member loop used to sit near line 1414) carries
+"the qualifiers of this declaration" from `parse_declspec()` to the declarators through three
+globals: `g_decl_is_const / g_decl_is_volatile / g_decl_is_atomic`. The member loop cleared
+`g_decl_is_atomic` but:
+
+1. **did not isolate `const` and `volatile` per member** - a member that carried `volatile`
+   made the next member volatile too. C11 6.7.2.1 gives every member its own
+   specifier-qualifier-list; the two are unrelated.
+2. **did not hand the qualifiers back outwards** - after the closing brace the three globals
+   were never restored to "the qualifiers of the enclosing declaration". `sv_atomic` was saved
+   and **never restored**: the other half of the same defect.
+3. The consequence runs both ways:
+   - **leaking inwards**: a struct with one `volatile` member turns every member of that
+     declaration volatile;
+   - **leaking outwards (worse)**: the flag stays 1, so **every later declaration in the
+     translation unit** inherits `volatile` (`parse_declspec` only sets the flags when it sees
+     the keyword; it does not clear them);
+   - **wiping the shell**: in `volatile struct U uu;` the loop clears the declaration's own
+     `volatile` and never restores it, so `uu` **loses** volatile.
+
+### 102.2 Why only dma moves on the whole corpus
+
+`stm32f4xx_hal_dma.c` is the only unit where a struct definition with a volatile member appears
+**inside a function body, before the local declarations**. Every local in the rest of that file
+therefore became volatile:
+
+- every load/store of a local carried the `aux=0x10000` payload bit (`ARKCC_DUMP_IR=1` shows it
+  directly on `LOAD_IDX`);
+- every rewrite that only fires on non-volatile payloads (value-form emitter, RMIR, remat,
+  pushpop, ...) backed off.
+
+One semantic bug had carved a large hole out of the optimiser's working area.
+
+### 102.3 The three-phase fix (save / clear / restore)
+
+```c
+int sv_atomic = 0;      /* existing */
+int sv_const = 0;       /* new */
+int sv_volatile = 0;    /* new */
+...
+sv_atomic   = g_decl_is_atomic;     /* before the member loop: the enclosing declaration's
+sv_const    = g_decl_is_const;      *  own qualifiers */
+sv_volatile = g_decl_is_volatile;
+for (...) {
+    g_decl_is_atomic = 0;           /* every member starts from a clean qualifier list */
+    g_decl_is_const = 0;
+    g_decl_is_volatile = 0;
+    ...
+}
+lexer_expect(p->lex, TOK_RBRACE);
+g_decl_is_atomic   = sv_atomic;     /* restore: the shell's own qualifiers must survive */
+g_decl_is_const    = sv_const;
+g_decl_is_volatile = sv_volatile;
+```
+
+The triplet fixes all three directions at once, and closes the older hole where `sv_atomic` was
+saved but never restored.
+
+### 102.4 How it is observed, and the gate
+
+`const` has no visible bit in this backend's IR (it only drives diagnostics); `volatile` does:
+`ARKCC_DUMP_IR=1` prints `aux` on every `LOAD_IDX`, and `aux & 0x10000` is the volatile payload
+bit. The new gate `tests/run_cvmember_tests.py` asserts only that bit, with 9 cases:
+
+| case | source | expected |
+|---|---|---|
+| A | `struct A { volatile int v; int plain; };`, both fields read once | `[True, False]` |
+| B | `struct B { volatile int only; };` | `[True]` (**anti-vacuity control**: the bit really does light) |
+| E | `volatile int a, b;` (comma declaration) | `[True, True]` (not cleared by the member loop) |
+| O | anonymous nested struct | `[True, False, False]` |
+| G | `volatile struct U uu;` then read a member of `uu` | `[True, True]` (**restore**, not just clear) |
+| H | a plain struct instance after the struct | `[False]` (**no leak outwards**) |
+| C | `const int k; int after;` | `[False, False]` (const has no bit; guards against a false positive) |
+
+The gate can fail: run the same cases on the pre-S101 binary `arkcc_r11d.exe` and A and O
+**FAIL** (the old code marked `plain` volatile too, and marked every nested member volatile).
+
+### 102.5 Measured
+
+Same 95-unit corpus, same counter:
+
+| arm | before | after | delta |
+|---|---:|---:|---:|
+| BASE (31 + birthdest + basefold) | 9,945 / 368,188 | **9,911 / 367,667** | -34 |
+| BEST arm (BASE plus 9 more switches) | 9,424 / 351,352 | **9,400 / 350,966** | -24 |
+| `-fopt-bittest` OFF / ON | 7,930 / 7,871 | **7,907 / 7,848** | -23 / -23 |
+
+All 34 instructions are in `stm32f4xx_hal_dma.c` (1,433 -> 1,399 on BASE), and the change is a
+real improvement: in `HAL_DMA_IRQHandler` the "store to the stack slot, reload it" round trips
+become direct register results, the stack-machine `PUSH {r1} ... POP {r0}` residue disappears,
+and one dead load (immediately overwritten) goes with it.
+
+### 102.6 Knock-on census changes (the same cause, not a regression)
+
+With the bogus qualifier bit gone, every rewrite that only fires on non-volatile payloads sees
+more sites:
+
+| census | before | after |
+|---|---:|---:|
+| RMIR instruction total (`ARKCC_RMIR_COV`) | 156 | **384** |
+| birthdest rename sites | 152 | **153** |
+| isel2 fused sites | 151 | **150** |
+| pushpop sites (pair / remat) | 36 (12 / 24) | **31 (7 / 24)** |
+| pushpop single-register PUSHes | 192 | **182** |
+| addrfold sites | 38 (24 A / 14 B) | **39 (24 A / 15 B)** |
+| deadblk deleted lines | 403 | **402** |
+| IR instruction total | 16,698 | **16,697** |
+
+RMIR jumping from 156 to 384 is the most convincing evidence: the memory loads mis-marked
+volatile across the whole dma unit are exactly what the value form wants to consume.
+
+### 102.7 Re-pinned gates
+
+This cut has **no flag** (it fixes semantics, it is not a switch), so the default build must
+change and "OFF IS OFF" does not apply. Every affected gate was re-pinned from the measured
+values: 19 targets --
+
+`test-addrfold`, `test-alloc`, `test-bot2`, `test-brclean`, `test-chainfold`,
+`test-deadblk`, `test-isel2`, `test-movtpair`, `test-objects`, `test-orphanframe`,
+`test-pushpop`, `test-regbirth`, `test-remat`, `test-rmemit`, `test-rmir`,
+`test-rstack`, `test-ssaemit`, `test-vemit`, `test-vregemit` --
+
+plus the new `test-cvmember` (already wired into `make test`).
+
+### 102.8 Conclusion
+
+This is the first time this repository bought code density by **fixing semantics** rather than
+adding a switch. The 34 instructions are small, but they hand dma's optimisation area back to
+the optimiser (RMIR 156 -> 384), and the next alpha-5 work stands on that repaired ground.

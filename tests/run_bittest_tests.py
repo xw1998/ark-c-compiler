@@ -65,17 +65,17 @@ BEST = ['-fopt-bot2', '-fopt-chainfold', '-fopt-pushpop', '-fopt-addrfold',
         '-fopt-remat', '-fopt-deadblk', '-fopt-brclean', '-fopt-ldhoist',
         '-fopt-spill']
 
-WANT_OFF_INSNS = 7930
-WANT_OFF_BYTES = 301274
-WANT_ON_INSNS = 7871
-WANT_ON_BYTES = 300390
+WANT_OFF_INSNS = 7907
+WANT_OFF_BYTES = 300907
+WANT_ON_INSNS = 7848
+WANT_ON_BYTES = 300023
 
 WANT_FUSED = 59
 WANT_ANDS = 59
 
 # Translation units the pass touches: insns off -> on.
 WANT_TU = {
-    'stm32f4xx_hal_dma.c': (1169, 1162),
+    'stm32f4xx_hal_dma.c': (1146, 1139),
     'stm32f4xx_hal_exti.c': (313, 308),
     'stm32f4xx_hal_flash.c': (578, 570),
     'stm32f4xx_hal_flash_ex.c': (529, 522),
