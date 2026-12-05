@@ -10957,3 +10957,152 @@ python tools/alpha5_fuse.py    ./arkcc.exe    # 103.4 what the text layer has le
 ```
 All three are read-only: one reads the `ARKCC_DUMP_IR=1` IR, two read the final BEST text.
 None of them writes a build artefact or joins `make test`.
+
+### 103.8 Reconciling with the compiler's own slot census, and withdrawing the alpha-5 criterion (same day, no code touched)
+
+The "-400 instructions" criterion frozen in 103.5 was cross-checked once more after 103.2 was
+written, and the verdict is that **the criterion was measured against the wrong quantity and
+must be withdrawn**. Three hard facts:
+
+1. **842 is a "slot" number, not a "gain" number.** 842 = 644 promotable reads + 375 promotable
+   writes - 177 promotable slots. Multi-definition slots need PHIs, and a PHI materialises as a
+   `MOV` at the join, so part of the saving is eaten again.
+2. **The compiler's own slot census gives the implementable floor.** `-fopt-alloc` with
+   `ARKCC_ALLOC_STATS=1` over 96 files and 216 functions reports `slots=365, promotable_slots=49,
+   stack_ops=1970, promotable_ops=174, cfg_slots=86, cfg_ops=338`. That is, without PHIs and in
+   the CFG sense, **338 slot operations** are certainly recoverable -- 40% of 842.
+3. **The decisive one: alpha-5's "slot promotion" already exists.** alpha-4 (S63) did it: slots
+   that are not address-taken, 4 bytes wide and not volatile are renamed into values inside
+   `rme_*` with `RM_PHI` materialised at joins (`src/backend/arm/backend_arm.c`, opened by
+   `-fopt-ssaemit` / `ARKCC_RMIR_VAL=1`). Step 1 of 103.5 would have been duplicate work.
+
+Five arms over the same corpus (same counter, same 95 TUs):
+
+| arm | insns | bytes |
+|---|---:|---:|
+| BEST (`-fopt-bot2`, per-function best-of) | 7,907 | 300,907 |
+| BEST + `-fopt-ssaemit` (all value form) | 8,094 | 302,306 |
+| BEST + `-fno-opt-bot2` (all stack machine) | 8,730 | 335,347 |
+| BEST + `-fopt-bittest` | **7,848** | 300,023 |
+| BEST + `-fopt-bittest` + `-fopt-ssaemit` | 8,034 | 301,408 |
+
+Split per function (`tools/alpha5_perfn.py`; all 216 functions have both numbers):
+
+- The per-function value-minus-stack delta sums to **-635**: the value form is 635 instructions
+  shorter overall.
+- Functions where the value form loses sum to only **188** lost instructions; functions where
+  the stack machine loses sum to **823**.
+- `-fopt-bot2`'s 7,907 is exactly `8,730 - 823`: it takes every one of the stack machine's 823,
+  while the value form's 188 were never going to be picked anyway (bot2 already chooses the stack
+  machine in those functions).
+- Worst five (value form loses): `HAL_GPIO_Init` +45, `HAL_DMA_PollForTransfer` +44,
+  `HAL_GPIO_DeInit` +28, `HAL_RCC_OscConfig` +23, `LL_SetFlashLatency` +13.
+- Best five (value form ahead): `HAL_DMA_Init` -42, `HAL_EXTI_ClearConfigLine` -21,
+  `HAL_EXTI_GetConfigLine` -21, `HAL_RCC_ClockConfig` -20, `HAL_DMA_DeInit` -19.
+
+**Conclusion: both the method and the criterion written in 103.5 are withdrawn** (pre-registration
+discipline: a wrong quantity is void, not retro-fitted; no code was written, so there is no code to
+roll back). From here on 842 (ideal) and 338 (implementable) are booked as "already banked at the IR
+layer" and are no longer the next step's expected gain. The remaining gap is in **emission quality**,
+which gets its own section 104.
+
+
+## 104. Alpha-6 pre-registration: where the 2,223-instruction gap actually is (2026-12-05, measurement round, no code changed)
+
+With alpha-5 booked in 103.8, the next cut has to answer one question first: how are the 2,223
+instructions between 7,848 and 5,625 distributed over instruction classes? This section splits the
+two texts by class, then measures every remaining local rewrite to death, and ends with the
+pre-registration for alpha-6.
+
+### 104.1 Census one: split by instruction class (`tools/alpha6_class.py`)
+
+Same 95 TUs, same counter; we take the strongest current arm `H.BASE + BEST + -fopt-bittest`, armcc5
+takes `-O2`:
+
+| class | arkcc | armcc | ratio | delta |
+|---|---:|---:|---:|---:|
+| mov (MOV/MOVS/MOVW/MOVT/MVN) | 1,610 | 603 | 2.67x | **+1,007** |
+| mem (LDR/STR off a non-sp base) | 2,250 | 1,643 | 1.37x | **+607** |
+| frame (PUSH/POP/LDR/STR through sp) | 745 | 202 | 3.69x | **+543** |
+| logic (AND/ORR/EOR/BIC/shifts) | 798 | 621 | 1.29x | +177 |
+| cmp (CMP/CMN/TST/TEQ) | 530 | 479 | 1.11x | +51 |
+| addsub | 330 | 302 | 1.09x | +28 |
+| mul | 13 | 5 | 2.60x | +8 |
+| branch | 1,342 | 1,438 | 0.93x | -96 |
+| misc | 230 | 332 | 0.69x | -102 |
+| **total** | **7,848** | **5,625** | **1.40x** | **+2,223** |
+
+Two readings:
+
+1. **We are *behind* armcc in exactly two classes** (branch, misc), so the gap is not "we do more
+   control flow" but the **expansion rate per IR operation**: 1,610 + 745 + 2,250 = 4,605 value-moving
+   instructions against armcc's 2,448.
+2. **mov alone is 45% of it.** One level deeper: of the 1,610 MOVs, **997 are `MOV #imm` and 613 are
+   `MOV Rs`**. What follows each of the 997 `MOV #imm`:
+
+   | next instruction | count | reading |
+   |---|---:|---|
+   | STR | 218 | a constant stored to memory (unavoidable) |
+   | B | 122 | the constant is computed, then control leaves; the value is used later |
+   | MOVT | 102 | 32-bit constant pairs (`MOVW`+`MOVT`, 204 instructions together) |
+   | LDR | 85 | the constant feeds an address or a literal load |
+   | POP | 50 | the function returns a constant |
+   | the rest (MOV/CBZ/ADD/AND/CMP/LSL/BL, ...) | 420 | immediates that could fold into the consumer |
+
+### 104.2 Census two: what the text layer still has (`tools/alpha6_text.py`)
+
+Five disjoint local rewrite opportunities, measured over the whole corpus:
+
+| census | meaning | best | value | stack |
+|---|---|---:|---:|---:|
+| T1 | `LDR rA,[sp,#k]` + `MOV rD,rA` -> `LDR rD,[sp,#k]` | 7 | 13 | 3 |
+| T2 | block-local single-def single-use frame slot (promotable to a value) | 34 | 39 | 51 |
+| T3 | dead write in a block (only shapes whose arity is unambiguous) | 59 | 61 | 73 |
+| T4 | frame store nobody in the function reads | 6 | 4 | 22 |
+| T5 | `MOV rD,rS` fused into the next data-processing op | 39 | 5 | 89 |
+| **total** | | **145** | **122** | **238** |
+
+145 is **6.5%** of the 2,223-instruction gap, and T3 double-counts some of T5 while still being the
+conservative count. **The text layer is genuinely exhausted**: five census rounds since section 100
+have taken the recoverable total from the thousands down to the low hundreds. It is not "we have not
+found the right shape yet" -- there are no shapes left in the text. The remaining gap lives in **how
+many instructions one IR operation expands into**, which is inside the emitter.
+
+### 104.3 Conclusion: alpha-6 is register allocation, not another peephole
+
+- The value form already does cross-block slot promotion with PHIs (alpha-4, section 63) and costs
+  8,094; the stack machine costs 8,730; `-fopt-bot2` takes the per-function minimum, and with
+  `-fopt-bittest` the arm is 7,848 (table in 103.8). **Both arms stall in the eight-thousands**, which
+  says the bottleneck is not "which arm wins" but the cost the two arms share: frame traffic (745,
+  3.69x) and "materialise every value into a MOV first" (997 immediate MOVs).
+- Both can only be fixed inside the emitter, where a value's lifetime is mapped onto physical
+  registers. Today the implementation is a fixed pool of eight registers (section 101 added r11) with
+  "spill to a dedicated frame slot when full": no live intervals, no spill cost, no cross-block reuse.
+  armcc uses graph colouring / linear scan with a spill cost.
+
+### 104.4 The pre-registered criterion (not changed after the run)
+
+- Target: `H.BASE + BEST + -fopt-bittest` drops from **7,848** to **<= 7,448 (-400, -5.1%)** without
+  growing the byte count (currently 300,023).
+- Method (alpha-6-1, the value-form allocator only; the stack machine and the IR are not touched):
+  1. inside the value-form emitter `rme_*`, replace "eight fixed registers, spill when full" with a
+     **linear scan over live intervals**: one interval per virtual value (definition -> last use,
+     across blocks up to the PHI join); when registers run out, pick the victim by **spill cost**
+     (remaining uses), not by "the newest one";
+  2. spilled values reuse one frame area (keep the existing frame layout algorithm), no new IR slots;
+  3. off by default (new switch `-fopt-linreg`), byte-identical when off; `-fopt-bot2` still picks
+     per function between "stack machine" and "value form", and alpha-6-1 improves the value-form side.
+- If the criterion is missed (< 150), withdraw and roll the code back, and record the real number here.
+- If it is met, re-run `tools/alpha6_class.py` to see how much mov / frame / mem each dropped, and
+  decide whether alpha-6-2 keeps squeezing mov (fold immediates at emission) or mem (cache base
+  pointers in registers).
+
+### 104.5 How to reproduce
+
+```
+python tools/alpha6_class.py ./arkcc.exe    # 104.1 the class split
+python tools/alpha6_text.py  ./arkcc.exe    # 104.2 the five local rewrite opportunities
+python tools/alpha5_perfn.py ./arkcc.exe    # 103.8 per-function value-form vs stack machine
+```
+All three are read-only: they compile into a temporary directory and count text. None of them writes
+a build artefact or joins `make test`.
