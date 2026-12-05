@@ -65,24 +65,24 @@ BEST = ['-fopt-bot2', '-fopt-chainfold', '-fopt-pushpop', '-fopt-addrfold',
         '-fopt-remat', '-fopt-deadblk', '-fopt-brclean', '-fopt-ldhoist',
         '-fopt-spill']
 
-WANT_OFF_INSNS = 8066
-WANT_OFF_BYTES = 303645
-WANT_ON_INSNS = 8006
-WANT_ON_BYTES = 302748
+WANT_OFF_INSNS = 7930
+WANT_OFF_BYTES = 301274
+WANT_ON_INSNS = 7871
+WANT_ON_BYTES = 300390
 
-WANT_FUSED = 60
-WANT_ANDS = 60
+WANT_FUSED = 59
+WANT_ANDS = 59
 
 # Translation units the pass touches: insns off -> on.
 WANT_TU = {
-    'stm32f4xx_hal_dma.c': (1195, 1188),
-    'stm32f4xx_hal_exti.c': (350, 345),
+    'stm32f4xx_hal_dma.c': (1169, 1162),
+    'stm32f4xx_hal_exti.c': (313, 308),
     'stm32f4xx_hal_flash.c': (578, 570),
-    'stm32f4xx_hal_flash_ex.c': (535, 528),
+    'stm32f4xx_hal_flash_ex.c': (529, 522),
     'stm32f4xx_hal_pwr.c': (203, 199),
-    'stm32f4xx_hal_pwr_ex.c': (175, 173),
-    'stm32f4xx_hal_rcc.c': (1281, 1261),
-    'stm32f4xx_hal_rcc_ex.c': (530, 523),
+    'stm32f4xx_hal_pwr_ex.c': (172, 170),
+    'stm32f4xx_hal_rcc.c': (1251, 1231),
+    'stm32f4xx_hal_rcc_ex.c': (514, 508),
 }
 
 # --- fixtures --------------------------------------------------------------

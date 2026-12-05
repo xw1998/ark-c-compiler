@@ -75,8 +75,8 @@ WANT_OFF_INSNS = 9424
 WANT_OFF_BYTES = 351352
 
 # 2. the switch given: the pinned (worse) measurement.
-WANT_ON_INSNS = 8982
-WANT_ON_BYTES = 332977
+WANT_ON_INSNS = 8969
+WANT_ON_BYTES = 332750
 
 # 3. the emitter's own accounting over the corpus.
 WANT_TAKEN = 147

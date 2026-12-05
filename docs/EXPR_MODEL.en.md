@@ -10606,3 +10606,115 @@ frame, nearly every value is a `STR` immediately followed by an `LDR`, 917 instr
 for the stack machine), so it is not one. To really beat armcc (5,625) there is only alpha-5:
 replace the IR-to-machine-instruction stage with an emitter where **values really do live in
 registers**, instead of continuing to rewrite the final text locally.
+
+## 101. S101 filed: the value-form emitter's register pool grows to 8 (r11), with an r12 pad (2026-12-05, no flag, default build byte-identical)
+
+### 101.1 Where this round came from
+
+Section 100 ended on one sentence: the text layer is exhausted, and the only way past armcc (5,625
+instructions) is alpha-5 -- replacing the IR-to-machine-instruction stage with an emitter where
+values genuinely live in registers. The user picked A: the first cut of alpha-5, "32-bit
+constant / base-address registerization". Following the discipline this repo already uses (S97 and
+S98 are the same pattern: **measure before writing; if the measurement says it does not pay, do
+not write it**), this cut started as a cost model only, with no code.
+
+### 101.2 The cost model: the ceiling is 1.25%, so under pre-registration it does not land
+
+"Base-address registerization" would eat literal-pool loads (`LDR rX, .Llit_N`). Counting the
+sites that could benefit in the final 7,982-instruction corpus, by "the same base address is loaded
+over and over":
+
+| Criterion | Sites | Functions |
+|---|---:|---:|
+| Two strictly adjacent loads of the same address, and the function has a free high register | **85** | 36 |
+| Relaxed to any free register in r4-r11, allowing a 6-instruction window | **100** | 41 |
+
+The wins concentrate in `HAL_RCC_OscConfig` (13), `FLASH_SetErrorCode` (11), `HAL_RCC_DeInit` (8)
+and `HAL_RCC_ClockConfig` (7). A ceiling of 100 instructions is 1.25%, while the pre-registered
+criterion is "the corpus loses at least 10% of its instructions". An order of magnitude short, so
+**by the rules it does not land** -- which also directly re-confirms section 100's "residual
+redundancy survey": every class is only tens of instructions.
+
+### 101.3 The real problem was on the other side: the value-form emitter was handed only 7 registers
+
+Section 100.3 noticed that "the value form is taken on 374 of 424 functions, yet the total is worse
+than the stack machine". Looking at `rme_pool` explains it:
+
+```c
+#define RME_NREG 7
+static const int rme_pool[RME_NREG] = { 4, 5, 6, 7, 8, 9, 10 };
+```
+
+But section 44.2 priced this leg assuming **8** registers (r4-r11). One register short means active
+values spill earlier and every later use degrades to one `LDR`. A one-line experiment (add r11 to
+the pool) drops **106 instructions**.
+
+It is safe: the emitter itself never names r11 -- the frame lives on sp, the leaf scratch register
+is r12, the non-leaf scratch is r2 -- so putting r11 in the pool creates no conflict.
+
+### 101.4 Three interactions, finally settled with an r12 pad
+
+1. **Eaten by S86**: with r11 added, some functions end up with a `4*n`-byte frame, and the old
+   "open 4 extra bytes to keep alignment" trick was classified by `-fopt-orphanframe` (S86) as an
+   orphan frame and deleted together with `SUB sp, sp, #4`, leaving the stack too small -- measured:
+   `NVIC_DecodePriority` was left with a 36-byte stack. **Fix: do not touch the frame.**
+2. **No free slot when the pool is full**: with all 8 values live, `rme_save_list()` has nowhere to
+   put the "alignment placeholder", so the next idea was "fall back to 7 registers when the pool is
+   full" -- measured gain went to zero (7,982), because the gain comes precisely from the functions
+   that **use all 8**. **Fix: drop the fallback.**
+3. **8-byte stack alignment**: AAPCS requires sp to be 8-byte aligned at a call site. 8 registers
+   plus lr is 9 words = 36 bytes, and adding the frame can leave it at `4 (mod 8)`. Fix: when the
+   pool is full and a pad is needed, **append r12** to the PUSH list (r12 is caller-saved, is not a
+   pool member, and this compiler's built-in assembler encodes r0-r12 in PUSH/POP: `list & 0x1FFF`,
+   see `backend_arm.c` around lines 28714-28790). The list becomes 10 words = 40 bytes, alignment
+   holds automatically, and S86 sees no "useless 4-byte frame" to delete.
+
+### 101.5 Measurements
+
+Same counter, same 95-unit corpus (`BASE` + `BEST` + `-fopt-bittest` + `-fopt-isel2`):
+
+| Configuration | Instructions |
+|---|---:|
+| 7-register pool (baseline for this round) | 7,982 |
+| 8-register pool (r11) | 7,876 |
+| 8 + frame += 4 pad (**abandoned**, deleted by S86) | 7,876 |
+| 8 + full-pool fallback to 7 (**abandoned**, zero gain) | 7,982 |
+| **8-register pool + r12 pad (filed)** | **7,848** |
+
+Net gain **-134 instructions (-1.68%)**. Against armcc's 5,625 the ratio goes from **1.419x** to
+**1.395x**.
+
+The change has **no flag**: `-fopt-rmemit` / `-fopt-ssaemit` / `-fopt-bot2` are all off by default,
+so the text of a default build is byte-for-byte unchanged (the unchanged OFF-arm SHA in gates such
+as `test-bottest` is the evidence).
+
+### 101.6 Stack-alignment verification
+
+For every function that `ARKCC_RMEMIT_STATS` reports as `rmemit taken`, the PUSH word count and the
+`SUB sp` immediate were checked for 8-byte alignment: **99 OK / 3 BAD**. The three BAD cases
+(`HAL_InitTick`, `HAL_MPU_Disable`, `HAL_MPU_ConfigRegion`) were confirmed against the baseline
+text to be **pre-existing**: `-fopt-bot2` throws their final text back to the stack machine, and
+`rmemit taken` only says the value form was emitted at some point, not that the final text is the
+value form.
+
+### 101.7 Gate re-pins
+
+Four affected gates were re-pinned to the measured values and re-run green:
+
+- `tests/run_bittest_tests.py`: OFF 7,930 / 301,274, ON 7,871 / 300,390, fused 59, ands 59,
+  the whole 8-row `WANT_TU` table.
+- `tests/run_bot2_tests.py`: ON 8,189 / 308,974 (OFF 9424/351352 unchanged -- bot2 is this leg's
+  chooser, and with it off nothing enters the value form).
+- `tests/run_orphanframe_tests.py`: OFF 7,952 / SHA `e562d2e0ad92b1bc`, ON 7,930 / 31,720 / SHA
+  `dc34b8e80d49192b`, DEL 22, SUB 39 / ADD 84, the whole 10-row `WANT_TU` table.
+- `tests/run_ssaemit_tests.py`: ON 8,969 / 332,750 (`taken=147 / left=65 / seen=212 / ir=16,698 /
+  rmir=3,405` all unchanged -- the coverage did not change, the quality did).
+
+### 101.8 Conclusion and next step
+
+This cut repairs the value-form leg back to what it was priced as (the right number of registers).
+It is a **genuine** win under the alpha-5 theme, but only 134 instructions. Section 100.3's
+diagnosis still holds: the bulk of the 1,262 `MOV`s and 1,720 `LDR`s is not redundancy, it is the
+inevitable output of **having no register allocation**. To actually beat armcc, alpha-5 has to
+tackle its real subject: make C locals genuinely live in registers (calling convention included),
+instead of continuing to rewrite the final text locally. Currently 7,848 vs 5,625, a gap of 2,223.

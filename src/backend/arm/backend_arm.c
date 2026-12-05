@@ -6209,8 +6209,14 @@ static void rme_stats_init(void) {
     g_rme_stats = (e && *e && *e != '0') ? 1 : 0;
 }
 
-#define RME_NREG 7
-static const int rme_pool[RME_NREG] = { 4, 5, 6, 7, 8, 9, 10 };
+#define RME_NREG 8
+/* S101: r11 joined the pool.  Section 44.2 priced an eight-register pool
+ * (r4-r11) but the allocator only ever handed out seven; on this corpus the
+ * eighth register is worth 106 instructions, because the functions that
+ * spill are the ones with more live values than r4-r10 can hold.  The
+ * emitter never names r11 itself (the frame lives on sp, the leaf scratch is
+ * r12, the non-leaf scratch is r2), so it is a plain callee-saved slot. */
+static const int rme_pool[RME_NREG] = { 4, 5, 6, 7, 8, 9, 10, 11 };
 
 #define RME_BSET(p, i) ((p)[(unsigned)(i) >> 6] |= (1ULL << ((unsigned)(i) & 63u)))
 #define RME_BGET(p, i) ((int)(((p)[(unsigned)(i) >> 6] >> ((unsigned)(i) & 63u)) & 1ULL))
@@ -6386,6 +6392,14 @@ static void rme_save_list(char *out, size_t cap, const int *pool, int np,
                 used++;
                 break;
             }
+        if (i >= np) {
+            /* S101: an eight-register pool can use every register it has, and
+             * then there is no spare to pad with.  r12 (ip) is caller-saved
+             * and never a pool member -- the non-leaf scratch is r2 -- so it
+             * makes a free pad word; PUSH/POP encode r0-r12. */
+            n += snprintf(out + n, cap - (size_t)n, "%sr12", used ? ", " : "");
+            used++;
+        }
     }
     snprintf(out + n, cap - (size_t)n, "%s%s", used ? ", " : "", last);
 }
