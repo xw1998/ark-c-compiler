@@ -11314,3 +11314,83 @@ make test-ssaemit
 env -u PYTHONPATH python -X utf8 tests/run_ssaemit_tests.py ./arkcc.exe
 ARKCC_RMEMIT_STATS=1 arkcc.exe -target arm -O2 -mcpu Cortex-M4 ... -fopt-bot2 -S x.c
 ```
+
+## 107. S107 The 3-operand `AND` -> `BIC` fold: pre-registration and withdrawal (2026-12-05)
+
+### 107.1 Pre-registered criterion
+
+On the main pipeline (the nine switches plus `-fopt-bitmask`, on by default; see the
+`BASE+NINE` row in 107.4), the 95-TU instruction total must drop by **>= 150**. Anything
+less is withdrawn and the code reverted.
+
+### 107.2 Survey
+
+`AND` totals 413 (armcc 92). Matching adjacent lines gives two candidates:
+
+- `MVN rX, #K` immediately followed by `AND rY, rZ, rX`: **69 sites** (`rZ & ~K`, folds to
+  `BIC rY, rZ, #K`), e.g. `MVN r5, #49152` / `AND r7, r6, r5`;
+- `MVN rX, #K` followed by `AND rY, rX`: **6 sites** (two-operand, folds to `BIC rY, rY, #K`).
+
+A third shape, `AND rX, rS, #K` followed by `CMP rX, #K`, occurs 29 times, but 22 of them
+reuse `rX` afterwards, and `(rS & K) == K` is *not* the `TST rS, #K` zero test (the latter
+is `(rS & K) == 0`), so it only folds when the compare is `#0` -- and those are mostly the
+reused ones. The candidate set is therefore the 75 `MVN+AND -> BIC` sites.
+
+### 107.3 Implementation
+
+Extend the existing `-fopt-bitmask` (no new switch): add `bmk_reg3()`; let the consumer of
+the `MOV #imm / MVN rX,rX` triple accept the three-operand `AND rY, rZ, rX`
+(-> `BIC rY, rZ, #imm`); and add a trigger for the already-immediate `MVN rX, #K` shape,
+for pipelines where the complement is an immediate by the time this pass runs. Dead-value
+proof reuses the existing bounded forward walk `bmk_dead` (follow `B .Lx` up to 4 hops, stop
+at a write, give up after 40 lines).
+
+### 107.4 Measurement (0 errors on both arms)
+
+| pipeline | before | after | delta |
+| --- | --- | --- | --- |
+| nine-switch subset (`bot2 chainfold pushpop addrfold remat deadblk brclean ldhoist spill bittest`) | 7,845 | 7,798 | **-47** |
+| main pipeline `BASE+NINE` (the nine above, `-fopt-bitmask` default on) | 9,855 | 9,855 | **0** |
+
+The main pipeline sees zero change because `-fopt-imm` runs before this pass and has
+already turned `x & ~K` into `AND rY, rZ, #imm` (the mask *is* K, no complement register),
+so no `MVN + AND` shape exists when bitmask runs and the three-operand consumer has no
+object. Cross-check: in the main pipeline `-fno-opt-bitmask` yields 0 `BIC` lines and the
+bitmask arm yields 74 `BIC #imm` lines -- all produced by the existing two-operand rule plus
+the new rule, with the new rule contributing **0** on the main pipeline.
+
+### 107.5 Withdrawal
+
+The criterion (>= 150 on the main pipeline) is not met (0). Reverted, working tree clean;
+no new switch, no gate, no README change. The -47 on the nine-switch subset only appears
+because that diagnostic subset does not enable `-fopt-imm`, so it does not count.
+
+### 107.6 Attribution and the next cut
+
+The full main pipeline (including `-fopt-logbranch`) is **7,663**; armcc on the same corpus
+measures **~5,157** real instructions (`is_insn` counting, dropping `AREA/PROC/ENDP/EXPORT/...`
+directives). Per-opcode delta (ours - armcc):
+
+```
+MOV +937 (MOV #0 646 / register copy 568 / MOV sp 16)
+LDR +782   AND +280   STR +241   MOVW+MOVT +270   POP +157
+ADD +144   PUSH +118   LSL +113   ITE/MOVEQ/MOVNE +112
+```
+
+By TU: `stm32f4xx_hal_rcc.c +548`, `stm32f4xx_hal_dma.c +438`, `stm32f4xx_hal_dma_ex.c +224`,
+`gpio.c +224`, `flash.c +213`.
+
+These are not text-level duplicates but **code-generation quality**: global register
+allocation (565+ register copies, the argument pointer reloaded with `LDR r0, [sp, #36]`
+after every branch), booleans materialised and re-tested (`ITE/cc-MOV #1/#0`, 40 sites), and
+16-bit instruction selection (armcc uses `MOVS`/`LSLS` forms). This is alpha-5: replacing the
+IR->machine layer, which the text-pass family cannot recover. The next cut starts at alpha-5.
+
+### 107.7 Reproduction
+
+```
+env -u PYTHONPATH python -X utf8 tests/run_chainfold_tests.py
+arkcc.exe -target arm -O2 -mcpu Cortex-M4 -S ... \
+    -fopt-bot2 -fopt-chainfold -fopt-pushpop -fopt-addrfold -fopt-remat \
+    -fopt-deadblk -fopt-brclean -fopt-ldhoist -fopt-spill -fopt-bittest -fopt-bitmask
+```

@@ -9777,3 +9777,76 @@ make test-ssaemit
 env -u PYTHONPATH python -X utf8 tests/run_ssaemit_tests.py ./arkcc.exe
 ARKCC_RMEMIT_STATS=1 arkcc.exe -target arm -O2 -mcpu Cortex-M4 ... -fopt-bot2 -S x.c
 ```
+
+## 107. S107 三操作数 `AND` 的 `BIC` 折叠：预注册与撤回（2026-12-05）
+
+### 107.1 预注册判据
+
+在主流水线（九旗标 + `-fopt-bitmask` 默认开，见 §107.4 的 `BASE+NINE`）上，95 个 TU 的
+指令总数净减 **≥ 150 条**（与 §104.4 同口径）。不达标即撤回，代码回退。
+
+### 107.2 现象与普查
+
+`AND` 总数 413（armcc 92）。精确匹配相邻行得到两类候选：
+
+- `MVN rX, #K` 紧跟 `AND rY, rZ, rX`：**69 处**（例 `MVN r5, #49152` / `AND r7, r6, r5`，
+  即 `rZ & ~K`，可折成 `BIC rY, rZ, #K`）；
+- `MVN rX, #K` 紧跟 `AND rY, rX`：**6 处**（两操作数形式，可折成 `BIC rY, rY, #K`）。
+
+另有 `AND rX, rS, #K` 紧跟 `CMP rX, #K` 29 处，但其中 22 处的 `rX` 被后续 `CMP` 复用，
+删不掉；而 `(rS & K) == K` 与 `TST rS, #K` 的 Z 语义相反（`（rS&K）==0`），并不等价，
+只有 `CMP #0` 时才是 `TST rS,#K`，这类又基本被复用。故候选折叠 = 75 处 `MVN+AND → BIC`。
+
+### 107.3 实现
+
+扩展现有 `-fopt-bitmask`（不新增旗标）：新增 `bmk_reg3()`；让 `MOV #imm / MVN rX,rX`
+三连的消费端接受三操作数 `AND rY, rZ, rX`（→ `BIC rY, rZ, #imm`）；另加一条
+「已经是 `MVN rX, #K` 立即数」形状的触发，以覆盖补码在到达本 pass 前已成立即数的管线。
+死值证明沿用既有的 `bmk_dead` 有界前向走法（跟随 `B .Lx` 至多 4 跳，遇写止步，40 行无证据即放弃）。
+
+### 107.4 实测（都 0 错误）
+
+| 流水线 | 开折叠前 | 开折叠后 | 净变化 |
+| --- | --- | --- | --- |
+| 九旗标子集（`bot2 chainfold pushpop addrfold remat deadblk brclean ldhoist spill bittest`） | 7,845 | 7,798 | **−47** |
+| 主流水线 `BASE+NINE`（上列九旗标，`-fopt-bitmask` 默认开） | 9,855 | 9,855 | **0** |
+
+主流水线零变化的原因：`-fopt-imm` 在本 pass 之前运行，已把 `x & ~K` 直接发成
+`AND rY, rZ, #imm`（掩码就是 K，不需要补码寄存器），到达 bitmask 时根本不存在
+`MVN + AND` 形状，三操作数消费端没有对象。反向验证：主流水线里 `-fno-opt-bitmask`
+臂有 0 条 `BIC`，开启时 74 条 `BIC #imm`——这 74 条全部由既有两操作数规则 + 新增三操作数
+规则共同产生，而三操作数规则在主流水线贡献 **0**。
+
+### 107.5 撤回
+
+预注册判据「主流水线净减 ≥ 150」不达标（0 条）。按纪律撤回：代码回退，工作树干净；
+无新增旗标、无门禁、无 README 变更。九旗标子集里的 −47 只是因为该子集没开 `-fopt-imm`，
+属于诊断用管线，不计入主口径。
+
+### 107.6 归因与下一刀
+
+主流水线全开（含 `-fopt-logbranch`）= **7,663** 条；armcc 在同语料实测真实指令
+**≈5,157**（`is_insn` 去掉 `AREA/PROC/ENDP/EXPORT/...` 伪指令后）。逐 opcode 差（我们 − armcc）：
+
+```
+MOV +937（MOV #0 646 / 寄存器复制 568 / MOV sp 16）
+LDR +782   AND +280   STR +241   MOVW+MOVT +270   POP +157
+ADD +144   PUSH +118   LSL +113   ITE/MOVEQ/MOVNE +112
+```
+
+按 TU：`stm32f4xx_hal_rcc.c +548`、`stm32f4xx_hal_dma.c +438`、`stm32f4xx_hal_dma_ex.c +224`、
+`gpio.c +224`、`flash.c +213`。
+
+这些不是文本层可消的重复，而是**代码生成质量**：全局寄存器分配（565+ 条寄存器复制、
+参数指针在每个分支后反复 `LDR r0, [sp, #36]` 重载）、布尔结果先物化再复测
+（`ITE/cc-MOV #1/#0` 40 处）、以及 16 位指令选择（armcc 用 `MOVS`/`LSLS` 等 16 位形式）。
+这属于 α5：替换 IR→机器指令层，不是文本 pass 族能补的。下一刀从 α5 起。
+
+### 107.7 复现
+
+```
+env -u PYTHONPATH python -X utf8 tests/run_chainfold_tests.py   # 用语料口径
+arkcc.exe -target arm -O2 -mcpu Cortex-M4 -S ... \
+    -fopt-bot2 -fopt-chainfold -fopt-pushpop -fopt-addrfold -fopt-remat \
+    -fopt-deadblk -fopt-brclean -fopt-ldhoist -fopt-spill -fopt-bittest -fopt-bitmask
+```
