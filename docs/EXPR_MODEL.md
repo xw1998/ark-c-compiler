@@ -9787,7 +9787,7 @@ ARKCC_RMEMIT_STATS=1 arkcc.exe -target arm -O2 -mcpu Cortex-M4 ... -fopt-bot2 -S
 
 ### 107.2 现象与普查
 
-`AND` 总数 413（armcc 92）。精确匹配相邻行得到两类候选：
+在 `-fopt-bittest` 臂（7,845，未开 `logbranch`）上普查，`AND` 总数 413（armcc 92）。精确匹配相邻行得到两类候选：
 
 - `MVN rX, #K` 紧跟 `AND rY, rZ, rX`：**69 处**（例 `MVN r5, #49152` / `AND r7, r6, r5`，
   即 `rZ & ~K`，可折成 `BIC rY, rZ, #K`）；
@@ -9829,17 +9829,17 @@ ARKCC_RMEMIT_STATS=1 arkcc.exe -target arm -O2 -mcpu Cortex-M4 ... -fopt-bot2 -S
 **≈5,157**（`is_insn` 去掉 `AREA/PROC/ENDP/EXPORT/...` 伪指令后）。逐 opcode 差（我们 − armcc）：
 
 ```
-MOV +937（MOV #0 646 / 寄存器复制 568 / MOV sp 16）
-LDR +782   AND +280   STR +241   MOVW+MOVT +270   POP +157
-ADD +144   PUSH +118   LSL +113   ITE/MOVEQ/MOVNE +112
+MOV +895（立即数 620 / 寄存器复制 552 / MOV sp 16）
+LDR +780   AND +277   STR +239   MOVW+MOVT +269   POP +158
+ADD +147   PUSH +119   LSL +113   ITE/MOVEQ/MOVNE +28
 ```
 
 按 TU：`stm32f4xx_hal_rcc.c +548`、`stm32f4xx_hal_dma.c +438`、`stm32f4xx_hal_dma_ex.c +224`、
 `gpio.c +224`、`flash.c +213`。
 
-这些不是文本层可消的重复，而是**代码生成质量**：全局寄存器分配（565+ 条寄存器复制、
+这些不是文本层可消的重复，而是**代码生成质量**：全局寄存器分配（552+ 条寄存器复制、
 参数指针在每个分支后反复 `LDR r0, [sp, #36]` 重载）、布尔结果先物化再复测
-（`ITE/cc-MOV #1/#0` 40 处）、以及 16 位指令选择（armcc 用 `MOVS`/`LSLS` 等 16 位形式）。
+（`ITE/cc-MOV #1/#0` 在未开 `logbranch` 时 40 处、开 `logbranch` 后只剩 28 条）、以及 16 位指令选择（armcc 用 `MOVS`/`LSLS` 等 16 位形式）。
 这属于 α5：替换 IR→机器指令层，不是文本 pass 族能补的。下一刀从 α5 起。
 
 ### 107.7 复现

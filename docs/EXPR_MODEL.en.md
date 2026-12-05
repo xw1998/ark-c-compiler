@@ -11325,7 +11325,7 @@ less is withdrawn and the code reverted.
 
 ### 107.2 Survey
 
-`AND` totals 413 (armcc 92). Matching adjacent lines gives two candidates:
+On the `-fopt-bittest` arm (7,845, `logbranch` off) the survey gives `AND` 413 (armcc 92). Matching adjacent lines gives two candidates:
 
 - `MVN rX, #K` immediately followed by `AND rY, rZ, rX`: **69 sites** (`rZ & ~K`, folds to
   `BIC rY, rZ, #K`), e.g. `MVN r5, #49152` / `AND r7, r6, r5`;
@@ -11372,17 +11372,17 @@ measures **~5,157** real instructions (`is_insn` counting, dropping `AREA/PROC/E
 directives). Per-opcode delta (ours - armcc):
 
 ```
-MOV +937 (MOV #0 646 / register copy 568 / MOV sp 16)
-LDR +782   AND +280   STR +241   MOVW+MOVT +270   POP +157
-ADD +144   PUSH +118   LSL +113   ITE/MOVEQ/MOVNE +112
+MOV +895 (immediate 620 / register copy 552 / MOV sp 16)
+LDR +780   AND +277   STR +239   MOVW+MOVT +269   POP +158
+ADD +147   PUSH +119   LSL +113   ITE/MOVEQ/MOVNE +28
 ```
 
 By TU: `stm32f4xx_hal_rcc.c +548`, `stm32f4xx_hal_dma.c +438`, `stm32f4xx_hal_dma_ex.c +224`,
 `gpio.c +224`, `flash.c +213`.
 
 These are not text-level duplicates but **code-generation quality**: global register
-allocation (565+ register copies, the argument pointer reloaded with `LDR r0, [sp, #36]`
-after every branch), booleans materialised and re-tested (`ITE/cc-MOV #1/#0`, 40 sites), and
+allocation (552+ register copies, the argument pointer reloaded with `LDR r0, [sp, #36]`
+after every branch), booleans materialised and re-tested (`ITE/cc-MOV #1/#0`: 40 sites with `logbranch` off, 28 instructions left with it on), and
 16-bit instruction selection (armcc uses `MOVS`/`LSLS` forms). This is alpha-5: replacing the
 IR->machine layer, which the text-pass family cannot recover. The next cut starts at alpha-5.
 
