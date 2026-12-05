@@ -935,6 +935,12 @@ arkcc <file.c|file.s> [options]
                      conditional jump, emit CMP + B<cond> instead of making a 0/1
                      value and testing it again; a value with another consumer is
                      left alone.  -fno-opt-cbranch turns it off (off by default)
+  -fopt-logbranch    seed a branch straight from the operands of if (a && b),
+                     while (a || b), if (!x) and ?: instead of building a 0/1
+                     value with ITE/MOVcc and testing it again; leaves still
+                     collapse under the 64-bit rule, so every operand is
+                     evaluated once and side effects keep their order;
+                     -fno-opt-logbranch turns it off (off by default)
   -fopt-pair         pair value-stack operands: two adjacent pushes and the
                      binary operator that reads them fold into left->r0,
                      right->r1 and a direct operation, removing both PUSH/POP

@@ -898,6 +898,7 @@ static int irgen_complex_aux(Type *t, int width);
 static void irgen_expr(IrGen *g, AstNode *node);
 static void irgen_lvalue_addr(IrGen *g, AstNode *node);
 static void irgen_cond_to_bool(IrGen *g, AstNode *cond);
+static void irgen_cond_branch(IrGen *g, AstNode *cond, int label, int on_true);
 static void irgen_float_to_bool(IrGen *g, int is_dbl);
 static void irgen_bool_norm_top(IrGen *g, Type *t);
 static Type *irgen_expr_type(AstNode *e);
@@ -2897,9 +2898,7 @@ static void irgen_stmt(IrGen *g, AstNode *node) {
         case AST_IF: {
             int else_l = alloc_label(g);
             int end_l  = alloc_label(g);
-            irgen_expr(g, node->u.if_stmt.cond);
-            irgen_cond_to_bool(g, node->u.if_stmt.cond);
-            ir_emit(g->fn, IR_JZ, else_l, 0, 0);
+            irgen_cond_branch(g, node->u.if_stmt.cond, else_l, 0);
             irgen_stmt(g, node->u.if_stmt.then_stmt);
             ir_emit(g->fn, IR_JMP, end_l, 0, 0);
             ir_emit(g->fn, IR_LABEL, else_l, 0, 0);
@@ -2914,9 +2913,7 @@ static void irgen_stmt(IrGen *g, AstNode *node) {
             int sb = g->break_label, sc = g->cont_label;
             g->break_label = end_l; g->cont_label = start_l;
             ir_emit(g->fn, IR_LABEL, start_l, 0, 0);
-            irgen_expr(g, node->u.while_stmt.cond);
-            irgen_cond_to_bool(g, node->u.while_stmt.cond);
-            ir_emit(g->fn, IR_JZ, end_l, 0, 0);
+            irgen_cond_branch(g, node->u.while_stmt.cond, end_l, 0);
             irgen_stmt(g, node->u.while_stmt.body);
             ir_emit(g->fn, IR_JMP, start_l, 0, 0);
             ir_emit(g->fn, IR_LABEL, end_l, 0, 0);
@@ -2941,11 +2938,8 @@ static void irgen_stmt(IrGen *g, AstNode *node) {
                 }
             }
             ir_emit(g->fn, IR_LABEL, start_l, 0, 0);
-            if (node->u.for_stmt.cond) {
-                irgen_expr(g, node->u.for_stmt.cond);
-                irgen_cond_to_bool(g, node->u.for_stmt.cond);
-                ir_emit(g->fn, IR_JZ, end_l, 0, 0);
-            }
+            if (node->u.for_stmt.cond)
+                irgen_cond_branch(g, node->u.for_stmt.cond, end_l, 0);
             irgen_stmt(g, node->u.for_stmt.body);
             ir_emit(g->fn, IR_LABEL, cont_l, 0, 0);
             if (node->u.for_stmt.step) {
@@ -2968,9 +2962,7 @@ static void irgen_stmt(IrGen *g, AstNode *node) {
             ir_emit(g->fn, IR_LABEL, start_l, 0, 0);
             irgen_stmt(g, node->u.while_stmt.body);
             ir_emit(g->fn, IR_LABEL, cont_l, 0, 0);
-            irgen_expr(g, node->u.while_stmt.cond);
-            irgen_cond_to_bool(g, node->u.while_stmt.cond);
-            ir_emit(g->fn, IR_JNZ, start_l, 0, 0);
+            irgen_cond_branch(g, node->u.while_stmt.cond, start_l, 1);
             ir_emit(g->fn, IR_LABEL, end_l, 0, 0);
             g->break_label = sb; g->cont_label = sc;
             break;
@@ -3246,9 +3238,7 @@ static void irgen_lvalue_addr(IrGen *g, AstNode *node) {
         int ttmp;
         if (tsz <= 0) tsz = 4;
         ttmp = alloc_local(g, tsz);
-        irgen_expr(g, node->u.ternary.cond);
-        irgen_cond_to_bool(g, node->u.ternary.cond);
-        ir_emit(g->fn, IR_JZ, tfl, 0, 0);
+        irgen_cond_branch(g, node->u.ternary.cond, tfl, 0);
         ir_emit(g->fn, IR_PUSH_ADDR, ttmp, 0, 0);             /* [dst] */
         irgen_lvalue_addr(g, node->u.ternary.true_expr);      /* [dst,src] */
         ir_emit(g->fn, IR_PUSH_ADDR, ttmp, 0, 0);             /* [dst,src,dst] */
@@ -3669,6 +3659,62 @@ static void irgen_cond_to_bool(IrGen *g, AstNode *cond) {
         /* Stack: [lo, hi] (hi on top). BOR pops both and pushes lo|hi (4 bytes). */
         ir_emit(g->fn, IR_BINARY, 0, 0, (int)TOK_BOR);
     }
+}
+/* S105 (-fopt-logbranch): seed a conditional branch from the operand itself.
+ *
+ * `if (a && b)`, `while (a || b)`, `if (!p)` and the conditional operator used
+ * to build a 0/1 value with IR_BINARY(TOK_NE) / IR_UNARY(TOK_NOT) and then
+ * test it again with IR_JZ/IR_JNZ.  In the value-form emitter that value is
+ * the ITE + MOVcc pair plus "CMP rx, #0", four instructions the reference
+ * compiler never spends.  This emits the same control flow from the operands:
+ *
+ *   (a && b), jump when true :  if (!a) goto skip; if (b) goto L; skip:
+ *   (a && b), jump when false:  if (!a) goto L;    if (!b) goto L
+ *   (a || b), jump when true :  if (a)  goto L;    if (b)  goto L
+ *   (a || b), jump when false:  if (a)  goto skip; if (!b) goto L; skip:
+ *   (!x),     jump when V    :  x, jump when !V
+ *
+ * Everything else keeps the old shape: evaluate, collapse a 64-bit value with
+ * irgen_cond_to_bool, then JZ/JNZ.  Operands are evaluated in source order and
+ * at most once, so side effects and short-circuiting are exactly preserved.
+ * With the switch off the else-branch below is the only code that runs, so the
+ * IR (and the text) is byte-identical to a build without it. */
+static void irgen_cond_branch(IrGen *g, AstNode *cond, int label, int on_true) {
+#if ARKCC_FEATURE_OPT_LOGBRANCH
+    if (g_config.enable_opt_logbranch && cond) {
+        if (cond->kind == AST_BINARY && (int)cond->u.binary.op == (int)TOK_AND) {
+            if (!on_true) {
+                irgen_cond_branch(g, cond->u.binary.left, label, 0);
+                irgen_cond_branch(g, cond->u.binary.right, label, 0);
+            } else {
+                int skip = alloc_label(g);
+                irgen_cond_branch(g, cond->u.binary.left, skip, 0);
+                irgen_cond_branch(g, cond->u.binary.right, label, 1);
+                ir_emit(g->fn, IR_LABEL, skip, 0, 0);
+            }
+            return;
+        }
+        if (cond->kind == AST_BINARY && (int)cond->u.binary.op == (int)TOK_OR) {
+            if (on_true) {
+                irgen_cond_branch(g, cond->u.binary.left, label, 1);
+                irgen_cond_branch(g, cond->u.binary.right, label, 1);
+            } else {
+                int skip = alloc_label(g);
+                irgen_cond_branch(g, cond->u.binary.left, skip, 1);
+                irgen_cond_branch(g, cond->u.binary.right, label, 0);
+                ir_emit(g->fn, IR_LABEL, skip, 0, 0);
+            }
+            return;
+        }
+        if (cond->kind == AST_UNARY && (int)cond->u.unary.op == (int)TOK_NOT) {
+            irgen_cond_branch(g, cond->u.unary.operand, label, !on_true);
+            return;
+        }
+    }
+#endif
+    irgen_expr(g, cond);
+    irgen_cond_to_bool(g, cond);
+    ir_emit(g->fn, on_true ? IR_JNZ : IR_JZ, label, 0, 0);
 }
 
 /* Emit a binary op with proper 64-bit handling. Used by compound
@@ -5973,9 +6019,7 @@ static void irgen_expr(IrGen *g, AstNode *node) {
                 break;
             }
             int end_l = alloc_label(g);
-            irgen_expr(g, node->u.ternary.cond);
-            irgen_cond_to_bool(g, node->u.ternary.cond);
-            ir_emit(g->fn, IR_JZ, false_l, 0, 0);
+            irgen_cond_branch(g, node->u.ternary.cond, false_l, 0);
             irgen_expr(g, node->u.ternary.true_expr);
             ir_emit(g->fn, IR_JMP, end_l, 0, 0);
             ir_emit(g->fn, IR_LABEL, false_l, 0, 0);

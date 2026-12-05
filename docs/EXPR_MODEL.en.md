@@ -11106,3 +11106,104 @@ python tools/alpha5_perfn.py ./arkcc.exe    # 103.8 per-function value-form vs s
 ```
 All three are read-only: they compile into a temporary directory and count text. None of them writes
 a build artefact or joins `make test`.
+
+## 105. S105 `-fopt-logbranch`: do not materialise a logical condition just to test it (2026-12-05)
+
+### 105.1 Symptom and root cause
+
+`docs/BOOLMAT.md` closed by classifying the 40 remaining `ITE` blocks in the corpus as a
+"CFG-level join materialisation from short-circuit evaluation". This section turns that note into
+code. The front end (`src/irgen.c`) lowered `AST_BINARY` with `TOK_AND` / `TOK_OR` as "compute a
+0/1 value first":
+
+```
+left  -> irgen_cond_to_bool -> JZ false
+right -> irgen_cond_to_bool -> PUSH_INT 0 -> IR_BINARY TOK_NE   (= ITE + MOVcc)
+false: PUSH_INT 0
+end:
+```
+
+and `if (a && b)` then ran `irgen_expr` + `irgen_cond_to_bool` + `IR_JZ` on top, so the value is
+**materialised twice and tested once**. That chain is exactly the repeated
+`ITE / MOVEQ / MOVNE / MOV / CMP / B` diamond inside `HAL_RCC_OscConfig()`, which is 677
+instructions here against armcc's 336 for the same function.
+
+### 105.2 Implementation
+
+A new `src/irgen.c: irgen_cond_branch(g, cond, label, on_true)` is called only where a condition
+feeds a branch (`if` / `while` / `for` / `do-while` / ternary, six sites):
+
+- `a && b`, jump when true : `if (!a) goto skip; if (b) goto L; skip:`
+- `a && b`, jump when false: `if (!a) goto L; if (!b) goto L`
+- `a || b`, jump when true : `if (a) goto L; if (b) goto L`
+- `a || b`, jump when false: `if (a) goto skip; if (!b) goto L; skip:`
+- `!x`, jump when V        : `x` jumping when `!V`
+- everything else falls back to the old `irgen_expr` + `irgen_cond_to_bool` + `IR_JZ/JNZ`
+
+The safety argument is constructive, not aesthetic: leaves still go through `irgen_cond_to_bool`
+(a 64-bit operand still collapses by merging its halves), operands are evaluated in source order and
+**at most once** (short-circuiting is unchanged), and with the switch off only the three old lines
+run, so the IR and the text are byte-identical.
+
+Switch: `-fopt-logbranch` (`ARKCC_FEATURE_OPT_LOGBRANCH`, host 1, STM32 profile 0, off by default).
+It is a front-end switch but it changes the IR, so it is cropped out of `ARKCC_PROFILE_STM32_MIN`
+with the text passes, and a cropped build refuses the flag with `C3900U`.
+
+### 105.3 The real defect this round caught
+
+The first version only carried `#if ARKCC_FEATURE_OPT_LOGBRANCH` and **never consulted the runtime
+`g_config.enable_opt_logbranch`**, so the switch-on arm came out byte-identical to the baseline
+(7,666 vs 7,666) and looked like "the rule never fires". Only because both arms were measured did
+the mistake surface; adding `if (g_config.enable_opt_logbranch && cond)` turned it into
+7,848 vs 7,666 at once. Same lesson as S86: **compile-time cropping and the runtime switch are two
+different things, and missing one silently swallows the flag** -- hence the gate check that the
+switch-on arm really is shorter.
+
+### 105.4 Measurement (95-TU HAL corpus, `H.BASE + BEST + -fopt-bittest`)
+
+| Metric | off | on | delta |
+|---|---|---|---|
+| instructions | 7,848 | **7,666** | -182 (-2.32%) |
+| text bytes | 300,023 | **295,502** | -4,521 (-1.51%) |
+| `ITE` blocks | 40 | **10** | -30 |
+| TUs shorter | -- | 8 | none larger |
+| functions shorter | -- | 12 | -182 in total, none larger |
+
+Per TU (off -> on): `hal_rcc` 1,231 -> 1,153, `hal_dma` 1,139 -> 1,115, `hal_dma_ex` 1,272 -> 1,263,
+`hal_flash` 570 -> 564, `hal_gpio` 515 -> 508, `hal_rcc_ex` 508 -> 490, `hal_exti` 308 -> 294,
+`ll_utils` 435 -> 409. Largest functions: `HAL_RCC_OscConfig` 677 -> 605 (-72),
+`LL_SetFlashLatency` -26, `HAL_RCCEx_PeriphCLKConfig` -18.
+
+Following the pre-registration discipline of section 104.4, the criterion frozen before the run was
+"net saving >= 150 instructions and no byte growth". Measured -182 / -4,521, so it **passes** and is
+wired into the default-off chain behind `-fopt-bittest`.
+
+### 105.5 Gate
+
+`make test-logbranch` -> `tests/run_logbranch_tests.py` (16 checks):
+
+1. `-fno-opt-logbranch` is byte-identical to the default arm, which is still 7,848 / 300,023;
+2. the switch-on arm is 7,666 / 295,502, `ITE` 40 -> 10, **exactly the 8 declared TUs change**,
+   none grows;
+3. per function: **no function grows**, exactly 12 shrink, by 182 in total;
+4. decline surface: `int x = a && b;` (value context), `if (a)` and `if (a & b)` are byte-identical
+   in both arms -- the rewrite only exists at cond -> branch sites;
+5. execution equivalence: a fixture over `&&`/`||`/`!`, nesting, side-effect order, `long long`,
+   `char`, pointers and the ternary returns 99 in four arms (baseline / `-fno-` / on / flag only)
+   with identical RAM snapshots, and agrees with an independent Python oracle; the oracle also
+   self-checks that it separates different inputs, so "equal and wrong" cannot pass;
+6. a cropped build (`-DARKCC_FEATURE_OPT_LOGBRANCH=0`) refuses the flag by name (`C3900U`) and
+   still compiles the same file without it.
+
+### 105.6 How to reproduce
+
+```
+make test-logbranch                        # the 16 checks
+env -u PYTHONPATH python -X utf8 tests/run_logbranch_tests.py ./arkcc.exe
+```
+
+Text diffs are no longer used as the criterion here: a front-end change moves register allocation
+and shifts every label number, so line-by-line classification is neither stable nor provable. The
+semantic evidence for this section is item 5, execution equivalence on a real image inside QEMU --
+a different form of proof from the text-rebuild oracle in `docs/BOOLMAT.md`, each fit for its own
+kind of change.

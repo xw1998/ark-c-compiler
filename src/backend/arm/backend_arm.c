@@ -7972,7 +7972,7 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
                  * copy (emitted after every store, which reads them raw) */
                 if (nmv < 8) { mv_d[nmv] = F.pool[F.reg[r->dst]]; mv_s[nmv] = aren; nmv++; }
             } else {
-                snprintf(t, sizeof t, "    MOV r%d, r%d\n", rme_pool[F.reg[r->dst]], aren);
+                snprintf(t, sizeof t, "    MOV r%d, r%d\n", F.pool[F.reg[r->dst]], aren);
                 asmbuf_puts(&tb, t);
             }
         } else if (r->op == RM_PARAM) {

@@ -9590,3 +9590,94 @@ python tools/alpha6_text.py  ./arkcc.exe    # 104.2 五条局部改写机会
 python tools/alpha5_perfn.py ./arkcc.exe    # 103.8 逐函数值形式 / 栈机对照
 ```
 三个脚本都只读：只编译到临时目录并统计文本，不改任何构建产物，也不进入 `make test`。
+
+## 105. S105 `-fopt-logbranch`：逻辑条件不再物化再复测（2026-12-05）
+
+### 105.1 现象与根因
+
+`docs/BOOLMAT.md` 收尾时把语料里剩下的 40 个 `ITE` 定性为「短路求值的 CFG 级汇合物化」，
+本轮把它落到了代码上。前端 `src/irgen.c` 对 `AST_BINARY` 的 `TOK_AND` / `TOK_OR` 一律按
+「先算出 0/1 的值」来发射：
+
+```
+左值 → irgen_cond_to_bool → JZ false
+右值 → irgen_cond_to_bool → PUSH_INT 0 → IR_BINARY TOK_NE   (= ITE + MOVcc)
+false: PUSH_INT 0
+end:
+```
+
+而 `if (a && b)` 走的是 `irgen_expr` + `irgen_cond_to_bool` + `IR_JZ`，于是**物化两次、再测一次**。
+`HAL_RCC_OscConfig()` 的 677 条里，正是这条链撑起了 `ITE / MOVEQ / MOVNE / MOV / CMP / B` 的
+重复菱形；armcc 同一函数只有 336 条，因为它把条件直接落成分支。
+
+### 105.2 实现
+
+新增 `src/irgen.c: irgen_cond_branch(g, cond, label, on_true)`，只在「条件 → 分支」的位置调用
+（`if` / `while` / `for` / `do-while` / 三元，共 6 处）：
+
+- `a && b` 跳真：`if (!a) goto skip; if (b) goto L; skip:`
+- `a && b` 跳假：`if (!a) goto L; if (!b) goto L`
+- `a || b` 跳真：`if (a) goto L; if (b) goto L`
+- `a || b` 跳假：`if (a) goto skip; if (!b) goto L; skip:`
+- `!x` 跳 V：`x` 按 `!V` 跳
+- 其它一律落回旧路径：`irgen_expr` + `irgen_cond_to_bool` + `IR_JZ/JNZ`
+
+安全性靠三个构造性事实，而不是「看起来对」：叶子仍然走 `irgen_cond_to_bool`（64 位值照样按
+高低字合并），操作数按源码顺序求值且**最多求值一次**（短路语义不变），并且开关关闭时只走最后
+三行旧代码，所以 IR 与文本逐字节等价。
+
+开关 `-fopt-logbranch`（`ARKCC_FEATURE_OPT_LOGBRANCH`，宿主 1、板端剖面 0，默认关）。
+它是前端开关却改变 IR，因此与文本 pass 一起从 `ARKCC_PROFILE_STM32_MIN` 裁掉，裁切构建按
+`C3900U` 拒绝该旗标。
+
+### 105.3 本轮抓到的真缺陷
+
+第一版只写了 `#if ARKCC_FEATURE_OPT_LOGBRANCH` 就完事，**没有检查运行期的
+`g_config.enable_opt_logbranch`**，结果开关臂与基线臂逐字节相同（7,666 vs 7,666），
+看上去像「规则从未命中」。实测发现两臂完全一样才暴露出这一点；补上
+`if (g_config.enable_opt_logbranch && cond)` 后立刻变成 7,848 vs 7,666。
+教训与 S86 同源：**编译期裁剪与运行期开关是两件事，缺一个就等于「旗标被静默吞掉」**，
+所以门禁里专门有一条「开关臂必须真的比基线短」。
+
+### 105.4 实测（95 TU HAL 语料，`H.BASE + BEST + -fopt-bittest` 口径）
+
+| 指标 | 关 | 开 | 差 |
+|---|---|---|---|
+| 指令总数 | 7,848 | **7,666** | −182（−2.32%） |
+| 文本字节 | 300,023 | **295,502** | −4,521（−1.51%） |
+| `ITE` 块 | 40 | **10** | −30 |
+| 变短的 TU | — | 8 | 无一变大 |
+| 变短的函数 | — | 12 | 合计 −182，无一变大 |
+
+逐 TU（关 → 开）：`hal_rcc` 1,231 → 1,153、`hal_dma` 1,139 → 1,115、`hal_dma_ex` 1,272 → 1,263、
+`hal_flash` 570 → 564、`hal_gpio` 515 → 508、`hal_rcc_ex` 508 → 490、`hal_exti` 308 → 294、
+`ll_utils` 435 → 409。逐函数最大三项：`HAL_RCC_OscConfig` 677 → 605（−72）、
+`LL_SetFlashLatency` −26、`HAL_RCCEx_PeriphCLKConfig` −18。
+
+按 §104.4 的预注册精神，本轮在跑数前冻结的判据是「净省 ≥ 150 条且字节不升」：实测 −182 / −4,521，
+**达标**，接线进 `-fopt-bittest` 之后的默认关闭链。
+
+### 105.5 门禁
+
+`make test-logbranch` → `tests/run_logbranch_tests.py`（16 条检查）：
+
+1. `-fno-opt-logbranch` 与默认臂逐字节相同，且默认臂仍是 7,848 / 300,023；
+2. 开关臂 7,666 / 295,502、`ITE` 40 → 10、**只有声明的 8 个 TU 变化**、无 TU 变大；
+3. 逐函数：**无函数变长**，恰好 12 个变短、合计 −182；
+4. 拒绝面：`int x = a && b;`（值语境）、`if (a)`、`if (a & b)` 在两臂逐字节相同 —— 规则只存在于
+   「条件 → 分支」位置；
+5. 执行等价：夹具覆盖 `&&`/`||`/`!`、嵌套、副作用顺序、`long long`、`char`、指针与三元，
+   四臂（基线 / `-fno-` / 开 / 只开该旗标）返回 99 且 RAM 快照一致，并与独立的 Python oracle
+   相符；oracle 另有一条「能区分不同输入」的自检，防止「一致但都错」；
+6. 裁切构建 `-DARKCC_FEATURE_OPT_LOGBRANCH=0` 以 `C3900U` 拒绝该旗标，去掉旗标仍能编译。
+
+### 105.6 复现
+
+```
+make test-logbranch                        # 16 条门禁
+env -u PYTHONPATH python -X utf8 tests/run_logbranch_tests.py ./arkcc.exe
+```
+
+文本层差分不再用于本条的判据：前端改动会让寄存器分配随之变化，标签编号也整体位移，
+逐行归类既不稳定也不可证。本条的语义证据由第 5 项执行等价（QEMU 里跑真机镜像）承担，
+与 `docs/BOOLMAT.md` 的文本重建 oracle 是两种不同的举证方式，各有其适用面。

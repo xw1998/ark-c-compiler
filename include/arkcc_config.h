@@ -426,6 +426,20 @@
  * feeds an EQ/NE branch -- the bit test armcc emits (docs/EXPR_MODEL.md
  * section 96).  Same line tables as the other text passes, so it is off the
  * STM32 profile for the same reason. */
+/* ARKCC_FEATURE_OPT_LOGBRANCH: -fopt-logbranch, front-end.  `if (a && b)`,
+ * `while (a || b)`, `if (!x)` and the conditional operator seed the branch
+ * straight from the operands instead of building a 0/1 value with
+ * ITE/MOVcc and testing it again (docs/EXPR_MODEL.md section 105).  It is a
+ * front-end switch, but it changes the IR the text passes see, so it is kept
+ * off the STM32 profile with them. */
+#ifndef ARKCC_FEATURE_OPT_LOGBRANCH
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN
+#   define ARKCC_FEATURE_OPT_LOGBRANCH  0   /* 板上裁掉：只在宿主/交叉编译用 */
+# else
+#   define ARKCC_FEATURE_OPT_LOGBRANCH  1
+# endif
+#endif
+
 #ifndef ARKCC_FEATURE_OPT_BITTEST
 # if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN
 #   define ARKCC_FEATURE_OPT_BITTEST  0   /* 板上裁掉：只在宿主/交叉编译用 */

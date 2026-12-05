@@ -700,6 +700,14 @@ int main(int argc, char **argv) {
             return 1;
         }
 #endif
+#if !ARKCC_FEATURE_OPT_LOGBRANCH
+        else if (strcmp(a, "-fopt-logbranch") == 0) {
+            fprintf(stderr,
+                    "Fatal error: C3900U: -fopt-logbranch is not compiled into "
+                    "this build (rebuild with -DARKCC_FEATURE_OPT_LOGBRANCH=1)\n");
+            return 1;
+        }
+#endif
 #if !ARKCC_FEATURE_OPT_PUSHPOP
         else if (strcmp(a, "-fopt-pushpop") == 0) {
             fprintf(stderr,
