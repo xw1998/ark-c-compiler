@@ -10852,3 +10852,108 @@ plus the new `test-cvmember` (already wired into `make test`).
 This is the first time this repository bought code density by **fixing semantics** rather than
 adding a switch. The 34 instructions are small, but they hand dma's optimisation area back to
 the optimiser (RMIR 156 -> 384), and the next alpha-5 work stands on that repaired ground.
+
+## 103. alpha-5 pre-registration: what the next strike at armcc is actually worth (2026-12-05, measurement round, no code changed)
+
+### 103.1 Why measure first
+
+Section 100.3 already concluded that the text layer is exhausted and that only alpha-5
+("let C locals really live in registers instead of being reloaded from the frame for every
+statement") is left. This repository's discipline is measure before writing, and do not
+write when the measurement says it is not worth it (S97/S98 are the same shape). So the
+first thing alpha-5 does is not write an allocator: it measures what the win is, and pins
+the method and the criterion **before** the run.
+
+All four censuses are reproducible: `python tools/alpha5_ceiling.py ./arkcc.exe`.
+
+### 103.2 Census one: how many reads and writes the local scalar slots carry
+
+With `ARKCC_DUMP_IR=1` we collect, per function, `PUSH_VAR` (slot read), `STORE` (slot
+write) and `PUSH_ADDR` (address taken, not promotable). A slot is promotable when no
+`PUSH_ADDR` in the function names it and it is not a parameter slot (`GETARG`).
+
+| item | count |
+|---|---:|
+| corpus / functions | 95 TU / 212 |
+| slots | 380 |
+| promotable slots | 177 (46.6%) |
+| slot reads (all / promotable) | 1,666 / 644 |
+| slot writes (all / promotable) | 383 / 375 |
+| address-taken ops | 28 |
+| volatile reads (not promotable) | 36 |
+| dead stores (write, write, no read between) | 67 |
+
+**Ceiling = promotable reads + promotable writes - promotable slots = 644 + 375 - 177 = 842**
+instructions, 10.7% of 7,848. That is the ideal "one load per slot survives, everything else
+goes"; a real implementation is necessarily worse (PHIs at joins, register pressure, call
+points all take their cut).
+
+### 103.3 Census two: redundant reads inside a block (the cheap half)
+
+Splitting at `LABEL`/`JMP`/`RETURN`/conditional jumps, we simulate the set of slots already
+held in a register in the block; a call, inline assembly or an address-taken operand clears
+it.
+
+| item | count |
+|---|---:|
+| basic blocks | 4,101 |
+| promotable loads | 1,630 |
+| redundant loads inside a block | **564 (34.6%)** |
+| ... of which "just written, then read" | 253 |
+| ... of which "same slot read twice" | 311 |
+
+The in-block cache looks like 564 instructions, but it has to pay for registers: the stack
+machine only uses r0-r3 as its operand stack, so any resident slot needs an r4-or-above
+callee-saved register, i.e. one `PUSH`+`POP` per function - 424 instructions over 212
+functions, leaving ~140 (1.8%). **Not worth doing on its own**; it is only interesting as
+part of alpha-5.
+
+### 103.4 Censuses three and four: the text layer really has nothing left
+
+On the final BEST text (7,848 instructions):
+
+| probe | hits |
+|---|---:|
+| `MOV` immediate (total / consumed by the next three-address op) | 816 / **2** |
+| `MOV` register (total / followed by a memory op through it) | 562 / 6 |
+| `ADD|SUB rD,rS,#imm` (total / followed by a memory op through rD) | 128 / **32** |
+
+A `MOV` whose value is eaten by the very next consumer essentially does not exist, which
+says the immediate folding (`-fopt-imm`) and the base folding (`-fopt-addrfold`) have
+already eaten those shapes. Together the four censuses confirm 100.3: the 1,312 `MOV` and
+1,720 `LDR` are **not redundancy, they are the inevitable product of having no register
+allocation**.
+
+### 103.5 The pre-registered criterion (not changed after the run)
+
+- Target: the BEST arm (currently 7,848 instructions / 350,966 bytes) must drop **at least
+  400 instructions (>= 5.1%)** without growing the byte count.
+- Method (the first cut of alpha-5, address-not-taken scalars only):
+  1. in front of the value-form emitter (`rme_*`, `src/backend/arm/backend_arm.c`), promote
+     every slot that is not address-taken, not a parameter, not volatile and 4 bytes wide
+     into a value, inserting PHIs at joins;
+  2. let the emitter consume the promoted values, falling back to the frame only where a
+     PHI cannot be resolved or registers run out;
+  3. off by default (`-fopt-rmemit` / `-fopt-ssaemit` / `-fopt-bot2` keep their semantics;
+     alpha-5 hangs under them or behind a new switch), byte-identical when off.
+- If the criterion is not met, withdraw and roll the code back, and record the real number
+  here.
+
+### 103.6 Why a 10.7% ceiling is worth doing anyway
+
+842 alone will not take 7,848 to 5,625 (a gap of 2,223). But it is the **only lever still
+in the double digits**: every other census is in the tens of instructions (100.3's residual
+sweep, 103.4 above). And the real value of alpha-5 is not just 842: once slots are promoted
+the value-form emitter's "one MOV/LDR per value" shape is rewritten wholesale, and part of
+the 1,019 `MOV` / 741 `LDR` gap is **downstream of slot promotion**. So take the 842 ceiling
+first, then measure the downstream with the same censuses.
+
+### 103.7 How to reproduce
+
+```
+python tools/alpha5_ceiling.py ./arkcc.exe    # 103.2 slot traffic and the ceiling
+python tools/alpha5_block.py   ./arkcc.exe    # 103.3 redundant loads inside a block
+python tools/alpha5_fuse.py    ./arkcc.exe    # 103.4 what the text layer has left
+```
+All three are read-only: one reads the `ARKCC_DUMP_IR=1` IR, two read the final BEST text.
+None of them writes a build artefact or joins `make test`.
