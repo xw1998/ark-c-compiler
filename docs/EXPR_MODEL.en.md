@@ -12980,3 +12980,74 @@ the -92 upper bound section 120 found; the structural remainder stays in
 "value movement (LDR/MOV/STR) + save sets (PUSH/POP)" and in instruction
 selection shape (`CBZ`, `ANDS` + `BLS`, shifted operands, `SUBS` setting
 flags).
+
+### 122. S122 Locating the remaining 1,644: arguments and returns into r0-r3 are worth 18, withdrawn
+
+After section 121 the recommended pipeline is **7,269 instructions / 284,233 B**,
+still **1,644** behind armcc's 5,625.  This section locates the remainder and
+makes one pre-registered attempt.  Baseline: BOTH (section 121), 95 TUs /
+216 functions.
+
+#### 122.1 Current histogram and shapes (arkc measured; armcc from 110.2)
+
+| item | arkc | armcc | delta |
+| --- | ---: | ---: | ---: |
+| `LDR` total | 1,679 | 981 | +698 |
+| of which literal pool `LDR rX,.Llit` | 764 | 393 | +371 |
+| of which `LDR [sp,#n]` | 103 | 6 | +97 |
+| `MOV` total | 1,113 | 607 | +506 |
+| `MOV` register-to-register | 478 | 214 | +264 |
+| `MOV` immediate | 619 | 393 | +226 |
+| `STR` | 706 | 492 | +214 |
+| `PUSH`/`POP` | 416 | 154 | +262 |
+| `MOVW`+`MOVT` | 269 | 0 | +269 |
+
+Where the 478 `MOV rD,rS` come from (classified by the next instruction):
+
+| next | count | example |
+| --- | ---: | --- |
+| another `MOV` (argument setup) | 155 | `MOV r1, r7` / `MOV r2, #0` / `BL` |
+| `LDR` | 63 | `MOV r5, r7` then the next load |
+| immediately `BL` | 53 | `MOV r0, r12` / `BL HAL_RCC_ClockConfig` |
+| `B` | 53 | a copy feeding a join |
+| `POP {...,pc}` | 23 | return value |
+| `BX lr` | 18 | return value |
+| other (LSL/ADD/...) | 113 | two-address ALU staging |
+
+`CMP rX,#0` followed by a conditional branch is down to **37** pairs, mostly
+signed (`BLT`/`BLS`) forms `CBZ`/`CBNZ` cannot express: `-fopt-cbz` is
+essentially exhausted.
+
+#### 122.2 Pre-registered attempt: arguments and returns land in r0-r3
+
+Hypothesis: for `MOV rA, rS` (`A in {r0..r3}`, `S in {r4,r5,r7}`) whose value is
+dead after the call, rename the definition of `S` to write `A`, rename the
+reads of `S` in between, and delete the `MOV`.  Estimated upper bound:
+155 + 53 (arguments) + 23 + 18 (returns) ~ 249.
+
+Criteria (frozen first): net at least -60, no TU worse, OFF IS OFF, gates
+unchanged.
+
+**Measured (shape prototype over the corpus, strict per-site decisions):
+only 18 sites qualify** -- the source register of nearly every argument copy
+(r4/r5/r7) is still needed later in the function (typically `MOVW r7,#8192`
+followed by `MOV r1, r7`, where r7 is the RAM base every later global access
+uses), so renaming would steal a live value.  The 41 return-value copies are
+similarly blocked by other paths reaching the return point.
+
+18 < 60, so the cut is **withdrawn** by the standing rule and not implemented.
+
+#### 122.3 Conclusion: mechanical cuts are exhausted; the gap is the allocator
+
+Of the +698 `LDR`, the non-literal part is 915 against 588 (+327): the same
+`[rB,#n]` is reloaded in different statements.  Of the +506 `MOV`, argument
+and return staging is about 249 and two-address staging about 113.  The +262
+`PUSH`/`POP` is a save set that is too large.  All three share one root cause:
+the linear-scan allocator parks values in frame slots, has ten registers, and
+is blind to call points -- not a missing peephole.
+
+Another 1,000+ instructions require replacing the allocator (graph colouring,
+call-point-aware live-range splitting, value residency), not another pass.
+The next project is scoped that way: first pre-register and measure
+"block-local residency of values that do not cross a call", then decide
+whether the allocator core moves.
