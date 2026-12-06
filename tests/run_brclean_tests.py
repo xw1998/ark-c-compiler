@@ -49,24 +49,26 @@ import run_chainfold_tests as H
 FLAG = ['-fopt-brclean']
 NOFLAG = ['-fno-opt-brclean']
 
-WANT_OFF_INSNS = 9911
-WANT_OFF_BYTES = 367667
-WANT_ON_INSNS = 9719
-WANT_ON_BYTES = 361495
+# S108: the corpus carries -fopt-bitmask (BASE), so the mask fold removes
+# 25 instructions before brclean ever runs; the pinned deltas are unchanged.
+WANT_OFF_INSNS = 9886
+WANT_OFF_BYTES = 367376
+WANT_ON_INSNS = 9694
+WANT_ON_BYTES = 361204
 WANT_DEL = 192
 
 # The 14 translation units the pass touches: insns off -> on.
 WANT_TU = {
-    'stm32f4xx_hal_dma.c': (1399, 1355),
+    'stm32f4xx_hal_dma.c': (1392, 1348),
     'stm32f4xx_ll_utils.c': (561, 528),
-    'stm32f4xx_hal_rcc.c': (1594, 1573),
+    'stm32f4xx_hal_rcc.c': (1584, 1563),
     'stm32f4xx_hal_flash.c': (658, 639),
-    'stm32f4xx_hal_flash_ex.c': (669, 652),
+    'stm32f4xx_hal_flash_ex.c': (668, 651),
     'stm32f4xx_hal_gpio.c': (563, 550),
     'stm32f4xx_hal_exti.c': (435, 423),
     'stm32f4xx_hal_pwr.c': (235, 227),
-    'stm32f4xx_hal_rcc_ex.c': (663, 656),
-    'stm32f4xx_hal_cortex.c': (570, 563),
+    'stm32f4xx_hal_rcc_ex.c': (657, 650),
+    'stm32f4xx_hal_cortex.c': (569, 562),
     'stm32f4xx_hal.c': (294, 287),
     'main.c': (132, 130),
     'system_stm32f4xx.c': (126, 125),

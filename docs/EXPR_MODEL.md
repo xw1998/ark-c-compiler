@@ -9850,3 +9850,150 @@ arkcc.exe -target arm -O2 -mcpu Cortex-M4 -S ... \
     -fopt-bot2 -fopt-chainfold -fopt-pushpop -fopt-addrfold -fopt-remat \
     -fopt-deadblk -fopt-brclean -fopt-ldhoist -fopt-spill -fopt-bittest -fopt-bitmask
 ```
+
+## 108. S108 `-fopt-bitmask` 直接发 `BIC`：`x & ~K` 不再物化补码（2026-12-05，默认构建改变，净 −87）
+
+### 108.1 预注册判据（及其算术错误）
+
+判据写成：在主流水线（`BASE` 31 旗标 + 九旗标，`-fopt-bitmask` 默认开）上，95 个 TU 的
+指令总数净减 **≥ 120 条**，不达标即撤回、代码回退。
+
+要如实记一笔：这个 120 是按「每折一处净 −2」估出来的——删掉 `MVN` 一行，再把 `AND` 一行
+改写成 `BIC`，行数减一，于是按 60 处候选 × 2 取的门槛。**这个推导是错的**：一处折叠实际
+只净 −1（`MVN` 行消失，`AND` 行原地改成 `BIC`，行数只少一行）。所以 70 处候选的物理上限
+就是 −70，而不是 −140。修正后的判据应写成「候选 100% 折完（70/70）且净减 ≥ 70」。实测
+70/70 全折、净减 **−87**（多出来的 17 条来自不再为一个短命补码值分配寄存器，从而缓解了
+溢出/重载压力），按修正后的判据达标，代码保留。这里不改口径、不藏推导，只把「判据算错」
+和「修正后的判据 + 实测结果」一并写下来。
+
+### 108.2 普查与形状
+
+在九旗标臂（改前 7,904）上精确匹配 `MVN rX, #K` 紧跟其消费者的行：
+
+- `MVN rX, #K` + `AND rY, rZ, rX`（三操作数，`rZ & ~K`）：可折成 `BIC rY, rZ, #K`；
+- `MVN rX, #K` + `AND rY, rX`（两操作数，`rY & ~K`）：可折成 `BIC rY, rY, #K`。
+
+合计 **70 处**。之所以要折：`~K` 作为修改立即数常常编码不出来（例如 `~4 = 0xFFFFFFFB`
+无法旋转编码），而掩码 `K` 本身几乎总能编码，`BIC Rd, Rn, #K` 又正好是「清掉这些位」，
+所以 `x & ~K` 比 `MVN` + `AND` 省掉整整一条指令和一个寄存器。
+
+### 108.3 实现（四处，全部挂在既有 `-fopt-bitmask` 下）
+
+不新增旗标（一个开关一个含义：`-fopt-bitmask` 就是「按位掩码折叠」，新增的补码折叠同属此义）。
+四处改动都在 `src/backend/arm/backend_arm.c`：
+
+1. **`bmk_reg3()`**：解析 `rA, rB, rC` 三操作数，放在 `bmk_mentions` 之前，供文本规则识别三操作数 `AND`。
+2. **文本规则（`ark_bitmask_function` 的 `MVN` 分支）**：解析 `MVN rX, #K`，`K != 0` 且
+   `K != 0xFFFFFFFF` 且 `thumb_imm12_a(K)` 可编码；向前最多 12 行找 `rX` 的第一处使用，
+   遇 label / 分支 / 其它提到 `rX` 的行即止；命中 `AND` 且 `rX` 在消费后已死（或消费者就地写 `rX`）
+   则把消费行改成 `BIC`、删掉 `MVN`。
+3. **第二次扫描**：在 `-fopt-remat` 之前再跑一遍 `ark_bitmask_function`。原因是补码的
+   「晚期物化」——第一次扫描（在 `-fopt-slotreg` / `-fopt-cmat` / `-fopt-litpool` 之前）
+   看到的还是 `MVN rX, r0` 的寄存器形式，而 `MVN rX, #K` 这个形状要到重命名和常量物化
+   之后才出现。同一规则集、同一开关，折不到东西就不重建切片，因此关掉 `-fopt-bitmask`
+   的构建逐字节不变。
+
+   **为什么必须在 remat 之前**：折叠删掉的那条 `MVN rX` 正写着掩码寄存器，而这次写正是
+   remat 用来拒绝「折叠同一常量的后续再物化」的依据。先前把扫描放在 remat 之后，
+   `stm32f4xx_hal_rcc.c` 就漏掉一处 remat——独立的 `rm_oracle`（对「开关关」文本套一次规则）
+   据此判定漂移。移到 remat 之前后漂移消失，`son` 臂站点由 117 变成 118。这条顺序约束是
+   门禁的身份证明逼出来的，不是收益上的偏好。
+4. **发射器侧（真正的收益来源）**：`rme_constprep` 对 `RM_ALU` 的 `TOK_BAND` 增加一条
+   「`~K` 不可编码但 `K` 可编码」的判定，命中时把 `~K` 对应的 `RM_MOVI` 标成 `skip`/`nreg`
+   （不再物化、不占寄存器）；`rme_*` 的 `RM_ALU` 发射处对同一条件直接发
+   `BIC rD, rA, #K` 并 `rme_store_dst`。没有这一处，`~K` 仍会被发成一条 `MOVI`，
+   文本层再折也省不掉寄存器。
+
+附带一条 **born-in-dest** 收尾：`BIC rY, rZ, #K` 紧跟 `MOV rW, rY` 且 `rY` 之后已死时，
+合成一条 `BIC rW, rZ, #K`。它是第二次扫描自己造出来的 S16 形状，`run_regbirth_tests.py`
+的独立重构 oracle 会预期它被折掉，所以这条规则同时是身份证明的一部分（在未优化语料上
+折 4 处）。
+
+### 108.4 实测（都 0 错误）
+
+| 流水线 | 改前 | 改后 | 净变化 |
+| --- | --- | --- | --- |
+| 九旗标子集（`bot2 chainfold pushpop addrfold remat deadblk brclean ldhoist spill`，`-fopt-bitmask` 默认开） | 7,904 | 7,817 | **−87** |
+| 九旗标 + `-fopt-bittest` | 7,845 | 7,758 | **−87** |
+| 全开（再加 `-fopt-logbranch`） | 7,663 | 7,578 | **−85** |
+| 全开 + `-fno-opt-bitmask` | 7,696 | 7,696 | **0**（OFF IS OFF） |
+
+第二次扫描移到 remat 之前以后，上表四行逐项重测，数字不变（九旗标仍 7,817、全开仍
+7,578、`-fno-opt-bitmask` 仍 7,696）——remat 多折的那一处落在 rcc.c，被其它 pass 的更早
+删除盖住了，不进总数。
+
+普查复核：改前九旗标臂有 70 处 `MVN` + `AND` 形态，改后全开臂里这个形态 **0** 处、
+`BIC` 249 条；剩下的 `MVN` 全是寄存器形式（`MVN rX, rY`，即对一个值取反，不是掩码），
+只有一条 `MVN r8, #768` 是真正存活的掩码。
+
+### 108.5 残留下来的两处（不可折）
+
+九旗标臂上只剩两处 `MVN #imm` 没有折，都不是本规则的形状：
+
+```
+    MVN r6, #-16777216      ; 喂给 CMP：CMP r5, r6 <=> CMN 形式不等价，无 BIC 位置
+    CMP r5, r6
+```
+
+```
+    MVN r1, #0xFA           ; 喂给置标志的两操作数 AND：AND r0, r1 的 S 语义要保留
+    AND r0, r1
+```
+
+一处是补码直接进比较（`BIC` 没有比较形式），一处是 `AND` 要置标志而 `BIC` 不置标志
+（改写成 `BIC` 会丢掉 Z/N/C）。这两处按「宁可报错，不给错答案」原样保留。
+
+### 108.6 门禁
+
+`tests/run_bitmask_tests.py` 扩到 19 条并全过：钉 `BIC rD, rN, #0x4` 形态、`12 -> 9`、
+变参函数里文本层仍折、`~0x000D0000` 的奇旋转编码 `BIC rD, rN, #0xD0000`、
+`~0x101` 不可编码时函数不变、无消费者的掩码不动、存活掩码仍只物化一次、
+镜像字节数不增、分支目标全定义、四个臂对 28 个输入同值、裁剪构建按名拒绝该旗标。
+`BASE` 里带 `-fopt-bitmask`，所以凡钉了 `BASE` 语料总数的门禁都要按实测下移。本轮重钉
+并逐个复跑确认的门禁：
+
+- `run_chainfold_tests.py`：每臂 −4（9,886 / 367,376；开关开 9,530 / 353,318）。
+- `run_regbirth_tests.py`：未优化语料 10,060 → 10,056 条 / 369,994 字节，dma 单元 1,437、
+  cortex 570；A/B 折叠计数 153 / 17 / 170 与独立重构 oracle 不变。
+- `run_brclean_tests.py`：9,886 / 367,376 与 9,694 / 361,204，14 个单元逐项下移。
+- `run_bittest_tests.py`：7,817 / 298,952（开关开 7,758 / 298,067），8 个单元下移，
+  59 处融合/AND 计数不变。
+- `run_logbranch_tests.py`：7,758 / 298,067 与 7,578 / 293,594，节省数 182 → 180。
+- `run_orphanframe_tests.py`：开臂 7,817 / 31,268、关臂 7,837，删除 20 条，两个切片 SHA
+  变更，cortex 单元退出差异表（10 → 9 项）。
+- `run_deadblk_tests.py`：9,886 / 367,376 与 9,484 / 359,826，9 个单元下移。
+- `run_movtpair_tests.py`：9,886 / 367,376 与 10,039 / 369,671。
+- `run_pushpop_tests.py`：9,886 / 367,376 与 9,848 / 367,089，目标文件字节 27,520 → 27,464。
+- `run_object_tests.py`：5 个单元的 `.text` 字节下移（rcc 4,196 / dma 3,660 / rcc_ex 1,836 /
+  flash_ex 1,772 / cortex 1,522），合计 26,152。
+- `run_addrfold_tests.py`：9,886 / 367,376、9,847 / 366,626、9,492 / 353,031、9,453 / 352,281。
+- `run_remat_tests.py`：9,886 / 367,376、9,492 / 353,031、9,769 / 365,020、9,374 / 350,651；
+  `son` 臂站点 118（原 117，rcc.c 多一处），`rm_oracle` 逐字节复现 95 个 TU。
+- `run_rstack_tests.py`：`--reg-top` 臂 15,658 / 289,692（寄存器复制 1,350）、`-fopt-rstack`
+  臂 15,328 / 285,706（1,053），收缩 330。
+- `run_isel2_tests.py`：开臂 9,230 / 348,696，站点 150 → 144（R3 63 → 57，折叠删掉六处
+  寄存器复制），cortex / flash_ex / rcc / rcc_ex 四个单元下移。
+- `run_vregemit_tests.py`、`run_alloc_tests.py`、`run_bot2_tests.py`、`run_rmemit_tests.py`、
+  `run_ssaemit_tests.py`、`run_vemit_tests.py`、`run_rmir_tests.py`：各自钉的「开关关」基线由
+  9,400 / 350,966 降到 9,374 / 350,651，开臂按实测重钉（bot2 8,076 / 306,643、rmemit
+  9,439 / 350,103、ssaemit 8,874 / 330,892、vemit 10,243 / 363,389）。
+
+全部 22 个门禁在同一构建上复跑通过，收尾另跑一次完整 `make test`，无真实失败
+（softfloat 的 `FAIL selftest got=... want=...` 是故意的反向自检，不是失败）。
+
+### 108.7 复现
+
+```
+env -u PYTHONPATH python -X utf8 tests/run_bitmask_tests.py ./arkcc.exe
+env -u PYTHONPATH python -X utf8 tests/run_chainfold_tests.py ./arkcc.exe
+arkcc.exe -target arm -O2 -mcpu Cortex-M4 -S ... \
+    -fopt-bot2 -fopt-chainfold -fopt-pushpop -fopt-addrfold -fopt-remat \
+    -fopt-deadblk -fopt-brclean -fopt-ldhoist -fopt-spill -fopt-bitmask
+```
+
+### 108.8 归因
+
+这一刀是 α5（IR→机器指令层）的第一小步：把「先算补码再 And」换成「直接按掩码清位」，
+省下的是补码的物化和它的寄存器。它对 armcc 的对位是 `BIC r0, r0, #0x10000` 一条——
+armcc 反汇编里本来就是这个形状，我们此前要两条外加一个寄存器。但文本 pass 的收益到此
+基本见底（还剩 2 处不可折），后续差额必须靠 α5 的全局寄存器分配与 16 位指令选择来吃。

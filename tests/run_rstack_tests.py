@@ -74,8 +74,11 @@ TEXT = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 ARM_A = TEXT + ['--reg-top']
 ARM_B = ARM_A + FLAG
 
-WANT_A = (15692, 290076, 562, 637, 1361)     # insns, bytes, push, pop, mov rr
-WANT_B = (15357, 286028, 520, 595, 1061)
+# S108: the complement fold now emits one `BIC rD, rN, #K` instead of
+# materialising the complement, which deletes 34 instructions (11 of them
+# register copies) from the --reg-top arm and 29 from the -fopt-rstack arm.
+WANT_A = (15658, 289692, 562, 637, 1350)     # insns, bytes, push, pop, mov rr
+WANT_B = (15328, 285706, 520, 595, 1053)
 WANT_BODY_A, WANT_BODY_B = 753, 669          # body push/pop (outside pro/epi)
 WANT_SITES = 1451
 # The exact units that grow, with their measured delta.  Anything outside this
@@ -311,8 +314,8 @@ def main():
                 'exactly four units grow, each by at most its pinned delta '
                 '(%s)' % WANT_GROW,
                 'measured %s' % grow)
-        H.check(ta[0] - tb[0] == 335,
-              'the corpus shrinks by 335 instructions', '%d'
+        H.check(ta[0] - tb[0] == 330,
+              'the corpus shrinks by 330 instructions', '%d'
               % (ta[0] - tb[0]))
         ba, bb = body_pushpop(a), body_pushpop(b)
         H.check(ba == (1199, WANT_BODY_A) and bb == (1115, WANT_BODY_B),

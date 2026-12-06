@@ -6739,6 +6739,21 @@ static void rme_constprep(RmeFn *F, int *kid, int *kuse, int *kisconst,
             int tok = (int)(r->aux & ~0x100u);
             if (rme_foldable_const(kid, kuse, kisconst, kval, nv, r->src[1], &cvv) &&
                 rme_can_fold_imm(tok, cvv)) { skip[kid[r->src[1]]] = 1; continue; }
+            /* S108: `x & ~K` has no AND-immediate form when ~K does not
+             * encode, but BIC takes K itself.  The emitter writes the BIC;
+             * dropping the complement here means its MOVI never exists and no
+             * register is spent on a value that never reaches an operand.
+             * Under -fopt-bitmask, like the text rule that folds the same
+             * shape: one switch, one meaning, and -fno-opt-bitmask keeps the
+             * old text byte for byte. */
+            if (g_config.enable_opt_bitmask && tok == (int)TOK_BAND &&
+                !rme_cc_of(tok, 0) &&
+                rme_foldable_const(kid, kuse, kisconst, kval, nv, r->src[1], &cvv) &&
+                !rme_can_fold_imm(tok, cvv) && rme_modimm_ok((int)(~cvv))) {
+                skip[kid[r->src[1]]] = 1;
+                nreg[r->src[1]] = 1;
+                continue;
+            }
             if (rme_foldable_const(kid, kuse, kisconst, kval, nv, r->src[0], &cvv)) {
                 int tok2 = tok;
                 if (!rme_commutative(tok)) {
@@ -8166,6 +8181,26 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
                 break;
             }
             d = rme_def_reg(&F, r->dst);
+            /* S108: `x & ~K` has no AND-immediate form when ~K is not an
+             * encoding, yet BIC takes K itself.  Folding here stops the
+             * complement from being materialised into a register at all, so
+             * the MVN and the extra register never exist.  Only a real AND
+             * (no condition code) and a completable K qualify; the constant
+             * stays single-use so nothing else loses its materialisation.
+             * Gated by -fopt-bitmask so the switch keeps one meaning. */
+            if (g_config.enable_opt_bitmask && tok == (int)TOK_BAND &&
+                !rme_cc_of(tok, 0) &&
+                rme_foldable_const(kid, kuse, kisconst, kval, nv, r->src[1], &cvv) &&
+                !rme_can_fold_imm(tok, cvv) && rme_modimm_ok((int)(~cvv))) {
+                a = rme_use_reg(&F, &tb, r->src[0], 0);
+                if (a >= 0) {
+                    snprintf(t, sizeof t, "    BIC r%d, r%d, #%u\n",
+                             d, a, (unsigned)(~cvv));
+                    asmbuf_puts(&tb, t);
+                    rme_store_dst(&F, &tb, r->dst, d);
+                    break;
+                }
+            }
             if (rme_foldable_const(kid, kuse, kisconst, kval, nv, r->src[1], &cvv) &&
                 rme_can_fold_imm(tok, cvv)) {
                 a = rme_use_reg(&F, &tb, r->src[0], 0);
@@ -19733,6 +19768,26 @@ static int bmk_reg_reg(const char *s, int *ra, int *rb)
     return *p == 0;
 }
 
+/* "rA, rB, rC" and nothing else. */
+static int bmk_reg3(const char *s, int *ra, int *rb, int *rc)
+{
+    const char *p = s;
+    bmk_skipsp(&p);
+    if (!bmk_reg(&p, ra)) return 0;
+    bmk_skipsp(&p);
+    if (*p != ',') return 0;
+    p++;
+    bmk_skipsp(&p);
+    if (!bmk_reg(&p, rb)) return 0;
+    bmk_skipsp(&p);
+    if (*p != ',') return 0;
+    p++;
+    bmk_skipsp(&p);
+    if (!bmk_reg(&p, rc)) return 0;
+    bmk_skipsp(&p);
+    return *p == 0;
+}
+
 /* Does `reg` appear as a register token anywhere in `s`? */
 static int bmk_mentions(const char *s, int reg)
 {
@@ -19909,6 +19964,86 @@ static void ark_bitmask_function(AsmBuffer *b, int from)
         char *nl;
         if (L[i].del) continue;
         if (!bmk_head(L[i].t, mn, sizeof mn, rest, sizeof rest)) continue;
+        if (bmk_ieq(mn, "MVN")) {
+            /* ---- `MVN rX, #K` + `AND rY, rZ, rX` -> `BIC rY, rZ, #K` ----
+             * The complement of a field mask is not a modified immediate but
+             * the mask itself is, so `rZ & ~K` is one `BIC`.  This shape is
+             * produced by the *late* materialisation of `x & ~K` (the first
+             * sweep, which runs before the renamers, still sees the mask as
+             * `MVN rX, r0`), which is why the pass is run twice.  The search
+             * for the consumer is a linear first-use walk: a label, a branch,
+             * any other mention of rX, or a write of rX all end it.  rX must
+             * be dead after the consumer unless the consumer writes rX too. */
+            int xr = -1, y = -1, rz = -1;
+            unsigned kimm = 0;
+            if (!bmk_reg_imm(rest, &xr, &kimm)) continue;
+            if (kimm == 0 || kimm == 0xFFFFFFFFu) continue;
+            {
+                unsigned ia, ib, ic;
+                if (!thumb_imm12_a(kimm, &ia, &ib, &ic)) continue;
+            }
+            for (k = i + 1; k < nlines && k < i + 12; k++) {
+                char nm2[128], mn2[24], rest2[128];
+                int ra, rb, rc;
+                if (L[k].del) continue;
+                if (bmk_label(L[k].t, nm2, sizeof nm2)) break;
+                if (!bmk_head(L[k].t, mn2, sizeof mn2, rest2, sizeof rest2)) break;
+                if (mn2[0] == '.') continue;
+                if (bmk_is_branch(mn2)) break;
+                if (bmk_ieq(mn2, "AND")) {
+                    if (bmk_reg3(rest2, &ra, &rb, &rc)) { y = ra; rz = rb; }
+                    else if (bmk_reg_reg(rest2, &ra, &rb)) { y = ra; rz = ra; rc = rb; }
+                    else break;
+                    if (rc != xr) break;
+                    if (rz == xr) break;
+                    if (y != xr && !bmk_dead(L, nlines, k + 1, xr)) break;
+                    {
+                        /* ---- result born in its final home ----
+                         * `BIC rY, rZ, #K` followed by `MOV rW, rY` is the
+                         * same value in rW.  When rY is dead after the copy
+                         * the two become one `BIC rW, rZ, #K`: the copy is
+                         * the S16 shape (`OP r0, ...` + `MOV rD, r0`) that
+                         * the S16 sweep cannot see, because this fold creates
+                         * it afterwards. */
+                        int k2 = -1, rw = -1;
+                        char r2[128], m2[24];
+                        for (k2 = k + 1; k2 < nlines; k2++) if (!L[k2].del) break;
+                        if (k2 >= 0 && k2 < nlines &&
+                            bmk_head(L[k2].t, m2, sizeof m2, r2, sizeof r2) &&
+                            bmk_ieq(m2, "MOV")) {
+                            int a1 = -1, a2 = -1;
+                            if (bmk_reg_reg(r2, &a1, &a2) && a2 == y && a1 != y &&
+                                a1 != xr && bmk_dead(L, nlines, k2 + 1, y))
+                                rw = a1;
+                        }
+                        if (rw >= 0) {
+                            nl = bmk_new_line("BIC", rw, rz, kimm);
+                            if (nl) {
+                                L[k].t = nl;
+                                L[k].r = nl;
+                                L[i].del = 1;
+                                L[k2].del = 1;
+                                folded++;
+                                break;
+                            }
+                        }
+                    }
+                    nl = bmk_new_line("BIC", y, rz, kimm);
+                    if (!nl) break;
+                    L[k].t = nl;
+                    L[k].r = nl;
+                    L[i].del = 1;
+                    folded++;
+                    break;
+                }
+                if (bmk_mentions(mn2, xr) || bmk_mentions(rest2, xr)) {
+                    /* Written before it is read: the mask is not what the
+                     * consumer sees.  Read at all: not this rule's shape. */
+                    break;
+                }
+            }
+            continue;
+        }
         if (!bmk_ieq(mn, "MOV")) continue;
         if (!bmk_reg_imm(rest, &x, &imm)) continue;
         if (imm == 0) continue;                 /* BIC #0 would be bigger */
@@ -25636,6 +25771,24 @@ arm_skip_text_opts:
          * docs/EXPR_MODEL.md section 30. */
         if (g_config.enable_opt_addrfold)
             ark_addrfold_function(&buf, fstart, ark_ret_mask(f->ret_type));
+#endif
+#if ARKCC_FEATURE_OPT_BITMASK
+        /* S108, second bitmask sweep.  The complement fold needs a shape that
+         * only exists on the final text: `x & ~K` becomes
+         * `MVN rX, #K` / `AND rY, rZ, rX` after the renamers and the late
+         * constant materialisation have run, so the first sweep (before
+         * -fopt-slotreg / -fopt-cmat / -fopt-litpool) can only see the
+         * register form.  Same rule set, same switch, and the pass only
+         * rebuilds the slice when it folds something, so a build without
+         * -fopt-bitmask is byte-identical by construction.  It runs BEFORE
+         * -fopt-remat: the fold deletes the `MVN rX` that wrote the mask
+         * register, and that write is exactly what stops remat from
+         * folding a later re-materialisation of the same constant, so the
+         * two passes must be ordered this way for remat to see what the
+         * switch-off text plus the fold would show it.
+         * See docs/EXPR_MODEL.md section 108. */
+        if (g_config.enable_opt_bitmask && !fn_user_asm)
+            ark_bitmask_function(&buf, fstart);
 #endif
 #if ARKCC_FEATURE_OPT_REMAT
         /* S21, same-value re-materialisation, last of all: a register that

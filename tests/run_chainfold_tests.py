@@ -121,10 +121,12 @@ INC_DIRS = [os.path.join(ROOT, p) for p in [
 CORPUS_DIRS = ['examples/ark_test/Core/Src',
                'examples/ark_test/Drivers/STM32F4xx_HAL_Driver/Src']
 
-WANT_OFF_INSNS = 9911
-WANT_OFF_BYTES = 367667
-WANT_ON_INSNS = 9555
-WANT_ON_BYTES = 353609
+# S108: the corpus carries -fopt-bitmask (BASE), and the mask fold removes
+# four more instructions from every arm of this corpus.
+WANT_OFF_INSNS = 9886
+WANT_OFF_BYTES = 367376
+WANT_ON_INSNS = 9530
+WANT_ON_BYTES = 353318
 
 WANT_RUNS = 60
 WANT_REWRITE = 178

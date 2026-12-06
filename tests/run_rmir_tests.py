@@ -127,8 +127,10 @@ import run_chainfold_tests as H        # the shared corpus harness
 STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 
 # 1. OFF IS OFF, pinned on the S17+S19-a+S21 stack.
-WANT_INSNS = 9400
-WANT_BYTES = 350966
+# S108: the bitmask sweep runs before remat now, so the fold no longer masks
+# one remat site on the stack (9,400 -> 9,374).
+WANT_INSNS = 9374
+WANT_BYTES = 350651
 
 # 2. the translation census over the 95 units (measured, see 55.5).
 WANT_FUNCS = 212

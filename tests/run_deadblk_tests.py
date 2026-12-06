@@ -56,19 +56,20 @@ import run_chainfold_tests as H
 FLAG = ['-fopt-deadblk']
 NOFLAG = ['-fno-opt-deadblk']
 
-WANT_OFF_INSNS = 9911
-WANT_OFF_BYTES = 367667
-WANT_ON_INSNS = 9509
-WANT_ON_BYTES = 360117
+# S108: the arms carry -fopt-bitmask in BASE, so every count is 25 smaller.
+WANT_OFF_INSNS = 9886
+WANT_OFF_BYTES = 367376
+WANT_ON_INSNS = 9484
+WANT_ON_BYTES = 359826
 WANT_DEL = 402
 
 # The 9 translation units the pass touches: insns off -> on.
 WANT_TU = {
-    'stm32f4xx_hal_rcc.c': (1594, 1349),
-    'stm32f4xx_hal_rcc_ex.c': (663, 582),
+    'stm32f4xx_hal_rcc.c': (1584, 1339),
+    'stm32f4xx_hal_rcc_ex.c': (657, 576),
     'stm32f4xx_hal_pwr_ex.c': (240, 208),
-    'stm32f4xx_hal_dma.c': (1399, 1379),
-    'stm32f4xx_hal_cortex.c': (570, 560),
+    'stm32f4xx_hal_dma.c': (1392, 1372),
+    'stm32f4xx_hal_cortex.c': (569, 559),
     'stm32f4xx_it.c': (24, 19),
     'main.c': (132, 129),
     'stm32f4xx_hal_exti.c': (435, 432),

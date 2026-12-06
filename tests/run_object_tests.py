@@ -41,17 +41,19 @@ STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 # definition costs exactly 4 bytes in stm32f4xx_hal_dma.c and
 # stm32f4xx_ll_utils.c (+8 total).  S86 deletes stack frames nothing
 # addresses, which takes 28 bytes back out (dma -12, flash -8, gpio -4,
-# ll_utils -4).  The units not listed emit no code at all.
+# ll_utils -4).  S108 folds `x & ~K` into one BIC, which takes another 24 bytes
+# out (rcc -20, dma -16, rcc_ex -12, cortex -4, flash_ex -4).  The units not
+# listed emit no code.
 WANT_BYTES = {
-    'stm32f4xx_hal_rcc.c': 4220,
+    'stm32f4xx_hal_rcc.c': 4196,
     'stm32f4xx_hal_dma_ex.c': 3830,
-    'stm32f4xx_hal_dma.c': 3676,
-    'stm32f4xx_hal_rcc_ex.c': 1848,
+    'stm32f4xx_hal_dma.c': 3660,
+    'stm32f4xx_hal_rcc_ex.c': 1836,
     'stm32f4xx_hal_flash.c': 1836,
-    'stm32f4xx_hal_flash_ex.c': 1776,
+    'stm32f4xx_hal_flash_ex.c': 1772,
     'stm32f4xx_ll_utils.c': 1588,
     'stm32f4xx_hal_gpio.c': 1528,
-    'stm32f4xx_hal_cortex.c': 1526,
+    'stm32f4xx_hal_cortex.c': 1522,
     'stm32f4xx_hal_exti.c': 1164,
     'stm32f4xx_hal.c': 890,
     'stm32f4xx_hal_pwr.c': 720,

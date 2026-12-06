@@ -20,15 +20,18 @@ What is checked:
 
   1. OFF IS OFF.  `-O2 <passes>` and the same plus `-fno-opt-bitmask` are
      byte-identical as assembly and as image.
-  2. THE MOVE FOLD FIRES.  `MOV r0, #4 / MVN r0, r0 / MOV r7, r0` becomes a
-     single `MVN r7, #0x4`, and the function gets two instructions shorter --
-     a rule that never fires would still pass a "no growth" check.
+  2. THE MASK FOLD FIRES.  `MOV r0, #4 / MVN r0, r0 / MOV r7, r0 /
+     AND r0, r7` becomes `BIC r0, r0, #4`, and the function gets three
+     instructions shorter -- a rule that never fires would still pass a
+     "no growth" check.  The fold happens in the register emitter, before the
+     complement is ever materialised; 2b pins the text-layer rule that covers
+     the functions that emitter will not take (a variadic function).
   3. THE AND FOLD FIRES.  `MOV r0, #2 / MVN r0, r0 / AND r5, r0` becomes
      `BIC r5, r5, #0x2`.
   4. A ROTATED IMMEDIATE STILL ENCODES.  `~0x000D0000` is `0xD0` rotated right
-     by 20, an odd rotation.  It must fold to `MVN r7, #0xD0000`; a pass that
-     only accepted even rotations would leave it alone and still look right,
-     so the line is asserted by name.
+     by 20, an odd rotation.  It must fold to `BIC r0, r0, #0xD0000`; a pass
+     that only accepted even rotations would leave it alone and still look
+     right, so the line is asserted by name.
   5. IT DECLINES WHEN IT MUST.  A mask that is not a modified immediate
      (`~0x101u`) must come out byte-identical, and so must a mask that is
      materialised but then stored (no adjacent `AND`/`MOV` consumer).
@@ -81,6 +84,7 @@ unsigned bm_and_hi(unsigned x) { return x & ~0x01000000u; }
 unsigned bm_copy(unsigned x) { unsigned m = ~0xFFu; return x & m; }
 unsigned bm_rot(unsigned x) { return x & ~0x000D0000u; }
 unsigned bm_unenc(unsigned x) { return x & ~0x101u; }
+unsigned bm_var(unsigned x, ...) { return x & ~4u; }
 void bm_global(void) { bm_g &= ~2u; bm_h = bm_g; }
 unsigned bm_keep(unsigned x, unsigned *p) { unsigned m = ~8u; *p = m; return x & m; }
 unsigned bm_live(unsigned x) { unsigned m = ~0x10u; bm_h = m; return x & m; }
@@ -248,15 +252,23 @@ def main():
             check(False, 'both arms build', (err_off or err_on)[0][:120])
             return 1
 
-        # 2. the move fold: MOV/MVN/MOV -> MVN imm
+        # 2. the mask fold: `x & ~4` is one BIC, not a maths sequence
         f_off, f_on = func_text(t_off, 'bm_and'), func_text(t_on, 'bm_and')
-        check(has_line(f_on, r'^\s+MVN\s+r\d+,\s*#0x4\s*$'),
-              'the copy fold emits `MVN rD, #0x4`')
-        check(not has_line(f_off, r'^\s+MVN\s+r\d+,\s*#'),
-              'the un-folded arm really has no MVN-immediate in that function')
-        check(insn_count(f_off) - insn_count(f_on) == 2,
-              'the copy fold removes exactly the two dead lines',
+        check(has_line(f_on, r'^\s+BIC\s+r\d+,\s*r\d+,\s*#0x4\s*$'),
+              'the mask fold emits `BIC rD, rN, #0x4`')
+        check(has_line(f_off, r'^\s+MVN\s+r\d+,\s*r\d+\s*$')
+              and not has_line(f_off, r'^\s+BIC\s+'),
+              'the un-folded arm builds the mask with MVN and has no BIC')
+        check(insn_count(f_off) - insn_count(f_on) == 3,
+              'the mask fold removes the MOVI, the MVN and the AND',
               '%d -> %d' % (insn_count(f_off), insn_count(f_on)))
+
+        # 2b. the text layer still folds where the register emitter is not
+        #     eligible: a variadic function is emitted down the text path.
+        v_off, v_on = func_text(t_off, 'bm_var'), func_text(t_on, 'bm_var')
+        check(has_line(v_off, r'^\s+AND\s+r\d+,\s*r\d+\s*$')
+              and has_line(v_on, r'^\s+BIC\s+r\d+,\s*r\d+,\s*#0x4\s*$'),
+              'the text layer folds the mask in a variadic function')
 
         # 3. the AND fold: MOV/MVN/AND -> BIC imm
         g_off, g_on = func_text(t_off, 'bm_global'), func_text(t_on, 'bm_global')
@@ -270,8 +282,8 @@ def main():
               '%d -> %d' % (insn_count(g_off), insn_count(g_on)))
 
         # 4. a rotated (odd-rotation) immediate must still encode
-        check(has_line(func_text(t_on, 'bm_rot'), r'^\s+MVN\s+r\d+,\s*#0xD0000\s*$'),
-              '`~0x000D0000` folds to `MVN rD, #0xD0000` (odd rotation)')
+        check(has_line(func_text(t_on, 'bm_rot'), r'^\s+BIC\s+r\d+,\s*r\d+,\s*#0xD0000\s*$'),
+              '`~0x000D0000` folds to `BIC rD, rN, #0xD0000` (odd rotation)')
 
         # 5. it declines when it must
         check(func_text(t_off, 'bm_unenc') == func_text(t_on, 'bm_unenc')

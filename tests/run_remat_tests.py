@@ -17,14 +17,15 @@ What this gate pins:
 
   1. OFF IS OFF.  All 95 translation units, with the switch off, come out
      byte-identical to the same build with `-fno-opt-remat` -- both on
-     the base flag set (10,106 instructions / 371,771 bytes) and on the
-     S17+S19-a stack (9,705 / 357,300).
+     the base flag set (9,886 instructions / 367,376 bytes) and on the
+     S17+S19-a stack (9,492 / 353,031).
   2. IT FIRES, AND ONLY BY THE RULE.  The switch-on text is compared against
      `tests/rm_oracle.py` -- a second implementation that shares no code with
      the compiler, re-parses the text and re-derives the rule -- and comes
-     out byte-identical for all 95 units on both arms: 115 sites, 53 of them
-     `MOV` and 62 `LDR` from the pool, and exactly 115 instructions fewer
-     (9,991 / 369,464 and 9,590 / 354,993).
+     out byte-identical for all 95 units on both arms: 117 sites on the plain
+     arm and 118 on the chainfold+pushpop arm, 53 of them `MOV` in both, 64
+     and 65 `LDR` from the pool, and exactly as many instructions fewer
+     (9,769 / 365,020 and 9,374 / 350,651).
   3. EVERY SITE IS RE-PROVED FROM THE SWITCH-OFF TEXT.  Both texts are walked
      with a cursor: the second line of each pair is gone, every other line is
      untouched, and the surviving first line still carries the value.  The
@@ -75,19 +76,28 @@ FLAG = ['-fopt-remat']
 NOFLAG = ['-fno-opt-remat']
 STACK = ['-fopt-chainfold', '-fopt-pushpop']
 
-WANT_OFF_INSNS = 9911
-WANT_OFF_BYTES = 367667
-WANT_ON_INSNS = 9794
-WANT_ON_BYTES = 365311
-WANT_STACK_INSNS = 9517
-WANT_STACK_BYTES = 353322
-WANT_STACK_ON_INSNS = 9400
-WANT_STACK_ON_BYTES = 350966
+# S108: the bitmask sweep now runs before remat, so its fold no longer hides
+# the re-materialisation of the mask register it overwrites; both arms move
+# down by 25 instructions in the base and the son arm picks one more site
+# (stm32f4xx_hal_rcc.c: 12 -> 13) that the fold had been masking.
+WANT_OFF_INSNS = 9886
+WANT_OFF_BYTES = 367376
+WANT_ON_INSNS = 9769
+WANT_ON_BYTES = 365020
+WANT_STACK_INSNS = 9492
+WANT_STACK_BYTES = 353031
+WANT_STACK_ON_INSNS = 9374
+WANT_STACK_ON_BYTES = 350651
 
 WANT_SITES = 117
 WANT_MOV = 53
 WANT_LDR = 64
-# Sites per translation unit.
+# The son arm (chainfold + pushpop under the fold) carries one more site in
+# rcc.c than the plain on arm: chainfold exposes a duplicate the base text
+# does not have.
+WANT_SON_SITES = 118
+WANT_SON_LDR = 65
+# Sites per translation unit, for the plain on arm.
 WANT_TU = {'main.c': 18, 'stm32f4xx_hal_dma.c': 16,
            'stm32f4xx_hal_flash_ex.c': 17, 'stm32f4xx_hal_flash.c': 13,
            'stm32f4xx_hal_rcc.c': 12, 'stm32f4xx_hal_rcc_ex.c': 9,
@@ -96,6 +106,9 @@ WANT_TU = {'main.c': 18, 'stm32f4xx_hal_dma.c': 16,
            'stm32f4xx_hal_msp.c': 2, 'stm32f4xx_hal_pwr_ex.c': 2,
            'system_stm32f4xx.c': 1, 'stm32f4xx_hal_cortex.c': 1,
            'stm32f4xx_hal_exti.c': 1, 'stm32f4xx_hal_pwr.c': 1}
+# Sites per translation unit, for the son arm.
+WANT_TU_SON = dict(WANT_TU)
+WANT_TU_SON['stm32f4xx_hal_rcc.c'] = 13
 
 TU_DMA = 'stm32f4xx_hal_dma.c'
 
@@ -395,6 +408,11 @@ def main():
                 ('on', FLAG, off, WANT_ON_INSNS, WANT_ON_BYTES),
                 ('son', STACK + FLAG, soff, WANT_STACK_ON_INSNS,
                  WANT_STACK_ON_BYTES)):
+            if tag == 'son':
+                want_sites, want_ldr, want_tu = (WANT_SON_SITES, WANT_SON_LDR,
+                                                 WANT_TU_SON)
+            else:
+                want_sites, want_ldr, want_tu = WANT_SITES, WANT_LDR, WANT_TU
             on, errs = corpus_build(arkcc, work, fl, tag, units)
             if errs:
                 check(False, 'the %s arm compiles the corpus' % tag,
@@ -425,15 +443,15 @@ def main():
                   'the %s arm totals %d instructions / %d bytes'
                   % (tag, want_i, want_b),
                   '%d insns / %d bytes' % (on_i, on_b))
-            check(on_i == sum(insn_count(t) for t in base.values()) - WANT_SITES,
+            check(on_i == sum(insn_count(t) for t in base.values()) - want_sites,
                   'the %s arm removes exactly %d instructions'
-                  % (tag, WANT_SITES), '%d' % on_i)
+                  % (tag, want_sites), '%d' % on_i)
             n = sum(kinds.values())
-            check(n == WANT_SITES and kinds['MOV'] == WANT_MOV and
-                  kinds['LDR'] == WANT_LDR,
+            check(n == want_sites and kinds['MOV'] == WANT_MOV and
+                  kinds['LDR'] == want_ldr,
                   'the %s corpus holds exactly %d sites: %d MOV, %d pool LDR'
-                  % (tag, WANT_SITES, WANT_MOV, WANT_LDR), '%s' % kinds)
-            check(per_tu == WANT_TU,
+                  % (tag, want_sites, WANT_MOV, want_ldr), '%s' % kinds)
+            check(per_tu == want_tu,
                   'the %s sites are distributed as pinned' % tag,
                   '%s' % per_tu)
             check(not reasons,

@@ -46,7 +46,7 @@ What this gate pins:
      text of all 95 units (7,845 instructions).  The default is off, so this
      also proves the flag has to be asked for.
   2. IT FIRES, AND ONLY WHERE DECLARED.  The switch-on arm is 7,663
-     instructions / minus 182, exactly the 8 units below change, no unit grows,
+     instructions / minus 180, exactly the 8 units below change, no unit grows,
      the ITE count falls from 40 to 10, and 12 functions shrink while none
      grows.
   3. IT DECLINES WHEN IT MUST.  `int x = a && b;` (a value, not a branch),
@@ -90,11 +90,14 @@ BEST = ['-fopt-bot2', '-fopt-chainfold', '-fopt-pushpop', '-fopt-addrfold',
 OFFARM = BEST + ['-fopt-bittest']
 ONARM = OFFARM + [FLAG]
 
-WANT_OFF_INSNS = 7845
-WANT_OFF_BYTES = 299855
-WANT_ON_INSNS = 7663
-WANT_ON_BYTES = 295334
-WANT_SAVED = 182
+# S108: the arms carry -fopt-bitmask in BASE, so every count drops by 87 and
+# the saving is 180 rather than 182 - the mask fold already removed two
+# materialise-and-retest sequences the lowering used to find.
+WANT_OFF_INSNS = 7758
+WANT_OFF_BYTES = 298067
+WANT_ON_INSNS = 7578
+WANT_ON_BYTES = 293594
+WANT_SAVED = 180
 WANT_ITE_OFF = 40
 WANT_ITE_ON = 10
 WANT_SHRUNK_FUNCS = 12
@@ -102,14 +105,14 @@ WANT_SHRUNK_FUNCS = 12
 # Units the lowering touches: instructions off -> on.  A unit that changes
 # without being listed here, or a listed unit that stops changing, fails.
 WANT_TU = {
-    'stm32f4xx_hal_dma.c': (1139, 1115),
+    'stm32f4xx_hal_dma.c': (1122, 1098),
     'stm32f4xx_hal_dma_ex.c': (1269, 1260),
     'stm32f4xx_hal_exti.c': (308, 294),
-    'stm32f4xx_hal_flash.c': (570, 564),
+    'stm32f4xx_hal_flash.c': (567, 561),
     'stm32f4xx_hal_gpio.c': (515, 508),
-    'stm32f4xx_hal_rcc.c': (1231, 1153),
-    'stm32f4xx_hal_rcc_ex.c': (508, 490),
-    'stm32f4xx_ll_utils.c': (435, 409),
+    'stm32f4xx_hal_rcc.c': (1214, 1138),
+    'stm32f4xx_hal_rcc_ex.c': (499, 481),
+    'stm32f4xx_ll_utils.c': (423, 397),
 }
 
 # --- fixtures -------------------------------------------------------------

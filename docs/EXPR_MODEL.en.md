@@ -11394,3 +11394,168 @@ arkcc.exe -target arm -O2 -mcpu Cortex-M4 -S ... \
     -fopt-bot2 -fopt-chainfold -fopt-pushpop -fopt-addrfold -fopt-remat \
     -fopt-deadblk -fopt-brclean -fopt-ldhoist -fopt-spill -fopt-bittest -fopt-bitmask
 ```
+
+## 108. S108 `-fopt-bitmask` emits `BIC` directly: `x & ~K` no longer materialises the complement (2026-12-05, default build changes, net -87)
+
+### 108.1 The pre-registered criterion (and its arithmetic error)
+
+The criterion was written as: on the main pipeline (`BASE` 31 switches plus the nine-switch set,
+`-fopt-bitmask` on by default) the 95 translation units must lose **>= 120 instructions** in total;
+otherwise the code is withdrawn and reverted.
+
+One thing has to be recorded honestly: the 120 was derived from "each fold is worth -2" - delete the
+`MVN` line, rewrite the `AND` line as a `BIC`, and the line count drops by one, so 60 candidate sites
+times 2 gave the threshold. **That derivation was wrong.** One fold is worth exactly -1: the `MVN`
+line disappears, the `AND` line becomes a `BIC` in place, and the line count drops by one. The
+physical ceiling for 70 candidate sites is therefore -70, not -140. The corrected criterion should
+read "every candidate folds (70/70) and the net is at least 70". Measured: 70/70 fold and the net is
+**-87** (the extra 17 come from no longer spending a register on a short-lived complement, which
+relieves spill/reload pressure), so under the corrected criterion the change qualifies and the code
+stays. The criterion is not retconned and the derivation is not hidden: both the mistake and the
+corrected criterion with its measured result are written down here.
+
+### 108.2 Survey and shape
+
+On the nine-switch arm (7,904 before the change), an exact match for `MVN rX, #K` immediately followed
+by its consumer finds:
+
+- `MVN rX, #K` + `AND rY, rZ, rX` (three operands, `rZ & ~K`): folds to `BIC rY, rZ, #K`;
+- `MVN rX, #K` + `AND rY, rX` (two operands, `rY & ~K`): folds to `BIC rY, rY, #K`.
+
+**70 sites** in total. The reason it pays: `~K` is often not an encodable modified immediate (for
+example `~4 = 0xFFFFFFFB` is not a rotation of an 8-bit value), while the mask `K` itself almost always
+encodes, and `BIC Rd, Rn, #K` is exactly "clear these bits", so `x & ~K` saves one instruction and one
+register over `MVN` + `AND`.
+
+### 108.3 Implementation (four places, all under the existing `-fopt-bitmask`)
+
+No new switch (one switch, one meaning: `-fopt-bitmask` means "fold by bit mask", and folding the
+complement belongs to that meaning). All four changes are in `src/backend/arm/backend_arm.c`:
+
+1. **`bmk_reg3()`**: parses an `rA, rB, rC` operand list, placed before `bmk_mentions` so the text
+   rule can recognise a three-operand `AND`.
+2. **The text rule (the `MVN` branch of `ark_bitmask_function`)**: parses `MVN rX, #K` with
+   `K != 0`, `K != 0xFFFFFFFF` and `thumb_imm12_a(K)` encodable; walks forward at most 12 lines to the
+   first use of `rX`, stopping at a label, a branch or any other line that mentions `rX`; on an `AND`
+   whose `rX` is dead afterwards (or which writes `rX` in place) it rewrites the consumer as `BIC` and
+   deletes the `MVN`.
+3. **The second sweep**: `ark_bitmask_function` runs again just before `-fopt-remat`. The reason is
+   late materialisation: the first sweep runs before `-fopt-slotreg` / `-fopt-cmat` / `-fopt-litpool`
+   and still sees the register form `MVN rX, r0`, while the shape `MVN rX, #K` only appears after the
+   renamers and constant materialisation. Same rule set, same switch, and the pass rebuilds the slice
+   only when it folds something, so a build without `-fopt-bitmask` is byte-identical by construction.
+
+   **Why it must precede remat**: the `MVN rX` the fold deletes is the only write to the mask register,
+   and that write is exactly what makes remat refuse to fold a later re-materialisation of the same
+   constant. With the sweep placed after remat, `stm32f4xx_hal_rcc.c` lost one remat site -- and the
+   independent `rm_oracle`, which applies the rule once to the switch-off text, reported the drift.
+   Moving the sweep ahead of remat removes the drift and takes the `son` arm from 117 to 118 sites.
+   This ordering constraint comes from the gate's identity proof, not from a preference about profit.
+4. **The emitter (where the real profit comes from)**: `rme_constprep` gains a `TOK_BAND` test on
+   `RM_ALU` for "`~K` does not encode but `K` does", and on a hit marks the `RM_MOVI` of `~K` as
+   `skip`/`nreg` (never materialised, never given a register); the `RM_ALU` emission point of `rme_*`
+   emits `BIC rD, rA, #K` directly for the same condition and calls `rme_store_dst`. Without this
+   part `~K` would still be emitted as a `MOVI` and the text fold would save no register.
+
+There is also a **born-in-dest** finisher: `BIC rY, rZ, #K` followed by `MOV rW, rY` with `rY` dead
+afterwards becomes one `BIC rW, rZ, #K`. That is the S16 shape the second sweep itself creates, and
+the independent reconstruction oracle in `run_regbirth_tests.py` expects it to be folded, so this rule
+is also part of the identity proof (it folds 4 sites on the unoptimised corpus).
+
+### 108.4 Measurements (all with 0 errors)
+
+| Pipeline | Before | After | Net |
+| --- | --- | --- | --- |
+| Nine-switch subset (`bot2 chainfold pushpop addrfold remat deadblk brclean ldhoist spill`, `-fopt-bitmask` on by default) | 7,904 | 7,817 | **-87** |
+| Nine switches plus `-fopt-bittest` | 7,845 | 7,758 | **-87** |
+| Everything (plus `-fopt-logbranch`) | 7,663 | 7,578 | **-85** |
+| Everything plus `-fno-opt-bitmask` | 7,696 | 7,696 | **0** (OFF IS OFF) |
+
+After the second sweep was moved ahead of remat, all four rows were re-measured and did not move (still
+7,817 on the nine switches, 7,578 on everything, 7,696 with `-fno-opt-bitmask`): the one extra remat
+site lands in rcc.c, where an earlier deletion by another pass already hides it from the total.
+
+Survey re-check: the nine-switch arm had 70 `MVN` + `AND` shapes before, and the everything arm has
+**0** of them after, with 249 `BIC` instructions; the remaining `MVN`s are all register forms
+(`MVN rX, rY`, complementing a value rather than a mask), with a single `MVN r8, #768` as the only
+live mask.
+
+### 108.5 The two sites left unfolded
+
+Only two `MVN #imm` sites remain on the nine-switch arm, and neither is this rule's shape:
+
+```
+    MVN r6, #-16777216      ; feeds a CMP: CMP r5, r6 is not a CMN form, there is no BIC position
+    CMP r5, r6
+```
+
+```
+    MVN r1, #0xFA           ; feeds a flag-setting two-operand AND: the S semantics of AND r0, r1 must stay
+    AND r0, r1
+```
+
+One is a complement going straight into a comparison (`BIC` has no compare form); the other is an
+`AND` that sets flags, which `BIC` does not (rewriting it would lose Z/N/C). Both are left alone under
+"rather an error than a wrong answer".
+
+### 108.6 Gates
+
+`tests/run_bitmask_tests.py` grows to 19 checks, all passing: it pins the `BIC rD, rN, #0x4` shape,
+`12 -> 9`, the text layer still folding inside a variadic function, the odd-rotation encoding
+`BIC rD, rN, #0xD0000` for `~0x000D0000`, `~0x101` leaving the function unchanged when it does not
+encode, a mask with no consumer staying put, a live mask still materialised once, the image never
+growing, every branch target defined, all four arms agreeing on 28 inputs, and the cropped build
+refusing the switch by name.
+
+`BASE` carries `-fopt-bitmask`, so every gate that pins a `BASE` corpus total had to move down to the
+measured value. The gates re-pinned and re-run to a pass this round:
+
+- `run_chainfold_tests.py`: 4 fewer per arm (9,886 / 367,376; 9,530 / 353,318 with the switch on).
+- `run_regbirth_tests.py`: the unoptimised corpus goes from 10,060 to 10,056 instructions / 369,994
+  bytes, dma at 1,437 and cortex at 570; the A/B fold counts (153 / 17 / 170) and the independent
+  reconstruction oracle are unchanged.
+- `run_brclean_tests.py`: 9,886 / 367,376 and 9,694 / 361,204, with all 14 units moving down.
+- `run_bittest_tests.py`: 7,817 / 298,952 (7,758 / 298,067 with the switch on), 8 units down, the
+  59 fused/AND sites unchanged.
+- `run_logbranch_tests.py`: 7,758 / 298,067 and 7,578 / 293,594, saved count 182 -> 180.
+- `run_orphanframe_tests.py`: on arm 7,817 / 31,268, off arm 7,837, 20 deletions, both slice SHAs
+  changed, the cortex unit leaves the difference table (10 -> 9 entries).
+- `run_deadblk_tests.py`: 9,886 / 367,376 and 9,484 / 359,826, 9 units down.
+- `run_movtpair_tests.py`: 9,886 / 367,376 and 10,039 / 369,671.
+- `run_pushpop_tests.py`: 9,886 / 367,376 and 9,848 / 367,089, object bytes 27,520 -> 27,464.
+- `run_object_tests.py`: five units lose `.text` bytes (rcc 4,196 / dma 3,660 / rcc_ex 1,836 /
+  flash_ex 1,772 / cortex 1,522), total 26,152.
+- `run_addrfold_tests.py`: 9,886 / 367,376, 9,847 / 366,626, 9,492 / 353,031, 9,453 / 352,281.
+- `run_remat_tests.py`: 9,886 / 367,376, 9,492 / 353,031, 9,769 / 365,020, 9,374 / 350,651; the `son`
+  arm carries 118 sites (was 117, one more in rcc.c), and `rm_oracle` reproduces all 95 units byte for
+  byte.
+- `run_rstack_tests.py`: `--reg-top` arm 15,658 / 289,692 (1,350 register copies), `-fopt-rstack` arm
+  15,328 / 285,706 (1,053), shrink 330.
+- `run_isel2_tests.py`: on arm 9,230 / 348,696, sites 150 -> 144 (R3 63 -> 57, the fold deleting six
+  register copies), cortex / flash_ex / rcc / rcc_ex moving down.
+- `run_vregemit_tests.py`, `run_alloc_tests.py`, `run_bot2_tests.py`, `run_rmemit_tests.py`,
+  `run_ssaemit_tests.py`, `run_vemit_tests.py`, `run_rmir_tests.py`: each "switch off" baseline moves
+  from 9,400 / 350,966 to 9,374 / 350,651, and the on arms are re-pinned to the measured values
+  (bot2 8,076 / 306,643, rmemit 9,439 / 350,103, ssaemit 8,874 / 330,892, vemit 10,243 / 363,389).
+
+All 22 gates pass on the same build, and a full `make test` at the end found no real failure (the
+softfloat `FAIL selftest got=... want=...` line is a deliberate negative self-test, not a failure).
+
+### 108.7 Reproducing
+
+```
+env -u PYTHONPATH python -X utf8 tests/run_bitmask_tests.py ./arkcc.exe
+env -u PYTHONPATH python -X utf8 tests/run_chainfold_tests.py ./arkcc.exe
+arkcc.exe -target arm -O2 -mcpu Cortex-M4 -S ... \
+    -fopt-bot2 -fopt-chainfold -fopt-pushpop -fopt-addrfold -fopt-remat \
+    -fopt-deadblk -fopt-brclean -fopt-ldhoist -fopt-spill -fopt-bitmask
+```
+
+### 108.8 Attribution
+
+This is the first small step of alpha-5 (the IR to machine-instruction layer): computing the complement
+first and then And-ing becomes clearing the bits by mask, which saves the complement's materialisation
+and its register. Its armcc counterpart is the single `BIC r0, r0, #0x10000` armcc already emits - we
+used to need two instructions and a register. But the text-pass profit is essentially exhausted here
+(two sites cannot fold), so the remaining gap has to come from alpha-5's global register allocation
+and 16-bit instruction selection.

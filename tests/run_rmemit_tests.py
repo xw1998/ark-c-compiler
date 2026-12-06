@@ -71,12 +71,14 @@ NOFLAG = ['-fno-opt-rmemit']
 STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 
 # 1. the switch absent: the pinned stack.
-WANT_OFF_INSNS = 9400
-WANT_OFF_BYTES = 350966
+# S108: the bitmask sweep runs before remat now, so the fold no longer masks
+# one remat site on the stack (9,400 -> 9,374).
+WANT_OFF_INSNS = 9374
+WANT_OFF_BYTES = 350651
 
 # 2. the switch given: the pinned (worse) measurement.
-WANT_ON_INSNS = 9465
-WANT_ON_BYTES = 350418
+WANT_ON_INSNS = 9439
+WANT_ON_BYTES = 350103
 
 # 3. the emitter's own accounting over the corpus.
 WANT_TAKEN = 25

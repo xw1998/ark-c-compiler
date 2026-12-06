@@ -68,20 +68,23 @@ FLAG = ['-fopt-isel2']
 NOFLAG = ['-fno-opt-isel2']
 STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 
-WANT_OFF_INSNS = 9400
-WANT_OFF_BYTES = 350966
-WANT_ON_INSNS = 9250
-WANT_ON_BYTES = 348945
+# S108: the bitmask sweep runs before remat now, so the fold no longer masks
+# one remat site on the stack (9,400 -> 9,374).
+WANT_OFF_INSNS = 9374
+WANT_OFF_BYTES = 350651
+WANT_ON_INSNS = 9230
+WANT_ON_BYTES = 348696
 
-WANT_SITES = 150
-WANT_RULES = {'R1': 36, 'R2': 23, 'R3': 63, 'R4': 28}
+# S108: the complement fold deletes the register copy in six R3 sites.
+WANT_SITES = 144
+WANT_RULES = {'R1': 36, 'R2': 23, 'R3': 57, 'R4': 28}
 # Sites per translation unit (only the units that carry one).
-WANT_TU = {'stm32f4xx_hal.c': 1, 'stm32f4xx_hal_cortex.c': 25,
+WANT_TU = {'stm32f4xx_hal.c': 1, 'stm32f4xx_hal_cortex.c': 24,
            'stm32f4xx_hal_dma.c': 20, 'stm32f4xx_hal_exti.c': 7,
-           'stm32f4xx_hal_flash.c': 10, 'stm32f4xx_hal_flash_ex.c': 19,
+           'stm32f4xx_hal_flash.c': 10, 'stm32f4xx_hal_flash_ex.c': 18,
            'stm32f4xx_hal_gpio.c': 13, 'stm32f4xx_hal_pwr.c': 5,
-           'stm32f4xx_hal_pwr_ex.c': 2, 'stm32f4xx_hal_rcc.c': 34,
-           'stm32f4xx_hal_rcc_ex.c': 8, 'stm32f4xx_ll_utils.c': 3,
+           'stm32f4xx_hal_pwr_ex.c': 2, 'stm32f4xx_hal_rcc.c': 31,
+           'stm32f4xx_hal_rcc_ex.c': 7, 'stm32f4xx_ll_utils.c': 3,
            'system_stm32f4xx.c': 3}
 
 TU_DMA = 'stm32f4xx_hal_dma.c'

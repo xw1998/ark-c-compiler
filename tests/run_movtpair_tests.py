@@ -57,10 +57,13 @@ import run_chainfold_tests as H
 
 failures, skips = [], []
 
-WANT_ON_INSNS = 9911          # the S16 total, `-fopt-birthdest` on
-WANT_ON_BYTES = 367667
-WANT_NOBD_INSNS = 10064        # the same corpus with -fno-opt-birthdest
-WANT_NOBD_BYTES = 369962
+# S108: BASE carries -fopt-bitmask, so the -fopt-birthdest arm is 25 shorter
+# and the -fno-opt-birthdest arm is 25 shorter too (its four extra sites come
+# from the same mask fold, which the birthdest oracle then has to fold).
+WANT_ON_INSNS = 9886          # the S16 total, `-fopt-birthdest` on
+WANT_ON_BYTES = 367376
+WANT_NOBD_INSNS = 10039        # the same corpus with -fno-opt-birthdest
+WANT_NOBD_BYTES = 369671
 WANT_BIRTHDEST_SITES = 153     # S16 attributed 158 renames to the switch
 
 WANT_CORPUS_PAIRS = 102
