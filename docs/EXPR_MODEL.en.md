@@ -12311,3 +12311,182 @@ a source that is dead later in the block, a fair share of them argument shuffles
 cannot be deleted). All three numbers point at alpha-5: only real register allocation
 (birth the result in its destination, carry cross-call values in callee-saved registers)
 can push `mov` / `mem` / `stack` at once. The text level has no room left.
+
+## 115. S115 The last two micro-items at the text level: R6 across BIC, and birthdest generalised (2026-12-06, net -7 instructions / +169 bytes, withdrawn)
+
+### 115.1 Why even try
+
+The three deltas in 114.5 (`mem` +762, `mov` +779, `stack` +262) all point at alpha-5.
+But before touching the IR one thing has to be settled: **is the text level really
+exhausted?** If not, alpha-5 would be followed by a cleanup round here, with the
+measurement basis and the attribution both redone. So the two rules that a re-read of
+the code in 114 showed to be "owed by definition, lost because the guard was written
+too narrowly" were implemented and measured.
+
+### 115.2 The two candidates
+
+1. **`pp_r6_stops()`: a leading `B` is not control flow.** When deciding whether a
+   `PUSH {rX} ... POP {rY}` pair may be rewritten into a register rename, this function
+   treats any mnemonic starting with `B` as blocking. But `BIC`/`BFI`/`BFC` also start
+   with `B`; they are data processing, they do not move control and do not touch sp.
+   The value form very often places a `BIC rD, rD, #imm` (produced by
+   `-fopt-bitmask`) between saving a pointer and restoring it, and this over-broad
+   guard kills every such pair.
+2. **`ark_regbirth_function` Rule A (`-fopt-birthdest`): the source need not be r0.**
+   The rule folds "producer writes rX, then `MOV rD, rX`" into "producer writes rD".
+   The hard-coded r0 is historical: the value form just as often produces
+   `MUL r7, r1, r5` / `MOV r5, r7`. The rule itself does not depend on which register
+   the source is, only on the source being provably dead after the pair.
+
+### 115.3 Pair census (measure the ceiling before touching code)
+
+`tools/_bd2census.py` counts `OP rS, ...` immediately followed by `MOV rD, rS` on the
+final text of the recommended full pipeline:
+
+| Source register | Pairs |
+| --- | ---: |
+| r0 | 42 |
+| r1 | 26 |
+| r5 | 12 |
+| r7 | 11 |
+| r6 | 9 |
+| r2 | 8 |
+| sp | 5 |
+| r8 | 5 |
+| r4 | 4 |
+| r9 | 3 |
+| r11 | 3 |
+| r10 | 1 |
+| **Total** | **129** |
+
+87 pairs have a source other than r0, which looks like 87 instructions. The five sp
+pairs must be excluded: `SUB sp, sp, #40` / `MOV r6, sp` establishes the frame pointer
+and is not a value move. (Folding it into `SUB r6, sp, #40` would leave sp unadjusted
+and collapse the frame.) That is exactly why the new Rule A carries `rs != 13`; it is
+a correctness guard, not defensive noise.
+
+### 115.4 The change
+
+Two hunks, both in `src/backend/arm/backend_arm.c`:
+
+1. `pp_r6_stops()`: `if (mn[0] == 'B') return 1;` becomes
+   `if (mn[0] == 'B' && mn[1] != 'I') return 1;` (after the change `BI*` can only be
+   BIC/BFI/BFC, all data operations; real branches `B`/`Bcc`/`BL`/`BLX`/`BX` still
+   block).
+2. Rule A generalised: `!strcmp(o->op[0], "r0")` becomes
+   `cp_reg(o->op[0], &rs) && rs != 13`; the second
+   `!strcmp(ld_iv[nxt].op[1], "r0")` becomes
+   `cp_reg(ld_iv[nxt].op[1], &rs2) && rs2 == rs`; `rd != 0` becomes `rd != rs`;
+   `rb_dead_after(n, nxt + 1, 0)` becomes `rb_dead_after(n, nxt + 1, rs)`. Every other
+   guard (`rb_single_dest`, `!rb_has_wb`, `rb_pure_dest`, `!rb_mentions_from`,
+   `!rb_narrow(o) || rd <= 7`) is untouched; those are what keep the answer right
+   rather than merely available.
+
+### 115.5 Measurement (95 TU, `-O2`, same basis as 110-114)
+
+| Arm | Instructions | Bytes |
+| --- | ---: | ---: |
+| BASE (no patch) | 9,886 | 367,376 |
+| BASE (patched) | 9,883 | 367,331 |
+| BOTH (no patch, baseline) | 7,362 | 287,353 |
+| BOTH (patched) | 7,355 | 287,522 |
+| BOTH - `-fopt-peep` (patched) | 7,862 | - |
+| BOTH - `-fopt-birthdest` (patched) | 7,447 | - |
+| BOTH - `-fopt-birthdest` - `-fopt-peep` (patched) | 7,901 | - |
+
+How to read it:
+
+- The patch's net effect on the target arm is **-7 instructions and +169 bytes**. Seven
+  instructions moved because most of the 129 pairs are still rejected by
+  `rb_dead_after`, `rb_narrow` or the write-back guard; only a handful actually fold.
+  The byte count went **up** by 169: a few renamed destinations land in registers that
+  need a wider encoding, and what the removed `MOV` saves does not cover it. By either
+  metric the patch is not a gain.
+- The whole `-fopt-birthdest` pass is worth 7,447 - 7,355 = 92 instructions, so the pass
+  itself still pays. But the ceiling it can reach has already been eaten by the r0 half
+  (42 pairs); generalising to other source registers adds single digits. **The ceiling of
+  this rule is "the pairs that pass all the guards", and generalising does not change it.**
+- `-fopt-peep` is worth 507 instructions on this pipeline (7,862 - 7,355), confirming
+  again that peep is the one remaining heavyweight at the text level, and it is already
+  on by default.
+
+### 115.6 Conclusion: withdraw
+
+Per the pre-registration discipline (freeze the criterion first, do not move the goal
+posts afterwards, withdraw on a miss, and a withdrawal means the code goes back):
+
+- -7 instructions / +169 bytes sits in the noise; and letting `B` accept `BI*` widens
+  the decision surface of that pass in exchange for "a few more folds, and more bytes on
+  top". Not worth the complexity;
+- Generalising Rule A is not wrong, but its ceiling is single digits, and it writes a
+  wider contract ("the source can be any register") into a pass that is already hard to
+  audit;
+- The patch was stashed and then dropped; the working tree is byte-identical to
+  `0e35e47`, and `arkcc.exe` is the pre-patch build. This section changes no source.
+
+**The text level is hereby declared exhausted.** Cumulative falsified list across
+110-115 (continuing 105-114): every text-level micro-item, `--reg-top`,
+`-fopt-rstack`, `-fopt-rmemit`, `-fopt-ssaemit`, `-fopt-vemit`, `-fopt-regalloc*`,
+`-fopt-frame`, S9b, `-fopt-armshare`, vreg-on-RM, epilogue sharing, boolean
+materialisation, in-block constant CSE, base hoisting, the S114 post-emit sweep, and
+now the S115 R6/birthdest generalisation.
+
+### 115.7 Appendix: the alpha-5 aiming table (six censuses from this round)
+
+Before starting alpha-5, measure what the remaining 1,737 instructions actually look
+like. Six independent censuses, each with one conclusion:
+
+1. **The per-function gap is highly concentrated.** `tools/_perfunc_gap.py` (armcc
+   fromelf text vs our `.s`) over 186 matched functions: the top 30 account for
+   1,513 / 1,737 ~= **87%**. The head: `HAL_RCC_OscConfig` +208 (336/544),
+   `HAL_DMAEx_MultiBufferStart_IT` +190 (985/1175), `HAL_DMA_IRQHandler` +162
+   (171/333), `HAL_GPIO_Init` +101 (155/256), `HAL_FLASH_IRQHandler` +83 (77/160),
+   `HAL_GPIO_DeInit` +74 (94/168), `HAL_DMA_PollForTransfer` +65 (109/174),
+   `DMA_CheckFifoParam` +51, `HAL_RCC_GetSysClockFreq` +49, `HAL_RCC_ClockConfig` +41,
+   `SystemCoreClockUpdate` +39, `HAL_RCCEx_PeriphCLKConfig` +36, `HAL_RCC_MCOConfig`
+   +35, `HAL_PWREx_ControlVoltageScaling` +31.
+   => This is not "slightly worse everywhere", it is "a handful of init and IRQ
+   functions are far off", and those are exactly the register-configuration-heavy,
+   branch-dense, cross-block codes.
+2. **Frame accesses are only 15%.** Across the corpus there are 1,689 `LDR`/`STR`-class
+   operations; only **250** use sp or the `MOV r6, sp` frame pointer as base, the other
+   1,439 are struct / global pointer dereferences. => The gap is **not** "we spill too
+   much" (that would show up as a high frame share); it is **cross-block redundant
+   memory reads**.
+3. **In-block load CSE has no room.** There are 791 `LDR rD, [rB, #off]`, and an
+   immediate repeat with the same base and offset inside the same block occurs only
+   **3** times. => In-block CSE is worth at most three instructions; it must be
+   cross-block (dominator tree).
+4. **`.arkdata` occurs only 96 times.** Under `--reloc-data` the forced MOVW/MOVT
+   global-address materialisations total 96 (`stm32f4xx_hal_flash.c` 35, `hal.c` 21,
+   `flash_ex.c` 12, `system_stm32f4xx.c` 10, `rcc.c` 8, ...). => Turning them into
+   literal-pool loads caps at -96 and requires reworking the assembler/linker
+   relocation model. Not done.
+5. **Single-register PUSH/POP has no room.** `PUSH {r0}` 49, `{r5}` 2, `{r7}` 3, total
+   54; single-register `POP` 36. => Direct pressure on the `stack` class is small.
+6. **Indirect calls are not the bulk.** `BLX` occurs 9 times corpus-wide, `BL` 173
+   times. => Tail-call / indirect-call work does not address a 1,304-instruction
+   `branch` delta.
+
+All six say one thing: **the remaining 1,737 are structural and only alpha-5 -- real
+register allocation plus cross-block value reuse on RMIR -- can reach them.** Every
+measurable corner of the text level has been swept, and none of them offers a
+hundred-instruction prize.
+
+### 115.8 Next: alpha-5 pre-registration (cross-block redundant load elimination on RMIR)
+
+Landing point: RMIR already carries a `blk` field and `RM_PHI`, so the dominator
+construction exists; `aux & 0x10000` (`IR_AUX_VOLATILE`) identifies volatile;
+`RM_LOADIDX` / `RM_BFLDL` / `RM_STOREIDX` are the depth-1 loads and stores.
+Pre-registered criterion (frozen now, not moved after the run):
+
+- Baseline: BOTH = **7,362 instructions / 287,353 bytes** (S115 withdrawn);
+- Scope: cross-block CSE only for depth-1 `RM_LOADIDX` / `RM_BFLDL` whose `aux` is not
+  volatile and whose base is a parameter / LEA / LOADSYM; key = (base value id, offset,
+  width, signedness);
+- Invalidation: any `RM_STOREIDX` / `RM_BFLDL` writing the base or a possible alias, any
+  `RM_CALL`, and any inconsistent definition before a PHI merge all invalidate
+  (conservative side);
+- Threshold: **>= -200 instructions** (about 11.5% of 1,737) with OFF IS OFF byte-equal,
+  the six existing gates unchanged and the per-TU pin counts not worse;
+- On a miss: withdraw, revert the code, and write a negative-result section.
