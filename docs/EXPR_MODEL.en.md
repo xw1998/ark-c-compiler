@@ -12800,3 +12800,59 @@ Conclusion: the alpha-5 gap is not some "mechanical item not yet done" but a two
 structural problem -- value movement plus the save set; the mechanical items are largely
 exhausted. The next cut proceeds 2 -> (the cross-call sub-problem of 1) -> 3.
 
+### 120. Locating the next cut: the value form "materialise a 0/1 boolean, then test it for zero"
+
+With the literal-pool item zeroed in Section 119, re-measured the candidates across the
+full corpus (BOTH):
+
+- **Frame-slot traffic**: only **194** `[sp,#n]` accesses corpus-wide (of which `LDR/STR
+  [sp]`); under linear scan, "store then immediately reload into the same register" occurs
+  18 times and "duplicate reload of the same slot" 6 times => 24 total, not enough for a
+  cut. (The single function `HAL_RCC_OscConfig` at 58 is an outlier, not the norm.)
+- **Deleting whole `PUSH`/`POP` pairs in leaf functions**: only **9** functions meet the
+  trivial condition "all saved registers unused and no `BL`" (8 exception stubs +
+  `HAL_CORTEX_ClearEvent`), upper bound about 9-18.
+- **`AND`+`CMP` -> `ANDS` (`-fopt-bittest`)**: enabling it saves just **-1** corpus-wide
+  (`rcc_ex`); the AND/CMP bit-test pairs are essentially already eaten by other passes.
+
+What genuinely has scale, and is **new**, is this: **the value form materialises the
+result of a comparison as a 0/1 value and then tests that value for zero.** Typical:
+
+    AND r1, r0, #131072
+    CBZ r1, .L9            ; r1 = (CR & HSIRDY)
+    MOV r0, #1
+    B   .L10
+.L9:
+    MOV r0, #0
+.L10:
+    CBZ r0, .L7            ; test the just-materialised 0/1 for zero
+
+Semantically this is `CBZ r1, .L7` (or `CBNZ` by polarity); the last 6 lines collapse to
+1. Matching the exact shape "`CBZ rC,.LF` / `MOV rD,#1` / `B .LJ` / `.LF: MOV rD,#0` /
+`.LJ: test rD`" across the corpus gives **23 sites** (concentrated in
+`stm32f4xx_hal_rcc.c`, `rcc_ex.c`, `pwr_ex.c`), about 4 instructions each, upper bound
+**~ -92**.
+
+No existing pass reaches it: `-fopt-boolmat` only handles the **IR store/load roundtrip**
+`STORE v / PUSH_VAR v`; `-fopt-bittest` only does `AND`+`CMP` -> `ANDS`; the RMIR emitter's
+`RM_ALU(cc)` `CMP ; Bcc` fold requires "the compare's very next instruction is its
+branch", but here the boolean is defined by **two `MOVI`s in two blocks** (a phi constant)
+and then tested for zero -- neither "single compare immediately followed by a branch" nor
+a bit test.
+
+#### 120.1 Plan (freeze the criterion, then implement)
+
+**Approach**: add a fold in the RMIR layer -- "`t = (c != 0) ? 1 : 0;  if (t)`" ->
+"`if (c)`". Criterion (pre-registered, not moved after the run):
+- **net instructions >= -60, 0 TUs worse, OFF IS OFF (byte-identical when off), six gates
+  unchanged**;
+- fold only the exact shape "two `MOVI` constants 1/0 + exactly one `RM_BR` to the join
+  block in between + the first instruction of the join block branches on the same value +
+  that value has this single use function-wide"; no guessing, no general control-flow
+  rewrite.
+
+If it falls short, withdraw per discipline and record the negative result here. The upper
+bound is ~ -92, so a single cut does not close the gap to armcc (still ~1,645 short), but
+it is the newest "has scale, precisely decidable, gateable" point; take it first, then keep
+looking.
+
