@@ -66,24 +66,24 @@ BEST = ['-fopt-bot2', '-fopt-chainfold', '-fopt-pushpop', '-fopt-addrfold',
         '-fopt-spill']
 
 # S108: BEST carries -fopt-bitmask in BASE, so every arm is 87 shorter.
-WANT_OFF_INSNS = 7770
-WANT_OFF_BYTES = 297877
-WANT_ON_INSNS = 7708
-WANT_ON_BYTES = 296943
+WANT_OFF_INSNS = 7621
+WANT_OFF_BYTES = 293346
+WANT_ON_INSNS = 7565
+WANT_ON_BYTES = 292502
 
-WANT_FUSED = 62
-WANT_ANDS = 62
+WANT_FUSED = 56
+WANT_ANDS = 56
 
 # Translation units the pass touches: insns off -> on.
 WANT_TU = {
-    'stm32f4xx_hal_dma.c': (1129, 1122),
-    'stm32f4xx_hal_exti.c': (311, 306),
-    'stm32f4xx_hal_flash.c': (575, 567),
-    'stm32f4xx_hal_flash_ex.c': (520, 513),
-    'stm32f4xx_hal_pwr.c': (192, 188),
-    'stm32f4xx_hal_pwr_ex.c': (171, 169),
-    'stm32f4xx_hal_rcc.c': (1202, 1182),
-    'stm32f4xx_hal_rcc_ex.c': (502, 493),
+    'stm32f4xx_hal_dma.c': (1116, 1109),
+    'stm32f4xx_hal_exti.c': (295, 292),
+    'stm32f4xx_hal_flash.c': (574, 566),
+    'stm32f4xx_hal_flash_ex.c': (510, 503),
+    'stm32f4xx_hal_pwr.c': (190, 186),
+    'stm32f4xx_hal_pwr_ex.c': (170, 169),
+    'stm32f4xx_hal_rcc.c': (1167, 1147),
+    'stm32f4xx_hal_rcc_ex.c': (469, 463),
 }
 
 # --- fixtures --------------------------------------------------------------

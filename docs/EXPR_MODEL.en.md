@@ -12067,3 +12067,152 @@ in `tests/run_fullopt_tests.py`, `tests/run_bittest_tests.py`,
   layer.
 - The `MOV` +40 and `PUSH`/`POP` remainder is still 110's "value moves" bucket and
   needs the alpha-5 full register allocator; that is out of this section's range.
+
+## 113. S113 The value form's register pool grows from 8 to 10: cross-call analysis and parallel copies (2026-12-06, net -143 / -5,009 bytes)
+
+### 113.1 Price the four small items first, then do none of them
+
+112 left three to-dos (epilogue sharing, boolean materialisation, in-block constant
+CSE) plus an earlier one (base hoisting). Before implementing anything, we took a
+census on the recommended full pipeline (95 TU / 212 functions):
+
+| Item | Instructions saved | Note |
+| --- | ---: | --- |
+| Epilogue sharing (several returns share one epilogue) | 45 | doable at the text level, but reorders `POP`/`B` and `.loc` |
+| Boolean materialisation removal | 3 | `-fopt-boolmat` already took the rest |
+| In-block constant CSE (same pool literal re-loaded in the same block) | 22 | of 742 pool loads, 8 same-register repeats and 22 other-register ones |
+| Base hoisting (`base + off` folded only after hoisting base) | 53 | needs liveness; unsafe at the text level |
+
+Together 123 instructions, under 1.7% of the corpus's 7,362, and all four are
+**text-level rewrites without liveness information** (sharing an epilogue moves
+control flow; constant CSE must prove no write between the two loads).
+`-fopt-litpool` is already on by default in BASE; the remaining 22 are "the same
+constant re-loaded after different values overwrote the register in another block"
+and only a real register allocator can remove them. So all four are ruled out and
+this round goes to the direction 112 pointed at in its last line.
+
+### 113.2 Run the destructive ceiling experiment before choosing a step
+
+First push the pool all the way -- `{r4..r11, r0..r3}` in full, every scratch moved
+to r12 -- and measure the ceiling:
+
+| Arm | Instructions | vs the 8-register pool |
+| --- | ---: | ---: |
+| Recommended full pipeline (8-register pool) | 7,505 | -- |
+| Recommended full pipeline (12-register pool, destructive) | **7,269** | **-236** |
+| Forced rmemit (8-register pool) | 8,972 | -- |
+| Forced rmemit (12-register pool, destructive) | **8,124** | **-848** |
+
+The ceiling is attractive, but this version cannot be taken directly:
+`RM_LOADIDX` / `RM_STOREIDX` / `RM_TRUNC` each need **three different registers**,
+and r12 alone cannot be two scratches; and r0-r3 are caller-saved, so any value
+living across a `BL` must be spilled at the call site, which only costs more. So
+this section takes the smallest variant that stands up.
+
+### 113.3 This section's variant: a 10-register pool, scratch back on r2/r3, constant temp on r12
+
+- Pool = `{r4, r5, r6, r7, r8, r9, r10, r11, r0, r1}` (`RME_NREG` 8 -> 10);
+- The value form's scratch uses **r2 / r3** (outside the pool); the constant temp,
+  the `MOD` tmp and the `rme_def_reg` fallback all use **r12** (`F.tp = 12`) --
+  r12 is the only general register outside the pool and is never a value live
+  across a call;
+- The prologue/epilogue push and pop only callee registers (r4-r11 + lr); r0/r1
+  never enter the save list.
+
+Correctness rests on three pillars:
+
+1. **Cross-call analysis `cross[]`.** `rme_alloc` first computes each value's live
+   interval `[defpos, lastuse]`, then walks the `RM_CALL` instructions: if a call
+   falls inside the interval, `cross[v] = 1`. A `cross` value may only land on a
+   callee-saved register; otherwise r0/r1 are preferred, saving push/pop and
+   `MOV`. Victim selection also skips low registers for cross-call values, so a
+   cross-call value is never kicked into r0/r1 and then spilled at the call.
+   Because `rme_liveness` already stretches every interval to the live-in/live-out
+   block boundary, a loop-carried value's interval covers the whole loop, so the
+   test stays conservative for loops.
+2. **Parameter homes and call arguments must be copied in parallel.** An ordered
+   `param0->r1; param1->r0` sequence would clobber the first. Leaf and non-leaf
+   both go through `rme_parcopy`, breaking cycles with r12. `RM_CALL`'s register
+   arguments are likewise collected into `ad[]/as_[]` and moved in one parallel
+   step, with spilled and constant arguments emitted separately. After `BL`, if
+   the result's home is already r0, no `MOV r0, r0` is emitted.
+3. **Save/restore holds callee registers only.** Both `rme_save_list` and
+   `save_words` in `ark_rmemit_function` filter on `pool[i] > 3`, so the push list
+   and the stack frame size agree.
+
+### 113.4 Measurements (nine arms, 95 TU, `-O2`, same accounting as 110-112)
+
+| Arm | Instructions | Bytes | vs 112 |
+| --- | ---: | ---: | ---: |
+| stack (= value form off, unchanged) | 9,374 | 350,651 | 0 |
+| stack + `-fopt-rmemit` | **9,430** | **349,912** | -9 / -191 |
+| stack + `-fopt-ssaemit` | **8,829** | **329,290** | -45 / -1,602 |
+| stack + `-fopt-bot2` | **7,882** | **301,041** | -143 / -4,387 |
+| best9 (= fullopt OFF) | **7,621** | **293,346** | -149 / -4,531 |
+| best9 + `-fopt-logbranch` | **7,440** | **288,459** | -151 / -4,960 |
+| best9 + `-fopt-isel2` | **7,546** | **292,288** | -143 / -4,611 |
+| best9 + both (recommended full pipeline) | **7,362** | **287,353** | -143 / -5,009 |
+| best9 + `-fopt-bittest` | **7,565** | **292,502** | -143 / -4,441 (`ANDS` 56) |
+
+Ratio to armcc: 7,362 / 5,625 = **1.309x** (1.334x at 112). The `stack` arm did not
+move a single instruction, and `-fno-opt-rmemit` differs on 0 units of the corpus,
+so OFF IS OFF holds.
+
+### 113.5 Why ten registers buy -143 and not the destructive version's -236
+
+In the destructive version r2/r3 are also in the pool, and two extra short-lived
+registers swallow a lot of intermediate values; this section hands r2/r3 back to
+scratch (the three-operand RMIR forms need them) and only adds r0/r1. But r0/r1
+must be spilled the moment a value lives across a `BL`, and in the PA corpus almost
+every value's interval crosses a call (configuration functions such as
+`HAL_RCC_OscConfig` especially), so `cross[]` blocks most of the gain. What is left
+comes from two places: the callee save list shrinking from ten words to eight
+(shorter `push`/`pop`), and short-lived values that do not cross a call staying in
+r0/r1 and saving a `MOV`. The roughly 93-instruction gap to the destructive version
+is exactly the "r2/r3 always available" part, whose price is redesigning the three
+RMIR forms. That is the alpha-5 full register allocator, out of this section's
+range.
+
+### 113.6 Per-TU pins
+
+`test-fullopt` (both - off, corpus net -259): `stm32f4xx_hal_rcc.c` -106,
+`stm32f4xx_hal_dma.c` -32, `ll_utils` -24, `rcc_ex` -22, `gpio` -20, `exti` -17,
+`flash` -16, `dma_ex` -9, `flash_ex` -8, `pwr` -4, `pwr_ex` -1; the other 84 TU did
+not move a single instruction.
+
+`test-bittest` (off -> on) 8 items: `dma` 1,116->1,109, `exti` 295->292,
+`flash` 574->566, `flash_ex` 510->503, `pwr` 190->186, `pwr_ex` 170->169,
+`rcc` 1,167->1,147, `rcc_ex` 469->463.
+
+`test-orphanframe` (`-fopt-stackframe` off -> on, net -20): `dma` 1,117->1,116,
+`dma_ex` 1,259->1,254, `flash` 576->574, `flash_ex` 511->510, `gpio` 520->515,
+`msp` 23->22, `pwr` 192->190, `rcc` 1,168->1,167, `ll_utils` 416->414; across the
+corpus `SUB sp` 29 and `ADD sp` 65.
+
+### 113.7 Verification
+
+- Semantics: all 18 unicorn fixtures of `test-rmemit` pass (both arms leaving the
+  same RAM, refused shapes byte-identical, positive control, crop refusal);
+  `-fno-opt-rmemit` and the `stack` arm are byte-identical.
+- A full-corpus text scan (recommended pipeline): **0 `MOV rX, rX`**; the value
+  form's prologue/epilogue `PUSH`/`POP` lists **never contain r0-r3** -- the same TU
+  has the identical `PUSH {r0}` count (9) with `-fopt-bot2` on and off, so those are
+  the text pipeline's own single-register saves, not the value form's.
+- Gates: `test-rmemit` / `test-ssaemit` / `test-bot2` / `test-fullopt` /
+  `test-bittest` / `test-orphanframe` / `test-rmir` all green (pins re-pinned to the
+  table above; `test-ssaemit`'s "the fifth word lands at `[sp,#N]`" check now
+  derives `N` from the `PUSH` list length, since r0/r1 no longer enter the frame and
+  every slot shifted two words).
+
+### 113.8 Conclusion and next step
+
+- Value-form pool 8 -> 10: recommended pipeline 7,505 -> **7,362** (-143), ratio
+  1.334x -> **1.309x**;
+- The two hard gates to a 12-register pool are now located: the three-operand RMIR
+  forms (`LOADIDX`/`STOREIDX`/`TRUNC`) need two scratches, and r0-r3 are
+  caller-saved -- both require reshaping the IR and belong to the alpha-5 full
+  register allocator, which this section does not attempt;
+- The four text-level items (epilogue sharing 45 / boolean materialisation 3 /
+  in-block constant CSE 22 / base hoisting 53) total 123 instructions, under 1.7%,
+  and all lack liveness information; they are ruled out with the numbers recorded in
+  113.1.

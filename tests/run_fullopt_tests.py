@@ -21,12 +21,12 @@ a function, and still computes the same answers.  That is this gate.
 The pipeline pinned here is the one the S-series reports its totals on:
 
     H.BASE (31 text switches) + S17 BEST (9 switches)
-      = 40 switches  -> 7,770 instructions / 297,877 bytes
-    + -fopt-logbranch            -> 7,591 / 293,419   (-179 / -4,458)
-    + -fopt-isel2                -> 7,689 / 296,899   ( -81 /   -978)
-    + both                       -> 7,505 / 292,362   (-265 / -5,515)
+      = 40 switches  -> 7,621 instructions / 293,346 bytes
+    + -fopt-logbranch            -> 7,440 / 288,459   (-181 / -4,887)
+    + -fopt-isel2                -> 7,546 / 292,288   ( -75 / -1,058)
+    + both                       -> 7,362 / 287,353   (-259 / -5,993)
 
-The two do not add up exactly (179 + 81 = 260, the pair saves 265): the five
+The two do not add up exactly (181 + 75 = 256, the pair saves 259): the three
 extra instructions are sites where logbranch's new control flow exposes an
 isel2 shape that the value form did not have.  That is why the joint number is
 pinned as a measurement and not derived.
@@ -68,24 +68,24 @@ ISEL = ['-fopt-isel2']
 BOTH = LOGB + ISEL
 NOBOTH = ['-fno-opt-logbranch', '-fno-opt-isel2']
 
-WANT_OFF = (7770, 297877)
-WANT_LOGB = (7591, 293419)
-WANT_ISEL = (7689, 296899)
-WANT_BOTH = (7505, 292362)
+WANT_OFF = (7621, 293346)
+WANT_LOGB = (7440, 288459)
+WANT_ISEL = (7546, 292288)
+WANT_BOTH = (7362, 287353)
 
 # Every TU the pair changes, and by how much.  Nothing else may move.
 WANT_TU = {
-    'stm32f4xx_hal_rcc.c': -104,
+    'stm32f4xx_hal_rcc.c': -106,
     'stm32f4xx_hal_dma.c': -32,
-    'stm32f4xx_ll_utils.c': -26,
-    'stm32f4xx_hal_rcc_ex.c': -25,
+    'stm32f4xx_ll_utils.c': -24,
+    'stm32f4xx_hal_rcc_ex.c': -22,
     'stm32f4xx_hal_gpio.c': -20,
-    'stm32f4xx_hal_exti.c': -19,
+    'stm32f4xx_hal_exti.c': -17,
     'stm32f4xx_hal_flash.c': -16,
     'stm32f4xx_hal_dma_ex.c': -9,
     'stm32f4xx_hal_flash_ex.c': -8,
     'stm32f4xx_hal_pwr.c': -4,
-    'stm32f4xx_hal_pwr_ex.c': -2,
+    'stm32f4xx_hal_pwr_ex.c': -1,
 }
 WANT_SAVED = sum(WANT_TU.values())
 

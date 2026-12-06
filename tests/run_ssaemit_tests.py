@@ -77,8 +77,8 @@ WANT_OFF_INSNS = 9374
 WANT_OFF_BYTES = 350651
 
 # 2. the switch given: the pinned (worse) measurement.
-WANT_ON_INSNS = 8874
-WANT_ON_BYTES = 330892
+WANT_ON_INSNS = 8829
+WANT_ON_BYTES = 329290
 
 # 3. the emitter's own accounting over the corpus.
 WANT_TAKEN = 147
@@ -481,8 +481,9 @@ def main():
         # The four fixtures above only prove the answers agree; a refusal
         # would agree too.  This one reads the 6-parameter function's text:
         # it must differ from the incumbent -- and the value form must load
-        # its fifth word from the frame the prologue built (ten pushed
-        # words, so slot 4 is at [sp, #40]).
+        # its fifth word from the frame the prologue built: the offset must be
+        # four bytes per pushed word (S113 let r0/r1 join the pool, so two
+        # parameters now stay where they arrive and the push list is shorter).
         import re as _re
         body = ('int h(int x){return x*2;} '
                 'int f(int a,int b,int c,int d,int e,int f6)'
@@ -497,8 +498,12 @@ def main():
         fb = sections(b).get('f', '') if b else ''
         check(bool(fa) and bool(fb) and fa != fb,
               'a five-argument function is now taken by the value form')
-        check(bool(_re.search(r'LDR r\d+, \[sp, #40\]', fb)),
-              'the fifth word is homed from the caller stack at [sp, #40]')
+        _m = _re.search(r'PUSH \{([^}]*)\}', fb)
+        _pushed = len([x for x in _m.group(1).split(',') if x.strip()]) if _m else 0
+        check(_pushed > 0 and
+              bool(_re.search(r'LDR r\d+, \[sp, #%d\]' % (4 * _pushed), fb)),
+              'the fifth word is homed from the caller stack at [sp, #%d]'
+              % (4 * _pushed))
 
         # --- 6: cropped out, refused -------------------------------------
         print('--- crop -DARKCC_FEATURE_SSA_EMIT=0')
