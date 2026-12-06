@@ -12748,3 +12748,55 @@ The next cut moves to items 1, 4, 5 of 117.2, i.e. **instruction-selection quali
 - **Emission shape (`UBFX`/`BIC`+`ORRS`/shifted operand/`SUBS` setting flags/`TST`,
   tens each).**
 
+### 119. Re-checking `MOVW`/`MOVT` +269: the literal pool is already running, the residue cannot be cut
+
+Item 1 of Section 117.2 ranked "`MOVW`+`MOVT` -> literal pool (~+269)" first, on the
+grounds that "§115.7 rejected it at 96 sites, the measured number is now 269, so reopen".
+On re-check the premise does not hold: **`-fopt-litpool` is already on by default inside
+`BASE`**, and the alpha-5 BOTH baseline (`BASE` + the 11 S-line switches) has carried it
+all along. Measured (95 TUs, BOTH on, `-fno-opt-litpool` off):
+
+| Arm | Instr | Bytes |
+|---|---|---|
+| litpool off | 8,693 | 302,277 |
+| litpool on (= baseline) | **7,362** | 286,593 |
+
+So the literal pool now contributes **-1,331 instructions / -15,684 bytes** (73 TUs
+improved, 17 worse, strongly positive net). The 269 `MOVW`/`MOVT` that Section 117 saw
+are the residue litpool **cannot** eat, composed of:
+
+- **Lone `MOVW` (65)**: a constant in `0x100..0xFFFF`. One `MOVW` and one literal-pool
+  `LDR` are both one instruction; pooling it only adds 4 bytes per constant, with no
+  instruction change => **nothing to save**.
+- **`MOVW`+`MOVT` pairs (102 pairs = 204 instructions)**: all are **`.arkdata`
+  linker-patched pairs** for a relocatable address (e.g. `MOVW r5,#0 / MOVT r5,#8192` =
+  `0x20000000`, the RAM base). The `--reloc-data` model has the linker patch the two
+  halfwords separately, so the pair must stay a pair: `tests/run_litpool_tests.py`
+  asserts such `arkdata` pairs are **byte-identical**, and litpool refuses them by
+  design. Turning them into "one `.text` pool word with an `R_ARM_ABS32` relocation plus
+  a single `LDR`" would need a new assembler/linker path for in-code-section ABS32
+  relocations -- a large change worth only 102 instructions (1.4% of the 1,737) and it
+  would overturn that gate's premise => **not done**.
+
+#### 119.1 Conclusion: item 1 goes to zero, re-rank
+
+Item 1 of 117.2 is **struck from the next-cut list**: the literal pool is implemented and
+running (-1,331), and the 269-instruction residue cannot be cut in instruction count under
+the current relocation model. What remains movable:
+
+1. **`LDR +700` / `MOV +510` / `STR +215`**: value movement and pointer dereference.
+   "Redundant loads" is worth only 20 (S116) and "constant residency" only 14 (S118).
+   What is left is **cross-call value residency**, bounded by the linear-scan allocator's
+   pressure ceiling (the callee save set eats the gain) -- the deep end.
+2. **`PUSH`/`POP +262`**: each `PUSH`/`POP` is one instruction (independent of how many
+   registers it saves), so the only saving is to make the **whole `PUSH`/`POP` pair
+   disappear**. Corpus-wide, 64 leaf functions without a `BL` still carry `PUSH`/`POP`
+   (8 of them are exception stubs whose body is 2 instructions -- `PUSH {r5,r6,r7,lr}`
+   then `B .`). Removing the entire save pair for leaf functions has an upper bound of
+   about 128 instructions. This is the next measurable cut with a clear bound.
+3. **`AND +184` / `CBZ +109` / `ANDS`+`BLS` +72**: emission shape, tens each.
+
+Conclusion: the alpha-5 gap is not some "mechanical item not yet done" but a two-layer
+structural problem -- value movement plus the save set; the mechanical items are largely
+exhausted. The next cut proceeds 2 -> (the cross-call sub-problem of 1) -> 3.
+
