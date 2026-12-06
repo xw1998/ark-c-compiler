@@ -11559,3 +11559,142 @@ and its register. Its armcc counterpart is the single `BIC r0, r0, #0x10000` arm
 used to need two instructions and a register. But the text-pass profit is essentially exhausted here
 (two sites cannot fold), so the remaining gap has to come from alpha-5's global register allocation
 and 16-bit instruction selection.
+
+## 109. S109 Two finished switches enter the recommended full pipeline: `-fopt-logbranch` + `-fopt-isel2` (2026-12-06, net -259)
+
+### 109.1 Symptom and root cause
+
+S105's `-fopt-logbranch` (a condition branch tests the operands of `&&` / `||` / `!` directly
+instead of materialising a 0/1 value and testing it again) and S54's `-fopt-isel2` (in-place
+instruction selection, deleting the one instruction a bad shape leaves behind) were both finished,
+both had their own gates, and both defaulted to off. Neither had ever been part of the measurement
+pipeline: the pipeline every S-series total is reported on is
+
+    BASE (31 text switches) + S17 BEST (9 switches) = 40 switches
+
+The two switches were not in it, so their individual savings (-177 / -79) never appeared in any
+total table and were never verified jointly: one changes control flow at the IR layer, the other
+changes instruction shapes at the text layer, and each gate can only prove "it does nothing when
+off", never "the two compose without breaking each other".
+
+This is an unpaid invoice for something already implemented and never wired in, not a missing
+feature. So this step adds no code: it wires the two switches into the recommended pipeline and
+pins the joint claim with one gate.
+
+### 109.2 The pre-registered criterion
+
+On the 40-switch pipeline, turning both on had to satisfy all three of the following, or the
+wiring would be withdrawn:
+
+1. the 95 TUs lose **>= 150 instructions** in total, and the encoded byte count does not grow;
+2. per TU: **no translation unit gets longer**;
+3. OFF IS OFF: `-fno-opt-logbranch -fno-opt-isel2` is **byte-identical** to the 40-switch arm.
+
+The threshold is 150 rather than 177 or 256 because the two switches could in principle cancel each
+other out (isel2 deletes exactly the bad shapes that logbranch's new control flow exposes), so the
+criterion has to tolerate a fair amount of cancellation. In practice there was no cancellation, and
+the pair saved three more instructions than the sum.
+
+All three hold: **7,817 -> 7,558 (-259 instructions)**, bytes **298,952 -> 293,530 (-5,422)**,
+eleven TUs change and none grows, and OFF IS OFF holds byte for byte.
+
+### 109.3 The four totals
+
+| Pipeline | Instructions | Bytes | vs 40 switches |
+| --- | ---: | ---: | ---: |
+| BASE + BEST (40 switches) | 7,817 | 298,952 | - |
+| + `-fopt-logbranch` | 7,640 | 294,527 | -177 / -4,425 |
+| + `-fopt-isel2` | 7,738 | 298,003 | -79 / -949 |
+| + both | **7,558** | **293,530** | **-259 / -5,422** |
+| + both off (`-fno-...` x2) | 7,817 | 298,952 | 0 / 0 (identical) |
+
+Byte counts are always the UTF-8 encoded length (Python's `len(str)` counts characters, which
+undercounts slices carrying Chinese comments; the early readings fell into exactly that trap).
+
+### 109.4 Per-TU deltas (only these eleven move)
+
+| TU | Instruction delta |
+| --- | ---: |
+| stm32f4xx_hal_rcc.c | -98 |
+| stm32f4xx_hal_dma.c | -32 |
+| stm32f4xx_ll_utils.c | -26 |
+| stm32f4xx_hal_rcc_ex.c | -25 |
+| stm32f4xx_hal_gpio.c | -20 |
+| stm32f4xx_hal_exti.c | -19 |
+| stm32f4xx_hal_flash.c | -16 |
+| stm32f4xx_hal_dma_ex.c | -9 |
+| stm32f4xx_hal_flash_ex.c | -8 |
+| stm32f4xx_hal_pwr.c | -4 |
+| stm32f4xx_hal_pwr_ex.c | -2 |
+| total (84 TUs unchanged) | **-259** |
+
+### 109.5 Why the joint number is 259, not 256
+
+177 + 79 = 256, and the joint measurement is 259, three instructions better. This is not noise but
+order coupling: logbranch turns "materialise 0/1, then `CMP #0` plus a conditional branch" into a
+pair of jumps of different lengths, and three sites in that new control flow are exactly the bad
+shapes isel2 recognises (a redundant register copy immediately followed by the one instruction that
+uses it), whereas under the value form those three sites are `MOV #0/#1`, which isel2 does not
+recognise. The three sites have not been identified one by one this round.
+
+The joint number is therefore **pinned as a measurement**, never derived from the single-switch
+numbers, and nobody may later "correct" the gate to 256 while touching these two switches.
+
+### 109.6 Gates
+
+New `tests/run_fullopt_tests.py` (15 checks, all green):
+
+1. OFF IS OFF: `-fno-opt-logbranch -fno-opt-isel2` is byte-identical to the 40-switch arm (0 files differ);
+2. the 40-switch arm emits 7,817 / 298,952;
+3. `+logbranch` emits 7,640 / 294,527;
+4. `+isel2` emits 7,738 / 298,003;
+5. `+both` emits 7,558 / 293,530;
+6. no translation unit gets longer;
+7. exactly these eleven TUs change, each by its pinned amount;
+8. the per-unit deltas add up to -259;
+9. the sabotaged source and the real one give different answers in the Python oracle (124 vs 24);
+10. all four arms (off / logbranch / isel2 / both) run to completion;
+11. the four arms return the same value and the same 256-byte RAM snapshot;
+12. the returned value equals the one recomputed independently from the C source (124);
+13. the sabotaged fixture returns its own value (24), proving the harness can see a lost assignment;
+14. a build with `-DARKCC_FEATURE_OPT_LOGBRANCH=0` refuses `-fopt-logbranch` by name (C3900U);
+15. a build with `-DARKCC_FEATURE_OPT_ISEL2=0` refuses `-fopt-isel2` by name (C3900U).
+
+Checks 9 and 13 guard against a false green: with a single-answer oracle, the first twelve could all
+pass while every arm is wrong in the same way. The fixture `classic(v)` covers `&`, a masked
+equality, `&&`, `||`, `!`, the conditional operator and `switch`; `main` runs twelve rolling rounds
+and compares only `& 0xFF`, and the sabotage sits in the `!(v & 0x100)` branch (`r += 5` becoming
+`r += 55`) - the only branch that both fires on the current inputs and changes exactly one place.
+
+No existing gate is touched: `H.PASSES` / `H.BASE` are referenced by 24 gates, and changing them
+would invalidate 24 sets of readings at once. This step instead adds a standalone gate and a
+standalone document that own the joint claim.
+
+### 109.7 Reproducing
+
+```
+env -u PYTHONPATH python -X utf8 tests/run_fullopt_tests.py --arkcc ./arkcc.exe
+arkcc.exe -target arm -O2 -mcpu Cortex-M4 -S ... \
+    -fopt-bot2 -fopt-chainfold -fopt-pushpop -fopt-addrfold -fopt-remat \
+    -fopt-deadblk -fopt-brclean -fopt-ldhoist -fopt-spill \
+    -fopt-logbranch -fopt-isel2
+```
+
+(`...` stands for the 31 switches of `BASE`, listed as `PASSES` and `S16` in
+`tests/run_chainfold_tests.py`.)
+
+### 109.8 Attribution and next step
+
+This step invents no mechanism; it collects money already paid. It also confirms one thing: **the
+text layer is saturated**. The six survey rounds that preceded this step measured all five text-layer
+families to the end - of 411 opportunities for a repeated in-function literal load only 3 were
+actually removable; renaming literal consumers to callee-saved registers has a conservative ceiling
+of 147 (357 aggressive, but it requires widening the prologue, exactly the path `RA_MODEL.md` 11.8
+withdrew under a frozen criterion); the residual boolean materialisation is about 43; the residual
+value-stack `PUSH`/`POP` about 92; and `__aeabi_lmul` appears twice.
+
+Of the remaining 1,933 instructions (7,558 vs armcc 5,625, 1.34x), the bulk is `LDR` +782 (literal
+391 vs 764), `MOV` +744, `AND` +245, `STR` +240, `PUSH`/`POP` +262 and `MOVT` +102. These are
+questions of register count and addressing mode, not of text patterns: only alpha-5 (the expression
+evaluation model plus full register allocation plus 16-bit instruction selection) can eat them.
+`RA_MODEL.md` section 10 already fixes alpha-5's entry point, and that is where work goes next.
