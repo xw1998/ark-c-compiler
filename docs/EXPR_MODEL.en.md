@@ -13094,3 +13094,52 @@ values were one register short of staying in a register; at ten registers,
 another pair only reshuffles spill victims and nets out near zero.  Another
 1,000 instructions needs the **live ranges themselves** to change (residency
 across statements, splitting at call points), not more slots.
+
+### 124. S124 Pre-registered survey of IR-level redundant-load CSE: nine sites in the whole corpus, withdrawn
+
+After 122.3 pushed the remaining 1,644 instructions onto the allocator, one hypothesis
+was left: the same address being loaded over and over.  Non-literal `LDR` is 915 against
+armcc's 588 (+327), and only 103 of ours are `LDR [sp,#n]` against 6.  If half of that
++327 were "the value is already in a register but it is read from memory again", a
+block-local (or dominator-tree) load CSE at the IR level would win a hundred instructions
+outright.  This section surveys the shape first and, per the discipline, freezes the
+criteria before deciding whether to implement anything.
+
+#### 124.1 Criteria (frozen first)
+
+Net >= -60 instructions, 0 TUs worse, OFF IS OFF, the six gates unchanged.  Implement
+only if that is met.
+
+#### 124.2 Two surveys (BOTH pipeline, 95 TUs / 7,362 instructions)
+
+The whole corpus assembly is scanned per function and per basic block (a block ends at a
+label, a branch, `PUSH` or `POP`):
+
+| Survey | Test | Sites |
+| --- | --- | ---: |
+| Loose | the value of the same `(base register, immediate offset)` is still live in some register, and it is loaded again | **12** |
+| Strict | same block, same destination register, same `(base, offset)`, no `STR`/`BL`/branch in between | **9** |
+
+Loose detail: `r12` 8, `r7` 2, `r1` 1, `r5` 1.  The strict survey -- the one where an
+`LDR` could be deleted without adding a `MOV` -- is nine sites across 95 translation
+units.
+
+#### 124.3 Verdict: withdrawn
+
+9 < 60, so **the load CSE is withdrawn and not implemented**.  Neither block-local nor
+dominator-tree form has anything to bite on: it is not that the cross-block case is
+missing, it is that there is no duplicate load inside a block at all.
+
+#### 124.4 What the negative result says the +327 really is
+
+Not "a value already in a register read from memory again" but "a value that was never
+kept in a register": every use reloads it from its frame slot or from memory.  That is a
+function of live-range length and pool size, and it points at the same root cause as 122
+(the 249 argument/return copies are constrained by source registers that stay live) and
+123 (a 10 -> 12 pool only reshuffles spill victims).  **No form of load CSE has material
+in this corpus**, so the density line (alpha-5 catching armcc) ends here: the mechanical
+cuts are all disproved, and going further means replacing the allocator (graph colouring
+/ call-site splitting), which is another order of engineering and out of scope for this
+round.
+
+The survey scripts were one-off shape statistics and are not checked in.
