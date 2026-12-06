@@ -11865,3 +11865,69 @@ spill is `PUSH {r0}` 49 + `POP {r0}` 19 + `POP {r1}` 17 = **85 instructions**, a
 four-level stack can recover at most that much.  The 1,000-instruction bulk sits on
 frame slots, so the first slice has to include "locals and temporaries stop going to
 the frame one by one" or it only delivers <=85 (<=1.1%).
+
+## 111. Sensitivity of the recommended pipeline: the six existing register arms, measured
+
+### 111.1 Why this was measured
+
+Once S110 had split the gap into "memory traffic plus value moves = 84%", the open
+question was whether the six register-related routes already in the tree
+(`--reg-top`, `-fopt-rstack`, `-fopt-rmemit`, `-fopt-ssaemit`, `-fopt-vregemit`,
+`-fopt-regalloc`) are "not wired into the pipeline" or "wired in and useless".
+This section puts all six on top of the recommended full pipeline (12 flags,
+baseline 7,558 / 292,770) and measures them.  The only criterion is instruction
+and byte count.
+
+### 111.2 The matrix (95 TUs, `-O2`, same counting rule as 110)
+
+| Arm | Instructions | Bytes | Delta vs baseline |
+| --- | ---: | ---: | ---: |
+| Recommended full pipeline (baseline) | 7,558 | 292,770 | -- |
+| `--reg-top` | 9,541 | 335,218 | **+1,983 / +42,448** |
+| `--reg-top -fopt-rstack` | 9,487 | 334,437 | +1,929 / +41,667 |
+| `-fopt-rmemit` | 8,972 | 326,075 | +1,414 / +33,305 |
+| `-fopt-ssaemit` | 8,972 | 326,208 | +1,414 / +33,438 |
+| `-fopt-vemit` | 7,581 | 292,809 | +23 / +39 |
+| `-fopt-regalloc` | 7,558 | 292,770 | **0 / 0** (not one slot taken) |
+| `-fopt-regalloc-near` | 7,561 | 293,272 | +3 / +502 |
+| `-fno-opt-frame` (one flag removed) | 7,551 | 292,641 | **-7 / -129** |
+| `-fno-opt-vreg` (one flag removed) | 8,649 | 319,197 | **+1,091 / +26,427** |
+
+### 111.3 Three readings
+
+1. **`-fopt-vreg` is the single largest earner in the whole pipeline (1,091
+   instructions, 14.4%)**.  It hoists repeated frame-slot `LDR`s into cache
+   registers and rewrites their consumers; turn it off and 110's "84% is memory
+   traffic" becomes "96% is memory traffic".  That is the limit of value
+   residency at the text layer.
+2. **All three whole-function register machines (rmemit / ssaemit / reg-top) are
+   worse than the text pipeline**, and not because the text passes do not run:
+   the SSA arm already jumps to `arm_rm_text_opts` and runs the shared passes.
+   They lose on **allocation quality** -- each writes its own prologue, the pool
+   is only r4-r11, and values still spill across blocks.  That is not a tuning
+   problem; 76.9 already recorded the verdict.
+3. **`-fopt-regalloc` is the identity transform on this pipeline** (7,558 ->
+   7,558, bytes included).  The reason is not its cost model: it only recognises
+   `LDR r0, [r6, #off]` / `STR r0, [r6, #off]`, and `-fopt-vreg` runs first,
+   already hoisting every hoistable slot and rewriting the access to `MOV`.  The
+   two are two generations of the same idea, and vreg is the later one.
+
+### 111.4 One flag with negative value
+
+`-fopt-frame` (rewrite `[r6,#n]` to `[sp,#n]`, drop `MOV r6, sp`) is **7
+instructions and 129 bytes worse** on the recommended pipeline: the saved
+`MOV r6, sp` does not pay for making every sp-relative slot invisible to
+`-fopt-vreg`, which only matches an r6 base.  It is kept for now because the
+published numbers must not move silently; the reading is recorded here and
+whether to drop it from the recommended pipeline is decided together with 111.5.
+
+### 111.5 Conclusion and next step
+
+- The text layer is exhausted: every remaining single item is below 100
+  instructions, and they overlap (110.5's four items plus this section's 7).
+- Going further needs exactly one thing: **a real register-machine emitter**,
+  against the same F1-F5 of 110.7, and it must first fix the PHI edge-copy hole
+  recorded in 76.11 -- value form emits no edge copies at a join, so the whole
+  function is refused, coverage cannot grow, and no allocator quality can help.
+- Until then there is no shortcut to beating armcc: of the 1,344-instruction
+  gap, everything the text layer can take has been taken.
