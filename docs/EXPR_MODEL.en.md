@@ -12587,3 +12587,62 @@ blocks.
 => The next cut moves to **full register allocation / cross-block value residency** (the
 second alpha-5 item), and stops spending time on redundant loads.
 
+
+### 117. Mnemonic census: where the 1,737 between 5,625 and 7,362 actually sit
+
+With S116 withdrawn, the second alpha-5 cut (full register allocation / cross-block
+value residency) needs to know the class composition of the gap first. The convention is
+that of `tools/_mncmp.py`: armcc is read from a fromelf disassembly (only
+`SHF_EXECINSTR` sections, minus the `SKIP` set), ours from the BOTH pipeline's `.s`
+(labels and comments dropped), merged by mnemonic (`Bcc` into `B`, `LDRSB` into `LDR`,
+...). Same 95-TU corpus, zero failures on both sides.
+
+#### 117.1 What we emit more of (positive delta)
+
+| class | armcc | ours | delta | reading |
+|---|---|---|---|---|
+| `LDR` | 979 | 1,679 | **+700** | largest single item; armcc also loads from pools, so the excess is mostly pointer dereference |
+| `MOV` | 603 | 1,113 | **+510** | value movement: PHI edge copies, call-convention shuffles, result moves |
+| `STR` | 491 | 706 | **+215** | same source as `LDR` (the paired half is spill / frame placement) |
+| `AND` | 91 | 275 | **+184** | mask constants materialised one by one |
+| `MOVW`/`MOVT` | 0 | 269 | **+269** | absolute addresses / constants: armcc uses a literal pool, we use two instructions |
+| `POP`/`PUSH` | 154 | 416 | **+262** | more registers saved: the allocator prefers r4-r11 |
+| `CBZ`/`CBNZ` | 56 | 165 | **+109** | branch shape: we compare against zero then emit a separate `Bcc` |
+| `ANDS`/`BLS`/`BHS` | 0 | 72 | **+72** | unsigned compares use `CMP`+`BLS`; armcc folds them |
+| `BNE` | 108 | 165 | +57 | split branches |
+| `UXTB`/`UXTH` | 6 | 73 | **+67** | narrow-value extension emitted explicitly (armcc lets `LDRB` / a narrow store produce it) |
+| `CMP` | 458 | 501 | +43 | |
+| `MVN` | 4 | 37 | +33 | |
+| `LSR` | 29 | 56 | +27 | constant shifts emitted alone, not folded into the shifted operand of `ADD`/`LDR` |
+| `B` | 264 | 329 | +65 | a layout consequence (missing `ITE`/`CBZ` merging) |
+
+The negative deltas (things we emit less of) are `BX -259` (armcc ends every tail call /
+epilogue with `BX lr`, we use `POP {...,pc}`), `REV16/REVSH/RRX -78` each, `LDRB -91`,
+`UBFX -40`, `BPL -70`, `TST -21`, `LDRH -5`, `STRD -6`.
+
+#### 117.2 The next-cut list, ranked by (instructions saved / risk)
+
+1. **`MOVW`+`MOVT` -> literal pool (~+269 available).** One `LDR rD,[pc,#n]` replaces two
+   instructions and the pool word can be shared. Cost: emit `.word` into `.text` and let
+   the assembler / linker produce `R_ARM_ABS32`; the `--reloc-data` `.arkdata` relocation
+   model has to grow. §115.7 item 4 rejected this at "96 sites, not worth it"; the
+   measured number is now 269, so the decision needs reopening.
+2. **`LDR +700` / `STR +215`: real register residency.** Already shown to be neither
+   "redundant loads" (S116 was worth 20) nor "too many spills" (frame accesses are 15%).
+   Open question: is the pointer value fetched back from memory at every dereference (one
+   `LOADSYM` per site), and is everything reloaded after a `BL`?
+3. **`MOV +510`: copy elimination.** PHI edge copies, argument shuffles, residual
+   `rD <- rS` of the same register. `-fopt-coalesce` is a text-level pass only; the value
+   form has never done it.
+4. **`PUSH`/`POP +262`: the allocator prefers r4-r11.** Preferring r0-r3/r12 when a value
+   does not cross a call would shrink the save set.
+5. **`UXTB`/`UXTH` +67, `ANDS`/`BLS` +72, `CBZ` +109: emission shape.** Tens each.
+
+#### 117.3 Conclusion
+
+The gap is not one thing: it is value movement, address materialisation and saved
+registers stacked on top of each other. S116 proved "redundant loads" is worth 20; the
+only items that can reach the hundreds are **the literal pool (269)** and **register
+residency / copy elimination (roughly 500-700)**. Proceed in the order of 117.2, starting
+with 1 (mechanical, measurable, and gateable).
+
