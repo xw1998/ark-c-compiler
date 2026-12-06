@@ -13051,3 +13051,46 @@ call-point-aware live-range splitting, value residency), not another pass.
 The next project is scoped that way: first pre-register and measure
 "block-local residency of values that do not cross a call", then decide
 whether the allocator core moves.
+
+### 123. S123 A twelve-register value-form pool (r2/r3 only for short, non-crossing values): -4 instructions, 3 TUs worse, withdrawn
+
+Section 122 concluded the structural direction is the allocator.  This cut takes
+the smallest step: grow the value form's pool from ten to twelve registers.  The
+new pair r2/r3 are caller-saved; `rme_pick_reg` never hands a value that spans a
+call a slot `<= 3`, so these two only serve values that die before the next call.
+Criteria unchanged: net at least -60, no TU worse, OFF IS OFF, gates unchanged.
+
+#### 123.1 Implementation
+
+`RME_NREG` 10 -> 12 with `rme_pool12 = {4..11, 0, 1, 2, 3}`; `-fopt-pool12`
+(off by default) switches a non-leaf function's `np` from 10 to 12.  Three
+increasingly tight variants were measured:
+
+| variant | who gets r2/r3 | net insn | net bytes | TUs worse |
+| --- | --- | ---: | ---: | ---: |
+| A | every non-crossing value | -4 | -1,275 | 3 (+1/+1/+3) |
+| B | non-crossing, range <= 8 | -4 | -1,275 | 3 |
+| C | B and read once | -4 | -1,275 | 3 |
+
+All three are identical, so the regression is not about which values get the
+slots: moving values from r4-r11 to r0-r3 changes which value the spill victim
+selection evicts.  `rcc` loses six instructions while `ll_utils` gains three and
+`main` / `flash_ex` gain one each.  -4 < -60 with regressions, so the cut is
+**withdrawn and the code reverted**.
+
+#### 123.2 An implementation trap worth remembering
+
+The first version of variant A applied its "short range only" guard to every
+slot (`range_len <= 8`) instead of only to r2/r3.  The default path (switch off)
+was then restricted too: the baseline rose from 7,362 to **7,988** (+626) while
+the A/B still reported "-132".  Only re-measuring the no-flag corpus total
+caught it.  From now on, any change to allocator constants must re-pin the
+no-flag total, not just the A/B delta.
+
+#### 123.3 What the negative result says
+
+Register count is not the lever.  S113's 8 -> 10 move won -143 because many
+values were one register short of staying in a register; at ten registers,
+another pair only reshuffles spill victims and nets out near zero.  Another
+1,000 instructions needs the **live ranges themselves** to change (residency
+across statements, splitting at call points), not more slots.
