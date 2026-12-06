@@ -12216,3 +12216,98 @@ corpus `SUB sp` 29 and `ADD sp` 65.
   in-block constant CSE 22 / base hoisting 53) total 123 instructions, under 1.7%,
   and all lack liveness information; they are ruled out with the numbers recorded in
   113.1.
+
+## 114. S114 Does the value form miss the post-emit peepholes? The hypothesis is falsified (2026-12-06, 0 bytes)
+
+### 114.1 The hypothesis
+
+113 grew the value form's pool from 8 to 10 for only -143, well short of the -236 that
+the destructive "all twelve registers" experiment produced. The suspicion at the time
+was that the value form (`-fopt-bot2`) replaces the whole function text at the end,
+while the existing batch of post-emit text passes (addrfold, bitmask, remat, isel2,
+deadblk, brclean, bittest, orphanframe, ...) had originally been written for stack-form
+text, so they might no longer touch the new text. If that were true, simply re-running
+those passes after the replacement would hand us free instructions without reshaping
+the IR -- the cheapest experiment before alpha-5.
+
+### 114.2 The code says no
+
+Inside `arm_rm_text_opts:` (around line 25653) the value-form emitter runs first and on
+success does `goto arm_skip_text_opts;`. The first statement at `arm_skip_text_opts:`
+(around line 25812) is `g_rm_text = 0;`. Every pass **after** that point -- stackframe,
+deadins, ladder, regbirth, chainfold, pushpop, addrfold, bitmask, remat, isel2, bot2,
+deadblk, brclean, bittest, orphanframe -- already runs on the function's final text,
+whether it came from the stack form or the value form. In other words the value form
+enjoys all post-emit passes by construction; there is no "replaced, never re-run" gap.
+
+(Only vstack and ldhoist carry a `!g_rm_text` guard. They sit inside `arm_rm_text_opts:`
+before the replacement and are by design stack-form only.)
+
+### 114.3 Measurement
+
+To confirm the reading rather than trust it, we instrumented `arm_skip_text_opts:` to
+print `g_rm_text`: on value-form functions the flag is already 0 at that point. On the
+instrumented build we then ran a six-arm measurement (an `ARKS114` env switch forces
+the value form and re-runs addrfold / bitmask / remat / isel2 / bittest /
+orphanframe):
+
+| Arm | Instructions | Bytes |
+| --- | ---: | ---: |
+| best9 + both (baseline) | 7,362 | 287,353 |
+| + re-run addrfold on value-form text | 7,362 | 287,353 |
+| + re-run bitmask | 7,362 | 287,353 |
+| + re-run remat | 7,362 | 287,353 |
+| + re-run isel2 | 7,362 | 287,353 |
+| + re-run bittest | 7,362 | 287,353 |
+| + re-run orphanframe | 7,362 | 287,353 |
+
+**All six arms are byte-for-byte identical to the baseline** -- not one byte moved.
+Those passes were already applied to the value form's final text; re-running them only
+asks the same question again of text that is already stable.
+
+### 114.4 Conclusion
+
+- The S114 hypothesis is false and the direction has **nothing to offer**: the value
+  form is not losing out, it already takes every post-emit peephole;
+- The probe patch was fully rolled back with `git checkout`; the working tree matches
+  `1c2807c` and this section changes no source;
+- One latent inconsistency found and deliberately left alone (recorded here for the
+  future): bot2's else branch restores the incumbent text without restoring
+  `g_rm_text`. No pass looks at that flag afterwards, so there is no effect today.
+
+### 114.5 Appendix: per-mnemonic census against armcc (the aiming table for the next cut)
+
+This table is S114's remaining value. Method: `tools/measure_census_vs_armcc.py` with the recommended-pipeline
+flags (best9 + both) on the same 95 TU / 212 function corpus; arkcc from our own
+assembly text, armcc from fromelf/`-S` text.
+
+| Class | armcc | arkcc | ark/arm |
+| --- | ---: | ---: | ---: |
+| mem (LDR/STR/LDRB/...) | 1,691 | 2,453 | 1.45 |
+| mov (MOV/MOVS/MOVW/...) | 603 | 1,382 | 2.29 |
+| branch (B/Bcc/BX) | 916 | 1,046 | 1.14 |
+| logic (AND/ORR/EOR/BIC) | 415 | 649 | 1.56 |
+| cmp | 458 | 501 | 1.09 |
+| call (BL/BLX) | 508 | 278 | 0.55 |
+| addsub | 302 | 300 | 0.99 |
+| stack (PUSH/POP) | 154 | 416 | 2.70 |
+| shift | 309 | 186 | 0.60 |
+| sat (sat/movt/...) | 203 | 73 | 0.36 |
+| other | 163 | 51 | 0.31 |
+| muldiv | 18 | 27 | 1.50 |
+| **Total** | **5,740** | **7,362** | **1.28** |
+
+(The 5,740 total is this census's classification; the 5,625 quoted in 113 is a different
+full fromelf count. The difference comes from how BX/tail calls and pseudo-instructions
+are bucketed; the trend is the same.)
+
+The gap sits in four places: `mem` +762, `mov` +779, `stack` +262, `logic` +234. The
+cause of `stack` +262 is clear: armcc models most functions as a single
+`PUSH {..., lr}`, while we spill every cross-call value among r0-r11 into the frame in
+BL-heavy configuration functions and reload it with `LDR`, so `mem` and `stack` rise
+together. The largest single block inside `mov` +779 is the value form's "result born in
+a scratch, then `MOV`ed to the destination" (478 `MOV rD,rS` across the corpus, 428 with
+a source that is dead later in the block, a fair share of them argument shuffles that
+cannot be deleted). All three numbers point at alpha-5: only real register allocation
+(birth the result in its destination, carry cross-call values in callee-saved registers)
+can push `mov` / `mem` / `stack` at once. The text level has no room left.
