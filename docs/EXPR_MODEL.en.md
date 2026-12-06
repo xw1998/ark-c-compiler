@@ -11931,3 +11931,139 @@ whether to drop it from the recommended pipeline is decided together with 111.5.
   function is refused, coverage cannot grow, and no allocator quality can help.
 - Until then there is no shortcut to beating armcc: of the 1,344-instruction
   gap, everything the text layer can take has been taken.
+
+## 112. S112 The value form's spill cost: pick the victim by read density (2026-12-06, net -265 / -5,515 bytes)
+
+### 112.1 Measure the take-over surface before talking about emission quality
+
+111 concluded that "all three whole-function register machines are worse than the
+text pipeline, and they lose on allocation quality".  Before touching allocation
+quality the first question is **how many functions actually reach the value-form
+emitter**.  `ARKCC_RMEMIT_STATS=1` on the recommended pipeline over 95 TUs / 212
+functions, recording `taken` / `left` and the refusal reason per function:
+
+| Outcome | Functions | Note |
+| --- | ---: | --- |
+| Taken by the value form | **189** | the emitter takes the whole function; bot2 picks per function |
+| `variadic/naked/irq/asm` | 16 | legitimate refusal: variadics, `__attribute__((naked))`, IRQ handlers, user assembly |
+| `plan` | 5 | `HAL_DMA_IRQHandler` (ir=839, POP underflow), `HAL_RCC_GetSysClockFreq` (113), `HAL_FLASH_Program` (99), `HAL_FLASH_Program_IT` (77), `FLASH_Program_DoubleWord` (54) |
+| `call_argneg` | 1 | `HAL_FLASHEx_Erase` (ir=149) |
+| `idx_srcneg` | 1 | `HAL_GPIO_LockPin` (ir=56) |
+
+The conclusion is blunt: **coverage is saturated**.  16 of the 23 left are refusals
+by design, and the other 7 are plan/negative-index corners; fixing them all buys
+at most 7 small functions (< 400 IR instructions).  So this section stops chasing
+coverage and only improves **the emission quality of the 189 functions already
+taken**.
+
+### 112.2 A counting trap worth writing down
+
+`s_rme_why` is a static that is **written per function but never reset**.  Counting
+`taken ... why=plan` lines together with `left` lines folds the previous
+function's stale reason into the tally (the first attempt produced a fake
+16/21/19/1 distribution).  The correct rule is **count `left` lines only**, which
+gives the 16/5/1/1 above.
+
+### 112.3 Per-function gap ranking
+
+Subtracting ours from armcc per function over the 186 comparable functions
+(armcc 5,625 vs our 7,505, total +1,880), the head of the list is:
+
+| Function | ours | armcc | gap |
+| --- | ---: | ---: | ---: |
+| `HAL_RCC_OscConfig` | 598 | 336 | **+262** |
+| `HAL_DMAEx_MultiBufferStart_IT` | 1,175 | 985 | +190 |
+| `HAL_DMA_IRQHandler` | 333 | 171 | +162 |
+| `HAL_GPIO_Init` | 256 | 155 | +101 |
+| `HAL_FLASH_IRQHandler` | -- | -- | +83 |
+| `HAL_GPIO_DeInit` | -- | -- | +74 |
+| `HAL_DMA_PollForTransfer` | -- | -- | +65 |
+| `HAL_RCC_ClockConfig` | -- | -- | +63 |
+| `HAL_NVIC_GetPriority` | -- | -- | **-18** |
+
+`HAL_RCC_OscConfig` alone is 13.7% of the whole gap, and its mnemonic delta is all
+memory traffic: `LDR` +124, `MOV` +40, `STR` +33, `AND` +21, `ADD` +18, `POP` +17,
+`CBZ` +17, `SUB` +14.  Opening up that function's memory shapes (before the
+change):
+
+| Shape | Count |
+| --- | ---: |
+| `LDR [reg]` | 70 |
+| `LDR` from a pool literal | 45 (`.Llit_4_0_2` 16 times, `.Llit_4_0_0` 5 times) |
+| **`LDR [sp,#36]`** | **31** |
+| `STR [reg]` | 23 |
+
+`[sp,#36]` is `local_size` (32) plus the first spill slot, i.e. **all 31 loads are
+the same spilled argument pointer**.
+
+### 112.4 Root cause: not "missing promotion", but "the wrong value spilled"
+
+The new diagnostic `ARKCC_RMIR_SLOTDBG=1` (env-gated, zero behaviour change by
+default) prints why each cell cannot be promoted:
+
+```
+rmir-slot HAL_RCC_OscConfig: s8 not promotable (volatile)
+```
+
+Only one cell is blocked by volatile; the argument pointer **was already
+promoted** (`HAL_RCC_MCOConfig` has s6/s7 addr-taken and s12 volatile, and its
+arguments are promoted too).  So the 31 `[sp,#36]` loads are not a missing
+promotion: **linear scan evicted the most-read value when it had to spill**, because
+the old victim rule was "longest live range".
+
+### 112.5 The change: pick the victim by read density
+
+`rme_alloc`'s spill decision moves from "longest live" to "**lowest read density**":
+
+```
+cost(u) = (uses(u) + 1) * 1024 / (lastuse(u) - defpos(u) + 1)
+```
+
+`uses(u)` counts reads in `src[0..1]`, `RM_CALL` arguments and `RM_PHI` edges (writes
+do not count).  The victim is the lowest `cost`; then the incoming value's own
+`cost(v)` is compared, and if `cost(v) <= cost(victim)` the **new value spills
+itself** (`victim = -2`), otherwise the original victim logic runs.
+
+The meaning: the value with the fewest reads per live-range unit leaves the
+register file first; a temporary read once at its definition should not make room
+for a parameter read in every block.
+
+### 112.6 Measurements
+
+Four arms (95 TUs, `-O2`, same counting rule as 110/111):
+
+| Arm | Instructions | Bytes | vs the 40-flag arm |
+| --- | ---: | ---: | ---: |
+| 40 flags (BASE 31 + BEST 9) | 7,770 | 297,877 | -- |
+| + `-fopt-logbranch` | 7,591 | 293,419 | -179 / -4,458 |
+| + `-fopt-isel2` | 7,689 | 296,899 | -81 / -978 |
+| both (recommended full pipeline) | **7,505** | **292,362** | **-265 / -5,515** |
+
+Before and after: 7,558 -> **7,505** (-53), 292,770 -> **292,362** (-88 bytes).  The
+ratio against armcc falls from 1.344x to **1.334x** (7,505 / 5,625).
+
+Per TU only one row moves: `stm32f4xx_hal_rcc.c` goes from -98 to -104; the other
+10 pinned rows are unchanged (`WANT_SAVED` -265).  `HAL_RCC_OscConfig` goes
+598 -> **567** and its 31 `[sp,#36]` loads **disappear**.
+
+Monotonicity is free thanks to bot2's per-function choice: the value form replaces
+the incumbent text only when it is **shorter** for that function, so any function
+growing trips `test-bot2`'s "no function grows" -- none of the 212 grew.
+
+Gates: `test-rmemit` / `test-ssaemit` / `test-bot2` / `test-fullopt` /
+`test-bittest` / `test-orphanframe` all green (pins re-pinned to the four-arm values
+in `tests/run_fullopt_tests.py`, `tests/run_bittest_tests.py`,
+`tests/run_orphanframe_tests.py`).
+
+### 112.7 Conclusion and next step
+
+- Value-form **coverage** has reached 189/212 (16 of the rest refused by design);
+  there is no room left to grow it.
+- Value-form **allocation quality** is where the points are; this section's -53
+  shows spill selection is a dimension independent of register count.
+- The next entry of the same kind is 110's repeated pool-literal `LDR`
+  (`HAL_RCC_OscConfig` alone loads 45 of them, `.Llit_4_0_2` 16 times): the value
+  form re-loads the same pool constant over and over and has no constant-residency
+  layer.
+- The `MOV` +40 and `PUSH`/`POP` remainder is still 110's "value moves" bucket and
+  needs the alpha-5 full register allocator; that is out of this section's range.

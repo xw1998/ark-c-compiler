@@ -4311,14 +4311,15 @@ static void ans_normalise_slot(unsigned char *pw, unsigned char *puns, int seenu
 
 static unsigned char *ark_rmir_slot_ok(const IrFunc *f, int ns,
                                       unsigned char *sw, unsigned char *suns) {
-    unsigned char *sok, *seenw, *seenuns;
+    unsigned char *sok, *seenw, *seenuns, *why;
     int i;
     if (ns <= 0) return 0;
     sok = (unsigned char *)calloc((size_t)ns, 1);
     seenw = (unsigned char *)calloc((size_t)ns, 1);
     seenuns = (unsigned char *)calloc((size_t)ns, 1);
-    if (sok == 0 || seenw == 0 || seenuns == 0) {
-        free(sok); free(seenw); free(seenuns); return 0;
+    why = (unsigned char *)calloc((size_t)ns, 1);
+    if (sok == 0 || seenw == 0 || seenuns == 0 || why == 0) {
+        free(sok); free(seenw); free(seenuns); free(why); return 0;
     }
     for (i = 0; i < ns; i++) { sw[i] = 0; suns[i] = 0; }
     for (i = 0; i < f->code_count; i++) {
@@ -4326,8 +4327,8 @@ static unsigned char *ark_rmir_slot_ok(const IrFunc *f, int ns,
         int s, w;
         if (I->op == IR_PUSH_ADDR) {
             s = (int)(I->val >> 2);
-            if (s >= 0 && s < ns) sok[s] = 1;
-            if (s >= 0 && s + 1 < ns) sok[s + 1] = 1;  /* two-word object */
+            if (s >= 0 && s < ns) { sok[s] = 1; if (!why[s]) why[s] = 1; }
+            if (s >= 0 && s + 1 < ns) { sok[s + 1] = 1; if (!why[s + 1]) why[s + 1] = 1; }
             continue;
         }
         if (I->op != IR_PUSH_VAR && I->op != IR_STORE && I->op != IR_GETARG)
@@ -4346,21 +4347,23 @@ static unsigned char *ark_rmir_slot_ok(const IrFunc *f, int ns,
          * "unknown"; a word is exactly what they are.  Registered before
          * the change in docs/EXPR_MODEL.md S80. */
         if (w == 0) w = 4;
-        if (w != 1 && w != 2 && w != 4) sok[s] = 1;
-        if (I->aux & (IR_AUX_VOLATILE | IR_AUX_COMPLEX | IR_AUX_SLOT64))
+        if (w != 1 && w != 2 && w != 4) { sok[s] = 1; if (!why[s]) why[s] = 2; }
+        if (I->aux & (IR_AUX_VOLATILE | IR_AUX_COMPLEX | IR_AUX_SLOT64)) {
             sok[s] = 1;
+            if (!why[s]) why[s] = (I->aux & IR_AUX_VOLATILE) ? 4 : 5;
+        }
         if (w == 1 || w == 2 || w == 4) {
             /* every access to the cell must name the same width: the value
              * form keeps one register for the cell, so a byte store into a
              * word slot would leave bits no value can name (this is exactly
              * why the old rule demanded width four everywhere). */
-            if (seenw[s] && sw[s] != (unsigned char)w) sok[s] = 1;
+            if (seenw[s] && sw[s] != (unsigned char)w) { sok[s] = 1; if (!why[s]) why[s] = 3; }
             seenw[s] = 1;
             sw[s] = (unsigned char)w;
         }
         if (I->op == IR_PUSH_VAR) {
             int u = (I->aux & 0x100) ? 1 : 0;
-            if (seenuns[s] && suns[s] != (unsigned char)u) sok[s] = 1;
+            if (seenuns[s] && suns[s] != (unsigned char)u) { sok[s] = 1; if (!why[s]) why[s] = 6; }
             seenuns[s] = 1;
             suns[s] = (unsigned char)u;
         }
@@ -4369,7 +4372,19 @@ static unsigned char *ark_rmir_slot_ok(const IrFunc *f, int ns,
         sok[i] = sok[i] ? 0 : 1;
         if (sok[i]) ans_normalise_slot(&sw[i], &suns[i], seenuns[i]);
     }
-    free(seenw); free(seenuns);
+    {
+        static const char *const why_name[7] = { "ok", "addr-taken", "width",
+                                                 "mixed-width", "volatile",
+                                                 "complex/slot64", "signedness" };
+        const char *sd = getenv("ARKCC_RMIR_SLOTDBG");
+        if (sd && *sd && *sd != '0')
+            for (i = 0; i < ns; i++)
+                if (!sok[i])
+                    fprintf(stderr, "rmir-slot %s: s%d not promotable (%s)\n",
+                            f->name ? f->name : "?", i,
+                            why_name[why[i] < 7 ? why[i] : 0]);
+    }
+    free(why); free(seenw); free(seenuns);
     return sok;
 }
 
@@ -7434,14 +7449,27 @@ static int rme_liveness(RmeFn *F) {
  * register is the one spilled (the standard choice); the number of spill loads
  * is then bounded by the number of uses, not by the function size. */
 static int rme_alloc(RmeFn *F, int local_size) {
-    int *order = 0, *active = 0;
+    int *order = 0, *active = 0, *uses = 0;
     int nv = F->nv, i, j, na = 0;
     int used[RME_NREG];
     int np = F->np ? F->np : RME_NREG;
     if (nv <= 0) return 0;
     order = (int *)malloc((size_t)(nv > 0 ? nv : 1) * sizeof(int));
     active = (int *)malloc((size_t)(nv + 1) * sizeof(int));
-    if (!order || !active) { free(order); free(active); return -1; }
+    uses = (int *)calloc((size_t)(nv > 0 ? nv : 1), sizeof(int));
+    if (!order || !active || !uses) { free(order); free(active); free(uses); return -1; }
+    /* S112: how many times each value is read.  The spill decision below turns
+     * on it: a live range with one read in a whole function costs one reload
+     * to spill, while the parameter pointer read thirty times costs thirty.
+     * Counting reads up front is the cheapest way to tell them apart. */
+    for (i = 0; i < F->n; i++) {
+        const RInst *r = &F->ins[i];
+        for (j = 0; j < r->nsrc && j < 2; j++)
+            if (r->src[j] >= 0 && r->src[j] < nv) uses[r->src[j]]++;
+        if ((r->op == RM_CALL || r->op == RM_PHI) && r->args)
+            for (j = 0; j < r->nargs; j++)
+                if (r->args[j] >= 0 && r->args[j] < nv) uses[r->args[j]]++;
+    }
     for (i = 0; i < nv; i++) { F->reg[i] = -1; F->spill[i] = -1; }
     F->nspill = 0;
     {
@@ -7474,10 +7502,28 @@ static int rme_alloc(RmeFn *F, int local_size) {
         for (j = 0; j < np; j++) if (!used[j]) { pick = j; break; }
         if (pick < 0) {
             int victim = -1;
-            for (j = 0; j < na; j++)
-                if (victim < 0 || F->lastuse[active[j]] > F->lastuse[victim])
-                    victim = j;
-            if (victim >= 0 && F->lastuse[active[victim]] > F->lastuse[v]) {
+            long vcost, cost = 0;
+            /* Cheapest-to-spill, not longest-lived: cost is reads per live
+             * unit, scaled to integers.  The old rule spilled the value that
+             * lived longest, which is usually the parameter or a loop-carried
+             * pointer -- the most-read value in the function.  Dense ranges
+             * keep their register; sparse ones go to memory. */
+            for (j = 0; j < na; j++) {
+                int u = active[j];
+                long uc;
+                if (u < 0 || F->reg[u] < 0) continue;
+                uc = ((long)(uses[u] + 1) * 1024) /
+                     (long)(F->lastuse[u] - F->defpos[u] + 1);
+                if (victim < 0 || uc < cost) { victim = j; cost = uc; }
+            }
+            vcost = ((long)(uses[v] + 1) * 1024) /
+                    (long)(F->lastuse[v] - F->defpos[v] + 1);
+            if (victim >= 0 && vcost <= cost) victim = -2;   /* v goes instead */
+            if (victim == -2) {
+                F->spill[v] = local_size + 4 * F->nspill++;
+                continue;
+            }
+            if (victim >= 0) {
                 int u = active[victim];
                 F->spill[u] = local_size + 4 * F->nspill++;
                 F->reg[u] = -1;
@@ -7505,7 +7551,7 @@ static int rme_alloc(RmeFn *F, int local_size) {
         F->reg[v] = pick;
         active[na++] = v;
     }
-    free(order); free(active);
+    free(order); free(active); free(uses);
     return F->nspill;
 }
 

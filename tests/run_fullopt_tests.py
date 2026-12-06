@@ -21,12 +21,12 @@ a function, and still computes the same answers.  That is this gate.
 The pipeline pinned here is the one the S-series reports its totals on:
 
     H.BASE (31 text switches) + S17 BEST (9 switches)
-      = 40 switches  -> 7,817 instructions / 298,952 bytes
-    + -fopt-logbranch            -> 7,640 / 294,527   (-177 / -4,425)
-    + -fopt-isel2                -> 7,738 / 298,003   ( -79 /   -949)
-    + both                       -> 7,558 / 293,530   (-259 / -5,422)
+      = 40 switches  -> 7,770 instructions / 297,877 bytes
+    + -fopt-logbranch            -> 7,591 / 293,419   (-179 / -4,458)
+    + -fopt-isel2                -> 7,689 / 296,899   ( -81 /   -978)
+    + both                       -> 7,505 / 292,362   (-265 / -5,515)
 
-The two do not add up exactly (177 + 79 = 256, the pair saves 259): the three
+The two do not add up exactly (179 + 81 = 260, the pair saves 265): the five
 extra instructions are sites where logbranch's new control flow exposes an
 isel2 shape that the value form did not have.  That is why the joint number is
 pinned as a measurement and not derived.
@@ -68,14 +68,14 @@ ISEL = ['-fopt-isel2']
 BOTH = LOGB + ISEL
 NOBOTH = ['-fno-opt-logbranch', '-fno-opt-isel2']
 
-WANT_OFF = (7817, 298952)
-WANT_LOGB = (7640, 294527)
-WANT_ISEL = (7738, 298003)
-WANT_BOTH = (7558, 293530)
+WANT_OFF = (7770, 297877)
+WANT_LOGB = (7591, 293419)
+WANT_ISEL = (7689, 296899)
+WANT_BOTH = (7505, 292362)
 
 # Every TU the pair changes, and by how much.  Nothing else may move.
 WANT_TU = {
-    'stm32f4xx_hal_rcc.c': -98,
+    'stm32f4xx_hal_rcc.c': -104,
     'stm32f4xx_hal_dma.c': -32,
     'stm32f4xx_ll_utils.c': -26,
     'stm32f4xx_hal_rcc_ex.c': -25,
