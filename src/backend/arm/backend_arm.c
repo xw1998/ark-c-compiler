@@ -7812,6 +7812,203 @@ fail:
 }
 #endif /* ARKCC_FEATURE_SSA_EMIT */
 
+/* S121 (-fopt-boolfold): fold the value form's boolean materialisation.
+ *
+ * The front end turns a comparison used as a condition into a 0/1 value and
+ * then tests that value: `u = (x op y) ? 1 : 0; if (u) ...`.  In the value
+ * form (-fopt-bot2 / -fopt-ssaemit) the join over the two arms is an RM_PHI,
+ * which rme_phi_edges has already turned into one RM_PEDGE per edge, and the
+ * test is itself a comparison against zero, so the shape on the array is
+ *
+ *     B :  ...; <compare defining t>; BR(t, aux=a0 -> X)
+ *     Y :  [LABEL] MOVI v1 ; PEDGE u <- v1 ; [JMP -> J]     (one arm)
+ *     X :  [LABEL] MOVI v0 ; PEDGE u <- v0 ; [JMP -> J]     (the other)
+ *     J :  [LABEL] [MOVI 0 ; ALU cc w = (u op 0) ;] BR(w, aux=aJ -> T)
+ *
+ * `u` is `t != 0` and nothing else, so `u == 0` iff `t == 0`, and the whole
+ * quartet is the same branch as B's with a polarity that follows from the two
+ * `== 0` tests.  Retargeting B's branch at T and leaving the three dead blocks
+ * empty (their labels stay, so no other edge has to change) turns five
+ * emitted instructions into none: B keeps the compare it already had plus one
+ * Bcc.  Only the exact shape is folded -- both arms private to B, `u`, `t`,
+ * `w` and the zero constant each read once, one arm reaching J by JMP and the
+ * other by fall-through.  Anything else keeps its text, so the fold cannot
+ * change a program the pattern does not describe.
+ */
+#if ARKCC_FEATURE_OPT_BOOLFOLD
+static int rme_use_count(const RInst *ins, int n, int v) {
+    int i, j, c = 0;
+    if (v < 0) return 0;
+    for (i = 0; i < n; i++) {
+        const RInst *r = &ins[i];
+        for (j = 0; j < r->nsrc && j < 2; j++)
+            if (r->src[j] == v) c++;
+        if (r->args)
+            for (j = 0; j < r->nargs; j++)
+                if (r->args[j] == v) c++;
+    }
+    return c;
+}
+
+/* One arm of the materialisation: optional labels, exactly one MOVI of a
+ * constant, exactly one PEDGE that copies that constant into the join value,
+ * and at most one JMP.  Returns 1 and fills in the constant, the join value
+ * and the jump label (-1 when the arm falls through). */
+static int rme_arm_shape(const RInst *ins, int s, int e, int *pval,
+                         int *pu, int *pjmp) {
+    int i, nmov = 0, nped = 0, njmp = 0, vv = -1, psrc = -1, u = -1;
+    *pval = -1; *pu = -1; *pjmp = -1;
+    if (s < 0 || e < s) return 0;
+    for (i = s; i <= e; i++) {
+        const RInst *r = &ins[i];
+        if (r->op == RM_LABEL) continue;
+        if (r->op == RM_MOVI) {
+            if (nmov++ || r->dst < 0) return 0;
+            vv = r->dst;
+            *pval = (int)r->val;
+            continue;
+        }
+        if (r->op == RM_PEDGE) {
+            if (nped++ || r->dst < 0 || r->nsrc != 1 || r->src[0] < 0)
+                return 0;
+            u = r->dst;
+            psrc = r->src[0];
+            continue;
+        }
+        if (r->op == RM_JMP) {
+            if (njmp++) return 0;
+            *pjmp = (int)r->val;
+            continue;
+        }
+        return 0;
+    }
+    if (nmov != 1 || nped != 1 || psrc != vv) return 0;
+    *pu = u;
+    return 1;
+}
+
+/* The join block's test of the materialised value: `BR(u)` or
+ * `MOVI 0 ; ALU cc w = (u op 0) ; BR(w)`.  `*pe` is 1 when the comparison is
+ * an equality, i.e. when `w == 0` means `u != 0` rather than `u == 0`.
+ * Returns 1 and fills in `*pu` (the value read), `*pe`, `*paux` and `*plab`. */
+static int rme_test_shape(const RInst *ins, int s, int e, int *pu, int *pe,
+                          int *paux, int *plab) {
+    int i, n = 0, k;
+    int op[4], dst[4], s0[4], s1[4], val[4], aux[4];
+    const RInst *r;
+    *pu = -1; *pe = 0; *paux = -1; *plab = -1;
+    if (s < 0 || e < s) return 0;
+    for (i = s; i <= e; i++) {
+        r = &ins[i];
+        if (r->op == RM_LABEL) continue;
+        if (n >= 4) return 0;
+        op[n] = r->op; dst[n] = r->dst; s0[n] = r->src[0]; s1[n] = r->src[1];
+        val[n] = (int)r->val; aux[n] = r->aux;
+        n++;
+    }
+    if (n == 1) {
+        if (op[0] != RM_BR || s0[0] < 0) return 0;
+        *pu = s0[0]; *pe = 0; *paux = aux[0]; *plab = val[0];
+        return 1;
+    }
+    if (n != 3) return 0;
+    if (op[0] != RM_MOVI || val[0] != 0 || dst[0] < 0) return 0;
+    if (op[1] != RM_ALU || dst[1] < 0) return 0;
+    k = aux[1] & ~0x100;
+    if (k != (int)TOK_EQ && k != (int)TOK_NE) return 0;
+    if (s0[1] == dst[0]) { *pu = s1[1]; }
+    else if (s1[1] == dst[0]) { *pu = s0[1]; }
+    else return 0;
+    if (*pu < 0) return 0;
+    if (op[2] != RM_BR || s0[2] != dst[1] || val[2] < 0 || aux[2] < 0)
+        return 0;
+    *pe = (k == (int)TOK_EQ);
+    *paux = aux[2];
+    *plab = val[2];
+    return 1;
+}
+
+static void rme_boolfold(const MirFunc *m, RInst *ins, int n) {
+    int nblk, *bs, *be, b, i, k;
+    if (m == 0 || ins == 0 || n <= 0) return;
+    nblk = m->blk_count;
+    if (nblk <= 0) return;
+    bs = (int *)malloc((size_t)nblk * sizeof(int));
+    be = (int *)malloc((size_t)nblk * sizeof(int));
+    if (bs == 0 || be == 0) { free(bs); free(be); return; }
+    for (b = 0; b < nblk; b++) { bs[b] = n; be[b] = -1; }
+    for (i = 0; i < n; i++) {
+        int bl = ins[i].blk;
+        if (bl < 0 || bl >= nblk) goto done;
+        if (i < bs[bl]) bs[bl] = i;
+        if (i > be[bl]) be[bl] = i;
+    }
+    for (b = 0; b < nblk; b++) {
+        int ti, yb, xb, jb, lp, jp, tv, aux0, auxJ, tlab, u, e;
+        int vX, uX, vY, uY, jx, jy, jlab, fall;
+        if (be[b] < bs[b]) continue;
+        ti = be[b];
+        if (ins[ti].op != RM_BR || ins[ti].nsrc != 1) continue;
+        tv = ins[ti].src[0];
+        aux0 = ins[ti].aux;
+        if (tv < 0 || (aux0 != 0 && aux0 != 1)) continue;
+        lp = rme_labpos(ins, n, ins[ti].val);
+        if (lp < 0) continue;
+        xb = ins[lp].blk;
+        if (xb == b || be[b] + 1 >= n) continue;
+        yb = ins[be[b] + 1].blk;
+        if (yb == b || yb == xb) continue;
+        /* Both arms belong to B alone, so emptying them cannot strand an edge
+         * from anywhere else. */
+        if (m->blk[xb].pred_count != 1 || m->blk[yb].pred_count != 1) continue;
+        if (m->pred_list[m->blk[xb].pred_start] != b ||
+            m->pred_list[m->blk[yb].pred_start] != b) continue;
+        if (!rme_arm_shape(ins, bs[xb], be[xb], &vX, &uX, &jx)) continue;
+        if (!rme_arm_shape(ins, bs[yb], be[yb], &vY, &uY, &jy)) continue;
+        if (uX < 0 || uX != uY) continue;
+        if ((vX != 0 && vX != 1) || (vY != 0 && vY != 1) || vX == vY) continue;
+        /* X is the arm B's branch takes: it must hold the value B's aux means
+         * (aux 0 = "t == 0" = the 0 arm). */
+        if (vX != aux0) continue;
+        if ((jx >= 0) == (jy >= 0)) continue;      /* one JMP, one fall-through */
+        jlab = (jx >= 0) ? jx : jy;
+        fall = (jx >= 0) ? yb : xb;
+        jp = rme_labpos(ins, n, jlab);
+        if (jp < 0) continue;
+        jb = ins[jp].blk;
+        if (jb == b || jb == xb || jb == yb) continue;
+        if (be[fall] + 1 >= n || ins[be[fall] + 1].blk != jb) continue;
+        if (!rme_test_shape(ins, bs[jb], be[jb], &u, &e, &auxJ, &tlab))
+            continue;
+        if (u != uX) continue;
+        /* Nothing but the folded test may read either value, and the target
+         * must already be a label so the retargeted branch has somewhere to
+         * go. */
+        if (rme_use_count(ins, n, uX) != 1) continue;
+        if (rme_use_count(ins, n, tv) != 1) continue;
+        if (rme_labpos(ins, n, tlab) < 0) continue;
+        /* Fold: B branches on t, and `t == 0` is "taken" exactly when J's
+         * own `== 0` test was, with the equality layer flipping the edge. */
+        ins[ti].val = tlab;
+        ins[ti].aux = auxJ ^ e;
+        for (k = bs[xb]; k <= be[xb]; k++) {
+            if (ins[k].op == RM_LABEL) continue;
+            ins[k].op = RM_NOP; ins[k].defs_dst = 0; ins[k].nsrc = 0;
+        }
+        for (k = bs[yb]; k <= be[yb]; k++) {
+            if (ins[k].op == RM_LABEL) continue;
+            ins[k].op = RM_NOP; ins[k].defs_dst = 0; ins[k].nsrc = 0;
+        }
+        for (k = bs[jb]; k <= be[jb]; k++) {
+            if (ins[k].op == RM_LABEL) continue;
+            ins[k].op = RM_NOP; ins[k].defs_dst = 0; ins[k].nsrc = 0;
+        }
+    }
+done:
+    free(bs); free(be);
+}
+#endif /* ARKCC_FEATURE_OPT_BOOLFOLD */
+
 /* Emit one function in register-machine form into `b`.  Returns 1 when the
  * function was taken, 0 when it was left to the stack machine (nothing is
  * written in that case). */
@@ -7882,6 +8079,11 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
                 goto done;
             }
         }
+        /* S121: `u = t ? 1 : 0; if (u)` is `if (t)`.  Runs before allocation
+         * so the two constants and the join cost no register at all. */
+#if ARKCC_FEATURE_OPT_BOOLFOLD
+        if (g_config.enable_opt_boolfold) rme_boolfold(&m, ins, n);
+#endif
         if (!rme_eligible(f, ins, n)) {
             if (sse_dbg_on()) fprintf(stderr, "ssa-refuse %s: shape/%s\n", f->name, s_rme_why);
             goto done;

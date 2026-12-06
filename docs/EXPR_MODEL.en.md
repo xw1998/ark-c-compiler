@@ -12856,3 +12856,127 @@ bound is ~ -92, so a single cut does not close the gap to armcc (still ~1,645 sh
 it is the newest "has scale, precisely decidable, gateable" point; take it first, then keep
 looking.
 
+
+### 121. S121 `-fopt-boolfold`: value-form "materialise 0/1, then test for zero" folds into the branch that tests it (2026-12-06, net -93 instructions / -2,360 bytes)
+
+Section 120's census put this on the cut list: the value form materialises a
+comparison into the constants 0 and 1 (one `RM_MOVI` in each arm) and then
+tests the merged phi for zero.  Semantically that is the original condition,
+tested once.  This cut implements `rme_boolfold` in
+`src/backend/arm/backend_arm.c`; it is off by default and spelled
+`-fopt-boolfold`.
+
+The RMIR shape before the fold (`(CR & HSIRDY) != 0` in
+`HAL_PWREx_ControlVoltageScaling`):
+
+    b14:  MOVI 38=0 ; ALU v39 = v37 != 0 ; BR(v39, aux=0 -> label7)
+    b15:  MOVI 48=1 ; PEDGE v50<-48 ; JMP -> label8
+    b16:  LABEL 7 ; MOVI 47=0 ; PEDGE v50<-47
+    b17:  LABEL 8 ; MOVI 51=0 ; ALU v52 = v50 != 51 ; BR(v52, aux=0 -> label6)
+
+The source shape `if ((x & K) != 0)` has been materialised into a 0/1 boolean
+and compared with zero once more before branching.  The folded text is the
+single conditional branch it means:
+
+    ANDS r0, r1, #33554432
+    BEQ  .L_HAL_PWREx_ControlVoltageScaling_6
+
+The labels of the two arms and of the join (`.L_7:` / `.L_8:`) stay as empty
+labels -- the emitter needs every edge to have a label to land on -- and no
+branch is left dangling.
+
+#### 121.1 The frozen shape and the polarity
+
+`rme_boolfold` accepts one exact shape and gives up whole on anything else
+(the text stays untouched):
+
+- Block B ends in `RM_BR`: it tests `tv = src[0]` with polarity
+  `aux0 in {0,1}` and targets block X; the next block Y in source order is
+  its fall-through.
+- X and Y have no predecessor but B (both arms are private to B).
+- Each arm is some `RM_LABEL`s plus **exactly one** `RM_MOVI` and
+  **exactly one** `RM_PEDGE` (whose `src[0]` must be that `MOVI`'s dst) and
+  **at most one** `RM_JMP`; both `PEDGE`s write the same phi value, the two
+  constants are exactly `{0,1}`, and X's constant equals `aux0`.
+- Exactly one arm reaches the join J by `JMP` and the other falls through;
+  the fall-through block immediately follows the `JMP` target in source
+  order.
+- The join J is `BR(u)` (`pe=0`) or `MOVI 0 / ALU(cc) w=(u,0) / BR(w)` with
+  `cc in {EQ,NE}` and `pe = (cc==EQ)`; the label `tlab` of `u` exists.
+- `u` and `tv` are each read **once** in the whole function (a second reader
+  means the merged value still has a use and the constants cannot go).
+
+The rewrite is two assignments -- `ins[ti].val = tlab;
+ins[ti].aux = auxJ ^ pe;` -- followed by turning every non-`RM_LABEL`
+instruction in X, Y and J into `RM_NOP` (`defs_dst=0, nsrc=0`).  B's branch
+now targets `tlab`; the fall-through chain B -> Y (empty) -> X (empty) -> J
+(empty) -> N still reaches the original then-body.
+
+Polarity (the join branch's polarity `auxJ` and whether the join compare is
+EQ):
+
+| `auxJ` | join compare | folded `aux` |
+|---|---|---|
+| 0 | NE | 0 |
+| 0 | EQ | 1 |
+| 1 | NE | 1 |
+| 1 | EQ | 0 |
+
+i.e. `aux = auxJ XOR (cc==EQ)`.  `CBZ`/`CBNZ` is a later text pass
+(`-fopt-cbz`) rewriting the same branch, so both emitted forms (`CMP+Bcc`
+and `CBZ`) are covered.
+
+#### 121.2 Corpus measurement (criteria frozen first)
+
+Pre-registered criteria (121.1 of section 120, not changed afterwards): net
+**at least -60** instructions, **no TU worse**, OFF IS OFF (byte-identical
+when the switch is absent), and the six gates unchanged.  95 TUs / 216
+functions, BOTH as the baseline:
+
+| arm | instructions | bytes |
+|---|---|---|
+| BOTH (off) | 7,362 | 286,593 |
+| BOTH + `-fopt-boolfold` | **7,269** | **284,233** |
+| difference | **-93** | **-2,360** |
+
+Three TUs improve, 92 are unchanged, none is worse:
+
+| TU | instructions |
+|---|---|
+| `stm32f4xx_hal_rcc.c` | 1,061 -> 996 (-65) |
+| `stm32f4xx_hal_rcc_ex.c` | 447 -> 427 (-20) |
+| `stm32f4xx_hal_pwr_ex.c` | 169 -> 161 (-8) |
+
+`-fopt-boolfold` is off by default and is **not** yet in BOTH: it ships as an
+independent switch first; whether it joins the recommended pipeline is
+decided after OFF IS OFF and the gate have stayed green.
+
+#### 121.3 The gate
+
+`make test-boolfold` (`tests/run_boolfold_tests.py`) pins:
+
+- OFF IS OFF: BOTH and BOTH + `-fno-opt-boolfold` are byte-identical on all
+  95 units, and the total is pinned at 7,362 instructions / 286,593 bytes.
+- It fires only in the frozen shape: with the switch the total is
+  7,269 / 284,233; only the three units above change, each by its pinned
+  amount, the other 92 are byte-identical, every added line is a branch,
+  every removed line belongs to the fold (a branch / `MOV #0` / `MOV #1` /
+  `CMP #0`), and every `.L_` target still has a label.
+- It must fire on a pure-C fixture: 72 -> 67 instructions, six lines go and
+  the only added line is the retargeted branch, both materialised constants
+  disappear, the folded branch reads the original `AND r1, r0, #8`, and both
+  arms return 17 on the emulator.
+- It must not fire when `u` is read twice, when the arms carry 2/0, or when
+  `!u` adds a second inversion (`ITE EQ / MOVEQ / MOVNE`): all three
+  fixtures are byte-identical in both arms and compute the same value.
+- Cropped out: a build with `-DARKCC_FEATURE_OPT_BOOLFOLD=0` refuses
+  `-fopt-boolfold` by name (`C3900U`) and writes the same text as the full
+  build when the flag is absent.
+
+#### 121.4 Distance to armcc
+
+7,269 against armcc's 5,625 leaves **1,644** (1.29x).  This cut only takes
+the -92 upper bound section 120 found; the structural remainder stays in
+"value movement (LDR/MOV/STR) + save sets (PUSH/POP)" and in instruction
+selection shape (`CBZ`, `ANDS` + `BLS`, shifted operands, `SUBS` setting
+flags).

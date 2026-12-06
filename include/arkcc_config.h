@@ -323,6 +323,19 @@
 #   define ARKCC_FEATURE_OPT_LDHOIST   1
 # endif
 #endif
+/* ARKCC_FEATURE_OPT_BOOLFOLD: -fopt-boolfold, S121 value-form boolean
+ * materialisation -- `u = t ? 1 : 0; if (u)` folds into `if (t)`.  It is a
+ * pure rewrite of the value form's RMIR (two constant definitions and a
+ * join removed), needs no table, and is off by default; the crop only has to
+ * follow the other text switches onto the STM32 profile so a board build
+ * can drop the code. */
+#ifndef ARKCC_FEATURE_OPT_BOOLFOLD
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN
+#   define ARKCC_FEATURE_OPT_BOOLFOLD   0   /* 板上裁掉：只在宿主/交叉编译用 */
+# else
+#   define ARKCC_FEATURE_OPT_BOOLFOLD   1
+# endif
+#endif
 /* ARKCC_FEATURE_OPT_STACKFRAME: -fopt-stackframe, S13 frame bookkeeping --
  * delete `MOV r6, sp` / `MOV sp, r6` and address the frame through sp
  * instead, and delete a `SUB sp, sp, #N` / `ADD sp, sp, #N` pair that builds

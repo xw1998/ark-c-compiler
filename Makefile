@@ -373,6 +373,18 @@ test-regbirth: $(ARKCC)
 test-chainfold: $(ARKCC)
 	$(PYTHON) tests/run_chainfold_tests.py ./$(ARKCC)
 
+# Gate for -fopt-boolfold (S121): the value form materialises `t ? 1 : 0`
+# into two blocks and then tests the merged value.  The pass folds
+# `u = t ? 1 : 0; if (u)` into `if (t)` by retargeting the test branch and
+# emptying both arms and the join; nothing is added to the text.  The gate
+# pins OFF IS OFF on the 95-unit corpus, the pinned -93 instruction drop in
+# exactly three units, that no unit else changes and no branch is left
+# dangling, must-trigger and must-not fixtures (a second reader of `u`, arms
+# of 2/0, a second inversion) with emulator values, and that a build cropped
+# with -DARKCC_FEATURE_OPT_BOOLFOLD=0 refuses the flag by name (C3900U).
+test-boolfold: $(ARKCC)
+	$(PYTHON) tests/run_boolfold_tests.py ./$(ARKCC)
+
 # Gate for text-level dead block deletion (S84): -fopt-deadblk rebuilds the
 # control-flow graph on the final text and deletes the arms no path from the
 # entry reaches -- see docs/EXPR_MODEL.md section 84.
