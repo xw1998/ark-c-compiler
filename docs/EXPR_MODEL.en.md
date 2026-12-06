@@ -12490,3 +12490,100 @@ Pre-registered criterion (frozen now, not moved after the run):
 - Threshold: **>= -200 instructions** (about 11.5% of 1,737) with OFF IS OFF byte-equal,
   the six existing gates unchanged and the per-TU pin counts not worse;
 - On a miss: withdraw, revert the code, and write a negative-result section.
+
+### 116. alpha-5, cut one: cross-block redundant load elimination (`-fopt-ldcse`) -- measured -20, withdrawn
+
+§115.8 froze the criterion: cross-block must-available CSE over the depth-1
+`RM_LOADIDX` / `RM_BFLDL` of RMIR, threshold **>= -200 instructions**, withdraw on a miss.
+This section is the complete record of the implementation, the measurement and the
+withdrawal. **The source is reverted; the working tree is byte-identical to `b75f461`
+again and `arkcc.exe` is the post-revert build.**
+
+#### 116.1 Where it landed, and the data flow
+
+A new pass `rm_ldcse()` sat between `rme_slotize()` and `sse_opt()` (`backend_arm.c`) so
+that the in-block pass saw the reduced stream instead of repeating the reduction.
+
+- The value form is already SSA and `RM_PHI` has been expanded into `RM_PEDGE`, so
+  "value v is available" is exactly "v's definition dominates here"; no separate
+  dominator tree is built;
+- Forward data flow: `in[b] = intersection of out[p]` over the predecessors (a
+  predecessor id outside the graph empties the whole set), `out[b] = in[b] + loads of b -
+  invalidation by b`; the rewrite only runs after `out[]` stops changing, and an
+  unconverged set is abandoned outright (never act on half a solution);
+- Entries are kept sorted by expression id and looked up by binary search;
+- Invalidation: `RM_CALL` and `RM_BFLDS` clear every memory entry; `RM_STORE` /
+  `RM_STOREIDX` compare "base class (FRAME / SYMBOL / ABS / UNKNOWN) + byte range" and
+  treat anything not proven disjoint as overlapping; volatile loads never enter a set.
+
+#### 116.2 The key: value identity is not enough, the address has to be resolved
+
+The first version keyed on "same operand values (base value id, index value id)" and
+matched **not a single pair** on the corpus. The cause has two layers, both intrinsic to
+the value form:
+
+1. An access such as `RCC->CR` rematerialises its base at every use (a fresh
+   `MOVI 0x40023800`), so two reads of the same word hold two different base value ids;
+2. The address of `p[0]` / `p[1]` is `ADD(p, idx*4)`, that `ADD` is rematerialised too,
+   and the index itself is an `ALU` chain computing `idx*4`, not a bare `MOVI`.
+
+So the key became a two-level resolution:
+
+- **Exact address first**: peel `+ constant` layers down to a terminal (parameter /
+  `LEASYMBOL` / `MOVI`) and fold the `ADD` constants, frame offsets and the `k*width` of
+  `&sym[k]` into one byte offset. When both sides resolve exactly, the key is
+  `(class, address, width)`, plus the symbol name for `SYMBOL`;
+- **Otherwise fall back** to `(peeled base value id, folded byte offset, index constant)`,
+  and when either side is inexact the pair simply does not match.
+
+That needed a small constant evaluator (`MOVI` plus recursive `+ - * << >> & | ^`,
+depth-limited to 6, everything else "not a constant"). It is not an optimiser; it only
+recognises the same index at two sites.
+
+#### 116.3 Measurement (BOTH pipeline, 95 TUs / 212 functions)
+
+| arm | instructions | bytes | vs baseline |
+|---|---|---|---|
+| baseline (no `-fopt-ldcse`) | 7,362 | 287,353 | -- |
+| loads only | **7,342** | 286,934 | **-20 / -419** |
+| `ARKCC_LDCSE_PURE=1` (constants and addresses shared too) | 7,674 | 296,876 | +312 / +9,523 |
+
+Loads only: **6 TUs better, 0 worse**, 89 byte-identical. Sharing constants and addresses
+makes things much worse, which agrees with the in-block finding of §115: once a `MOVI` is
+shared, `kuse > 1` and `rme_constprep()` can no longer fold it into its consumer, so
+`LDR rD,[rB,#0]` degrades into `MOV r,#0` plus `LDR rD,[rB,rIndex,LSL #2]`. This is the
+first direct evidence for that at the cross-block level.
+
+#### 116.4 Withdrawal
+
+-20 is a tenth of the -200 threshold, so the pre-registration says withdraw: the five
+flag touch points (`arkcc_config.h`, `config.h`, `config.c`, `main.c`, the call site in
+`backend_arm.c`) and the 500-line pass are all reverted with `git checkout`, and the
+baseline re-measures byte-identically at 7,362 / 287,353.
+
+#### 116.5 Why only -20, and why this line stops here
+
+The census of §115.7 said "1,439 of the memory operations are struct / global pointer
+dereferences" and "only 3 immediate repeats inside a block", which looked like a large
+cross-block prize. Measuring 20 says the redundancy is **not "the same address read
+twice" but "the same address recomputed twice"**:
+
+- every dereference site recomputes its own address chain (`MOVI` constant + `ADD` +
+  scaling `MUL`), but the addresses are **not the same address** -- different
+  `p->field`, different `arr[i]`;
+- the genuine same-address re-reads are mostly either adjacent within a block (already
+  consumed by `sse_opt`) or across a `BL` call, where the entry must be invalidated;
+- so the ceiling of "cross-block load CSE" is tens of instructions, the same order as a
+  text-level micro item and an order of magnitude away from the 1,737-instruction target.
+
+**Conclusion: the alpha-5 sub-item "cross-block redundant load elimination" is closed.**
+What it proved is not that the method was wrong, but that the remaining difference comes
+mainly from **address computation and value movement** (`MOV` / `ADD` / `MUL` / `PUSH`),
+not from re-reading memory. Item 1 of §115.7 (the top 30 functions hold 87%) points the
+same way: functions such as `HAL_RCC_OscConfig` materialise register addresses and
+constants in bulk, recomputing each one, while armcc keeps them in registers across
+blocks.
+
+=> The next cut moves to **full register allocation / cross-block value residency** (the
+second alpha-5 item), and stops spending time on redundant loads.
+
