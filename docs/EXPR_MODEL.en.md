@@ -12646,3 +12646,105 @@ only items that can reach the hundreds are **the literal pool (269)** and **regi
 residency / copy elimination (roughly 500-700)**. Proceed in the order of 117.2, starting
 with 1 (mechanical, measurable, and gateable).
 
+### 118. Value-form constant hoisting (S118): -14 instructions, below criterion, withdrawn
+
+Section 117.2 ranked "register residency / copy elimination (roughly 500-700)" as the
+second and third biggest items. S118 probes the most mechanical branch of it: **a constant
+that is materialised repeatedly inside one function is materialised once, kept in a
+register, and every other reader reads that register.** Constant materialisation is
+expensive for us -- an absolute address or a constant above `#0xFFFF` takes two
+instructions (`MOVW`+`MOVT`), or a fresh `LDR rD,[pc,#n]` from the literal pool at every
+use; armcc loads it once with a single `LDR`, derives sibling addresses with
+`SUB`/`ADD`, and keeps it across blocks. S118 uses the most conservative shape (no
+crossing of calls, no dominator tree) to compress "re-fetch every time" into "reside
+once".
+
+#### 118.1 Motivation and upper bound
+
+The upper bound is estimated at function scope: of the 216 functions corpus-wide, 124
+have a `PUSH`, and 62 of those are leaf functions without any `BL` (median body 21
+instructions, 2,161 instructions total) whose constants could reside for the whole body.
+If half of the 412 constant-materialisation sites can be folded by residency, that is on
+the order of 200 instructions, so the pre-registered criterion was set at **>= -150
+instructions**. The safety model builds no dominator tree; it uses two local rules only:
+(1) the residency point must strictly precede every reader ("place at the earliest
+reader"); (2) the residency and all readers must fall inside the same segment cut by
+`BL` (crossing a segment is treated as unsafe and rejected). Readers are redirected
+through the value-form `canon[]` equivalence classes and the array rebuilt.
+
+> Note on the measurement base: this session's measured BOTH baseline is **7,362
+> instructions / 286,593 bytes** (95 TUs, byte-reproducible). Sections 115-117 record
+> **287,353 bytes** (same 7,362 instructions); the 760-byte difference is historical
+> drift. All deltas in Section 118 are relative only; absolute bytes use 286,593 here and
+> the old numbers are not rewritten.
+
+#### 118.2 Six-arm measurement (95 TUs, BOTH as base)
+
+Narrowing the scope round by round, with a full-corpus A/B each round:
+
+| Arm | Shape | Instr delta | Byte delta | TUs worse |
+|---|---|---|---|---|
+| 1 | cross-block residency + hoist to entry block | **+89** | +2,679 | 5 (rcc.c +68) |
+| 2 | in-block residency + place at block head | +28 | -- | 8 |
+| 3 | same segment + place at earliest reader (modimm constants not excluded) | +7 | -- | 2 (exti +7, rcc_ex +7) |
+| 4 | arm 3 + hoist only constants needing two instructions | **-19** | -440 | 2 (rcc_ex +2, exti +4) |
+| 5 | arm 4 + residency cap `CAP=1` (`CAP=2`) | -14 (-17) | -- | 2 |
+| 6 | arm 4 + minimum readers `MINUSE=3` | **-14** | -- | **0** |
+
+Arm 3 exposes the first real root cause: a **modimm constant such as
+`MOV r7,#0x6000000` that `rme_constprep` could fold into an immediate is stolen** -- it
+was meant to fold into the immediate of `ADD`/`ORR`, and hoisting it to a register costs
+an extra `MOV`. Arm 4 adds "hoist only constants with
+`u > 0xFFFF && !thumb_imm12_a(u) && !thumb_imm12_a(~u)`" and turns the result positive
+at -19.
+
+Arm 5 caps residency at 1-2 registers; arm 6 raises the bar to "hoist only with >= 3
+readers". The best arm (`MINUSE=3`) is **-14 instructions with 0 TUs worse**, still an
+order of magnitude short of the -150 criterion.
+
+#### 118.3 Two real root causes
+
+1. **The PUSH/POP cost of cross-call clobber.** Once a constant resides in `r4`-`r11`,
+   the presence of any `BL` in the function forces it into the save set: each hoisted
+   constant adds its share of `PUSH`/`POP`. The same-segment rule only blocks the case
+   "a `BL` sits between the residency point and its reader"; it cannot block "the
+   function is non-leaf, so the constant must survive a `BL`". That is exactly arm 1's
+   +89 / 5 TUs worse -- the more you reside, the more you spill.
+2. **modimm constants stolen from immediate folding.** See arm 3. Fixing it is what
+   makes the net go positive, but it also shows that **the benefit of constant
+   residency is tightly coupled to "which constants are already free to fold"** -- a
+   downstream question of instruction selection, not an independent optimisation axis.
+
+#### 118.4 Verdict: withdrawn
+
+The pre-registered criterion (**>= -150 instructions, 0 TUs worse, OFF IS OFF, six gates
+unchanged**) is met at -14 by the best arm, an order of magnitude short. Per the
+discipline "freeze the criterion, do not move it after the run, withdraw when short,
+withdraw means revert the code", `backend_arm.c`, `src/config.c`, `include/config.h`,
+`include/arkcc_config.h` and `src/main.c` were reverted via `git checkout`; after a
+rebuild the BOTH baseline re-measures at **7,362 instructions / 286,593 bytes**, byte-identical
+to before the revert (OFF IS OFF holds). The experimental code is kept in `pass118.c` /
+`pass118b.c` (not committed).
+
+#### 118.5 Conclusion: the bottleneck is the allocator's pressure ceiling and instruction selection, not "constants not residing"
+
+The four narrowing experiments all point at the same thing: **whether constant residency
+saves anything depends on how much register headroom the linear-scan allocator has left**.
+Leaf functions cannot reside across a `BL` (the save set eats it); non-leaf functions
+spill the moment they reside; the net is always on the order of +/-20 instructions. This
+crosses items 2 and 3 of 117.2 (register residency / copy elimination) off the next-cut
+list -- they are two faces of the same "saved-register preference" constraint and cannot
+reach the hundreds on their own.
+
+The next cut moves to items 1, 4, 5 of 117.2, i.e. **instruction-selection quality** and
+**allocator preference**:
+- **Literal pool instead of `MOVW`+`MOVT` (~+269).** Mechanical, measurable, gateable, and
+  it directly removes the other "re-fetch" path for exactly the constants S118 tried to
+  save.
+- **`PUSH`/`POP` allocation preference (~+262).** The 62 leaf functions without `BL`
+  still `PUSH` because 4 caller registers out of the 10 in `rme_pool` are not enough;
+  adding a caller-pool register (handling the `F.tp=12` conflict) or relaxing
+  `leafplan` is worth trying.
+- **Emission shape (`UBFX`/`BIC`+`ORRS`/shifted operand/`SUBS` setting flags/`TST`,
+  tens each).**
+
