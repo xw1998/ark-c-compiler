@@ -11698,3 +11698,170 @@ Of the remaining 1,933 instructions (7,558 vs armcc 5,625, 1.34x), the bulk is `
 questions of register count and addressing mode, not of text patterns: only alpha-5 (the expression
 evaluation model plus full register allocation plus 16-bit instruction selection) can eat them.
 `RA_MODEL.md` section 10 already fixes alpha-5's entry point, and that is where work goes next.
+
+## 110 Where the remaining 1,933 instructions live (S110, 2026-12-06)
+
+After 109 the recommended full pipeline is **7,558 instructions / 293,530 B**.  This
+section does one thing: it pins the remaining **1,933** onto *shapes*, and uses
+measurements -- not opinion -- to answer whether the text layer can still take any of
+them.  Reproduce with:
+
+```
+python tools/_gapcensus110.py            # all four tables
+python tools/_gapcensus110.py --shapes   # the operand-shape table only
+```
+
+### 110.1 What is being counted
+
+- arkc: `-target arm -O2 -mcpu Cortex-M4`, the 31-switch `BASE` + the nine BEST
+  switches + `-fopt-logbranch -fopt-isel2`; 95 TUs / 212 functions,
+  **7,558 instructions / 293,530 B**;
+- armcc: ARM Compiler 5.06u7, `--c99 -O2 --cpu Cortex-M4`, the same sources and the
+  same `-I`/`-D` (`--reloc-data` is arkc's own flag and is not passed to armcc);
+- armcc's authoritative count is the object + fromelf one
+  (`tools/_armcc_corpus.py`): **5,625 instructions**.  This section needs operand
+  shapes, so it reads `armcc -S` text, whose classifier gives **5,624** (one line
+  fewer: a pseudo/`NOP`-style line the text classifier skips).  The two numbers must
+  never be mixed; the gap is quoted from the object figure: **+1,933 = 1.344x**.
+
+### 110.2 Mnemonic histogram (top 20, delta = arkc - armcc)
+
+| mnemonic | arkc | armcc | delta |
+| --- | ---: | ---: | ---: |
+| `LDR` | 1,761 | 981 | **+780** |
+| `MOV` | 1,180 | 607 | **+573** |
+| `AND` | 336 | 92 | +244 |
+| `STR` | 731 | 492 | +239 |
+| `MOVW` | 167 | 0 | +167 |
+| `POP` | 238 | 88 | +150 |
+| `PUSH` | 178 | 66 | +112 |
+| `MOVT` | 102 | 0 | +102 |
+| `B` | 328 | 262 | +66 |
+| `CBZ` | 106 | 46 | +60 |
+| `BNE` | 165 | 108 | +57 |
+| `CMP` | 504 | 458 | +46 |
+| `UXTB` | 49 | 4 | +45 |
+| `CBNZ` | 52 | 10 | +42 |
+| `ADD` | 233 | 194 | +39 |
+| `MVN` | 37 | 4 | +33 |
+| `LSR` | 56 | 29 | +27 |
+| `BLS` | 61 | 37 | +24 |
+| `BL` | 173 | 151 | +22 |
+| `ORR` | 193 | 178 | +15 |
+
+Families where arkc is *ahead* (numbers only; the cause was not established this
+round): `BX` -259, `LDRB` -91, `REV16` / `RRX` / `REVSH` -78 each, `BPL` -70,
+`LSL` -69, `STRB` -54, `UBFX` -40, `BIC` -39, `BMI` -23, `BHI` -22, `TST` -21.
+So this is not a uniform deficits: it is a few families overspending.
+
+### 110.3 Operand shapes (only rows with a non-zero delta, sorted by delta)
+
+| shape | arkc | armcc | delta |
+| --- | ---: | ---: | ---: |
+| `LDR` literal pool (`LDR rX, .Llit`) | 764 | 393 | **+371** |
+| `MOV` register to register | 560 | 214 | **+346** |
+| `STR [rB]` (offset 0 elided) | 275 | 0 | +275 (bookkeeping) |
+| `MOV` immediate | 620 | 393 | **+227** |
+| `AND` immediate | 255 | 76 | +179 |
+| `LDR [sp, #n]` | 185 | 6 | +179 |
+| `LDR [rB, #n]` | 744 | 581 | +163 |
+| `STR [sp, #n]` | 122 | 34 | +88 |
+| `LDR [rB]` | 47 | 0 | +47 (bookkeeping) |
+| `LSL` two-operand | 41 | 0 | +41 |
+| `AND` three-operand | 54 | 15 | +39 |
+| `ADD` immediate | 216 | 181 | +35 |
+| `MVN` register | 35 | 4 | +31 |
+| `LSR` immediate | 48 | 21 | +27 |
+| `AND` two-operand | 27 | 0 | +27 |
+| `LDR [rB, rI]` | 21 | 0 | +21 |
+
+Two bookkeeping notes so nobody optimises a mirage:
+
+1. `STR [rB]` and `LDR [rB]` deltas are a *shape* difference, not a gap: arkc writes
+   `STR r0, [r6]` (offset 0 elided), armcc writes `STR r0, [r6, #0]`; same count;
+2. The rows worth attacking are literal `LDR` +371, `MOV` reg-reg +346, `MOV`
+   immediate +227, `AND` immediate +179, `LDR [sp]` +179, `LDR [rB,#n]` +163,
+   `STR [sp]` +88.
+
+**The totals**: memory traffic `LDR`+`STR` = 2,492 vs 1,473 (**+1,019 = 53% of the
+gap**); register moves `MOV`+`MVN` = 1,217 vs 611 (**+606 = 31%**).  Together
+**1,625 = 84%**.
+
+### 110.4 Per TU (non-zero delta, worst first)
+
+| TU | arkc | armcc | delta |
+| --- | ---: | ---: | ---: |
+| `stm32f4xx_hal_rcc.c` | 1,136 | 689 | +447 |
+| `stm32f4xx_hal_dma.c` | 1,097 | 707 | +390 |
+| `stm32f4xx_hal_dma_ex.c` | 1,260 | 1,051 | +209 |
+| `stm32f4xx_hal_gpio.c` | 495 | 297 | +198 |
+| `stm32f4xx_hal_flash.c` | 559 | 363 | +196 |
+| `stm32f4xx_hal_flash_ex.c` | 512 | 330 | +182 |
+| `stm32f4xx_hal_cortex.c` | 430 | 277 | +153 |
+| `stm32f4xx_ll_utils.c` | 397 | 249 | +148 |
+| `stm32f4xx_hal_rcc_ex.c` | 480 | 366 | +114 |
+| `system_stm32f4xx.c` | 119 | 50 | +69 |
+| `stm32f4xx_hal_exti.c` | 294 | 227 | +67 |
+| `stm32f4xx_hal.c` | 244 | 186 | +58 |
+| `stm32f4xx_hal_pwr_ex.c` | 169 | 144 | +25 |
+
+(The other four TUs are +15 / +5 / +4 / +0; the remaining 82 emit no code on either
+side.)
+
+### 110.5 The net ceiling of the four micro-items (all measured, none >=5%)
+
+1. **Literals held in a register**: of arkc's 764 literal loads, **465** load a value
+   already loaded somewhere in the same function (deduplicated by the pool `.word`
+   value, not by the `.Llit` label -- one constant that lands in two pool groups gets
+   two labels).  But the hottest value in any one function is used 20 times
+   (`0x40026010` in `HAL_DMAEx_MultiBufferStart_IT`), and the next two are 20 and 20,
+   all concentrated in two functions.  Charging one reserved register per function
+   against its `load + push + pop`, the corpus-wide net is **55 instructions**; three
+   reserved registers give **73**.  So `RA_MODEL.md` 11.8's 147-357 was the *gross*
+   repeat count, not the net after the prologue; this section closes the route at
+   **73**.
+2. **`MOV rD, r0`**: 180 sites; only 51 of them follow an instruction that writes `r0`
+   (the rest are already taken by `-fopt-birthdest`); 355 are values parked in a
+   callee-saved register, 124 are call-argument setup, 65 have their source used on
+   the next line.  Ceiling: 51.
+3. **Dropping the frame pointer** (`[r6,#n]` -> `[sp,#n]`): only **8** functions in the
+   corpus have `MOV rX, sp`, and **0** of them can be rewritten cleanly (sp is
+   adjusted, or the function takes a second address into the frame).  Ceiling: 0.
+4. **Dead frame-slot stores / zero initialisation**: in functions where no frame
+   pointer escapes, stores whose slot is never read anywhere in the function number
+   **12**; `MOV r0, #0` followed by >=3 consecutive `STR` occurs **3 times (12
+   stores)**.  Ceiling: below 10.
+
+### 110.6 Conclusion
+
+- **84%** of the gap is values round-tripping through memory and values being moved
+  from register to register; it is not the residue of any single rule;
+- every remaining text-layer route has a **net ceiling of at most 73 (<=1%)**, and they
+  overlap: doing all of them still lands above 1.30x;
+- so 109's "the text layer has converged" needs one more sentence: **the text layer is
+  not nearly done -- it is done**.  The remaining 1,933 can only come from a different
+  emission model (same conclusion as `RA_MODEL.md` 10 and sections 1-2 above).
+
+### 110.7 Next step (S111 pre-registered, not implemented)
+
+The entry point is the first slice of alpha-5: **let expression temporaries live on a
+four-deep register stack in r0-r3, and let an assignment's destination register be
+chosen at the value's birth**.  The criteria are frozen now, before any code exists:
+
+- **F1 net reduction**: the 12-flag instruction total must be <= 7,400 and **no single
+  TU may grow**;
+- **F2 correctness**: all four arms must return the same value and the same 256-byte
+  RAM snapshot, equal to the value recomputed from the C source; a sabotage self-test
+  must fail loudly (swap the register of one temporary and the harness must see a
+  different answer);
+- **F3 OFF IS OFF**: with the new switch off the output must be byte-identical;
+- **F4** no rule may be reverse-engineered from armcc's instruction mix
+  (`BOUNDARY.md` 3);
+- **F5 croppability**: the new switch must be removable with `-DARKCC_FEATURE_*`, and a
+  build without it must refuse the flag by name (`C3900U`).
+
+The ceiling measured up front, so the first slice is not oversold: today's two-level
+spill is `PUSH {r0}` 49 + `POP {r0}` 19 + `POP {r1}` 17 = **85 instructions**, and a
+four-level stack can recover at most that much.  The 1,000-instruction bulk sits on
+frame slots, so the first slice has to include "locals and temporaries stop going to
+the frame one by one" or it only delivers <=85 (<=1.1%).
