@@ -22863,6 +22863,14 @@ static char *codegen_arm(IrProgram *prog) {
                 asmbuf_puts(&buf, f->name);
                 asmbuf_putc(&buf, '\n');
             }
+        } else {
+            /* File-private: tell the assembler so the object writer can give
+             * it a per-unit unique name.  `.local` is a standard GNU as
+             * directive, so the listing is still assemblable (the linkage
+             * gate checks this). */
+            asmbuf_puts(&buf, ".local ");
+            asmbuf_puts(&buf, f->name);
+            asmbuf_putc(&buf, '\n');
         }
         if (f->is_used) {
             /* __attribute__((used)): comment marker only; a used object is kept by the
@@ -26940,6 +26948,12 @@ typedef struct AsmLabel {
     char *name;
     int   addr;
     int   is_weak;
+    int   is_local;  /* `.local <name>`: file-private, so it must not be a
+                      * link symbol.  Set by pending_local and consumed by
+                      * arm_save_syms -> arm_get_symbol_local, which is what
+                      * lets the object writer give the symbol a per-unit
+                      * unique name instead of letting two units' private
+                      * helpers fight over one name in the linker table. */
     int   is_func;   /* defined in .text with a non-local name: its address
                       * is a Thumb function pointer, so LDR rd,=name must set
                       * bit 0.  Data and .L labels keep it clear. */
@@ -27003,6 +27017,9 @@ typedef struct {
     int            literal_pool_start;  /* pc where the pool begins (-1 = not yet) */
     /* .weak directive sets pending_weak; the next label defined inherits it. */
     int            pending_weak;
+    /* .local directive sets pending_local the same way: the emission order is
+     * `.local` / `.type` / label:, so the flag lands on exactly that label. */
+    int            pending_local;
     /* Current section: 0=.text, 1=.data, 2=.bss, 3=.init_array, 4=.fini_array */
     int            cur_section;
     /* 1 while pass2_a runs.  Register-list diagnostics are reported
@@ -27296,9 +27313,11 @@ static void add_label_a(ArmAsm *a, const char *name, int addr) {
     a->labels[a->label_count].name = mem_strdup(name);
     a->labels[a->label_count].addr = addr;
     a->labels[a->label_count].is_weak = a->pending_weak;
+    a->labels[a->label_count].is_local = a->pending_local;
     a->labels[a->label_count].is_func =
         (a->cur_section == 0 && !(name[0] == '.' && name[1] == 'L')) ? 1 : 0;
     a->pending_weak = 0;
+    a->pending_local = 0;
     a->label_count++;
 }
 static int find_label_a(ArmAsm *a, const char *name) {
@@ -28177,6 +28196,18 @@ static void pass1_a(ArmAsm *a) {
                 n = read_word_a(&p, wname, (int)sizeof(wname));
                 (void)n; (void)wname;
                 a->pending_weak = 1;
+            } else if (strieq_a(first, ".local")) {
+                /* .local name - mark the next-defined label file-private.
+                 * Mirrors `.weak` above: the name is consumed and the flag
+                 * applies to the label defined next, which in this emission
+                 * order (`.local` / `.type` / label:) is exactly that symbol.
+                 * GNU as has the same directive, so the listing stays
+                 * assemblable. */
+                char lname[64];
+                skip_space_a(&p);
+                n = read_word_a(&p, lname, (int)sizeof(lname));
+                (void)n; (void)lname;
+                a->pending_local = 1;
             } else if (strieq_a(first, ".section")) {
                 /* .section .text.foo, "ax", %progbits - track current section.
                  * Section tracking is metadata-only (pc unaffected); the
@@ -31592,6 +31623,7 @@ static int arm_assemble(const char *asm_text, unsigned char *out, int cap) {
     a.literals = 0; a.literal_count = 0; a.literal_cap = 0;
     a.literal_pool_start = -1;
     a.pending_weak = 0;
+    a.pending_local = 0;
     a.cur_section = 0;
 #if ARKCC_FEATURE_OPT_BRANCH
     a.branches = 0; a.branch_count = 0; a.branch_cap = 0;
@@ -31706,6 +31738,10 @@ typedef struct ArmSym {
     int   offset;   /* byte offset from start of code section */
     int   type;     /* 0=code label, 1=data/global */
     int   is_weak;  /* 1=weak symbol (overridable by a strong definition) */
+    int   is_local; /* 1=file-private (a `static` function): the same name in
+                     * another unit is a different function, so the object
+                     * writer must not let the two share one linker-table entry
+                     * (see write_ark_obj's per-unit suffix). */
 } ArmSym;
 
 static ArmSym  g_arm_syms[ARM_MAX_SYMBOLS] __attribute__((section(".ark_buf")));
@@ -31737,6 +31773,7 @@ static void arm_save_syms(ArmAsm *a) {
         g_arm_syms[g_arm_sym_count].offset = a->labels[i].addr;
         g_arm_syms[g_arm_sym_count].type   = 0;  /* code label */
         g_arm_syms[g_arm_sym_count].is_weak = a->labels[i].is_weak;
+        g_arm_syms[g_arm_sym_count].is_local = a->labels[i].is_local;
         g_arm_sym_count++;
     }
     /* Data objects: type 1, offset = absolute address (not a code offset).
@@ -31748,6 +31785,7 @@ static void arm_save_syms(ArmAsm *a) {
         g_arm_syms[g_arm_sym_count].offset = (int)g_obj_dsyms[i].addr;
         g_arm_syms[g_arm_sym_count].type   = 1;  /* data/global */
         g_arm_syms[g_arm_sym_count].is_weak = 0;
+        g_arm_syms[g_arm_sym_count].is_local = 0;
         g_arm_sym_count++;
     }
     if (dropped) {
@@ -31880,6 +31918,9 @@ const char *arm_get_symbol_name(int idx) { return g_arm_syms[idx].name; }
 int arm_get_symbol_offset(int idx) { return g_arm_syms[idx].offset; }
 int arm_get_symbol_type(int idx) { return g_arm_syms[idx].type; }
 int arm_get_symbol_weak(int idx) { return g_arm_syms[idx].is_weak; }
+/* 1 = file-private (`static`) symbol.  The object writer turns these into
+ * per-unit unique names; see write_ark_obj() in src/compiler.c. */
+int arm_get_symbol_local(int idx) { return g_arm_syms[idx].is_local; }
 
 /* SRAM window covered by this translation unit's .data + .bss (absolute
  * addresses; both equal g_data_base when the unit declares no RAM objects).

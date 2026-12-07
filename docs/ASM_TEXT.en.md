@@ -23,9 +23,9 @@ works" does not imply it.
 | Source form | Expected `.s` | Before the fix |
 | --- | --- | --- |
 | `int f(void)` | `.global f` + `.type f, %function` | same |
-| `static int f(void)` | `.type f, %function` only, **no `.global`** | every function got `.global` |
+| `static int f(void)` | `.local f` + `.type f, %function`, **no `.global`** | every function got `.global` |
 | `__attribute__((weak)) int f(void)` | `.global f` + `.weak f` | same |
-| `__attribute__((used)) static int f(void)` | still no `.global`, keep the `@ __attribute__((used))` comment | had `.global` |
+| `__attribute__((used)) static int f(void)` | still no `.global`, rewritten as `.local f`, keep the `@ __attribute__((used))` comment | had `.global` |
 
 Before the fix the ARM backend was the only one of three that did this: `riscv32`
 (`backend_riscv32.c:938`) and `x86_64` (`backend_x86_64.c:592`) already gate `.globl` on
@@ -38,7 +38,16 @@ Measured (two units each with `static int helper(int)`):
 
 ```
 before: b.o: in function `helper': multiple definition of `helper'; a.o:... first defined here
-after:  nm ab.o -> 2 x "t helper" (local), fa/fb = T, wfun = W
+S129:   the text stops exporting statics; `.s` assembles with a real as
+S130:   the object symbol table keeps both private bodies apart ->
+        nm ab.o -> t helper$$<hash>, t helper$$<hash>, fa/fb = T, wfun = W
+
+S130 closes the last mile below the text layer: the assembler records `.local` in
+`AsmLabel.is_local`, and the object writer gives every unit-private symbol a
+`$$<low 8 hex of FNV-1a(input path)>` suffix. **The object format does not change** (still
+`name_len(4)+name+offset(4)+type(1)+is_weak(1)`); the *name* is what changes, because
+`ld_add_sym()` keys on names -- a local flag bit alone would still resolve b.o's `helper` to
+a.o's body.
 ```
 
 Cross-unit duplication of **weak** symbols is legal and must not be swept up: in the old corpus

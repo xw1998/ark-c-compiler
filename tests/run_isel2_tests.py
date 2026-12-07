@@ -71,9 +71,9 @@ STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 # S108: the bitmask sweep runs before remat now, so the fold no longer masks
 # one remat site on the stack (9,400 -> 9,374).
 WANT_OFF_INSNS = 9374
-WANT_OFF_BYTES = 350986
+WANT_OFF_BYTES = 352130
 WANT_ON_INSNS = 9230
-WANT_ON_BYTES = 349031
+WANT_ON_BYTES = 350175
 
 # S108: the complement fold deletes the register copy in six R3 sites.
 WANT_SITES = 144

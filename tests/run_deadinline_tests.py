@@ -283,13 +283,27 @@ def parse_obj(path):
     return {'code_len': code_len, 'syms': syms}
 
 
+LOCAL_SUFFIX = re.compile(r'\$\$[0-9a-f]{8}$')
+
+
+def demangle(name):
+    """Strip the per-unit suffix S130 gives a file-static symbol.
+
+    The object writer renames every file-local symbol to `name$$xxxxxxxx` so
+    that two units can each keep their own `helper`; the `.s` text still spells
+    the plain name.  The checks below are about *which function survived*, not
+    about the object-level uniquifier.
+    """
+    return LOCAL_SUFFIX.sub('', name)
+
+
 def sym_names(obj):
-    return [s[0] for s in obj['syms']]
+    return [demangle(s[0]) for s in obj['syms']]
 
 
 def text_symbols(obj):
     """Code labels: type 0 with an offset inside the code section."""
-    return set(s[0] for s in obj['syms']
+    return set(demangle(s[0]) for s in obj['syms']
                if s[2] == 0 and 0 <= s[1] < obj['code_len'])
 
 

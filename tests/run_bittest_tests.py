@@ -66,10 +66,13 @@ BEST = ['-fopt-bot2', '-fopt-chainfold', '-fopt-pushpop', '-fopt-addrfold',
         '-fopt-spill']
 
 # S108: BEST carries -fopt-bitmask in BASE, so every arm is 87 shorter.
+# S130: +1,144 bytes over the S108 pins -- every file-static function now
+# emits a `.local <name>` line in the .s text, so each one costs len(name)+8
+# bytes.  The instruction totals do not move, so OFF IS OFF still holds.
 WANT_OFF_INSNS = 7621
-WANT_OFF_BYTES = 293681
+WANT_OFF_BYTES = 294825
 WANT_ON_INSNS = 7565
-WANT_ON_BYTES = 292837
+WANT_ON_BYTES = 293981
 
 WANT_FUSED = 56
 WANT_ANDS = 56

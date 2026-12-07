@@ -69,8 +69,11 @@ WANT_ON_INSNS = 7621
 WANT_ON_BYTES = 30484
 WANT_OFF_INSNS = 7641        # the same build without the pass, so OFF IS OFF
 WANT_DEL = 20
-WANT_SHA_ON = 'eaa128c50a5ed5d2'
-WANT_SHA_OFF = '77842cf6d60776c5'
+# S130: the digests move because the .s text gained one `.local <name>` line
+# per file-static function; instruction counts and oracle verdicts are
+# unchanged.
+WANT_SHA_ON = 'aaabde7a1cfbb312'
+WANT_SHA_OFF = '72d4ff7b8f133629'
 
 # Frame adjustments left in the switch-on text (S86 measured 49/92 as well on
 # the old emitter; the arm-to-arm delta is NOT a per-pass delta because the off

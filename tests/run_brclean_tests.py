@@ -52,9 +52,9 @@ NOFLAG = ['-fno-opt-brclean']
 # S108: the corpus carries -fopt-bitmask (BASE), so the mask fold removes
 # 25 instructions before brclean ever runs; the pinned deltas are unchanged.
 WANT_OFF_INSNS = 9886
-WANT_OFF_BYTES = 367711
+WANT_OFF_BYTES = 368855
 WANT_ON_INSNS = 9694
-WANT_ON_BYTES = 361539
+WANT_ON_BYTES = 362683
 WANT_DEL = 192
 
 # The 14 translation units the pass touches: insns off -> on.

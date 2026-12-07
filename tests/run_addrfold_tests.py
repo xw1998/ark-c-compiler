@@ -83,13 +83,13 @@ STACK = ['-fopt-chainfold', '-fopt-pushpop']
 # S108: all four arms carry -fopt-bitmask in BASE; the mask fold removes the
 # same 25 instructions from each, so the deltas below are unchanged.
 WANT_OFF_INSNS = 9886
-WANT_OFF_BYTES = 367711
+WANT_OFF_BYTES = 368855
 WANT_ON_INSNS = 9847
-WANT_ON_BYTES = 366961
+WANT_ON_BYTES = 368105
 WANT_STACK_INSNS = 9492
-WANT_STACK_BYTES = 353366
+WANT_STACK_BYTES = 354510
 WANT_STACK_ON_INSNS = 9453
-WANT_STACK_ON_BYTES = 352616
+WANT_STACK_ON_BYTES = 353760
 
 WANT_SITES = 39
 WANT_A = 24

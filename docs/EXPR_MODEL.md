@@ -11885,3 +11885,126 @@ addrcache 与内联塞进同一个开关——内联是下一刀（§129），�
   重定位重定向。
 - (b) 只在写出层给 `static` 符号加唯一后缀（`name$$<FNV(source_file)>`），重定位同步改名：
   格式不变、无版本问题，代价是最终镜像/`-r` 产物里会出现带后缀的内部符号名。
+
+### 130. S130 预注册：对象符号表缺 `static` 位——`-r -link` 静默取第一份定义（错码路径）
+
+#### 130.0 缺陷事实与复现
+
+`tests/run_partiallink_tests.py` 的第 5 项写着「两个文件各有同名 `static int helper(void)`
+时仍得 `7*10+9`」，一直是绿的。S129 给它做反证时发现它是**假绿灯**：那个 fixture 的
+`helper` 被内联掉了，对象里根本没有这个符号。
+
+换成不会被内联的静态函数后，缺陷立刻暴露：
+
+```
+$ arkcc -c a.c -o a.o        # static int helper(int x){ ... 有循环，不可内联 ... }
+$ arkcc -c b.c -o b.o
+$ arkcc -r -link a.o b.o -o ab.o
+ab.o: Warning: duplicate strong symbol "helper", using first definition
+ab.o: 1 warning, 0 errors        rc=0
+```
+
+根因有两层：
+
+1. `src/compiler.c:861` 的 `obj_put_sym()` 每个符号项只有
+   `name_len(4) + name + offset(4) + type(1) + is_weak(1)`，**没有 local/static 位**。
+   S129 修好的是 `.s` 文本（`static` 不再 `.global`），对象路径根本不读那份文本，所以
+   对象里的 `static` 函数仍是强符号。
+2. `ld_add_sym()`（`src/compiler.c:255`）按**名字**维护一张全局表，同名强符号
+   「保留第一份并告警」。于是 b.o 里对 `helper` 的调用会跳到 a.o 的 `helper`——
+   参数个数和语义都不一样，是**静默错码**，退出码 0。
+
+`__arkcc_init_globals` 不受影响：它在 `--reloc-data` 成图路径上有专门的链式调用
+（`src/compiler.c:2859`），重复同名是设计。
+
+#### 130.1 规则（冻结）：`.local` 指令 + 写出层唯一后缀
+
+**不动对象格式**（不加版本号、不加字段），两条改动：
+
+1. **文本层**：`static` 函数的 `.global` 位置改写 `.local <name>`（GNU as 的标准指令，
+   `.s` 仍可被 `arm-none-eabi-as` 接受）。ARM 汇编器新增 `.local` 分支，效果与 `.weak`
+   对称：置 `pending_local`，下一个定义的标签继承它（`AsmLabel.is_local`）。
+2. **对象写出层**：`arm_save_syms()` 把 `is_local` 抄进 `ArmSym`，新增
+   `arm_get_symbol_local(idx)`；`write_ark_obj()` 为**每个**本地符号生成
+   `name$$<FNV-1a(input_path) 的低 8 位十六进制>` 的唯一名，写符号表时替换，
+   写重定位表时把指向同名的目标一并替换。
+
+用后缀而不是加标志位，是因为冲突的本质是**名字**：`ld_add_sym` 按名字建表，加一位
+local 标志仍然会让 b.o 的 `helper` 解析到 a.o 的那一份。唯一后缀直接让每个对象的私有
+符号拥有自己的名字，`-r`、`-link`、最终镜像都不需要新概念。
+
+代价（必须写进文档）：`-r` 产物和最终镜像的符号表里，文件私有函数名带
+`$$xxxxxxxx` 后缀；`.s` 里仍是原名。
+
+#### 130.2 判据（冻结，跑后不改）
+
+1. **反证可复现**：两个各含不可内联 `static helper` 的单元，`-r -link` 不再打印
+   `duplicate strong symbol`，且合并对象里两个 `helper` 各有自己的地址。
+2. **语义正确**：同一次 `-r -link` 后再成图执行，`a` 返回 a 的 `helper` 的结果、`b`
+   返回 b 的，互不影响；两单元各返回一个能区分两者的值（例如 a 里 `x*7`、b 里 `x*13`）。
+3. **OFF IS OFF**：非静态符号名逐字节不变；`.s` 除新增的 `.local` 行外逐字节不变；
+   既有 21 个按字节/哈希钉值的门禁不受影响（若因 `.local` 行导致文本字节变化，
+   必须逐一重钉并在提交信息里给出偏移量）。
+4. **跨对象引用仍成立**：非静态函数、`__weak` 函数、全局数据符号的名字与解析路径不变。
+5. **门禁真能失败**：把后缀生成去掉，新增的门禁必须 FAIL。
+6. **裁剪可关**：无新开关（这是正确性修正），所以裁剪构建自动继承；若后续需要，
+   可按 `ARKCC_FEATURE_*` 收拢，但本步不加开关。
+
+#### 130.3 撤回条款
+
+任一判据不满足即整体撤回（`git checkout --` 相关文件），只保留本节与复现记录。
+
+#### 130.4 落地前的暴露面测量
+
+95 个语料单元里，`static` 函数在对象符号表中仍是强符号的数量，按「单元内 `.local`
+符号数」统计为（见 §130.5 实测）。真实冲突只在**两个单元恰好有同名私有函数**时发生，
+语料里 `HAL_*` 的 `static` helper 名字高度重复（`WaitOnFlagUntilTimeout` 之类），
+所以这条不是理论风险。
+
+#### 130.5 实测（落地后，口径与 §130.2 逐条对应）
+
+**判据 1／2（反证可复现、语义正确）**。两个单元各含不可内联的 `static int helper(int)`
+（递归，`-O1` 不会内联），`a` 返回 `x*7`、`b` 返回 `x*13`：
+
+```
+$ arkcc -c a.c -o a.o ; arkcc -c b.c -o b.o
+$ arkcc -r -link a.o b.o -o ab.o
+   (无输出, rc=0)                     # 修复前: Warning: duplicate strong symbol "helper"
+$ nm 语义: ab.o 符号表里是 helper$$<hash-a> 与 helper$$<hash-b>，各在自己的偏移
+```
+
+真正的错码路径不是「`-r` 里调用跳错」，而是**文件私有符号污染全局命名空间**：`a.o` 里
+`static helper`（+7）、`b.o` 里 `int helper(int)`（+13）是全局定义、`main.o` 跨单元调用
+`helper(1)`。修复后成图执行得 13；把后缀去掉（等价于修复前后的写出层）后得到 **7，rc=0**
+——静默错码被完整复现。
+
+**判据 3（OFF IS OFF）**。非静态符号名逐字节不变；`.s` 只多出 `static` 函数的
+`.local <name>` 一行，每个函数 `len(name) + 8` 字节。95 个语料单元的合计（每个门禁各自
+重跑后的实测）：
+
+| 门禁 | 口径 | 修复前 | 修复后 |
+| --- | --- | --- | --- |
+| `test-rmir` | 语料 `.s` 字节 | 350,986 | 352,130（+1,144，指令 9,374 不变） |
+| `test-isel2` | 开关开态 `.s` 字节 | 349,031 | 350,175（+1,144，指令 9,230 不变） |
+| `test-chainfold` | 未折叠语料字节 | 367,711 | 368,855（+1,144，指令 9,886 不变） |
+| `test-chainfold` | 折叠后语料字节 | 353,653 | 354,797（+1,144，指令 9,530 不变） |
+| `test-chainfold` | `stm32f4xx_hal_dma_ex.c` 单 TU | 1671/70,228 → 1315/56,170 | 1671/70,260 → 1315/56,202（+32 = 1 个 24 字符私有函数） |
+
+语料源码里 `static` 函数定义共 410 处（含 `#if`/`#else` 重复定义与未被使用的），最终只有
+其中一部分进入 `.s`，合计 1,144 字节。`test-alloc`、`test-bot2`、`test-remat`、
+`test-rmemit`、`test-ssaemit`、`test-vemit`、`test-vregemit` 的钉值同批重钉。
+
+**判据 4（跨对象引用不变）**。`test-linkage`、`test-objects`、`test-partiallink`、
+`test-reloc-text`、`test-slotreg`、`test-stack`、`test-rstack` 全绿：全局函数、`__weak`
+函数、全局数据符号的名字与解析路径不变；`__arkcc_init_globals` 的链式调用不受影响。
+
+**判据 5（门禁真能失败）**。`tests/run_partiallink_tests.py` 新增两项反证，都用
+「把对象里的 `$$xxxxxxxx` 后缀剥掉」来实现，不依赖第二份 arkcc：
+
+- 剥掉两个单元的 static 后缀后，`-r -link` 重新打印 `duplicate strong symbol`；
+- 剥掉 `a.o` 的 static 后缀后再链接「全局 `helper`」场景，答案从 13 变回 **7**。
+
+原来第 5 项的 `static int helper(void){return 7;}` 是**假绿灯**（被内联，对象里没有该符号），
+现已换成递归的 `static int helper(int)`，并把期望值从 79 改为 83（`7*10+13`）。
+
+**判据 6（裁剪）**。无新开关：`.local` 与后缀都是正确性修正，裁剪构建自动继承。

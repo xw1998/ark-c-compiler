@@ -58,9 +58,9 @@ NOFLAG = ['-fno-opt-deadblk']
 
 # S108: the arms carry -fopt-bitmask in BASE, so every count is 25 smaller.
 WANT_OFF_INSNS = 9886
-WANT_OFF_BYTES = 367711
+WANT_OFF_BYTES = 368855
 WANT_ON_INSNS = 9484
-WANT_ON_BYTES = 360161
+WANT_ON_BYTES = 361305
 WANT_DEL = 402
 
 # The 9 translation units the pass touches: insns off -> on.

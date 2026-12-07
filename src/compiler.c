@@ -908,6 +908,45 @@ static int obj_put_sym(unsigned char *buf, int ol, const char *nm,
  * reference, which used to be silently folded to address 0). */
 #define OBJ_SYM_TYPE_DATA 1
 
+/* --- file-private symbols in ARKOBJ2 ---------------------------------
+ *
+ * The object format has no local/static bit: every symbol is a strong
+ * definition as far as the reader is concerned.  That was invisible while the
+ * ARM backend exported every function as well, but once `static` functions
+ * stopped being exported (S129) the object path still carried the symbol, and
+ * two units that each define `static int helper()` both wrote a strong
+ * `helper`.  ld_add_sym() keys one table on the name, so the second object's
+ * internal calls were redirected into the first object's body -- silent wrong
+ * code with exit status 0.
+ *
+ * A flag bit would not help: the collision is on the *name*, and the linker
+ * still needs one entry per definition.  So a file-private symbol is written
+ * with a suffix derived from this unit's input path, and every relocation that
+ * targets it is renamed in step.  The format does not change, old objects
+ * still link (their symbols are all global, exactly as before), and `-r`
+ * output simply carries the already-unique names.  The visible cost is that a
+ * file-private function shows up as `helper$$1a2b3c4d` in a merged object or a
+ * final image's symbol table; the .s listing keeps the source name. */
+static int obj_sym_is_local(int (*p_local)(int), int (*p_count)(void),
+                            const char *(*p_name)(int), const char *nm) {
+    int i, cnt;
+    if (!p_local || !p_count || !p_name) return 0;
+    cnt = p_count();
+    for (i = 0; i < cnt; i++)
+        if (p_local(i) && ark_streq(p_name(i), nm)) return 1;
+    return 0;
+}
+/* `nm` + a 10-character `$$xxxxxxxx` suffix, in one static buffer: callers
+ * write the result before the next call. */
+static const char *obj_local_name(const char *nm, const char *suffix) {
+    static char buf[192];
+    int n = 0, k = 0;
+    while (nm[n] && n < 160) { buf[n] = nm[n]; n++; }
+    while (suffix[k] && n < 188) buf[n++] = suffix[k++];
+    buf[n] = 0;
+    return buf;
+}
+
 /* Write an ARKOBJ2 object file: "ARKOBJ2\n" + u32 code size + code body +
  * u32 symbol count + symbols + u32 reloc count + relocs (readers live in the
  * -link implementation below). Shared by the C front end (-c) and by direct
@@ -976,6 +1015,7 @@ static int write_ark_obj(const ArkBackend *be, const ArkOptions *opts,
     int   (*p_sym_offset)(int)       = 0;
     int   (*p_sym_type)(int)         = 0;
     int   (*p_sym_weak)(int)          = 0;
+    int   (*p_sym_local)(int)         = 0;
     int   (*p_reloc_count)(void)     = 0;
     const char *(*p_reloc_name)(int) = 0;
     int   (*p_reloc_offset)(int)     = 0;
@@ -990,6 +1030,7 @@ static int write_ark_obj(const ArkBackend *be, const ArkOptions *opts,
         extern int   arm_get_symbol_offset(int idx);
         extern int   arm_get_symbol_type(int idx);
         extern int   arm_get_symbol_weak(int idx);
+        extern int   arm_get_symbol_local(int idx);
         extern int   arm_get_reloc_count(void);
         extern const char *arm_get_reloc_name(int idx);
         extern int   arm_get_reloc_offset(int idx);
@@ -999,6 +1040,7 @@ static int write_ark_obj(const ArkBackend *be, const ArkOptions *opts,
         p_sym_offset  = arm_get_symbol_offset;
         p_sym_type    = arm_get_symbol_type;
         p_sym_weak    = arm_get_symbol_weak;
+        p_sym_local   = arm_get_symbol_local;
         {
             extern unsigned arm_get_ram_start(void);
             extern unsigned arm_get_ram_end(void);
@@ -1071,6 +1113,27 @@ static int write_ark_obj(const ArkBackend *be, const ArkOptions *opts,
         text_extra = 1;
     }
 
+    /* Suffix for file-private symbols (see obj_local_name above).  Derived
+     * from the input path so that rebuilding the same unit reproduces the same
+     * object bytes, and so that one unit's `helper` cannot collide with
+     * another's.  Empty when the backend exports no local flag (x86/riscv32
+     * still write every symbol as a strong definition). */
+    char local_suffix[12];
+    local_suffix[0] = 0;
+    if (p_sym_local) {
+        unsigned h = 2166136261u;   /* FNV-1a, 32 bit */
+        const char *ip = opts->input_path ? opts->input_path : "?";
+        int k;
+        char *d = local_suffix;
+        for (k = 0; ip[k]; k++) { h ^= (unsigned char)ip[k]; h *= 16777619u; }
+        *d++ = '$'; *d++ = '$';
+        for (k = 7; k >= 0; k--) {
+            unsigned nib = (h >> (k * 4)) & 0xFu;
+            *d++ = (char)(nib < 10 ? '0' + nib : 'a' + (nib - 10));
+        }
+        *d = 0;
+    }
+
     /* Write symbol table for object backends (ARM/x86) */
     if (p_sym_count) {
         int sc = p_sym_count();
@@ -1085,6 +1148,8 @@ static int write_ark_obj(const ArkBackend *be, const ArkOptions *opts,
         obj_buf[ol++] = (unsigned char)((sc_total >> 24) & 0xFF);
         for (si = 0; si < sc; si++) {
             const char *sn = p_sym_name(si);
+            if (p_sym_local && p_sym_local(si))
+                sn = obj_local_name(p_sym_name(si), local_suffix);
             int nl = ark_strlen(sn) + 1; /* include null terminator */
             int off = p_sym_offset(si);
             int tp = p_sym_type(si);
@@ -1143,6 +1208,11 @@ static int write_ark_obj(const ArkBackend *be, const ArkOptions *opts,
         obj_buf[ol++] = (unsigned char)((rc >> 24) & 0xFF);
         for (ri = 0; ri < rc; ri++) {
             const char *rn = p_reloc_name(ri);
+            /* A reference to this unit's own file-private symbol has to be
+             * renamed with it, or the linker resolves it to another unit's
+             * same-named strong symbol. */
+            if (obj_sym_is_local(p_sym_local, p_sym_count, p_sym_name, rn))
+                rn = obj_local_name(p_reloc_name(ri), local_suffix);
             int nl = ark_strlen(rn) + 1;
             int off = p_reloc_offset(ri);
             int tp = p_reloc_type(ri);

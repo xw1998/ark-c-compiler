@@ -77,13 +77,18 @@ int main(void) { return add(2, 3) + helper2() + g_init; }
 ''' + STARTUP
 
 # --- two units that each define a file-static of the same name -----------
+# The helper has to survive inlining or the case tests nothing: it was a
+# (fake-green) no-op while it read `static int helper(void){ return 7; }`,
+# because -O1 inlined every call and the object carried no such symbol.
+# A recursive helper cannot be inlined, so both definitions really reach the
+# object file and the merge has to keep them apart (S130).
 STAT_A = '''\
-static int helper(void) { return 7; }
-int a(void) { return helper(); }
+static int helper(int x) { return x > 0 ? helper(x - 1) + 7 : 0; }
+int a(void) { return helper(1); }
 '''
 STAT_B = '''\
-static int helper(void) { return 9; }
-int b(void) { return helper(); }
+static int helper(int x) { return x > 0 ? helper(x - 1) + 13 : 0; }
+int b(void) { return helper(1); }
 '''
 STAT_MAIN = '''\
 extern int a(void);
@@ -91,6 +96,22 @@ extern int b(void);
 int g_init = 3;
 int main(void) { return a() * 10 + b(); }
 ''' + STARTUP
+
+# --- a file-static that would shadow another unit's global of that name ---
+# This is the wrong-code path the suffix exists to close: before S130 the
+# static `helper` here was written as a *strong* symbol, so a unit that
+# defines its own global `helper` had its callers silently bound to this
+# unit's private body -- exit status 0, wrong answer.
+STAT_SHADOW_B = '''\
+int helper(int x) { return x > 0 ? helper(x - 1) + 13 : 0; }
+int b(void) { return helper(1); }
+'''
+STAT_SHADOW_MAIN = '''\
+void __arkcc_init_globals(void);
+extern int helper(int);
+int Reset_Handler(void) { __arkcc_init_globals(); return main(); }
+int main(void) { return helper(1); }
+'''
 
 # --- a symbol that only a third object can satisfy ------------------------
 CALLER = '''\
@@ -192,6 +213,64 @@ def parse_obj(path):
     return {'code_len': code_len, 'code': code, 'syms': syms, 'rels': rels,
             'trailing': len(d) - pos, 'size': len(d)}
 
+def strip_local_suffix(src, dst):
+    """Rewrite an ARKOBJ2 object with every `name$$xxxxxxxx` back to `name`.
+
+    This is the anti-false-green control for S130: it reproduces exactly what
+    the writer did before the suffix existed, without needing a second arkcc
+    build.  If the checks below still passed on this object the gate would be
+    measuring nothing.
+    """
+    def plain(nm):
+        return nm.split('$$')[0]
+
+    d = blob(src)
+    pos = 8
+    code_len = rd32(d, pos)
+    pos += 4 + code_len
+    sym_off = pos
+    n = rd32(d, pos)
+    pos += 4
+    syms = []
+    for _ in range(n):
+        nl = rd32(d, pos)
+        pos += 4
+        name = plain(d[pos:pos + nl - 1].decode('latin-1'))
+        pos += nl
+        off = rd32(d, pos)
+        pos += 4
+        syms.append((name, off, d[pos], d[pos + 1]))
+        pos += 2
+    rn = rd32(d, pos)
+    pos += 4
+    rels = []
+    for _ in range(rn):
+        nl = rd32(d, pos)
+        pos += 4
+        name = plain(d[pos:pos + nl - 1].decode('latin-1'))
+        pos += nl
+        off = rd32(d, pos)
+        pos += 4
+        rels.append((name, off, d[pos]))
+        pos += 1
+
+    def put_u32(buf, v):
+        return buf + int(v).to_bytes(4, 'little')
+
+    def put_name(buf, nm):
+        raw = nm.encode('latin-1') + b'\0'
+        return put_u32(buf, len(raw)) + raw
+
+    out = bytearray(d[:sym_off])
+    out = put_u32(out, n)
+    for name, off, typ, weak in syms:
+        out = put_name(out, name) + int(off).to_bytes(4, 'little') + bytes([typ, weak])
+    out = put_u32(out, rn)
+    for name, off, typ in rels:
+        out = put_name(out, name) + int(off).to_bytes(4, 'little') + bytes([typ])
+    out += d[pos:]
+    write_bytes(dst, bytes(out))
+
 
 def build_arkcc(where, defines, name):
     cc = os.environ.get('CC', 'gcc')
@@ -239,6 +318,8 @@ def main():
         files = {
             'lib.c': LIB, 'main.c': MAIN,
             'stat_a.c': STAT_A, 'stat_b.c': STAT_B, 'stat_main.c': STAT_MAIN,
+            'stat_shadow_b.c': STAT_SHADOW_B,
+            'stat_shadow_main.c': STAT_SHADOW_MAIN,
             'caller.c': CALLER, 'provider.c': PROVIDER,
             'caller_main.c': CALLER_MAIN,
         }
@@ -249,7 +330,8 @@ def main():
         rc, log = run(arkcc, ARM + ['-O1', '-c', '--vector-table', '-o',
                                     'lib.o', 'lib.c'], work)
         check(rc == 0, 'setup: lib.o (with --vector-table) compiles', log.strip()[:120])
-        for n in ('main', 'stat_b', 'stat_main', 'provider', 'caller_main'):
+        for n in ('main', 'stat_b', 'stat_main', 'stat_shadow_b',
+                  'stat_shadow_main', 'provider', 'caller_main'):
             run(arkcc, ARM + ['-O1', '-c', '-o', n + '.o', n + '.c'], work)
         # these two are linked *first* after the merge, so they carry the hole
         for n in ('stat_a', 'caller'):
@@ -364,15 +446,74 @@ def main():
                               'stat_main.o', '-o', 'stat_m.o'], work)
         rc2, log2 = run(arkcc, ['-r', '-link', 'stat_a.o', 'stat_b.o', '-o',
                                 'stat_ab.o'], work)
+        check(rc == 0 and 'duplicate strong symbol' not in log,
+              'two file-statics of the same name do not collide in -r',
+              'rc=%d %s' % (rc, log.strip()[:140]))
         if HAVE_UNICORN:
             v, why = image_value(arkcc, ['stat_m.o'], work, 'statm')
-            check(rc == 0 and v == 79,
-                  'two file-statics of the same name still give 7*10+9',
-                  'rc=%d %s' % (rc, why or 'got %r' % (v,)))
+            check(v == 83,
+                  'and the merged image still answers 7*10+13',
+                  why or 'got %r' % (v,))
         else:
-            skip('two same-named statics still answer 79', 'no unicorn')
+            skip('two same-named statics still answer 83', 'no unicorn')
         check(rc2 == 0, 'merging without a main is allowed (a library unit)',
               log2.strip()[:160])
+
+        # the two definitions have to keep distinct names in the symbol table,
+        # otherwise the *next* link folds them back together
+        try:
+            ab = parse_obj(os.path.join(work, 'stat_ab.o'))
+            names = [s[0] for s in ab['syms']]
+            helpers = [n for n in names if n.split('$$')[0] == 'helper']
+            ok_names = (len(helpers) == 2 and len(set(helpers)) == 2 and
+                        'helper' not in names and
+                        all('$$' in n for n in helpers))
+        except Exception as e:                          # pragma: no cover
+            ok_names, helpers, names = False, [], []
+            log2 = str(e)
+        check(ok_names, 'each file-static keeps its own name in the merged object',
+              '%r' % (helpers or names[:6],))
+
+        # ------------------------------------- 5b. a static must not shadow a global
+        # a.o has `static helper` (+7); stat_shadow_b.o has a *global* helper
+        # (+13) and stat_shadow_main.o calls it across the unit boundary.  If
+        # the static were still written as a strong symbol the caller would be
+        # bound to the private body: exit status 0, answer 7.
+        rc, log = run(arkcc, ARM + ['-link', 'stat_a.o', 'stat_shadow_b.o',
+                                    'stat_shadow_main.o', '--vector-table',
+                                    '-o', 'shadow.bin'], work)
+        if HAVE_UNICORN and rc == 0:
+            status, value, detail = run_image(blob(os.path.join(work, 'shadow.bin')))
+        else:
+            status, value, detail = 'skipped', None, log.strip()[:120]
+        check(rc == 0 and value == 13,
+              'a file-static never satisfies another unit\'s global of that name',
+              'rc=%d %s' % (rc, detail or 'got %r' % (value,)))
+
+        # ------------------------------------- 5c. the gate can fail (anti-green)
+        # Reproduce the pre-S130 writer by stripping the suffix from the object
+        # bytes.  The duplicate must come back and the answer must go wrong --
+        # measured, not assumed.
+        strip_local_suffix(os.path.join(work, 'stat_a.o'),
+                           os.path.join(work, 'stat_a_plain.o'))
+        strip_local_suffix(os.path.join(work, 'stat_b.o'),
+                           os.path.join(work, 'stat_b_plain.o'))
+        rc, log = run(arkcc, ['-r', '-link', 'stat_a_plain.o', 'stat_b_plain.o',
+                              '-o', 'stat_ab_plain.o'], work)
+        check('duplicate strong symbol' in log,
+              'without the suffix the two statics collide again (-r says so)',
+              'rc=%d %s' % (rc, log.strip().splitlines()[0][:120]
+                            if log.strip() else 'no diagnostic'))
+        rc, log = run(arkcc, ARM + ['-link', 'stat_a_plain.o', 'stat_shadow_b.o',
+                                    'stat_shadow_main.o', '--vector-table',
+                                    '-o', 'shadow_plain.bin'], work)
+        if HAVE_UNICORN and rc == 0:
+            status, value, detail = run_image(blob(os.path.join(work, 'shadow_plain.bin')))
+            check(value == 7,
+                  'and that caller is silently bound to the static (7, rc=0)',
+                  detail or 'got %r' % (value,))
+        else:
+            skip('the pre-S130 object answers 7', 'no unicorn or link failed')
 
         # ------------------------------------------- 6. refusals (each: no output)
         def refused(args, out, what, expect_text=''):

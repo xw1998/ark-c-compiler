@@ -13778,3 +13778,140 @@ The fix is pre-registered in S130 with two candidates:
   (`name$$<FNV(source_file)>`), renaming the relocations in step: no format change, no version
   problem, at the cost of suffixed internal symbol names showing up in merged objects and final
   images.
+
+### 130. S130 pre-registration: the object symbol table has no `static` bit -- `-r -link` silently keeps the first definition (a wrong-code path)
+
+#### 130.0 The defect and its reproduction
+
+Item 5 of `tests/run_partiallink_tests.py` says "two files that each hold a same-named
+`static int helper(void)` still give `7*10+9`", and it has always been green. Trying to
+falsify it for S129 showed it is a **false green**: the fixture's `helper` is inlined away, so
+the symbol never reaches the object.
+
+With a static function the inliner cannot fold, the defect shows immediately:
+
+```
+$ arkcc -c a.c -o a.o        # static int helper(int x){ ... a loop, not inlinable ... }
+$ arkcc -c b.c -o b.o
+$ arkcc -r -link a.o b.o -o ab.o
+ab.o: Warning: duplicate strong symbol "helper", using first definition
+ab.o: 1 warning, 0 errors        rc=0
+```
+
+Two layers of root cause:
+
+1. `obj_put_sym()` at `src/compiler.c:861` writes `name_len(4) + name + offset(4) +
+   type(1) + is_weak(1)` per symbol with **no local/static bit**. S129 fixed the `.s` text
+   (`static` no longer gets `.global`), but the object path never reads that text, so a
+   `static` function is still a strong symbol inside the object.
+2. `ld_add_sym()` (`src/compiler.c:255`) keeps one table keyed by **name** and resolves a
+   duplicate strong symbol as "keep the first and warn". So b.o's call to `helper` jumps into
+   a.o's `helper` -- different arity, different meaning: **silent wrong code**, exit code 0.
+
+`__arkcc_init_globals` is not affected: on the `--reloc-data` image path it has a dedicated
+chain (`src/compiler.c:2859`), so its repeated name is by design.
+
+#### 130.1 Rule (frozen): a `.local` directive plus a write-out-layer unique suffix
+
+**The object format does not change** (no version bump, no new field). Two changes:
+
+1. **Text layer**: where a `static` function used to get `.global`, emit `.local <name>`
+   (a standard GNU as directive, so `.s` stays assemblable). The ARM assembler gains a
+   `.local` branch symmetric to `.weak`: set `pending_local`, and the next defined label
+   inherits it (`AsmLabel.is_local`).
+2. **Object write-out layer**: `arm_save_syms()` copies `is_local` into `ArmSym` and a new
+   `arm_get_symbol_local(idx)` exposes it; `write_ark_obj()` gives **every** local symbol the
+   unique name `name$$<low 8 hex digits of FNV-1a(input_path)>`, substituting it in the symbol
+   table and in every relocation that targets the same name.
+
+A suffix rather than a flag bit, because the collision is about **names**: `ld_add_sym` builds
+one name table, so a local bit alone would still let b.o's `helper` resolve to a.o's copy. The
+unique suffix gives each object's private symbols their own name, and `-r`, `-link` and the
+final image need no new concept.
+
+The cost, and it must be documented: in `-r` output and in the final image's symbol table a
+file-private function carries a `$$xxxxxxxx` suffix; the `.s` keeps the original name.
+
+#### 130.2 Criteria (frozen, not revised after the run)
+
+1. **The counter-example reproduces**: with two units each holding a non-inlinable
+   `static helper`, `-r -link` no longer prints `duplicate strong symbol`, and the merged
+   object gives the two `helper`s their own addresses.
+2. **Semantics**: link that same pair, then build and run an image; `a` returns a's `helper`
+   result and `b` returns b's, independently, with values that can only come from the right
+   body (say `x*7` in a and `x*13` in b).
+3. **OFF IS OFF**: non-static symbol names are byte-identical; `.s` is byte-identical apart
+   from the new `.local` line; the 21 gates that pin bytes or hashes are unaffected (if the
+   `.local` line does move text bytes, every pin must be re-derived and the delta quoted in
+   the commit message).
+4. **Cross-object references still work**: non-static functions, `__weak` functions and
+   global data symbols keep their names and their resolution path.
+5. **The gate can fail**: remove the suffix generation and the new check must FAIL.
+6. **Trim**: no new switch (this is a correctness fix), so trimmed builds inherit it. It can
+   be wrapped in an `ARKCC_FEATURE_*` later if needed; not in this step.
+
+#### 130.3 Withdrawal clause
+
+If any criterion fails, withdraw the whole thing (`git checkout --` the touched files) and keep
+only this section and the reproduction.
+
+#### 130.4 Exposure measured before landing
+
+The number of `static` functions that are still strong symbols in the object is counted per unit
+as "`.local` symbols in the listing" (see 130.5). A real conflict needs two units to happen to
+use the same private function name, and the HAL corpus repeats names like
+`WaitOnFlagUntilTimeout` heavily -- so this is not a theoretical risk.
+
+#### 130.5 Measured after landing (one row per criterion in 130.2)
+
+**Criteria 1 and 2 (the repro reproduces, the semantics are right).** Two units, each with a
+non-inlinable `static int helper(int)` (recursive, so `-O1` cannot inline it); `a` returns `x*7`
+and `b` returns `x*13`:
+
+```
+$ arkcc -c a.c -o a.o ; arkcc -c b.c -o b.o
+$ arkcc -r -link a.o b.o -o ab.o
+   (no output, rc=0)                  # before: Warning: duplicate strong symbol "helper"
+$ symbol table of ab.o: helper$$<hash-a> and helper$$<hash-b>, each at its own offset
+```
+
+The wrong-code path is not "a call inside `-r` jumps to the wrong body" but **a file-private
+symbol polluting the global namespace**: `a.o` has `static helper` (+7), `b.o` has a global
+`int helper(int)` (+13), and `main.o` calls `helper(1)` across the unit boundary. After the fix
+the image answers 13; with the suffix stripped (i.e. the pre-S130 writer) it answers **7 with
+rc=0** -- silent wrong code, reproduced end to end.
+
+**Criterion 3 (OFF IS OFF).** Non-static symbol names are byte-identical; the listing grows by
+exactly one `.local <name>` line per file-static function, `len(name) + 8` bytes.
+
+| Gate | Metric | Before | After |
+| --- | --- | --- | --- |
+| `test-rmir` | corpus `.s` bytes | 350,986 | 352,130 (+1,144, instructions 9,374 unchanged) |
+| `test-isel2` | switch-on `.s` bytes | 349,031 | 350,175 (+1,144, instructions 9,230 unchanged) |
+| `test-chainfold` | unfolded corpus bytes | 367,711 | 368,855 (+1,144, instructions 9,886 unchanged) |
+| `test-chainfold` | folded corpus bytes | 353,653 | 354,797 (+1,144, instructions 9,530 unchanged) |
+| `test-chainfold` | `stm32f4xx_hal_dma_ex.c` | 1671/70,228 -> 1315/56,170 | 1671/70,260 -> 1315/56,202 (+32 = one 24-character private function) |
+
+The corpus sources contain 410 `static` function definitions (including `#if`/`#else` duplicates
+and unused ones); only some of them reach the listing, totalling 1,144 bytes. `test-alloc`,
+`test-bot2`, `test-remat`, `test-rmemit`, `test-ssaemit`, `test-vemit` and `test-vregemit` were
+re-pinned in the same batch.
+
+**Criterion 4 (cross-object references unchanged).** `test-linkage`, `test-objects`,
+`test-partiallink`, `test-reloc-text`, `test-slotreg`, `test-stack` and `test-rstack` are green:
+global functions, `__weak` functions and global data symbols keep their names and resolution
+paths, and the `__arkcc_init_globals` chain is untouched.
+
+**Criterion 5 (the gate can fail).** `tests/run_partiallink_tests.py` gains two negative
+controls, both implemented by *stripping* `$$xxxxxxxx` from the object bytes instead of
+building a second arkcc:
+
+- with the suffix stripped from both units, `-r -link` prints `duplicate strong symbol` again;
+- with `a.o`'s suffix stripped, the "global `helper`" scenario answers **7** instead of 13.
+
+The old fifth check used `static int helper(void){ return 7; }`, which was a **fake green** (the
+call was inlined and the symbol never existed); it now uses a recursive `static int helper(int)`
+and expects 83 (`7*10+13`) instead of 79.
+
+**Criterion 6 (trimming).** No new switch: `.local` and the suffix are a correctness fix, so
+trimmed builds inherit them automatically.

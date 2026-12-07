@@ -68,10 +68,12 @@ ISEL = ['-fopt-isel2']
 BOTH = LOGB + ISEL
 NOBOTH = ['-fno-opt-logbranch', '-fno-opt-isel2']
 
-WANT_OFF = (7621, 293681)
-WANT_LOGB = (7440, 288794)
-WANT_ISEL = (7546, 292623)
-WANT_BOTH = (7362, 287688)
+# S130: every pin below gains 1,144 bytes -- one `.local <name>` line per
+# file-static function in the 95-unit corpus; instruction counts do not move.
+WANT_OFF = (7621, 294825)
+WANT_LOGB = (7440, 289938)
+WANT_ISEL = (7546, 293767)
+WANT_BOTH = (7362, 288832)
 
 # Every TU the pair changes, and by how much.  Nothing else may move.
 WANT_TU = {

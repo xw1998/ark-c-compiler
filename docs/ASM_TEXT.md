@@ -19,9 +19,9 @@
 | 源码形态 | 期望的 `.s` | 修复前 |
 | --- | --- | --- |
 | `int f(void)` | `.global f` + `.type f, %function` | 一致 |
-| `static int f(void)` | 只有 `.type f, %function`，**无 `.global`** | 每个函数都写 `.global` |
+| `static int f(void)` | `.local f` + `.type f, %function`，**无 `.global`** | 每个函数都写 `.global` |
 | `__attribute__((weak)) int f(void)` | `.global f` + `.weak f` | 一致 |
-| `__attribute__((used)) static int f(void)` | 仍无 `.global`，`@ __attribute__((used))` 注释保留 | 有 `.global` |
+| `__attribute__((used)) static int f(void)` | 仍无 `.global`，改写 `.local f`，`@ __attribute__((used))` 注释保留 | 有 `.global` |
 
 修复前 ARM 后端是三个后端里唯一的例外：`riscv32`（`backend_riscv32.c:938`）与
 `x86_64`（`backend_x86_64.c:592`）早就按 `!is_static` 门控 `.globl`。后果不是风格问题：
@@ -33,8 +33,14 @@
 
 ```
 修复前: b.o: in function `helper': multiple definition of `helper'; a.o:... first defined here
-修复后: nm ab.o -> 2 x "t helper" (local), fa/fb = T, wfun = W
+S129:   汇编文本不再导出 static，`.s` 可被 as 接受
+S130:   对象符号表里两个私有体各有其名 -> nm ab.o -> t helper$$<hash>, t helper$$<hash>, fa/fb = T, wfun = W
 ```
+
+S130 补齐的是文本层之外的最后一公里：汇编器把 `.local` 记进 `AsmLabel.is_local`，对象
+写出层再给每个单元私有符号加 `$$<FNV-1a(输入路径) 低 8 位十六进制>` 后缀。**对象格式没变**
+（仍是 `name_len(4)+name+offset(4)+type(1)+is_weak(1)`），变的是名字：`ld_add_sym()` 按名字
+建表，只加一位 local 标志仍会让 b.o 的 `helper` 解析到 a.o 的那一份。
 
 弱符号的跨单元重复是**合法**的，不能一起收掉：旧语料里 `HAL_MspInit`、`HAL_RCC_DeInit`
 各被 2 个单元定义，正是 `__weak` 的用途，它们必须保留 `.global` + `.weak`。
