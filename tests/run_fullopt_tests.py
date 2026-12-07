@@ -68,10 +68,10 @@ ISEL = ['-fopt-isel2']
 BOTH = LOGB + ISEL
 NOBOTH = ['-fno-opt-logbranch', '-fno-opt-isel2']
 
-WANT_OFF = (7621, 293346)
-WANT_LOGB = (7440, 288459)
-WANT_ISEL = (7546, 292288)
-WANT_BOTH = (7362, 287353)
+WANT_OFF = (7621, 293681)
+WANT_LOGB = (7440, 288794)
+WANT_ISEL = (7546, 292623)
+WANT_BOTH = (7362, 287688)
 
 # Every TU the pair changes, and by how much.  Nothing else may move.
 WANT_TU = {

@@ -74,11 +74,11 @@ STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 # S108: the bitmask sweep runs before remat now, so the fold no longer masks
 # one remat site on the stack (9,400 -> 9,374).
 WANT_OFF_INSNS = 9374
-WANT_OFF_BYTES = 350651
+WANT_OFF_BYTES = 350986
 
 # 2. the switch given: the pinned (worse) measurement.
 WANT_ON_INSNS = 9430
-WANT_ON_BYTES = 349912
+WANT_ON_BYTES = 350247
 
 # 3. the emitter's own accounting over the corpus.
 WANT_TAKEN = 25

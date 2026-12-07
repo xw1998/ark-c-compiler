@@ -130,7 +130,7 @@ STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 # S108: the bitmask sweep runs before remat now, so the fold no longer masks
 # one remat site on the stack (9,400 -> 9,374).
 WANT_INSNS = 9374
-WANT_BYTES = 350651
+WANT_BYTES = 350986
 
 # 2. the translation census over the 95 units (measured, see 55.5).
 WANT_FUNCS = 212

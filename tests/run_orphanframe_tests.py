@@ -69,8 +69,8 @@ WANT_ON_INSNS = 7621
 WANT_ON_BYTES = 30484
 WANT_OFF_INSNS = 7641        # the same build without the pass, so OFF IS OFF
 WANT_DEL = 20
-WANT_SHA_ON = '0d3e43b139ceaeb9'
-WANT_SHA_OFF = '0bca65e5758fc4ba'
+WANT_SHA_ON = 'eaa128c50a5ed5d2'
+WANT_SHA_OFF = '77842cf6d60776c5'
 
 # Frame adjustments left in the switch-on text (S86 measured 49/92 as well on
 # the old emitter; the arm-to-arm delta is NOT a per-pass delta because the off

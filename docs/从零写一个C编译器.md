@@ -642,7 +642,8 @@ arkc 的全部源码约 2.95 万行（含头文件），按下表划分。表中
 `add3.s` 的开头如下（真实输出）：
 
 ```asm
-; Ark C Compiler - generated Thumb-2 assembly
+@ Ark C Compiler - generated Thumb-2 assembly
+.syntax unified
 .thumb
 .text
 
@@ -837,7 +838,8 @@ const char *q = "NAME";
 完整输出有 861 行、14261 字节——一个 56 字节的源文件产出 14 KB 汇编，因为文件末尾附带了整套运行库（`__aeabi_*` 系列，见 12.7 节）。这里只看 `add3` 本身：
 
 ```asm
-; Ark C Compiler - generated Thumb-2 assembly
+@ Ark C Compiler - generated Thumb-2 assembly
+.syntax unified
 .thumb
 .text
 

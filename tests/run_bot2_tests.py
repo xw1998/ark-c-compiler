@@ -71,11 +71,11 @@ STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 # S108: the bitmask sweep runs before remat now, so the fold no longer masks
 # one remat site on the stack (9,400 -> 9,374).
 WANT_OFF_INSNS = 9374
-WANT_OFF_BYTES = 350651
+WANT_OFF_BYTES = 350986
 
 # 2. the switch given: the pinned best-of-two measurement.
 WANT_ON_INSNS = 7882
-WANT_ON_BYTES = 301041
+WANT_ON_BYTES = 301376
 
 REFUSED_RE = re.compile(r'C3900U: (\S+) is not compiled into this build')
 

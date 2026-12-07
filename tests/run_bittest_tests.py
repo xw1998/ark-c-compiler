@@ -67,9 +67,9 @@ BEST = ['-fopt-bot2', '-fopt-chainfold', '-fopt-pushpop', '-fopt-addrfold',
 
 # S108: BEST carries -fopt-bitmask in BASE, so every arm is 87 shorter.
 WANT_OFF_INSNS = 7621
-WANT_OFF_BYTES = 293346
+WANT_OFF_BYTES = 293681
 WANT_ON_INSNS = 7565
-WANT_ON_BYTES = 292502
+WANT_ON_BYTES = 292837
 
 WANT_FUSED = 56
 WANT_ANDS = 56

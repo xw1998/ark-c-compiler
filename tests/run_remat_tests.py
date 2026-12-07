@@ -81,13 +81,13 @@ STACK = ['-fopt-chainfold', '-fopt-pushpop']
 # down by 25 instructions in the base and the son arm picks one more site
 # (stm32f4xx_hal_rcc.c: 12 -> 13) that the fold had been masking.
 WANT_OFF_INSNS = 9886
-WANT_OFF_BYTES = 367376
+WANT_OFF_BYTES = 367711
 WANT_ON_INSNS = 9769
-WANT_ON_BYTES = 365020
+WANT_ON_BYTES = 365355
 WANT_STACK_INSNS = 9492
-WANT_STACK_BYTES = 353031
+WANT_STACK_BYTES = 353366
 WANT_STACK_ON_INSNS = 9374
-WANT_STACK_ON_BYTES = 350651
+WANT_STACK_ON_BYTES = 350986
 
 WANT_SITES = 117
 WANT_MOV = 53

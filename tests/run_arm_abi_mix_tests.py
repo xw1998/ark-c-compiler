@@ -195,12 +195,18 @@ class Tools:
 
 
 def ark_as_gnu(path_in, path_out):
-    """arkcc writes ';' comments and no .syntax unified; translate for GNU as."""
-    lines = ['    .syntax unified']
-    for ln in open(path_in, encoding='utf-8', errors='replace').read().splitlines():
-        if ln.lstrip().startswith(';'):
-            continue
-        lines.append(ln)
+    """Translate an arkcc listing into something GNU as accepts.
+
+    S129 made the emitter write '@' comments and '.syntax unified' itself, so
+    on current output this is now a no-op; it is kept for listings produced by
+    older builds and so that a directive is never prepended twice.
+    """
+    body = [ln for ln in open(path_in, encoding='utf-8', errors='replace')
+            .read().splitlines() if not ln.lstrip().startswith(';')]
+    lines = []
+    if not any(ln.strip() == '.syntax unified' for ln in body):
+        lines.append('    .syntax unified')
+    lines.extend(body)
     write(path_out, '\n'.join(lines) + '\n')
 
 

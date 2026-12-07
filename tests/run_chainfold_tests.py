@@ -124,9 +124,9 @@ CORPUS_DIRS = ['examples/ark_test/Core/Src',
 # S108: the corpus carries -fopt-bitmask (BASE), and the mask fold removes
 # four more instructions from every arm of this corpus.
 WANT_OFF_INSNS = 9886
-WANT_OFF_BYTES = 367376
+WANT_OFF_BYTES = 367711
 WANT_ON_INSNS = 9530
-WANT_ON_BYTES = 353318
+WANT_ON_BYTES = 353653
 
 WANT_RUNS = 60
 WANT_REWRITE = 178
@@ -141,7 +141,7 @@ WANT_LAYERS = 249
 
 # The one translation unit the fold touches: insns / bytes, off -> on.
 TU_DMA = 'stm32f4xx_hal_dma_ex.c'
-WANT_TU = {TU_DMA: (1671, 70245, 1315, 56187)}
+WANT_TU = {TU_DMA: (1671, 70228, 1315, 56170)}
 
 WORKERS = 4
 

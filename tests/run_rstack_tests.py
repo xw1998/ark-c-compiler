@@ -79,7 +79,11 @@ ARM_B = ARM_A + FLAG
 # register copies) from the --reg-top arm and 29 from the -fopt-rstack arm.
 WANT_A = (15658, 289692, 562, 637, 1350)     # insns, bytes, push, pop, mov rr
 WANT_B = (15328, 285706, 520, 595, 1053)
-WANT_BODY_A, WANT_BODY_B = 753, 669          # body push/pop (outside pro/epi)
+# S129: re-derived from 753/669 because fn_insns() now splits on `.type`
+# instead of `.global` (file-statics no longer export).  The totals are
+# unchanged at 1199/1115; only the attribution moved, so the claim -- the
+# switch moves push/pop out of the body -- is the same one as before.
+WANT_BODY_A, WANT_BODY_B = 760, 676          # body push/pop (outside pro/epi)
 WANT_SITES = 1451
 # The exact units that grow, with their measured delta.  Anything outside this
 # set, or any unit above its pinned delta, is a regression: the depth-2 model
@@ -210,14 +214,24 @@ def tot(res):
 
 
 def fn_insns(text):
-    """Instructions of each function, keyed by '.global' name."""
+    """Instructions of each function, keyed by the name in `.type <n>, %function`.
+
+    Split on `.type`, not `.global`: since S129 a file-static function no longer
+    emits `.global`, so keying on it merged every static body into the preceding
+    exported function and dropped the statics that came before the first
+    `.global` (measured: total push/pop fell 1199 -> 1152 and the "body" share
+    rose 753 -> 793 while the instruction totals were unchanged).  `.type` is
+    emitted for every function, static or not, so the split is the same as it
+    always was for exported functions and now correct for file-statics.
+    """
     out, cur, name = {}, None, None
     for ln in text.splitlines():
         s = ln.strip()
-        if s.startswith('.global '):
+        if s.startswith('.type ') and s.endswith('%function'):
             if cur is not None:
                 out[name] = cur
-            name, cur = s.split(None, 1)[1], []
+            name = s[len('.type '):].rsplit(',', 1)[0].strip()
+            cur = []
             continue
         if cur is not None and H.insn(ln)[0] is not None:
             cur.append(H.insn(ln)[0])

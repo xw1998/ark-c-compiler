@@ -13645,3 +13645,136 @@ locals to change, which is the layer S123/S126 already tried and withdrew. S129 
 not try another "delete one instruction" text rule; it first checks whether the known debt
 (`-fopt-slotreg` miscompilation) is the door into that line -- fix correctness first, then measure
 the density reading with it opened.
+
+### 129. S129 pre-registration: same-block slot forwarding (`STR rx,[base,#off]` -> `LDR ry,[base,#off]`) -- withdrawn by the pre-implementation census
+
+S128.5 left one door open: "fix `-fopt-slotreg`'s correctness first, then measure density".
+Auditing that debt found it already gone -- `make test-slotreg` is green and both R1 (drop the
+"r0 already holds the slot" reload) and R2 (drop dead writes) from `SLOTREG.md` have landed and
+been archived. S129 therefore went back to the text layer and measured another shape of the same
+`STR`/`LDR` traffic: inside one basic block, a register is `STR`ed to a frame-relative slot and
+then a **different** register `LDR`s the same slot back. If the first register's value has not
+changed in between, the pair can degrade into a single register move. The old script reported
+**206** of them, which looked big enough; tightened to "unique frame base + register liveness +
+no intervening call", only **19** remain.
+
+#### 129.0 Basis and census (frozen)
+
+Same corpus as S128: the final assembly text of the 95 units built with `BASE`+`BOTH` (7,362
+instructions). The scripts read text only and change no file. Three bases, from loose to strict:
+
+| Basis | Extra constraint | Hits |
+| --- | --- | ---: |
+| Old script (too loose) | after `STR rx,[B,#o]`, the same block has `LDR ry,[B,#o]` with no `bl` in between; `B` may be any register | **206** |
+| Unique frame base | only `sp`, or the base established by `MOV rX, sp` in this function (no arbitrary register) | **46** |
+| Legality check | plus: the source register is not overwritten in the window, the destination register is not overwritten before its next write, no live-out if it is not redefined, and not inside an `IT` block | **19** |
+
+Breakdown of the 46 -> 19 drop:
+
+| Reason | Count |
+| --- | ---: |
+| Legal (LEGAL) | 19 |
+| Source and destination are the same register (the S123/slotreg R1 domain, not this transform) | 15 |
+| Source register overwritten before the destination dies (the value already differs; cannot merge) | 12 |
+
+Distribution of the 19:
+
+| Unit | Count | Function (count) |
+| --- | ---: | --- |
+| `stm32f4xx_hal_rcc.c` | 11 | `HAL_RCC_OscConfig` (11) |
+| `stm32f4xx_hal_gpio.c` | 5 | `HAL_GPIO_Init` (4), `HAL_GPIO_DeInit` (1) |
+| `stm32f4xx_hal_flash_ex.c` | 2 | `FLASH_Program_DoubleWord` (2) |
+| `ll_flash.c` | 1 | `LL_SetFlashLatency` (1) |
+
+#### 129.1 Rule definition (frozen, kept for later reuse)
+
+A new switch `-fopt-slotfwd`, off by default, backed by `ARKCC_FEATURE_OPT_SLOTFWD` and
+name-switchable off in trimmed builds; when off, the 95 units are byte-identical. The transform
+works on the **final assembly text**, per function, per basic block (after bot2 has picked the
+form):
+
+1. Record the frame bases established in this function: `sp`, plus `rX` of `MOV rX, sp` (the
+   latter only while `rX` is not overwritten afterwards).
+2. Walk each block forward keeping a "slot -> register currently holding that value" map. On
+   `STR rx,[base,#off]` with a valid frame base, set `slot = rx` (replacing any older value).
+3. On `LDR ry,[base,#off]` with `slot = rx` and `rx != ry`: if `rx` has not been written since the
+   `STR`, `ry` has not been written, there is no `bl`/`blx` in between, and this is not inside an
+   `IT` block, rewrite the `LDR` as `MOV ry, rx`; if `ry`'s live range ends right after the `MOV`
+   and `rx` is already dead, the pair can be dropped entirely and the later dead-store pass removes
+   the `STR`. Otherwise keep the `LDR` and just update `slot = ry`.
+4. Any instruction that writes `rx` removes every map entry whose value is `rx` (conservative
+   invalidation).
+5. Give up on the whole function if any of these appear: any `ADD/SUB sp` or `MOV sp`, a
+   `PUSH/POP/LDM/STM` register list containing `rx`/`ry`, an `LDRD`/`LDM` form, or a user `__asm`
+   function.
+
+Text only: no IR change, no allocator change, so off is byte-for-byte equivalent by construction.
+
+#### 129.2 Criteria (frozen, not revised after the run)
+
+Everything must hold before it joins `BOTH`:
+
+1. **Net saving >= 200 instructions**: the 95 units total <= **7,162**.
+2. **Zero units regress**: no unit grows in instruction count or byte size.
+3. **OFF IS OFF**: with the switch off, byte-identical to `ec1cea9` (`master` after S128).
+4. **Existing pins unchanged**: `test-fullopt`, `test-rmir`, `test-isel2`, `test-litpool`,
+   `test-constglobal`, `test-bot2` all stay green with unchanged pins.
+5. **Fixture correctness**: a new `tests/run_slotfwd_tests.py` must cover -- (a) OFF IS OFF
+   byte-for-byte; (b) the net-saving pin with the switch on; (c) zero units grow; (d) at least 5
+   fixtures execute and return the right value on the target, covering "twice in one block",
+   "across blocks", "source overwritten in the middle -> give up", "inside an `IT` block ->
+   give up"; (e) **broken-build detection**: deliberately drop the "source overwritten" check and
+   the gate must FAIL.
+6. **Trim-switchable**: after `-DARKCC_FEATURE_OPT_SLOTFWD=0`, `-fopt-slotfwd` must be rejected
+   by name with C3900U, and the binary must not contain the transform's identifier string.
+
+#### 129.3 Withdrawal clause
+
+If any criterion fails the whole thing is **withdrawn**: `git checkout -- src/backend/arm/backend_arm.c`,
+keeping only this section and the measured numbers in 129.4; `BOTH` stays unchanged and no row is
+added to the `docs/README.md` feature table. Moving the goalposts to fit the numbers is forbidden.
+
+#### 129.4 Pre-implementation census: 206 is the too-loose basis, the legal bound is 19 -- withdrawn
+
+After writing 129.1 and before touching code, I computed the **upper bound** on the final assembly
+of the 95 units using the rule as written. The old 206 overcounts in three systematic ways:
+
+1. **No frame-base restriction**: memory accesses that walk a pointer, like `[r3,#0]`, were treated
+   as "the same slot". Struct-member access and array indexing produce plenty of
+   `STR rx,[r3,#off]` / `LDR ry,[r3,#off]` pairs, but `r3` points at different objects at different
+   points, so the two accesses are not necessarily the same memory cell.
+2. **No check that the source register survives**: after `STR r2,[sp,#8]`, a `MOV r2,#0` (or any
+   other write) followed by `LDR r3,[sp,#8]` reads back something other than `r2`'s old value, so
+   "degrade to `MOV r3, r2`" would be wrong. This alone kills 12 of them.
+3. **No rename-window / live-out check**: a destination redefined after the `LDR`, or `rx` and `ry`
+   being the same register (already the slotreg R1 domain), are not this transform at all.
+
+Restricting to a unique frame base drops 206 to 46; adding liveness and window checks leaves 19,
+of which 11 sit in the single function `HAL_RCC_OscConfig`.
+
+**Verdict**: withdrawn (criterion 1 not met, 19 << 200). No code change, `BOTH` stays 7,362, no row
+is added to `docs/README.md`.
+
+#### 129.5 Next: a silent-wrong-code bug found along the way -- the object symbol table has no local/static bit
+
+While verifying "a `static` function must not be exported", the audit stumbled on something worse:
+`obj_put_sym()` at `src/compiler.c:861` writes a symbol entry as
+`name_len(4) + name + offset(4) + type(1) + is_weak(1)` with **no local/static bit**. So in the
+object produced by `arkcc -c a.c`, a `static` function is still a strong symbol; and
+`arkcc -r -link a2.o b2.o` with two same-named `static helper`s only prints
+`Warning: duplicate strong symbol "helper", using first definition`, **exit code 0**, silently
+taking the first definition. That is a path to wrong code, and it outranks any density work.
+
+Item 5 of `tests/run_partiallink_tests.py` ("two file-statics of the same name still give
+7*10+9") is currently a **false green**: its `static int helper(void){return 7;}` is inlined away,
+so the symbol never appears in the object. Fixing it means replacing that fixture with a static
+body the inliner cannot fold (parameters, a loop).
+
+The fix is pre-registered in S130 with two candidates:
+
+- (a) add a local flag bit to the object format: most principled, but needs format-version
+  compatibility plus renaming and relocation redirection when `-r` merges.
+- (b) append a unique suffix to `static` symbols at the write-out layer only
+  (`name$$<FNV(source_file)>`), renaming the relocations in step: no format change, no version
+  problem, at the cost of suffixed internal symbol names showing up in merged objects and final
+  images.

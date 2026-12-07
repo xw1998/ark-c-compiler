@@ -22578,7 +22578,15 @@ static char *codegen_arm(IrProgram *prog) {
      * can emit MOVW/MOVT with the correct SRAM address. */
     gvar_assign(prog);
 
-    asmbuf_puts(&buf, "; Ark C Compiler - generated Thumb-2 assembly\n");
+    /* GNU as reads `;` as a statement separator, not a comment, so a `;` header
+     * made the first line a bad instruction.  `@` is the ARM comment
+     * character, and `.syntax unified` is what the `IT` blocks and the
+     * condition suffixes in the body already assume: without it as refuses
+     * `MOVGT`/`MOVLE` with "Thumb does not support conditional execution".
+     * With both, every unit that does not use the internal `.arkdata*`
+     * relocation directives assembles with arm-none-eabi-as unchanged. */
+    asmbuf_puts(&buf, "@ Ark C Compiler - generated Thumb-2 assembly\n");
+    asmbuf_puts(&buf, ".syntax unified\n");
     asmbuf_puts(&buf, ".thumb\n");
     asmbuf_puts(&buf, ".text\n\n");
 
@@ -22837,17 +22845,28 @@ static char *codegen_arm(IrProgram *prog) {
             asmbuf_puts(&buf, f->name);
             asmbuf_puts(&buf, ", \"ax\", %progbits\n");
         }
-        asmbuf_puts(&buf, ".global ");
-        asmbuf_puts(&buf, f->name);
-        asmbuf_putc(&buf, '\n');
-        if (f->is_weak) {
-            /* __weak: declare weak symbol before the label, allows override by a same-name strong symbol at link time */
-            asmbuf_puts(&buf, ".weak ");
+        /* A file-scope `static` function is not a link symbol.  The other two
+         * backends already say so (riscv32 backend_riscv32.c:938, x86_64
+         * backend_x86_64.c:592); this one exported every `static inline` helper
+         * the unit happened to use, so two objects that both include the same
+         * header -- every HAL translation unit includes core_cm4.h -- collided
+         * at link with a duplicate-definition error the source never implies.
+         * Only visibility changes: .type/.size/.thumb_func still mark it a
+         * function, and a local symbol is perfectly branchable by name. */
+        if (!f->is_static) {
+            asmbuf_puts(&buf, ".global ");
             asmbuf_puts(&buf, f->name);
             asmbuf_putc(&buf, '\n');
+            if (f->is_weak) {
+                /* __weak: declare weak symbol before the label, allows override by a same-name strong symbol at link time */
+                asmbuf_puts(&buf, ".weak ");
+                asmbuf_puts(&buf, f->name);
+                asmbuf_putc(&buf, '\n');
+            }
         }
         if (f->is_used) {
-            /* __attribute__((used)): comment marker only; .global already ensures symbol export */
+            /* __attribute__((used)): comment marker only; a used object is kept by the
+             * IR side, and link visibility comes from the .global above. */
             asmbuf_puts(&buf, "@ __attribute__((used))\n");
         }
 #if ARKCC_FEATURE_ARMCC_KEYWORDS

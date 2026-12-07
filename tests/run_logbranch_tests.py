@@ -97,9 +97,9 @@ ONARM = OFFARM + [FLAG]
 # run_bittest_tests.py", and that gate's own ON arm is this same stack), so the
 # counts moved down by a further 193 and the saving is 184 rather than 180.
 WANT_OFF_INSNS = 7565
-WANT_OFF_BYTES = 292502
+WANT_OFF_BYTES = 292837
 WANT_ON_INSNS = 7381
-WANT_ON_BYTES = 287567
+WANT_ON_BYTES = 287902
 WANT_SAVED = 184
 WANT_ITE_OFF = 40
 WANT_ITE_ON = 10

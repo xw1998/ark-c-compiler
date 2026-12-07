@@ -92,9 +92,9 @@ NOFLAG = ['-fno-opt-pushpop']
 
 # S108: the arms carry -fopt-bitmask in BASE, so both totals are 25 smaller.
 WANT_OFF_INSNS = 9886
-WANT_OFF_BYTES = 367376
+WANT_OFF_BYTES = 367711
 WANT_ON_INSNS = 9848
-WANT_ON_BYTES = 367089
+WANT_ON_BYTES = 367424
 
 WANT_SITES = 31
 WANT_PAIR = 7
