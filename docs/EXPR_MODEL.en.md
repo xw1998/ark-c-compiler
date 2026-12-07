@@ -13143,3 +13143,46 @@ cuts are all disproved, and going further means replacing the allocator (graph c
 round.
 
 The survey scripts were one-off shape statistics and are not checked in.
+
+### 125. S125 Full regression: the logbranch pins follow "the best arm" once it carries `-fopt-bittest`
+
+With the density line closed, the whole suite was run (`make test`, 93 gates).  Ninety-two
+gates passed outright; only `test-logbranch` failed on four pinned totals, while all nine
+of its invariants held.
+
+#### 125.1 Cause: a stale pin, not a regression
+
+`run_logbranch_tests.py` sets `OFFARM = BEST + ['-fopt-bittest']` -- the comment says "the
+best arm, as in run_bittest_tests.py", and that gate's own ON arm is this same stack.
+Once `-fopt-bittest` joined the arm the corpus totals fell from 7,758 to 7,565, but the
+gate's pins were still the pre-merge ones:
+
+| Item | Old pin | Measured |
+| --- | ---: | ---: |
+| off arm instructions / bytes | 7,758 / 298,067 | **7,565 / 292,502** |
+| on arm instructions / bytes | 7,578 / 293,594 | **7,381 / 287,567** |
+| instructions saved by logbranch | 180 | **184** |
+| functions shrunk | 12 / 180 | 12 / **184** |
+
+Every movement is an improvement, and every invariant stayed intact: `no unit grows`,
+`no function grows`, ITE 40 -> 10, `exactly the 8 declared units change` (identical key
+set, only two counts moved), byte-identical `-fno-opt-logbranch`, and the cropped build
+refusing the flag by name.  Independent cross-check: `run_bittest_tests.py` pins
+`WANT_ON_INSNS/WANT_ON_BYTES` at 7,565 / 292,502, exactly what this gate measures for its
+off arm, so the two gates corroborate each other.
+
+#### 125.2 Action: re-pin, touch no implementation
+
+Only the four totals and the eight `(off, on)` TU pairs in `tests/run_logbranch_tests.py`
+changed, with a comment recording "S125: OFFARM carries `-fopt-bittest`, counts drop a
+further 193, saving 184".  No compiler code moved: this is not a defect, it is a pin that
+drifted because only local gates were being run.
+
+#### 125.3 Result
+
+`test-logbranch` is green again.  The 21 gates after it were then run one by one and all
+returned `EXIT=0`.  One item of `test-deadblk` (the cropped build refusing the switch) had
+been skipped in the chained run because `collect2.exe` failed a link once; running it alone
+passes, and the cropped build links fine -- environmental noise, not code.
+
+All 93 gates are green on this tree (`ARK_VERSION` is still `0.9.0`; no release was cut).
