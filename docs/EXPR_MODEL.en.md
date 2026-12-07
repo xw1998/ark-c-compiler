@@ -13464,3 +13464,184 @@ out of the tree.  With this, all three named levers of S126.5 are closed, and th
 left on the density line are the two S126.4 named: **instruction selection** (folding constants,
 offsets and two-operand positions into the instruction) and **inlining** (the 26 small functions
 armcc has already inlined) -- both in the layer after `-fopt-isel2`.
+### 128. S128 pre-registration: address materialization cache (`-fopt-addrcache`) -- per-function deduplication of pool loads
+
+With S127 closing all three named levers, only the two directions of S126.4 remain on the
+density line: instruction selection and inlining. This section pre-registers **the first cut
+of instruction selection** -- per-function deduplication of address materialization (pool loads).
+The criteria are frozen first; after implementation only an A/B measurement is run, and a miss
+is withdrawn (`git checkout --` on the code).
+
+Per discipline, this section states only what will be done and how it will be judged; once
+written the criteria are not revised. Measured readings go into a separate S128.4 addendum and
+change none of the numbers here.
+
+#### 128.0 Basis and census (frozen)
+
+Identical basis to S126/S127: `-target arm -O2 -mcpu Cortex-M4`, 95 translation units,
+`BASE` + `BOTH` = **7,362** instructions / 287,353 bytes.
+
+Whole-corpus mnemonic census (real instructions only, with `.THUMB/.AREA/.PROC/.DCD/.REQUIRE8`
+and friends filtered out on the arkcc side; armcc indents its directives, so a blacklist is
+needed there too):
+
+| Mnemonic family (S suffix normalized) | arkcc | armcc | diff |
+| --- | ---: | ---: | ---: |
+| all instructions | 7,350 | 5,707 | +1,643 |
+| MOV | 1,113 | 607 | +506 |
+| LDR | 1,679 | 981 | +698 |
+| STR | 706 | 573 | +133 |
+| AND | 275 | 105 | +170 |
+| POP / PUSH | 238 / 178 | 88 / 66 | +150 / +112 |
+| CBZ | 113 | 46 | +67 |
+
+LDR shape split (normalized without spaces, longest known-mnemonic prefix match):
+
+| Shape | arkcc | armcc | diff |
+| --- | ---: | ---: | ---: |
+| pool load (`LDR rX, .Llit_*` / armcc `LDR rX,|L0.x|`) | 764 | 393 | +371 |
+| `LDR reg` (register indirect / indexed) | 494 | 214 | +280 |
+| `MOV #imm` | 639 | 393 | +246 |
+| `MOVW` / `MOVT` | 167 / 102 | 0 / 0 | +269 |
+| `LDR [sp]` / `STR [sp]` | 103 / 97 | 6 / 40 | +97 / +57 |
+
+(96 of the 269 `MOVW/MOVT` pairs carry `.arkdatasym` relocations and, per S127.2, cannot be
+moved into the pool.)
+
+A pool load is a **single** instruction: `LDR rX, .Llit_K` means "load the word in the pool
+(a constant or a symbol address) into `rX`". The 764 loads across the corpus correspond to only
+**352** distinct (translation unit, pool symbol) pairs:
+
+| Quantity | Count |
+| --- | ---: |
+| total pool loads | 764 |
+| distinct (unit, symbol) | 352 |
+| **per-function dedup upper bound** (1 saved per occurrence) | **412** |
+| the three densest units | `stm32f4xx_hal_rcc.c` 291->72 (219 saved), `stm32f4xx_hal_dma.c` 108->33 (75 saved), `stm32f4xx_hal_usart.c` 58->34 (24 saved) |
+
+The two versions of `HAL_GPIO_Init` show what armcc does: armcc materializes the base once at
+function entry with `LDR r9, |L0.700|` and derives everything afterwards as `[r9,#off]`, while
+we re-emit `LDR rX, .Llit_1_0_0` for every statement.
+
+Smaller levers of the same family were measured separately and rejected; they are not part of
+this section: 31 instructions for in-block pool-load repeats, 27 for adjacent `STR/LDR` to the
+same slot, 6 for three-address round-trip moves -- all below the bar.
+
+#### 128.1 Rule definition (frozen)
+
+New switch `-fopt-addrcache`, off by default, backed by `ARKCC_FEATURE_OPT_ADDRCACHE`, which a
+trimmed build can turn off by name (trim-friendly); with it off the text of all 95 units is
+byte-identical.
+
+The transform is **text-level, per function**, applied to the final assembly form after bot2 has
+picked its shape and before the function text is committed (bot2 re-emits both the stack-machine
+and the value-form candidate, so this can only run on the winner -- otherwise it runs twice and
+is wrong once).
+
+1. **Pick candidate symbols**: count `LDR rX, .Llit_<n>` per function and keep only symbols seen
+   >= 2 times; if any occurrence of a symbol cannot be redirected, drop the whole group (no
+   partial rewrites).
+2. **Pick a cache register**: among r8-r11 choose the one that appears **nowhere** in the
+   function text (neither as a destination, nor in a `PUSH`/`POP`/`LDM`/`STM` list, nor in any
+   operand position). If none is free, drop the function -- do not steal r8-r11 already taken by
+   `-fopt-constcache`, and do not spill anything out.
+3. **Materialize at entry**: insert `LDR rN, .Llit_<n>` before the first instruction for each
+   candidate symbol (one per symbol), taking symbols in descending frequency up to the number of
+   free registers.
+4. **Delete and redirect**: for every matched `LDR rX, .Llit_<n>`, delete the instruction and,
+   **within the same basic block, from that point until `rX` is next defined as a destination**,
+   rewrite every **read** of `rX` to `rN`; never redirect a write; if the next definition of
+   `rX` is not reached before the end of the block, drop the whole group.
+5. **Saving convention**: r8-r11 are callee-saved, so the value must survive the function. If the
+   existing `PUSH`/`POP` are register-list forms, append `rN` to both lists (no extra
+   instruction); if the list cannot be extended, would need `STR/LDR` splits, or would change
+   stack alignment, drop the function.
+6. **Safety bounds**: drop the whole function if `rX` appears in any register list
+   (`PUSH/POP/LDM/STM`), if `rX` is an operand of `ADD/SUB sp` or `MOV sp`, if a redirect window
+   crosses a `bl`/`blx`, if the candidate symbol sits inside an `.arkdatasym` sequence
+   (relocation, S127.2), or if the function is user `__asm`.
+
+The rule is purely textual: no IR change, no allocator change, no pool-layout change. So with the
+switch off byte-identical output is a consequence, and the gate checks it rather than trusting it.
+
+#### 128.2 Criteria (frozen, not revised after the run)
+
+All of the following must hold before it joins `BOTH`:
+
+1. **Net saving >= 200 instructions**: 95 units total <= **7,162** (7,362 - 200).
+2. **No unit regresses**: no unit's instruction count or byte size grows (each entry load must be
+   paid back by at least one deletion, i.e. every candidate symbol occurs >= 2 times in the
+   function and all its occurrences were redirected).
+3. **OFF IS OFF**: with the switch off, the text of all 95 units is byte-identical to `db9416f`.
+4. **Existing pin values unchanged**: `test-fullopt`'s 7,362 / 287,353 becomes the new value only
+   with the switch on; `test-rmir`, `test-isel2`, `test-litpool`, `test-constglobal` and
+   `test-bot2` with the switch off stay green with unchanged pins.
+5. **Fixture correctness**: a new `tests/run_addrcache_tests.py` must include at least -- (a) OFF
+   IS OFF byte equality over the 95 units; (b) a pinned net saving with the switch on; (c) zero
+   units growing; (d) at least 5 fixtures executed on the target returning correct values,
+   covering "same symbol twice", "same symbol 3+ times across blocks", "register-list conflict,
+   dropped", "window crossing `bl`, dropped", "no free r8-r11, dropped"; (e) a **broken-variant
+   check**: deliberately widening the redirect window past the next definition of `rX` must make
+   the gate FAIL (proving the gate can catch a wrong answer).
+6. **Trimmable**: after `-DARKCC_FEATURE_OPT_ADDRCACHE=0`, `-fopt-addrcache` must be rejected by
+   name with C3900U, and the binary must not contain the transform's identifying strings.
+
+#### 128.3 Withdrawal clause
+
+If any criterion fails, the change is **withdrawn as a whole**:
+`git checkout -- src/backend/arm/backend_arm.c`, keeping only this section and the S128.4
+readings; `BOTH` stays as it is and `docs/README.md` gains no row. Loosening a criterion to make
+the numbers fit (e.g. relaxing "no unit regresses" to "total unchanged") is forbidden, and
+addrcache must not be folded into the same switch as inlining -- inlining is the next cut (S129)
+and gets its own pre-registration.
+#### 128.4 Pre-implementation census: the text layer's realizable bound is far below the bar -- withdrawn
+
+After writing 128.1 and before touching code, I computed the **upper bound** of the rule as
+written over the final assembly of the same 95 units (`BASE`+`BOTH`; the script only reads text
+and changes nothing). The census exposed two parts of the written rule that cannot be built:
+
+1. "one entry load per candidate symbol" -- a function has only one free cache register (r12),
+   while a function usually has several candidate symbols; two symbols wanting r12 at the same
+   time overwrite each other.
+2. "the r8-r11 register that appears nowhere" almost never exists: the allocator uses r8-r11
+   across the corpus, and nearly every one of the 95 units has sp-relative accesses, so extending
+   a `PUSH`/`POP` list would shift every `[sp,#n]` base -- a silent wrong answer, not a saving.
+
+With those two constraints folded in, the bound is:
+
+| Basis | Instructions saved |
+| --- | ---: |
+| ideal (one materialization per symbol, free register, any placement) | 412 |
+| one cache register (r12 absent from the function), one symbol per function | 81 |
+| plus the extra registers in units where r8-r11 are free and nothing is sp-relative | 95 |
+| given up because r12 is already taken (no cache register) | -74 |
+| given up because the window crosses a call (r12 clobbered by the callee) | -6 |
+| given up because entry-to-pool exceeds the Thumb `LDR` literal range of +-4095 | -84 |
+
+95 is less than half the bar of 200, so it is **not implemented**.
+
+One structural fact on top: 219 of the 412 (53%) sit in a single function,
+`HAL_DMAEx_MultiBufferStart_IT` (1,175 instructions, 66 pool symbols each occurring about three
+times). Capturing all 219 there needs several cache registers with pairwise disjoint lifetime
+regions -- which means the **allocator** must pick the registers (only it can keep the
+`PUSH`/`POP` saves and the `[sp,#n]` bases intact). A text pass cannot. That closes the loop with
+S123 (register pool 10->12, withdrawn) and S126 (two allocator changes, withdrawn): the pool-load
+line is finished **at the text layer**.
+
+**Verdict**: withdrawn (criterion 1 not met). No code change, `BOTH` stays 7,362, no row is added
+to `docs/README.md`.
+
+#### 128.5 Next: the larger account the same census points at
+
+The same census carries another set of numbers: `LDR [sp,#n]` 103 (ours) vs 6 (armcc),
+`STR [sp,#n]` 97 vs 40, `LDR reg` (slot reads included) 494 vs 214 (+280), `STR` 706 vs 573
+(+133). These are **locals and spill values parked in stack slots**, and they add up to more than
+the pool-load difference (+371). armcc's `HAL_GPIO_Init` keeps every local in r2-r12; ours keeps
+them in slots like `[sp,#24]` and re-`STR`/`LDR`s them.
+
+That line has already been measured at the text level (S124: 9 instructions of IR-level load
+CSE; S122: 18 for parameter placement in r0-r3). What is left needs the emitter's ownership of
+locals to change, which is the layer S123/S126 already tried and withdrew. S129 therefore does
+not try another "delete one instruction" text rule; it first checks whether the known debt
+(`-fopt-slotreg` miscompilation) is the door into that line -- fix correctness first, then measure
+the density reading with it opened.
