@@ -13186,3 +13186,136 @@ been skipped in the chained run because `collect2.exe` failed a link once; runni
 passes, and the cropped build links fine -- environmental noise, not code.
 
 All 93 gates are green on this tree (`ARK_VERSION` is still `0.9.0`; no release was cut).
+
+### 126. S126 Two allocator-level changes: register targeting at -16, phi edge coalescing at 0, both withdrawn; plus one census-measurement trap corrected
+
+After S122/S123/S124 every mechanical item (text peepholes, register count, load CSE) had
+been ruled out, and the largest single remnant is `MOV` 1,099 vs armcc 293 (+806) and
+`LDR` 1,679 vs 981 (+698) over the whole corpus.  This round tried two **allocation-time**
+changes, and the pre-registered criteria rejected both.
+
+Measurement frame: `-target arm -O2 -mcpu Cortex-M4`, 95 translation units, `BASE` (31 text
+passes + `-fopt-birthdest` `-fopt-basefold`) + `BOTH` (`bot2` `chainfold` `pushpop`
+`addrfold` `remat` `deadblk` `brclean` `ldhoist` `spill` `logbranch` `isel2`) = **7,362**
+instructions.
+
+#### 126.1 Change one: register targeting at allocation (`-fopt-argreg`)
+
+**Idea.** 486 `MOV reg<-reg` remain corpus-wide; 54 of them are immediately followed by `BL`
+and 155 by another `MOV` -- those are the call site's parallel copies (`rme_parcopy`).  If a
+value whose *only* fixed-position use is argument 0/1 (or the returned value) were placed in
+r0/r1 at allocation time, the parallel copy would have nothing to move.  The text peephole of
+S122.2 was worth only 18 because the source register is still live after the call; an
+allocation-time choice does not suffer from that failure mode.
+
+**Implementation.** `rme_alloc` records `pref[v]` (0 = argument 0 / returned value, 1 =
+argument 1, -1 = no preference, -2 = conflicting positions) and picks a free slot whose
+`pool[j] == pref[v]` before falling back to `rme_pick_reg`.  Three safety rules: only r0/r1
+are opened (**r2 is the scratch for the fifth and later arguments**, `int rd = -1, t2 =
+F.leaf ? F.tp : 2;`, and must not enter the pool); values that span a call (`cross[v]`) may
+not take 0-3; a value wanted at two different positions is cancelled rather than guessed.
+
+**Measured.** 7,362 -> **7,346 (-16)**, four units better, none worse (`hal_flash_ex.c`
+502->495, `hal_rcc.c` 1,061->1,057, `main.c` 92->89, `hal_cortex.c` 409->407).
+
+**Why it is worth almost nothing** (temporary counters, not committed): the corpus has
+**1,460** targeting events and **975** of them really obtained the preferred slot, yet the
+total moves by only 16.  The reason is S113's own slot rule -- a value that does not span a
+call already prefers r0/r1, so those two registers are *already* handed to exactly the class
+of value this change targets.  Targeting merely takes the slot away from another value,
+which then needs a register elsewhere and pays a move of its own: **displacement eats the
+gain**.  This independently reproduces the conclusion of S122 ("arguments/return landing in
+r0-r3" is worth 18 corpus-wide) through a different route.
+
+**Verdict.** The frozen criterion was "net >= -60, no unit worse"; -16 < -60, so the change
+was **withdrawn**, `git checkout --` reverted the code, and the switch and crop macro went
+with it.
+
+#### 126.2 Change two: merge a phi value with one of its edge copies (`-fopt-phicoal`)
+
+**Idea.** `-fopt-bot2` already splits every phi into one `RM_PEDGE` per predecessor via
+`rme_phi_edges`, and the `PEDGE` emitter **already** skips the move when the registers match
+(`if (a >= 0 && a != d) MOV ...`).  So if the allocator puts the phi value and one edge's
+source in the same register, that copy disappears by itself.  Merging needs no interference
+graph: **two values whose live intervals do not overlap may always share a register**, so the
+test is simply `lastuse[src] <= defpos[phi]`.
+
+**Measured.** 7,362 -> **7,362 (0)**, no unit changed.  Counters show **zero of 1,113** edge
+copies are mergeable:
+
+| Edge copies | Count | Why |
+| --- | ---: | --- |
+| destination has no live interval (`defpos < 0`) | **578** | the phi value is handled by `rme_slotize` / `skip[]` first: these are dead copies and never emitted |
+| source is still live after the merge point | **535** | loop-carried or spanning a call: the intervals intersect at the copy, so no merge is legal |
+| mergeable | **0** | -- |
+
+(`defpos < 0` happens because interval building only counts `defs_dst && op != RM_PHI`, and
+the phi has already been turned into a skipped `PEDGE`; the emitted text never contains `r12`,
+which confirms these `PEDGE`s do not emit.)
+
+**Verdict.** 0 < 60, so the change was **withdrawn** and the code reverted.  This is the same
+shape of result as S124: **on this corpus the compiler does not produce redundant moves; it
+produces moves armcc does not need.**
+
+#### 126.3 Correction: one census frame that misleads
+
+While preparing this section a census of "which functions fall back to the stack machine" was
+run with `ARKCC_RMIR_DUMP=1` (`ark_rmir_census`).  It reported **21 functions, 3,468
+instructions, every one refused for `join` -- 47.6% of the 7,285 corpus instructions**, and
+those 21 functions cost armcc only 2,350, which reads like "half the gap sits in 21
+functions".
+
+**That reading is wrong.**  `ark_rmir_census` only builds a plan when `ark_rmir_val()` is
+true; otherwise `ark_rmir_build` is handed `plan == 0` and walks the **stack form**, which
+requires both paths to agree slot by slot at a join and therefore reports "a phi would be
+needed: not modelled".  The real emit path (`ark_rmemit_function`) always has a plan and
+always takes the value form.
+
+The authoritative frame is `ARKCC_RMEMIT_STATS=1` (`rmemit taken|left ... why=`):
+
+| Item | Value |
+| --- | ---: |
+| taken by the value form | **189 functions / 6,327 instructions** |
+| left to the stack machine | **23 functions / 958 instructions** |
+| reasons for `left` | `variadic/naked/irq/asm` 16, `plan` 5, `call_argneg` 1, `idx_srcneg` 1 |
+
+The largest left ones are `HAL_DMA_IRQHandler` 333 (`plan`), `HAL_FLASH_IRQHandler` 160,
+`HAL_FLASHEx_Erase` 87, `HAL_RCC_GetSysClockFreq` 84 (`plan`) and `HAL_FLASH_Program` 69.
+**The stack-machine total is only 958 instructions**, 16 of them interrupt / variadic / inline
+assembly boundary cases that armcc cannot improve either; the recoverable room is at most
+about 450, spread over five `plan` failures and two indexing/sign cases.  The density line's
+main body is not here.
+
+#### 126.4 Conclusion: the +806 `MOV` are not redundant, they are "armcc does not need them"
+
+| Observation | Value | Note |
+| --- | ---: | --- |
+| `MOV reg<-reg` | 478 | zero self-copies |
+| of those, "source not read again before the next label" | 300 | a local asm-level estimate; **an overcount** |
+| the same copies mergeable at RMIR level (whole-function liveness) | **0** | see 126.2 |
+
+The 300 is an overcount because the source is usually read in a **successor** block, which a
+block-local scan cannot see; with whole-function liveness the answer is 0, i.e. every one of
+these moves has a reason to exist (the source is still live past the copy).
+
+The other half of `MOV` is 619 `MOV imm` (followed by `STR` 204, `B` 113, `LDR` 75, `POP` 64,
+...) plus `MOVW` 152 and `MOVT` 87, where armcc has zero of each.  These are not redundant
+moves but an **instruction-selection difference**: armcc folds the constant, the
+`base+offset` and the two-operand position into the instruction itself (literal-pool
+`LDR =const` instead of `MOVW/MOVT`, `ADD rX, rY, #imm` instead of `MOV; ADD`) and inlines
+about 26 small functions (186 functions vs our 212).  At the allocator level **there is
+nothing left to squeeze**.
+
+#### 126.5 Criteria and withdrawal record
+
+Both changes followed pre-registration: freeze the criterion first (net >= -60, no unit
+worse, OFF IS OFF, the six gates unchanged, the unswitched baseline still 7,362), then
+implement, then measure without moving the goalposts.  Missing the bar means `git checkout --`
+and a written record only.  In both measurements the unswitched baseline measured **7,362**,
+so OFF IS OFF holds.
+
+**Where the density line goes next.** Two routes remain, and neither is the allocator:
+(i) instruction selection -- folding constants, offsets and two-operand positions into the
+instruction, lifting the `mov_imm` + `movw/t` + `addr` family; (ii) inlining -- the 26 small
+functions armcc has already inlined away.  Both touch the layer after `-fopt-isel2` and both
+must be pre-registered and A/B measured switch by switch.
