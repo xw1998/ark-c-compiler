@@ -13319,3 +13319,148 @@ so OFF IS OFF holds.
 instruction, lifting the `mov_imm` + `movw/t` + `addr` family; (ii) inlining -- the 26 small
 functions armcc has already inlined away.  Both touch the layer after `-fopt-isel2` and both
 must be pre-registered and A/B measured switch by switch.
+
+### 127. S127 Closing the last three registered density levers: the 64-bit value form is absent, the residual `MOVW`/`MOVT` pairs are relocations, and zero-register reuse would save six instructions
+
+After S126, and under the standing instruction to finish everything in one go, I chased each of
+the three remaining **named** levers to the bottom: (1) the five functions the RMIR plan refuses
+(the largest, `HAL_DMA_IRQHandler`, costs 333 instructions against armcc's 171); (2) the 102
+`MOVW`/`MOVT` pairs still in the output (older notes priced 707 "convertible" pairs); (3) register
+reuse for the 240 `MOV #0`, 199 of which feed a `STR`.  All three turn out to have **nothing to
+squeeze**; no code changes, only evidence and a written verdict.
+
+Measurement frame is exactly S126's: `-target arm -O2 -mcpu Cortex-M4`, 95 translation units,
+`BASE` + `BOTH` = **7,362** instructions (re-measured every time this round and unchanged, so
+OFF IS OFF holds).
+
+#### 127.1 The five plan refusals: four are the absent 64-bit value form, one is the RMIR's single-entry-depth precondition
+
+**Measurement correction (methodology).** `ARKCC_RMIR_JOINDBG=1` prints only the **refused**
+step (`rmir-planstep <fn>: blk=.. op=..`); unlike `ARKCC_RMEMIT_STATS` it says nothing about where
+the function ended up, so both switches have to be on at once -- the first names the IR opcode that
+would not go through, the second names the function's final route.  Also, **the register machine is
+only reached with `-fopt-bot2`** (the entry test of `arm_rmemit_function` is
+`enable_opt_rmemit || enable_opt_ssaemit`, and bot2's landing path calls it directly at
+`backend_arm.c:26126`); running with `BASE` alone produces the false "zero events" result.
+
+Measured, five functions, all refused for `plan`:
+
+| Function | Refused opcode | Block | Root cause |
+| --- | --- | ---: | --- |
+| `HAL_FLASH_Program` | `GETARG` | 0 | parameter `uint64_t DataAddress` |
+| `HAL_FLASH_Program_IT` | `GETARG` | 0 | same |
+| `FLASH_Program_DoubleWord` | `GETARG` | 0 | parameter `uint64_t` |
+| `HAL_RCC_GetSysClockFreq` | `64BINARY` | 7 | 64-bit integer arithmetic |
+| `HAL_DMA_IRQHandler` | `POP` | 64 | block entry depth 0 but the block starts with `POP` |
+
+The first four are one fact: `IR_GETARG` carries the same guard in `rm_plan_step`
+(`backend_arm.c:4182`) and in `ark_rmir_build` (`backend_arm.c:5151`),
+`if ((I->aux >> 8) >= 8) return -1;`, where `aux >> 8` is the **parameter's width in bytes**, and
+8 means `uint64_t`/`double`; `IR_64BINARY` is `rc = RM_R_64` in the builder's `case`.  In other
+words the RMIR value form is 32 bits wide and a 64-bit value (one value in two registers) has
+never been implemented -- not "one opcode was forgotten" but "the whole value representation is
+missing a bit".  Those four are a deliberate boundary, not a defect (the `-fopt-rmemit` comment
+already says the emitter "refuses anything it does not model").
+
+The fifth needs the difference between "the plan is too conservative" and "the model is not
+enough".  I temporarily clamped `case IR_POP` in `rm_plan_step` to zero on underflow
+(`if (*d < 1) { *d = 0; break; }`) so the plan would admit the function, and let
+`ark_rmir_build` give its own verdict.  It reported `why=stack` (`RM_R_STACK`) -- **the plan was
+right**.  The real blocker is the RMIR's "one entry depth per block" precondition: `blk=64`
+(`start=570 end=579`, single successor) enters at depth 0 in the plan's merge model, yet its very
+first instruction is `POP`.  S57's comment already documents half of that precondition ("a
+predecessor deeper than the merged depth contributes only dead words, so the extra words are
+dropped"), so **unequal-depth joins are supported as such**: the corpus has nine of them across six
+functions (`HAL_FLASH_IRQHandler` x2, `HAL_GPIO_EXTI_IRQHandler`, `HAL_PWR_PVD_IRQHandler`,
+`HAL_RCC_NMI_IRQHandler`, `LL_PLL_ConfigSystemClock_HSI`, `LL_PLL_ConfigSystemClock_HSE`,
+`UTILS_EnablePLLAndSwitchSystem` x2); four of them sit in the three functions the register
+machine **does** take (`LL_PLL_ConfigSystemClock_HSI` 87->76, `LL_PLL_ConfigSystemClock_HSE`
+119->104, `UTILS_EnablePLLAndSwitchSystem` 130->115) and are digested by dropping dead words,
+while the other five sit in interrupt handlers that are refused as `variadic/naked/irq/asm`
+regardless of depth.
+`HAL_DMA_IRQHandler` is the one case where two different entry depths into the same block must
+both execute (a loop that `break`s with a value still on the stack); that cannot be expressed by
+dropping, only by **edge splitting** (cloning the block for the deeper edge), which means touching
+the MIR block table and every jump target -- a structural change out of all proportion to its
+return.
+
+**Cost** of the five functions, arkcc vs armcc: 333/171, 69/49, 53/36, 44/16, 84/35 -- **583** vs
+**307** in total.
+
+**Verdict.** Not implemented.  The four 64-bit functions would need a complete "two registers per
+value" value form (64-bit arithmetic, 8-byte alignment of 64-bit arguments, 64-bit compare and
+narrowing) and the fifth would need edge splitting; both are far beyond what a -60 criterion can
+pay for (even matching armcc exactly is only -276, of which the four 64-bit functions are -115).
+
+#### 127.2 The residual 102 `MOVW`/`MOVT` pairs: 96 are `.arkdatasym` relocations, not literals
+
+`-fopt-litpool` (`ark_litpool_function`, `backend_arm.c:13646`) turns a `MOVW`+`MOVT` pair into
+one pool word plus one `LDR`.  It refuses under four rules (a function that does not end in a
+terminator, a region longer than `LP_REACH_INS=800`, more than `LP_MAX_POOL=128` distinct
+constants in one pool, and a pair adjacent to `.arkdata`).  The final assembly of the whole corpus
+has **102** pairs left; classified by whether the line before the pair is a `.arkdata*` directive:
+
+| Class | Pairs | Poolable |
+| --- | ---: | --- |
+| preceded by `.arkdatasym`/`.arkdata` | **96** | **no**: these are relocation sites; the linker rewrites both immediates in place |
+| genuine literal pairs | 6 | yes, but that is six instructions |
+
+The 96 look like this (the address of `SystemCoreClock` inside `HAL_GPIO_LockPin`):
+
+```
+    .arkdatasym SystemCoreClock
+    MOVW r12, #0
+    MOVT r12, #0
+    STR r0, [r12]
+```
+
+Pooling them would make the **pool word** the relocation target, while `.arkdatasym` means "the
+immediates of the two instructions that follow are filled in by the linker" -- pooling breaks
+link-time relocation outright.  The remaining six (four in `system_stm32f4xx.c`, two in
+`stm32f4xx_hal_dma.c`) sit in long `MOVW`/`MOVT` runs of register initialisation; pooling them
+saves six instructions.
+
+The parameter headroom is also settled: raising `LP_MAX_POOL` from 128 to 223 still satisfies
+`4*LP_REACH_INS + 4*LP_MAX_POOL < 4095` (`4*800 + 4*223 = 4,092`), and the measured number of
+"pool full" and "cross-group" refusals is **zero** -- the parameters were never the bottleneck.
+
+**Verdict.** Withdrawn.  The upper bound is six instructions, and relaxing the `.arkdata`
+adjacency rule would open a silent wrong-code surface (a lost relocation), which violates
+"better to refuse than to answer wrongly".
+
+#### 127.3 Zero-register reuse: six instructions, block-locally
+
+240 `MOV #0` remain corpus-wide, 199 of them immediately feeding a `STR`.  The only shape that can
+save an instruction is: **inside one basic block** a register already holds zero and that value is
+still valid at the `MOV #0` -- then the materialisation is redundant and later reads of `rD` can
+be renamed to that zero register (renaming only, never writing it).  A block-local census over the
+final assembly (blocks split at labels/branches/returns, any register write invalidates, `MOV
+rD,rS` inherits zero-ness, `EOR/SUB/RSB x,x,x` counted as zeroing) gives:
+
+| Quantity | Count |
+| --- | ---: |
+| `MOV #0` total | 240 |
+| with a live zero register already available | **6** |
+| `EOR/SUB`-style | 0 |
+
+Cross-block reuse would need 0 to be a value live across blocks, i.e. dataflow analysis, and it
+would pin a callee-saved register for a long stretch (very likely adding `PUSH`/`POP`; S123 already
+measured that the register *count* is not the lever).
+
+**Verdict.** Not implemented: an upper bound of six is below a -60 criterion, so it is not even
+worth implementing.
+
+#### 127.4 Verdicts and criteria
+
+| Lever | Upper bound | Criterion | Verdict |
+| --- | ---: | --- | --- |
+| five plan refusals | -276 (matching armcc) | net >= -60, no unit worse | withdrawn (64-bit value form + edge splitting, two structural changes) |
+| residual `MOVW/MOVT` pairs | -6 | same | withdrawn (96/102 are relocations and cannot be pooled) |
+| zero-register reuse | -6 | same | withdrawn (bound of six) |
+
+All three were priced **before** any implementation: when the bound is below the criterion the code
+is left alone, which is cheaper than implementing first and also keeps a silent wrong-code surface
+out of the tree.  With this, all three named levers of S126.5 are closed, and the only directions
+left on the density line are the two S126.4 named: **instruction selection** (folding constants,
+offsets and two-operand positions into the instruction) and **inlining** (the 26 small functions
+armcc has already inlined) -- both in the layer after `-fopt-isel2`.
