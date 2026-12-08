@@ -13915,3 +13915,138 @@ and expects 83 (`7*10+13`) instead of 79.
 
 **Criterion 6 (trimming).** No new switch: `.local` and the suffix are a correctness fix, so
 trimmed builds inherit them automatically.
+
+### 131. S131 pre-registration: inlining a file-static function with a single call site (`-fopt-inline1`)
+
+§126.4 reduced the density line to two remaining roads -- instruction selection and inlining.
+§127/§128 closed the selection road (all three named levers had an upper bound below the bar,
+two withdrawals), and §129/§130 went back to correctness. This section returns to inlining:
+armcc inlines 26 functions that we still emit. The criteria are frozen here, before any code
+change, and the A/B follows them without amendment.
+
+#### 131.0 Measurement basis and census (frozen)
+
+Same basis as §126/§127/§128: `-target arm -O2 -mcpu Cortex-M4`, 95 translation units,
+`BASE` + `BOTH` = **7,362** instructions / 287,353 bytes. The census scripts only read:
+`tools/_inlinecensus.py` (diffs the two function tables by name) and `tools/_inlcensus2.py`
+(counts `BL` sites).
+
+What the census says (the only facts this section uses):
+
+| Observation | Value |
+| --- | ---: |
+| Functions present in both listings | 186, armcc 5,272 instructions vs ours 6,904 (gap 1,632) |
+| Functions only in our listing | 30 / 458 instructions, of which 4 are `__arkcc_init_globals` totalling 77 (our own runtime construct, no armcc counterpart) |
+| Genuinely "inlined away by armcc" | **26 / 381**, in `stm32f4xx_hal_cortex` (12), `stm32f4xx_hal_flash_ex` (8) and `stm32f4xx_ll_utils` (6) |
+| Call sites of those 26 | **26** -- exactly one per function |
+| Sites preceded by a constant materialisation | 2 (`LL_InitTick`, `LL_RCC_SetSysClkSource`) |
+
+So the prize is not 381 (that is the length of the 26 bodies): it is one `BL` less, one
+`PUSH`/`POP` pair less, and whatever the body merges with the caller's frame and register
+allocations once it moves in. The average body is 14.7 instructions, so a rough upper bound is
+**-52 ... -78** -- the same order as the -60 bar, which is exactly why this section measures
+instead of arguing from the bound.
+
+#### 131.1 Rule (frozen)
+
+New switch `-fopt-inline1` (`ARKCC_FEATURE_OPT_INLINE1`, **off by default**, also off in the
+STM32 trimmed profile). In `opt_inline()` a candidate additionally becomes inlinable when:
+
+> it is `is_static`, the whole program contains **exactly one `IR_CALL` naming it**, and every
+> existing refusal (recursion / variadic / `irq` / `naked` / inline assembly / ctor-dtor /
+> parameter carried by address / more than four parameter words) does not apply. Such a
+> candidate **ignores the `ark_inline_threshold()` size limit**.
+
+Three boundaries have to be stated, or the rule becomes wrong code:
+
+1. **Only for `is_static`**: a non-static function must keep its definition for external
+   linkage even when the unit calls it once, so inlining would duplicate the body and grow.
+2. **It must really be removable**: `is_used` (address taken / `__attribute__((used))`),
+   `__weak`, `alias` and the entry-point names stay out of scope -- nothing can drop them.
+3. **Never inline into itself**: the existing `!ark_streq(callee, caller)` and the recursion
+   check are untouched.
+
+Removal is done by the existing `ir_drop_unused_static()` (called by `ark_compile()` after the
+pipeline); this section adds no pruning logic of its own.
+
+#### 131.2 Criteria (frozen, not amended after the run)
+
+1. **Net gain**: `BOTH + -fopt-inline1` over the 95 units is **net >= -60 instructions**
+   against `BOTH`, with the byte count reported in the same table.
+2. **No unit regresses**: no single unit may gain instructions (ties allowed).
+3. **OFF IS OFF**: without `-fopt-inline1`, all 95 units are byte-identical to the current
+   build (`BOTH` 7,362).
+4. **Semantics**: `test-arm-exec`, `test-inline`, `test-stdlib`, `test-rmir` and friends stay
+   green; with the switch on, the executed fixtures return the value the C source says (the new
+   gate covers this).
+5. **The gate can fail**: both assertions -- "the single-call-site static is inlined and the
+   function is gone from the listing" and "a static with two call sites is *not* inlined" --
+   must FAIL when the rule is taken out.
+6. **Trimmable**: a `-DARKCC_FEATURE_OPT_INLINE1=0` build refuses `-fopt-inline1` by name
+   (`C3900U`) and, without the flag, writes the same text as the full build.
+
+#### 131.3 Withdrawal
+
+Any criterion unmet means withdrawal (`git checkout --` on the code), keeping only this section
+and the measurements. The known risks, written down before the implementation:
+
+- inlining merges the callee's locals into the caller's frame, so **stack depth grows** (the
+  `rmir` stack-depth premise and the `test-rstack` readings may move); if a gate turns red, that
+  is criterion 4.
+- a single-call-site inlining makes the function disappear from the `.s` entirely, so `nm` loses
+  one local symbol -- that is the intended behaviour, not a defect.
+
+#### 131.4 Measurement and verdict: withdrawn (criteria 1 and 2 unmet)
+
+The implementation followed §131.1 (`sites[]` counts every `IR_CALL` name in the program once;
+a candidate additionally needs `is_static` + a single call site + being removable by
+`ir_drop_unused_static()`). Criterion 3 held: without `-fopt-inline1` the 95 units are still
+**7,362 instructions / 288,072 bytes**, byte for byte.  (The byte base is 719 above §126's 287,353 because S130 added one
+`.local <name>` line per `static` function; the instruction count is unchanged at 7,362.)
+
+A/B readings (same script, same units):
+
+| Arm | Instructions | `.s` bytes |
+| --- | ---: | ---: |
+| `BOTH` | 7,362 | 288,072 |
+| `BOTH + -fopt-inline1` | **7,368 (+6)** | 285,106 (-2,966) |
+
+Per unit (only four units moved):
+
+| Unit | Instructions | Bytes |
+| --- | ---: | ---: |
+| `stm32f4xx_ll_utils` | **-9** | -1,193 |
+| `stm32f4xx_hal_cortex` | **+1** | -953 |
+| `stm32f4xx_hal_flash_ex` | **+7** | -486 |
+| `stm32f4xx_hal_dma` | **+7** | -334 |
+
+Criterion 1 (net >= -60) is unmet at net **+6**; criterion 2 (no unit regresses) is unmet with
+three units growing. Withdrawn per §131.3: the code was reverted with `git checkout --`, this
+section and the readings stay.
+
+**Why 381 was a false target.** Split by function, the change is noisy rather than
+systematically negative:
+
+| Unit | Functions removed | Callers that grew |
+| --- | --- | --- |
+| `hal_dma` | `DMA_CheckFifoParam` 92 -> 0 | `HAL_DMA_Init` 100 -> 199 (**+99**) |
+| `hal_flash_ex` | 8 `FLASH_OB_*`, -119 together | `HAL_FLASHEx_OBProgram` 87 -> 175 (+88), `AdvOBProgram` 23 -> 46 (+23), `OBGetConfig` 25 -> 40 (+15) |
+| `ll_utils` | 6 `LL_RCC_*` / `LL_FLASH_*` / `LL_InitTick`, -46 together | `UTILS_EnablePLLAndSwitchSystem` 68 -> 93 (+25), `LL_Init1msTick` 4 -> 12 (+8), `LL_SetFlashLatency` 79 -> 83 (+4) |
+
+`DMA_CheckFifoParam` is a 92-instruction function, and moving it into `HAL_DMA_Init` grew the
+caller by 99: **the expansion costs 7 more than the function it replaces**. The cause is the
+expansion contract inherited from §112: each argument is `IR_STORE`d into a temporary slot and
+then, inside the body, `IR_PUSH_VAR` + `IR_STORE`d again into the callee's parameter slot -- so
+**every argument is moved twice**, on top of the caller's frame growing and every `[sp,#n]`
+offset shifting. The one or two instructions saved by dropping the prologue/epilogue cannot pay
+for that.
+
+The -2,966 `.s` bytes are not a density win either: that is 26 functions' labels, alignment and
+instruction lines disappearing from the text while the instruction count went **up** by 6 --
+the code did not shrink. Treating ".s got shorter" as a gain would be self-deception.
+
+**This negative result narrows §126.4's two roads down to one**: the ceiling on inlining is not
+"whether to inline" but "whether the expansion is a single move". Making single-call-site
+inlining pay requires changing §112's contract first -- `IR_GETARG` mapped straight onto the
+argument value (or real SSA parameters), removing the temporary slot. That is a structural
+change in the emitter, to be pre-registered separately; this section does not attempt it.
