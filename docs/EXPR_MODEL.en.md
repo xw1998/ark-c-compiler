@@ -14206,3 +14206,115 @@ the `PUSH {rX} ... POP {rY}` -> `MOV rY, rX` fold crosses a 64-bit value that is
 stack at the same time. `BASE` contains both switches, so the density line and every gate run
 on that combination. "Report an error rather than give a wrong answer" outranks density, so
 this is chased on its own in §133; the withdrawal here does not bury it.
+
+### 133. S133 pre-registration: the wrong-code path in `-fopt-peep` with `-fopt-vreg` (a criterion-driven fix)
+
+The wrong probe value §132.4 surfaced (expected `852516481`, both arms returning `852516474`)
+was not caused by inlining: **the pipeline being measured is itself emitting wrong code**, and
+`-O2 -fopt-peep -fopt-vreg` alone is enough to trigger it. "Report an error rather than give a
+wrong answer" outranks density, so this section does exactly one thing: locate the two root
+causes, fix them, gate them, and prove that the fix changes no existing reading and gives back
+no existing gain.
+
+#### 133.0 Current state and basis (frozen)
+
+Two minimal reproductions (`-O2` plus these two switches only, no other pass):
+
+| Case | Source | Expect | Before | After |
+| --- | --- | ---: | ---: | ---: |
+| A | `int v=7; long long a=0; a+=f(v); a+=g(v);` (`f` adds one, `g` is `x*3+x`) | 36 | **11** | 36 |
+| B | `int v=7; long long a=0; a+=add1(v); a+=deref(&v); a+=twice(v);` | 46 | **23** | 46 |
+
+`-fopt-peep` alone, `-fopt-vreg` alone, and the full 0.9.1 set of fifteen passes are all correct
+for both cases. The wrong code appears only in the "peep first, then vreg" composition, which is
+exactly what the rule "one switch, one meaning; every subset must hold" requires -- so this is a
+defect, not an unsupported usage.
+
+#### 133.1 The two root causes (frozen)
+
+**Cause A: the line after `end` is usually not the barrier itself.** `-fopt-peep` deletes a
+`LDR rD, [r6, #s]` and lets the consumer read `rD` directly. `ark_vreg_function()` then decides
+that load is "the very next instruction's source", deletes it and renames the reads inside the
+region; it uses `vg_lk[end]` to ask "who still reads `rD` outside the renamed region", where
+`end` is **the line after the last renamed line**. That line is usually something like
+`.loc 1 10`, which carries no register (`vg_lk[end] == 0`), while the real barrier `PUSH {rD}`
+(the call's argument push) sits behind it -- so the "keep the `MOV rD, rC` copy" protection never
+fired and the `PUSH` carried the old value (the accumulator, 0).
+
+**Cause B: the frame-base address gets rewritten into `MOV rD, r6`.** Before peep, taking `&v`
+is `ADD r0, r6, #0`, which `vg_scan()` classifies as "another shape naming `r6`" (`t == 2`, the
+address of the slot at offset 0 escapes), so the offset-0 slot is marked taint and is not
+promoted. After `-fopt-peep`'s R5 rewrites it into `MOV r0, r6`, `vg_scan()` only recognises
+`MOV r6, sp`, so `MOV rD, r6` falls into the "does not contain `r6,`" class (`t == 3`): the
+escape is not seen, the offset-0 slot is promoted into `r8`, its frame home is never written
+again, and the callee reads 0 back out of memory. B's `deref(&v)` goes from 10 to 3.
+
+#### 133.2 The fix (frozen, minimal and conservative)
+
+1. `vg_scan()` recognises `MOV rD, r6` (`D != 6`) as "the address of the slot at offset 0", the
+   same classification `ADD rD, r6, #0` had before peep (`t == 2`, `dreg = -1`).
+2. `ark_vreg_function()` walks `end` forward past every non-instruction line (`.loc`, comments,
+   labels) to the first real instruction before testing barriers and implicit readers.
+   That branch emits `MOV rD, rC`, which is **the same single instruction** the `LDR` it replaces
+   occupied, so it adds no code -- it only gives up that one gain.
+
+The more aggressive rule "keep a copy across every barrier" is deliberately not adopted: one
+change that simultaneously flips every reading in the corpus destroys attribution. Validate with
+the minimal change first; a hardening pass gets its own pre-registration later if needed.
+
+#### 133.3 Criteria (frozen, not amended after the run)
+
+| # | Criterion | Bar |
+| --- | --- | --- |
+| 1 | Both cases return 36 / 46 under `-O2 -fopt-peep -fopt-vreg` | required |
+| 2 | `-fopt-peep` alone, `-fopt-vreg` alone, the 0.9.1 set, and the set plus the density line all still return 36 / 46 | required |
+| 3 | OFF IS OFF: the default build and `-fno-opt-peep -fno-opt-vreg` are byte-identical, assembly and image | required |
+| 4 | The 95 units read **the same instruction and byte count per unit, byte for byte** under both `BASE` and `BASE + BOTH` | required |
+| 5 | The new gate must FAIL on a build without the fix (reproducing 11 / 23) and PASS on the fixed build | required |
+| 6 | A `-DARKCC_FEATURE_OPT_PEEP=0 -DARKCC_FEATURE_OPT_VREG=0` build refuses both switches by name and still compiles without them | required |
+| 7 | The existing gates `peep`, `vreg`, `rmir`, `slotreg`, `regalloc`, `arm-exec` stay green | required |
+
+#### 133.4 Withdrawal
+
+If any criterion fails, `git checkout -- src/backend/arm/backend_arm.c` reverts the change, this
+section and its readings stay, and §133.5 records exactly which number failed. If criterion 4
+shows any unit changing, first decide whether the change is "gain handed back" (acceptable, write
+the number down) or "new wrong code" (unacceptable, revert immediately).
+
+#### 133.5 Measurement and verdict (after landing, criterion by criterion)
+
+| # | Result | Reading |
+| --- | --- | --- |
+| 1 | holds | A: 11 -> **36**; B: 23 -> **46** |
+| 2 | holds | `peep` alone / `vreg` alone / the 0.9.1 set / the set plus the density line: both cases 36 / 46 |
+| 3 | holds | 1,404 / 1,404 bytes, assembly and image byte-identical |
+| 4 | holds | `BASE` 9,886 insns / 368,095 bytes; `BASE + BOTH` **7,362 insns / 288,072 bytes**, and all 95 units are **byte-identical per unit** before and after the fix (`differing units = 0`, measured on both arms) |
+| 5 | holds | the new gate `tests/run_optcombo_tests.py`: 14 checks all `[ok  ]` on the fix; against the pre-fix binary exactly 2 checks FAIL (`got 11 want 36`, `got 23 want 46`) |
+| 6 | holds | the cropped build returns rc=1 with `C3900U` and the switch name for `-fopt-peep` and for `-fopt-vreg`; rc=0 without them |
+| 7 | holds | `peep`, `vreg`, `rmir`, `slotreg`, `regalloc` and `arm-exec` are green (`arm-exec` reports `0 failure(s)`), and the new `optcombo` gate runs in the same batch |
+
+**Verdict: the fix holds and costs nothing in density.** Both root causes are of the same kind --
+peep changes a shape and vreg's classification does not follow: one looked for "where the barrier
+is" one line too early, one was missing a shape that means "this is the frame base". The fix only
+adds classifications, never instructions: criterion 4's byte-identical readings on both arms are
+the proof that the corpus never enters these two shapes, so the fix costs no density at all and
+gives back no existing gain.
+
+The semantic probe is back to **852516481** (was 852516474).
+
+#### 133.6 Gate and croppability
+
+New `tests/run_optcombo_tests.py` (`make test-optcombo`, also added to the `make test` aggregate):
+
+1. OFF IS OFF -- the default build is byte-identical to `-fno-opt-peep -fno-opt-vreg`;
+2. the bare composition -- both cases return the Python answer under `-fopt-peep` + `-fopt-vreg`;
+3. each pass alone -- either switch on its own still returns the right value (so "fix it by
+   turning the pass off" cannot pass);
+4. the full set and the density line -- the same cases are still right there;
+5. cropped out, refused -- a build with `ARKCC_FEATURE_OPT_PEEP=0` / `ARKCC_FEATURE_OPT_VREG=0`
+   refuses by name and still compiles without them.
+
+Croppability is unchanged: each switch keeps its own `ARKCC_FEATURE_OPT_*` macro, so the STM32
+side can still crop passes it does not need; this section only adds recognition inside
+`vg_scan()` and `ark_vreg_function()`, with no new global state and no new compile-time
+dependency.

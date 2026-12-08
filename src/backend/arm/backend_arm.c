@@ -10590,6 +10590,26 @@ static int vg_scan(const char *ln, int *off, int *dreg) {
     while (*s == ' ' || *s == '\t') s++;
     if (s[0]=='M'&&s[1]=='O'&&s[2]=='V'&&s[3]==' '&&s[4]=='r'&&s[5]=='6'&&s[6]==','&&s[7]==' ')
         return 4;
+    /* "MOV rD, r6" is the frame base itself: the address of the slot at
+     * offset 0.  -fopt-peep's R5 rewrites "ADD rD, r6, #0" into exactly this,
+     * so without this case an address-taken local at the bottom of the frame
+     * looked like an ordinary register copy and the slot was promoted while a
+     * live pointer still read its memory home -- S133's
+     * `viaderef(&v) + twice(v) + add1(v)` lost the deref (10 -> 3).  Report it
+     * as "another shape naming slot 0", which is what t == 2 means. */
+    if (s[0]=='M'&&s[1]=='O'&&s[2]=='V'&&s[3]==' '&&s[4]=='r') {
+        const char *q = s + 4;
+        if (q[1] >= '0' && q[1] <= '9') {
+            q++;
+            while (*q >= '0' && *q <= '9') q++;
+            if (q[0] == ',' && q[1] == ' ' && q[2] == 'r' && q[3] == '6' &&
+                (q[4] == 0 || q[4] == ' ' || q[4] == '\t' || q[4] == '\r')) {
+                *off = 0;
+                *dreg = -1;
+                return 2;
+            }
+        }
+    }
     for (kind = 0; kind < 2; kind++) {
         if (strncmp(s, kind == 0 ? "LDR r" : "STR r", 5) != 0) continue;
         q = s + 4;
@@ -11184,8 +11204,21 @@ static void ark_vreg_function(AsmBuffer *b, int from, IrFunc *f, int local_eff) 
          * Such a load is kept as "MOV rD, rC" with no rename at all -- the
          * same instruction count the load had, so nothing grows. */
         if (end < nlines) {
-            if (vg_lk[end] == 5 && dr <= 3) vg_rf[i] = 1;
-            else if (vg_lk[end] == 3 && vg_barrier_reads(b, end, dr)) vg_rf[i] = 1;
+            /* `end` is one past the last renamed line, and what sits there is
+             * usually a `.loc` or a label rather than the barrier itself.
+             * Reading vg_lk[end] therefore inspected a line that carries no
+             * register at all and missed the barrier behind it: S133's
+             * `a += f(v)` came back as `PUSH {r0}` with r0 already holding
+             * the accumulator, because the load before the trailing `.loc 1
+             * 10` was dropped and the PUSH {r0} behind it never saw the
+             * rename.  Walk forward to the first real instruction. */
+            int e = end;
+            while (e < nlines && !vg_is_ins_at(b, e)) e++;
+            if (e < nlines) {
+                if (vg_lk[e] == 5 && dr <= 3) vg_rf[i] = 1;
+                else if (vg_lk[e] == 3 && vg_barrier_reads(b, e, dr)) vg_rf[i] = 1;
+            }
+            end = e;
         }
         if (dr == 0 && !vg_rf[i] && vg_ret_tail(b, end, nlines)) vg_rf[i] = 1;
     }
