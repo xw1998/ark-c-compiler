@@ -14050,3 +14050,159 @@ the code did not shrink. Treating ".s got shorter" as a gain would be self-decep
 inlining pay requires changing §112's contract first -- `IR_GETARG` mapped straight onto the
 argument value (or real SSA parameters), removing the temporary slot. That is a structural
 change in the emitter, to be pre-registered separately; this section does not attempt it.
+
+### 132. S132 pre-registration: the expansion stops moving every parameter twice (`-fopt-inline1`'s contract)
+
+§131.4 pinned the conclusion: the 26 single-call-site file-statics are worth 381 instructions,
+but the expansion moves every argument twice, so `DMA_CheckFifoParam` (92 instructions) moved
+into `HAL_DMA_Init` makes the caller **99 instructions longer**. This section does **not** touch
+the "who gets inlined" rule (still §131.1: `static` and exactly one call site and removable); it
+changes only the **arithmetic of the expansion**, then re-runs the criteria §131 froze.
+
+#### 132.0 Current state and basis (frozen)
+
+- The expansion lives in `src/opt.c: opt_inline()`, with the contract in the function header:
+  - each argument is `IR_STORE`d into `caller.local_size + j*4` (a temporary area);
+  - inside the body `IR_GETARG(callee_off, slot)` becomes `IR_PUSH_VAR(temp slot)` +
+    `IR_STORE(L1 + callee_off)`;
+  - `L1 = caller.local_size + twords*4`, so the callee frame is pushed back by the temporary area.
+- So one 4-byte argument is three IR instructions and **two memory round trips** (store to
+  temporary, load back, store to parameter slot).
+- irgen's parameter layout (`src/irgen.c`, function entry): every parameter has exactly one home
+  slot in the callee frame (`off = alloc_local(sz)`), written by **exactly one**
+  `IR_GETARG(off, aux=(sz<<8)|slot)` at entry; `slot` is the cumulative transfer-word index (the
+  same rule as `irgen_param_words()`), an 8-byte parameter takes two words, and `aux>>8 > 4`
+  means two words. No pass before `opt_inline()` removes an `IR_GETARG`.
+- Basis unchanged: `-target arm -O2 -mcpu Cortex-M4`, 95 translation units,
+  `BASE` + `BOTH` = **7,362 instructions / 288,072 bytes**.
+
+#### 132.1 Rule (frozen)
+
+With `-fopt-inline1` on, the expansion becomes **a single move**:
+
+1. `L1 = caller->local_size`: no temporary area; the callee frame starts right after the caller's
+   locals.
+2. Before expanding, scan the callee body and record every `IR_GETARG(val=off, aux=(sz<<8)|slot)`
+   as "transfer word `slot + q` -> frame offset `L1 + off + 4q`" (`q = 0..nwords-1`,
+   `nwords = (sz > 4) ? 2 : 1`).
+3. The call-site pop loop keeps its existing order (arguments ascending, words within an
+   argument descending) and only changes the destination from the temporary slot to the map:
+   **one `IR_STORE` per word, straight into the callee's home slot**.
+4. While copying the body, `IR_GETARG` is dropped entirely (emits nothing).
+5. **Incomplete coverage abandons the expansion and keeps `IR_CALL`** (a transfer word with no
+   home slot, or a variadic `8000+` `IR_GETARG`). One fewer inline site beats a wrong answer.
+6. With `-fopt-inline1` off the old path is taken unchanged -- the default build must be
+   byte-identical.
+
+#### 132.2 Criteria (frozen, not amended after the run)
+
+Same set as §131.2, all against the run without the switch:
+
+1. **Net gain**: `BOTH + -fopt-inline1` is **net >= -60 instructions** against `BOTH`, with the
+   byte count reported in the same table.
+2. **No unit regresses**: no unit's instruction count may grow (ties allowed).
+3. **OFF IS OFF**: without `-fopt-inline1`, all 95 units are still 7,362 instructions /
+   288,072 bytes, byte for byte.
+4. **Semantics**: `test-arm-exec`, `test-inline`, `test-stdlib`, `test-rmir`,
+   `test-partiallink` and `test-rstack` stay green; with the switch on, the executed path
+   returns what the C source says.
+5. **The gate can fail**: the new assertions -- "the single-call-site static is inlined and no
+   longer in the listing" and "a two-call-site static is *not* inlined" -- must both FAIL when
+   the rule is removed.
+6. **Trimmable**: a `-DARKCC_FEATURE_OPT_INLINE1=0` build refuses `-fopt-inline1` by name
+   (`C3900U`).
+
+Extra reading, not a criterion: the per-function numbers for `DMA_CheckFifoParam` /
+`HAL_DMA_Init` before and after the contract change, to explain where the net change comes from.
+
+#### 132.3 Withdrawal and known risks
+
+Any criterion unmet means `git checkout --` on the code, keeping only this section and the
+readings. Known risks:
+
+- Parameter home slots are now written at the call site instead of at function entry by
+  `IR_GETARG`. Any shape relying on "the entry `IR_GETARG` is the first write to that slot" will
+  see a difference (currently `opt_tailmerge` treats `IR_GETARG` as side-effect free and makes
+  no data-flow assumption).
+- `L1 = L0` puts the callee's parameters in the same frame range as the callee's locals, so
+  `[sp,#n]` offsets are `twords*4` smaller than in the old expansion; a unit crossing an
+  addressing-immediate boundary may see local churn.
+- If the expanded function cannot be dropped (`is_used`, entry point, ...), the net gain can
+  still be negative -- the same risk as §131, blocked by §131.1's third boundary.
+
+#### 132.4 Measurement and verdict: withdrawn (criteria 1 and 2 unmet)
+
+The implementation follows §132.1 exactly: with `-fopt-inline1` on, `opt_inline()` first scans
+the callee body and builds a "transfer-word index -> parameter home slot" map, the call-site
+pop loop only changes where each word lands (straight into the home slot instead of a temporary
+one), the body copy drops every `IR_GETARG`, and anything the map does not fully cover falls
+back to `IR_CALL`. `L1` changes from `L0 + twords*4` to `L0`.
+
+Criterion 3 holds: without `-fopt-inline1` the 95 units are still **7,362 instructions /
+288,072 bytes**, byte for byte.
+
+A/B readings (same script `tools/_s131measure.py`, same 95 units):
+
+| Arm | Instructions | `.s` bytes |
+| --- | ---: | ---: |
+| `BOTH` | 7,362 | 288,072 |
+| `BOTH + -fopt-inline1` | **7,338 (-24)** | 284,205 (-3,867) |
+
+Per unit (only six units moved):
+
+| Unit | Instructions | Bytes |
+| --- | ---: | ---: |
+| `stm32f4xx_ll_utils` | **-9** | -1,193 |
+| `stm32f4xx_hal_cortex` | **-8** | -1,224 |
+| `stm32f4xx_hal_flash_ex` | **-8** | -919 |
+| `stm32f4xx_hal_flash` | **-5** | -175 |
+| `stm32f4xx_hal_gpio` | **-1** | -22 |
+| `stm32f4xx_hal_dma` | **+7** | -334 |
+
+Criterion 1 (net >= -60) is unmet at **-24**; criterion 2 (no unit regresses) is unmet with
+`hal_dma` at **+7**. Withdrawn per §132.3: the code was reverted with `git checkout --`, this
+section and the readings stay.
+
+**The expansion-contract fix works; that is not where the bottleneck is.** Against the same
+units as §131.4:
+
+| Unit | §131 expansion (two moves) | §132 expansion (one direct store) |
+| --- | ---: | ---: |
+| `hal_dma` | +7 | +7 |
+| `hal_flash_ex` | +7 | -8 |
+| `ll_utils` | -9 | -9 |
+| `hal_cortex` | +1 | -8 |
+
+`hal_flash_ex` and `hal_cortex` go from "inlining makes the caller fatter" to "-8", so §132.1's
+direct-store contract really does remove the structural waste of moving every argument across
+memory twice; `ll_utils` stays at -9 because its arguments are one or two words wide and the
+saving is absorbed by the prologue/epilogue merge. **The double move was not the whole story of
+§131.4, but it was the only fixable half -- and fixing it buys 24 instructions.**
+
+**`hal_dma +7` is register pressure, not a move bug.** Per function, `HAL_DMA_Init`'s prologue
+goes from `PUSH {r4,r5,r6,r7,r8,lr}` to `PUSH {r4-r12,lr}` plus a `SUB sp,#8`: with
+`DMA_CheckFifoParam`'s body inside, the live-value count rises from five to nine, crosses
+`-fopt-vreg`'s container, and falls back to the stack. That is a real cost, not an
+implementation defect -- a 92-instruction function that is nothing but `hdma->Init.*` loads
+still issues those 92 loads inside the caller, and one `BL`, one `PUSH`/`POP` pair and a merged
+frame cannot pay for them.
+
+**The upper bound closes this road.** Per call site the best case is one `BL` plus one
+`PUSH`/`POP` pair plus the frame-alignment loss -- three or four instructions on average; the
+best observed case (the six short `ll_utils` functions) is -9. Inlining everything inlinable
+has an upper bound of **-30 ... -40**, so the -60 bar is unreachable in principle. §126.4
+narrowed the density line to two roads, instruction selection and inlining; this section closes
+the second one. **Inlining is not a density lever: it moves code, it does not delete it.** What
+remains are the two levers that really change instruction counts: instruction selection, and
+register/stack allocation.
+
+**A pre-existing wrong-code path surfaced on the way (unrelated to this expansion).** The
+semantic probe (nine accumulations; the C source says 852516481) returns **852516474** in
+*both* arms: the same wrong value in both proves S132's expansion is semantically neutral, and
+at the same time proves that **the pipeline being measured is itself emitting wrong code**.
+Bisecting switch by switch gives the minimal reproduction: `-O2 -fopt-peep -fopt-vreg` alone is
+wrong, while `-fopt-peep` alone and `-fopt-vreg` alone are both right -- an interaction where
+the `PUSH {rX} ... POP {rY}` -> `MOV rY, rX` fold crosses a 64-bit value that is live on the
+stack at the same time. `BASE` contains both switches, so the density line and every gate run
+on that combination. "Report an error rather than give a wrong answer" outranks density, so
+this is chased on its own in §133; the withdrawal here does not bury it.
