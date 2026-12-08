@@ -54,8 +54,12 @@ STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 # 1. OFF IS OFF, pinned on the S17+S19-a+S21 stack.
 # S108: the bitmask sweep runs before remat now, so the fold no longer masks
 # one remat site on the stack (9,400 -> 9,374).
-WANT_INSNS = 9374
-WANT_BYTES = 352130
+# S134: -fopt-litpool pools the link-time address constants now (the
+# `.arkdata` MOVW/MOVT pair becomes one LDR from a pool word), so every
+# arm of this gate loses 94 instructions and 179 bytes: 9,374/352,130
+# -> 9,280/351,951 on the S17 stack.
+WANT_INSNS = 9280
+WANT_BYTES = 351951
 
 # 2. routing census over the 95 units (pre-pass text: what the router sees).
 WANT_ELIG_FUNCS = 137

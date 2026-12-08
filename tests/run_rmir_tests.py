@@ -129,11 +129,14 @@ STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 # 1. OFF IS OFF, pinned on the S17+S19-a+S21 stack.
 # S108: the bitmask sweep runs before remat now, so the fold no longer masks
 # one remat site on the stack (9,400 -> 9,374).
-WANT_INSNS = 9374
+# S134: -fopt-litpool pools the link-time address constants now, so the
+# switch-off stack loses 94 instructions (9,374 -> 9,280) and 179
+# bytes (352,130 -> 351,951).
+WANT_INSNS = 9280
 # S130: every file-static function now starts with `.local <name>` instead of
 # nothing (the object writer needs the flag to give it a per-unit symbol name).
 # Same instructions, +1,144 bytes of text across the 95 units.
-WANT_BYTES = 352130
+WANT_BYTES = 351951
 
 # 2. the translation census over the 95 units (measured, see 55.5).
 WANT_FUNCS = 212

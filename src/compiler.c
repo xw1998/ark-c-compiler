@@ -153,6 +153,11 @@ typedef struct LdReloc {
  * to MOV r,#0 / STR r,[r] : a store into the vector table, with exit code 0.
  * Keep this number in step with ARM_RELOC_DATA_SYM in backend_arm.c. */
 #define ARM_RELOC_DATA_SYM 15
+/* Word forms, emitted by -fopt-litpool once it moves a marked pair into the
+ * pool: 16 adds the data delta to a four-byte word, 17 writes the final
+ * address of a named global there.  Keep in step with backend_arm.c. */
+#define ARM_RELOC_DATA_WORD     16
+#define ARM_RELOC_DATA_SYM_WORD 17
 
 /* One global object exported by an object file (symbol type 1). */
 typedef struct LdDataSym {
@@ -357,6 +362,7 @@ static void ld_add_dsym(const char *name, unsigned addr, int obj, int is_weak) {
 /* Implemented in the ARM backend (same encoder the assembler uses, so the
  * linker cannot drift from it). */
 extern int arm_patch_movw_movt(unsigned char *code, int code_len, int off, int delta);
+extern int arm_patch_word32(unsigned char *code, int code_len, int off, int delta);
 
 /* --reloc-data: give every object its own slice of SRAM.
  *
@@ -400,10 +406,14 @@ static int ld_relocate_data(unsigned char *code, int code_len) {
         if (delta != 0) {
             int patched = 0;
             for (k = 0; k < g_ld_reloc_count; k++) {
-                if (g_ld_relocs[k].type != 6) continue;
+                int wt = (g_ld_relocs[k].type == ARM_RELOC_DATA_WORD);
+                if (g_ld_relocs[k].type != 6 && !wt) continue;
                 if (g_ld_relocs[k].obj != i) continue;
-                if (arm_patch_movw_movt(code, code_len, g_ld_relocs[k].offset,
-                                        (int)delta) != 0) {
+                if ((wt ? arm_patch_word32(code, code_len,
+                                           g_ld_relocs[k].offset, (int)delta)
+                        : arm_patch_movw_movt(code, code_len,
+                                              g_ld_relocs[k].offset,
+                                              (int)delta)) != 0) {
                     char b1[12], b2[12];
                     diag_tool(DIAG_SEV_ERROR, g_ld_image,
                               "data address at offset %s (object #%s) is not a "
@@ -449,7 +459,8 @@ static int ld_resolve_data_syms(unsigned char *code, int code_len) {
     for (k = 0; k < g_ld_reloc_count; k++) {
         int idx;
         unsigned final;
-        if (g_ld_relocs[k].type != ARM_RELOC_DATA_SYM) continue;
+        int wtype = (g_ld_relocs[k].type == ARM_RELOC_DATA_SYM_WORD);
+        if (g_ld_relocs[k].type != ARM_RELOC_DATA_SYM && !wtype) continue;
         idx = ld_find_dsym(g_ld_relocs[k].name);
         if (idx < 0) {
             char b1[12];
@@ -465,8 +476,10 @@ static int ld_resolve_data_syms(unsigned char *code, int code_len) {
         final = g_ld_dsyms[idx].addr;
         if (g_ld_dsyms[idx].obj >= 0 && g_ld_dsyms[idx].obj < LD_MAX_OBJS)
             final = (unsigned)((int)final + g_ld_data_delta[g_ld_dsyms[idx].obj]);
-        if (arm_patch_movw_movt(code, code_len, g_ld_relocs[k].offset,
-                                (int)final) != 0) {
+        if ((wtype ? arm_patch_word32(code, code_len, g_ld_relocs[k].offset,
+                                      (int)final)
+                   : arm_patch_movw_movt(code, code_len, g_ld_relocs[k].offset,
+                                         (int)final)) != 0) {
             char b1[12], b2[12];
             diag_tool(DIAG_SEV_ERROR, g_ld_image,
                       "the external data reference at offset %s (object #%s) is "
@@ -2622,7 +2635,8 @@ int ark_compile(const ArkOptions *opts) {
                  * and the site still holds movw/movt #0. */
                 int k, hits = 0;
                 for (k = 0; k < g_ld_reloc_count; k++)
-                    if (g_ld_relocs[k].type == ARM_RELOC_DATA_SYM) hits++;
+                    if (g_ld_relocs[k].type == ARM_RELOC_DATA_SYM ||
+                        g_ld_relocs[k].type == ARM_RELOC_DATA_SYM_WORD) hits++;
                 if (hits > 0) {
                     char b1[12];
                     diag_tool(DIAG_SEV_ERROR, g_ld_image,
@@ -3052,7 +3066,9 @@ int ark_compile(const ArkOptions *opts) {
                     int idx;
                     if (g_ld_relocs[ri].type == 6 ||
                         g_ld_relocs[ri].type == 12 ||
-                        g_ld_relocs[ri].type == ARM_RELOC_DATA_SYM)
+                        g_ld_relocs[ri].type == ARM_RELOC_DATA_SYM ||
+                        g_ld_relocs[ri].type == ARM_RELOC_DATA_WORD ||
+                        g_ld_relocs[ri].type == ARM_RELOC_DATA_SYM_WORD)
                         continue;  /* .arkdata / .arktext / .arkdatasym site:
                         * already patched
                         * already handled by ld_relocate_data; it names no

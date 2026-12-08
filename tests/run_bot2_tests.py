@@ -70,12 +70,17 @@ STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 # 1. the switch absent: the pinned stack (the S17 line, as in S76).
 # S108: the bitmask sweep runs before remat now, so the fold no longer masks
 # one remat site on the stack (9,400 -> 9,374).
-WANT_OFF_INSNS = 9374
-WANT_OFF_BYTES = 352130
+# S134: -fopt-litpool is part of H.BASE, and it now pools the link-time
+# address constants (`.arkdataw` / `.arkdatasymw`) instead of leaving every
+# MOVW/MOVT pair in the stream, so both pins move (9,374 -> 9,280 instructions,
+# 352,130 -> 351,951 bytes).  Nothing else in either arm changed.
+WANT_OFF_INSNS = 9280
+WANT_OFF_BYTES = 351951
 
 # 2. the switch given: the pinned best-of-two measurement.
-WANT_ON_INSNS = 7882
-WANT_ON_BYTES = 302520
+# S134: same −99 / −280 shift as the switch-off arm.
+WANT_ON_INSNS = 7783
+WANT_ON_BYTES = 302240
 
 REFUSED_RE = re.compile(r'C3900U: (\S+) is not compiled into this build')
 

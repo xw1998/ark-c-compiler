@@ -21,12 +21,12 @@ a function, and still computes the same answers.  That is this gate.
 The pipeline pinned here is the one the S-series reports its totals on:
 
     H.BASE (31 text switches) + S17 BEST (9 switches)
-      = 40 switches  -> 7,621 instructions / 293,346 bytes
-    + -fopt-logbranch            -> 7,440 / 288,459   (-181 / -4,887)
-    + -fopt-isel2                -> 7,546 / 292,288   ( -75 / -1,058)
-    + both                       -> 7,362 / 287,353   (-259 / -5,993)
+      = 40 switches  -> 7,522 instructions / 294,545 bytes
+    + -fopt-logbranch            -> 7,341 / 289,658   (-181 / -4,887)
+    + -fopt-isel2                -> 7,453 / 293,571   ( -69 /   -974)
+    + both                       -> 7,269 / 288,636   (-253 / -5,909)
 
-The two do not add up exactly (181 + 75 = 256, the pair saves 259): the three
+The two do not add up exactly (181 + 69 = 250, the pair saves 253): the three
 extra instructions are sites where logbranch's new control flow exposes an
 isel2 shape that the value form did not have.  That is why the joint number is
 pinned as a measurement and not derived.
@@ -70,10 +70,13 @@ NOBOTH = ['-fno-opt-logbranch', '-fno-opt-isel2']
 
 # S130: every pin below gains 1,144 bytes -- one `.local <name>` line per
 # file-static function in the 95-unit corpus; instruction counts do not move.
-WANT_OFF = (7621, 294825)
-WANT_LOGB = (7440, 289938)
-WANT_ISEL = (7546, 293767)
-WANT_BOTH = (7362, 288832)
+# S134: -fopt-litpool pools address constants, so all four totals move; the
+# pair still saves 253 rather than 256 (three sites where logbranch's control
+# flow exposes an isel2 shape) and the joint claim is unchanged.
+WANT_OFF = (7522, 294545)
+WANT_LOGB = (7341, 289658)
+WANT_ISEL = (7453, 293571)
+WANT_BOTH = (7269, 288636)
 
 # Every TU the pair changes, and by how much.  Nothing else may move.
 WANT_TU = {
@@ -83,7 +86,7 @@ WANT_TU = {
     'stm32f4xx_hal_rcc_ex.c': -22,
     'stm32f4xx_hal_gpio.c': -20,
     'stm32f4xx_hal_exti.c': -17,
-    'stm32f4xx_hal_flash.c': -16,
+    'stm32f4xx_hal_flash.c': -10,
     'stm32f4xx_hal_dma_ex.c': -9,
     'stm32f4xx_hal_flash_ex.c': -8,
     'stm32f4xx_hal_pwr.c': -4,

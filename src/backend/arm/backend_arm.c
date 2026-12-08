@@ -13531,6 +13531,9 @@ static int      lp_gstart[LP_MAX_GROUPS];
 static int      lp_gcut[LP_MAX_GROUPS];
 static int      lp_gcnt[LP_MAX_GROUPS]; /* distinct constants in that pool */
 static unsigned lp_val[LP_MAX_POOL];    /* one word per distinct constant */
+static unsigned char lp_pkind[LP_MAX_POOL]; /* its linker marker: 0, 6 or 15 */
+static char          lp_pname[LP_MAX_POOL][48]; /* the .arkdatasym symbol */
+static unsigned char lp_mkdrop[LP_MAX_LINES];  /* line is a marker that moved */
 static int      lp_seq;                 /* makes the labels unique per function */
 
 /* Copy one line with the leading blanks and the trailing CR removed. */
@@ -13639,14 +13642,44 @@ static int lp_group_make(int r0, int r1, int *ng) {
     return 1;
 }
 
+/* What kind of linker marker sits on this line?
+ *   0  not a marker
+ *   6  ".arkdata"                     -- the word takes the data delta
+ *  15  ".arkdatasym NAME"             -- the word takes the global's address
+ *  -1  a marker this pass cannot carry (".arkdataw", a nameless
+ *      ".arkdatasym"): the pair is left alone rather than pooled wrongly. */
+static int lp_marker_kind(const char *t, char *name, int cap) {
+    int n = 0;
+    name[0] = 0;
+    /* ".arkdatasym" starts with ".arkdata", so it has to be tested first. */
+    if (strncmp(t, ".arkdatasym", 11) != 0) {
+        if (strncmp(t, ".arkdata", 8) != 0) return 0;
+        if (t[8] == 0) return 6;
+        return -1;                             /* .arkdataw / anything else */
+    }
+    if (t[11] && t[11] != ' ' && t[11] != '\t') return -1;   /* .arkdatasymw */
+    {
+        const char *p = t + 11;
+        while (*p == ' ' || *p == '\t') p++;
+        while (*p && *p != ' ' && *p != '\t' && n < cap - 1) name[n++] = *p++;
+        name[n] = 0;
+    }
+    return n ? 15 : -1;
+}
+
 /* Collect the MOVW/MOVT pairs of one group into lp_val[].  Returns the number
  * of distinct constants (or -1 on a buffer that no longer parses).  With
- * `assign` set it also records lp_site[]/lp_pool[] for the group's sites.  The
- * two calls for a group walk the same lines in the same order, so a site's
- * pool index is the same both times. */
+ * `assign` set it also records lp_site[]/lp_pool[] for the group's sites.
+ *
+ * A pair whose linker marker sits immediately above it is collected too -- the
+ * marker moves to the pool word (lp_pkind[]/lp_pname[]), which is why the pool
+ * identity is (value, kind, name) and not just the value: every .arkdatasym
+ * pair is baked as 0, and merging two of them by value would make both names
+ * share one word.  A marker that this pass cannot carry (-1) leaves the pair
+ * where it is. */
 static int lp_group_scan(AsmBuffer *b, int g, int assign) {
-    char t[160], t2[160];
-    int i, r1, r2, pi, nval = 0, hi = lp_gcut[g];
+    char t[160], t2[160], mkname[48];
+    int i, r1, r2, pi, nval = 0, hi = lp_gcut[g], kind;
     unsigned v1, v2, val;
 
     for (i = lp_gstart[g]; i + 1 <= hi; i++) {
@@ -13657,19 +13690,31 @@ static int lp_group_scan(AsmBuffer *b, int g, int assign) {
         if (lp_trim(b->buf + lp_ls[i + 1], lp_ll[i + 1], t2, (int)sizeof t2) < 0)
             return -1;
         if (!lp_parse_mov(t2, "MOVT", &r2, &v2) || r2 != r1) continue;
-        if (i > 0 &&
-            lp_trim(b->buf + lp_ls[i - 1], lp_ll[i - 1], t2, (int)sizeof t2) >= 0 &&
-            lp_is_ark(t2)) continue;
+        kind = 0;
+        mkname[0] = 0;
+        if (i > 0) {
+            if (lp_trim(b->buf + lp_ls[i - 1], lp_ll[i - 1], t2, (int)sizeof t2) < 0)
+                return -1;
+            kind = lp_marker_kind(t2, mkname, (int)sizeof mkname);
+            if (kind < 0) continue;             /* leave the pair alone */
+        }
         val = ((v2 & 0xFFFFu) << 16) | (v1 & 0xFFFFu);
-        for (pi = 0; pi < nval; pi++) if (lp_val[pi] == val) break;
+        for (pi = 0; pi < nval; pi++)
+            if (lp_val[pi] == val && lp_pkind[pi] == (unsigned char)kind &&
+                strcmp(lp_pname[pi], mkname) == 0)
+                break;
         if (pi == nval) {
             if (nval >= LP_MAX_POOL) continue;   /* table full: leave it be */
-            lp_val[nval++] = val;
+            lp_val[nval] = val;
+            lp_pkind[nval] = (unsigned char)kind;
+            strcpy(lp_pname[nval], mkname);
+            nval++;
         }
         if (assign) {
             lp_site[i] = r1;
             lp_pool[i] = (short)pi;
             lp_site[i + 1] = -2;                /* the MOVT half goes away */
+            if (kind) lp_mkdrop[i - 1] = 1;     /* the marker moves to the pool */
             i++;
         }
     }
@@ -13725,7 +13770,11 @@ static void ark_litpool_function(AsmBuffer *b, int from) {
 
     /* 4. merge regions forward while the merged pool stays within one LDR's
      *    reach; a region too large on its own is left unpooled */
-    for (i = 0; i < n; i++) { lp_grp[i] = -1; lp_site[i] = -1; }
+    for (i = 0; i < n; i++) {
+        lp_grp[i] = -1;
+        lp_site[i] = -1;
+        lp_mkdrop[i] = 0;
+    }
     ng = 0;
     gfirst = 0;
     acc = 0;
@@ -13763,7 +13812,9 @@ static void ark_litpool_function(AsmBuffer *b, int from) {
                 if (lp_gcnt[g] < 0) return;
             }
         }
-        if (site == -2) {
+        if (lp_mkdrop[i]) {
+            /* the linker marker moved to the pool word */
+        } else if (site == -2) {
             /* the MOVT half goes away */
         } else if (site >= 0) {
             asmbuf_puts(&out, "    LDR r");
@@ -13784,6 +13835,13 @@ static void ark_litpool_function(AsmBuffer *b, int from) {
             if (g >= 0 && lp_gcut[g] == i && lp_gcnt[g] > 0) {
                 asmbuf_puts(&out, "    .align 4\n");
                 for (k = 0; k < lp_gcnt[g]; k++) {
+                    if (lp_pkind[k] == 6) {
+                        asmbuf_puts(&out, "    .arkdataw\n");
+                    } else if (lp_pkind[k] == 15) {
+                        asmbuf_puts(&out, "    .arkdatasymw ");
+                        asmbuf_puts(&out, lp_pname[k]);
+                        asmbuf_putc(&out, '\n');
+                    }
                     asmbuf_puts(&out, ".Llit_");
                     asmbuf_int(&out, lp_seq);
                     asmbuf_putc(&out, '_');
@@ -27009,6 +27067,12 @@ typedef struct AsmLabel {
  * ADR (7), CBZ/CBNZ (8, 9), the cross-object LDR= sites (10, 11) and
  * .arktext (12). */
 #define ARM_RELOC_DATA_SYM   15
+/* The word forms of 6 and 15: -fopt-litpool collects a marked MOVW/MOVT pair into a
+ * literal pool, so what the linker has to patch is a four-byte word in the pool
+ * instead of the pair's two halfwords.  Same information, one word.  16 and 17
+ * are the next free numbers after .arkdatasym. */
+#define ARM_RELOC_DATA_WORD     16   /* .arkdataw:     word += data delta        */
+#define ARM_RELOC_DATA_SYM_WORD 17   /* .arkdatasymw:  word = final address      */
 
 typedef struct AsmRef   { int pc; char *name; int type; } AsmRef;
 /* Literal pool entry: LDR rd,=label at ldr_pc needs a 4-byte literal at pool_offset */
@@ -29175,6 +29239,29 @@ static void pass2_a(ArmAsm *a) {
                 sym_name[sn] = 0;
                 if (sn > 0)
                     add_ref_a(a, a->pc, sym_name, ARM_RELOC_DATA_SYM);
+            } else if (strieq_a(first, ".arkdataw")) {
+                /* --reloc-data, word form: -fopt-litpool replaced a marked MOVW/MOVT
+                 * pair with "LDR rD, .Llit_k" and moved the marker here, in front of
+                 * the pool's .word.  The linker has four bytes to add the object's data
+                 * delta to instead of two halfwords.  Zero bytes, like .arkdata: the
+                 * .word that follows occupies them. */
+                add_ref_a(a, a->pc, ".arkdata", ARM_RELOC_DATA_WORD);
+            } else if (strieq_a(first, ".arkdatasymw")) {
+                /* Word form of .arkdatasym: the pool's .word receives the final
+                 * address of the named global.  The site was emitted as a 0 word, so
+                 * "writing" the address and "adding" it are the same operation. */
+                char sym_name[128];
+                int sn = 0;
+                skip_space_a(&p);
+                while (*p && *p != ',' && *p != '\n' &&
+                       *p != '\r' &&
+                       *p != ' ' && *p != '\t' &&
+                       sn < (int)sizeof(sym_name) - 1) {
+                    sym_name[sn++] = *p++;
+                }
+                sym_name[sn] = 0;
+                if (sn > 0)
+                    add_ref_a(a, a->pc, sym_name, ARM_RELOC_DATA_SYM_WORD);
             } else if (strieq_a(first, ".byte")) {
                 while (*p && *p != '\n') {
                     int val = 0;
@@ -31499,7 +31586,9 @@ static void resolve_refs_a(ArmAsm *a) {
         AsmRef *r = &a->refs[i];
         int addr;
         if (r->type == 6 || r->type == ARM_RELOC_TEXT ||
-            r->type == ARM_RELOC_DATA_SYM)
+            r->type == ARM_RELOC_DATA_SYM ||
+            r->type == ARM_RELOC_DATA_WORD ||
+            r->type == ARM_RELOC_DATA_SYM_WORD)
             continue;   /* .arkdata / .arktext / .arkdatasym: patch sites, not
                          * labels */
         addr = find_label_a(a, r->name);
@@ -31843,7 +31932,9 @@ static void arm_save_relocs(ArmAsm *a) {
         AsmRef *r = &a->refs[i];
         int addr;
         if (r->type == 6 || r->type == ARM_RELOC_TEXT ||
-            r->type == ARM_RELOC_DATA_SYM) {
+            r->type == ARM_RELOC_DATA_SYM ||
+            r->type == ARM_RELOC_DATA_WORD ||
+            r->type == ARM_RELOC_DATA_SYM_WORD) {
             /* .arkdata / .arktext / .arkdatasym: not a reference to a label, but
              * the offset of a
              * MOVW/MOVT pair the -link stage may have to shift.  It is saved
@@ -31938,6 +32029,27 @@ int arm_patch_movw_movt(unsigned char *code, int code_len, int off, int delta) {
     code[off + 5] = (unsigned char)((hi2 >> 8) & 0xFF);
     code[off + 6] = (unsigned char)(lo2 & 0xFF);
     code[off + 7] = (unsigned char)((lo2 >> 8) & 0xFF);
+    return 0;
+}
+
+/* --reloc-data, word form: add `delta` to the four-byte word at `off`.
+ *
+ * -fopt-litpool parks a marked address in a literal pool and moves the marker
+ * to the pool's .word (types 16 / 17), so the linker's patch is a plain addend
+ * over four bytes.  A word that the object did not declare cannot be told
+ * apart from an unrelated constant, so the caller checks the type -- but an
+ * out-of-range offset is still a hard error: the image on disk would be built
+ * from bytes that are not what the object said they were. */
+int arm_patch_word32(unsigned char *code, int code_len, int off, int delta) {
+    unsigned v;
+    if (off < 0 || off + 4 > code_len) return -1;
+    v = (unsigned)code[off] | ((unsigned)code[off + 1] << 8) |
+        ((unsigned)code[off + 2] << 16) | ((unsigned)code[off + 3] << 24);
+    v += (unsigned)delta;
+    code[off]     = (unsigned char)(v & 0xFF);
+    code[off + 1] = (unsigned char)((v >> 8) & 0xFF);
+    code[off + 2] = (unsigned char)((v >> 16) & 0xFF);
+    code[off + 3] = (unsigned char)((v >> 24) & 0xFF);
     return 0;
 }
 

@@ -77,13 +77,13 @@ ARM_B = ARM_A + FLAG
 # S108: the complement fold now emits one `BIC rD, rN, #K` instead of
 # materialising the complement, which deletes 34 instructions (11 of them
 # register copies) from the --reg-top arm and 29 from the -fopt-rstack arm.
-WANT_A = (15658, 289692, 562, 637, 1350)     # insns, bytes, push, pop, mov rr
-WANT_B = (15328, 285706, 520, 595, 1053)
+WANT_A = (15555, 288751, 562, 637, 1350)     # insns, bytes, push, pop, mov rr
+WANT_B = (15219, 284639, 520, 595, 1053)     # S134: -fopt-litpool (both arms)
 # S129: re-derived from 753/669 because fn_insns() now splits on `.type`
 # instead of `.global` (file-statics no longer export).  The totals are
 # unchanged at 1199/1115; only the attribution moved, so the claim -- the
 # switch moves push/pop out of the body -- is the same one as before.
-WANT_BODY_A, WANT_BODY_B = 760, 676          # body push/pop (outside pro/epi)
+WANT_BODY_A, WANT_BODY_B = 758, 674          # body push/pop (outside pro/epi)
 WANT_SITES = 1451
 # The exact units that grow, with their measured delta.  Anything outside this
 # set, or any unit above its pinned delta, is a regression: the depth-2 model
@@ -328,8 +328,8 @@ def main():
                 'exactly four units grow, each by at most its pinned delta '
                 '(%s)' % WANT_GROW,
                 'measured %s' % grow)
-        H.check(ta[0] - tb[0] == 330,
-              'the corpus shrinks by 330 instructions', '%d'
+        H.check(ta[0] - tb[0] == 336,
+              'the corpus shrinks by 336 instructions', '%d'
               % (ta[0] - tb[0]))
         ba, bb = body_pushpop(a), body_pushpop(b)
         H.check(ba == (1199, WANT_BODY_A) and bb == (1115, WANT_BODY_B),

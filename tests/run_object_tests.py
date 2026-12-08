@@ -44,21 +44,25 @@ STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 # ll_utils -4).  S108 folds `x & ~K` into one BIC, which takes another 24 bytes
 # out (rcc -20, dma -16, rcc_ex -12, cortex -4, flash_ex -4).  The units not
 # listed emit no code.
+# S134: -fopt-litpool moved address constants into the literal pool, so the
+# code sections move again: flash -120, flash_ex -36, system -20, hal -12,
+# ll_utils -8, and rcc / dma +4 (one `MOVW` that base-fold used to shorten now
+# needs the pair again).  Net -188 on the 18 code-bearing units.
 WANT_BYTES = {
-    'stm32f4xx_hal_rcc.c': 4196,
+    'stm32f4xx_hal_rcc.c': 4200,
     'stm32f4xx_hal_dma_ex.c': 3830,
-    'stm32f4xx_hal_dma.c': 3660,
+    'stm32f4xx_hal_dma.c': 3664,
     'stm32f4xx_hal_rcc_ex.c': 1836,
-    'stm32f4xx_hal_flash.c': 1836,
-    'stm32f4xx_hal_flash_ex.c': 1772,
-    'stm32f4xx_ll_utils.c': 1588,
+    'stm32f4xx_hal_flash.c': 1716,
+    'stm32f4xx_hal_flash_ex.c': 1736,
+    'stm32f4xx_ll_utils.c': 1580,
     'stm32f4xx_hal_gpio.c': 1528,
     'stm32f4xx_hal_cortex.c': 1522,
     'stm32f4xx_hal_exti.c': 1164,
-    'stm32f4xx_hal.c': 890,
+    'stm32f4xx_hal.c': 878,
     'stm32f4xx_hal_pwr.c': 720,
     'stm32f4xx_hal_pwr_ex.c': 676,
-    'system_stm32f4xx.c': 380,
+    'system_stm32f4xx.c': 360,
     'main.c': 316,
     'gpio.c': 124,
     'stm32f4xx_hal_msp.c': 64,

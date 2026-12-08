@@ -69,24 +69,31 @@ BEST = ['-fopt-bot2', '-fopt-chainfold', '-fopt-pushpop', '-fopt-addrfold',
 # S130: +1,144 bytes over the S108 pins -- every file-static function now
 # emits a `.local <name>` line in the .s text, so each one costs len(name)+8
 # bytes.  The instruction totals do not move, so OFF IS OFF still holds.
-WANT_OFF_INSNS = 7621
-WANT_OFF_BYTES = 294825
-WANT_ON_INSNS = 7565
-WANT_ON_BYTES = 293981
+# S134: -fopt-litpool now pools the link-time address constants (a marked
+# MOVW/MOVT pair becomes one LDR from a pool word), and the marker line
+# is no longer in the instruction stream.  The pins below are re-measured
+# on that build; the shift is not a change in what this pass does.
+WANT_OFF_INSNS = 7522
+WANT_OFF_BYTES = 294545
+WANT_ON_INSNS = 7472
+WANT_ON_BYTES = 293785
 
-WANT_FUSED = 56
-WANT_ANDS = 56
+# S134: six `AND / CMP #0 / BEQ` sites now read CBZ before this pass sees
+# them (the `.arkdata` line that used to sit between the branch and its
+# label is gone), so 56 -> 50 sites and 56 -> 50 ANDS mnemonics.
+WANT_FUSED = 50
+WANT_ANDS = 50
 
 # Translation units the pass touches: insns off -> on.
 WANT_TU = {
-    'stm32f4xx_hal_dma.c': (1116, 1109),
+    'stm32f4xx_hal_dma.c': (1114, 1107),
     'stm32f4xx_hal_exti.c': (295, 292),
-    'stm32f4xx_hal_flash.c': (574, 566),
-    'stm32f4xx_hal_flash_ex.c': (510, 503),
+    'stm32f4xx_hal_flash.c': (534, 532),
+    'stm32f4xx_hal_flash_ex.c': (494, 487),
     'stm32f4xx_hal_pwr.c': (190, 186),
     'stm32f4xx_hal_pwr_ex.c': (170, 169),
-    'stm32f4xx_hal_rcc.c': (1167, 1147),
-    'stm32f4xx_hal_rcc_ex.c': (469, 463),
+    'stm32f4xx_hal_rcc.c': (1159, 1139),
+    'stm32f4xx_hal_rcc_ex.c': (467, 461),
 }
 
 # --- fixtures --------------------------------------------------------------

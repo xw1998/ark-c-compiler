@@ -115,12 +115,12 @@ CORPUS_DIRS = ['examples/ark_test/Core/Src',
 TU_DMA = 'stm32f4xx_hal_dma.c'          # 1477 / A 43 / B 1 / both 44
 TU_GPIO = 'stm32f4xx_hal_gpio.c'        #  593 / A 25 / B 3 / both 28
 TU_CORTEX = 'stm32f4xx_hal_cortex.c'    #  571 / A  1 / B 0 / both  1
-WANT_TU = {TU_DMA: (1437, 44, 1, 45),
+WANT_TU = {TU_DMA: (1435, 44, 1, 45),
            TU_GPIO: (591, 25, 3, 28),
            TU_CORTEX: (570, 1, 0, 1)}
 
-WANT_OFF_INSNS = 10056
-WANT_OFF_BYTES = 371473
+WANT_OFF_INSNS = 9962       # S134: -fopt-litpool pools address constants
+WANT_OFF_BYTES = 371294
 WANT_A = 153
 WANT_B = 17
 WANT_BOTH = 170

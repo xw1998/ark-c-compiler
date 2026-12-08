@@ -70,18 +70,26 @@ STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 
 # S108: the bitmask sweep runs before remat now, so the fold no longer masks
 # one remat site on the stack (9,400 -> 9,374).
-WANT_OFF_INSNS = 9374
-WANT_OFF_BYTES = 352130
-WANT_ON_INSNS = 9230
-WANT_ON_BYTES = 350175
+# S134: -fopt-litpool now pools the link-time address constants, so the
+# `.arkdata` marker line is no longer in the instruction stream.  Two effects,
+# both in the switch-off arm: 94 instructions / 179 bytes of MOVW/MOVT pairs
+# become one LDR each, and six R2 sites in stm32f4xx_hal_flash.c are gone --
+# not because isel2 declined them, but because with the marker line out of the
+# way `-fopt-cbz` reaches the `AND / CMP #0 / BEQ` first and writes `CBZ`
+# (one instruction shorter than R2's `ANDS / B`), so there is no R2 site left.
+WANT_OFF_INSNS = 9280
+WANT_OFF_BYTES = 351951
+WANT_ON_INSNS = 9142
+WANT_ON_BYTES = 350080
 
 # S108: the complement fold deletes the register copy in six R3 sites.
-WANT_SITES = 144
-WANT_RULES = {'R1': 36, 'R2': 23, 'R3': 57, 'R4': 28}
+# S134: 144 -> 138 and R2 23 -> 17, see above; flash.c carries 4 sites now.
+WANT_SITES = 138
+WANT_RULES = {'R1': 36, 'R2': 17, 'R3': 57, 'R4': 28}
 # Sites per translation unit (only the units that carry one).
 WANT_TU = {'stm32f4xx_hal.c': 1, 'stm32f4xx_hal_cortex.c': 24,
            'stm32f4xx_hal_dma.c': 20, 'stm32f4xx_hal_exti.c': 7,
-           'stm32f4xx_hal_flash.c': 10, 'stm32f4xx_hal_flash_ex.c': 18,
+           'stm32f4xx_hal_flash.c': 4, 'stm32f4xx_hal_flash_ex.c': 18,
            'stm32f4xx_hal_gpio.c': 13, 'stm32f4xx_hal_pwr.c': 5,
            'stm32f4xx_hal_pwr_ex.c': 2, 'stm32f4xx_hal_rcc.c': 31,
            'stm32f4xx_hal_rcc_ex.c': 7, 'stm32f4xx_ll_utils.c': 3,

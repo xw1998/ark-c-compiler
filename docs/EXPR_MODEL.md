@@ -12352,3 +12352,197 @@ B 项的 `deref(&v)` 由 10 变 3。
 可裁剪性没有变化：两个开关各有独立的 `ARKCC_FEATURE_OPT_*` 宏，STM32 侧仍可裁到不需要
 的 pass；本节只在 `vg_scan()` 与 `ark_vreg_function()` 内部加识别，不新增任何全局状态、
 不新增任何编译期依赖。
+
+### 134. S134 预注册：链接期地址常量改走字面量池（`-fopt-litpool` 的最后一块）
+
+S133 之后密度线停在 `BASE + BOTH` 7,362 条，armcc 5,625 条。助记符普查里 `MOVW`+`MOVT`
+多出 232 条（ark 145 + 87 / arm 0），这 87 对不是漏掉的普通常量 —— `-fopt-litpool` 已经
+把普通 32 位常量收编成 `LDR rD, .Llit_*`，留下的是**带链接器标记的地址对**：`-fopt-litpool`
+第 5 条拒绝条款明写「`.arkdata` / `.arkdatasym` 标记的 MOVW/MOVT 对必须保持成对，因为链接器
+要改的是它的两个半字」。armcc 不这么做：它把地址放进字面量池，池字本身带一个数据重定位，
+由链接器改那四个字节。本节做同一件事。
+
+#### 134.0 现状与口径（冻结）
+
+普查（`BASE + BOTH` 口径，95 个单元）：`.arkdata` 67 处 + `.arkdatasym` 29 处 = **96 处**
+标记对，全部紧贴标记行（标记行下一行就是 `MOVW`，没有 `.loc` 夹在中间）。形态例如
+
+```
+    .arkdatasym SystemCoreClock
+    MOVW r12, #0
+    MOVT r12, #0
+    LDR r0, [r12]
+```
+
+一次全局地址访问 2 条指令；改成池字之后是 1 条 `LDR r0, .Llit_*`。
+
+上界实测（探针：临时把 `lp_is_ark()` 那一条拒绝改掉、其余不动，构建后跑同一批语料）：
+`BASE` 9,886 → **9,799**（−87），`BASE + BOTH` 7,362 → **7,271**（−91）。96 处里 5 处没有
+被收编（所在区域超过 `LP_REACH_INS`，或超出 `LP_MAX_POOL`），这是合法的「原样留下」。
+探针产物 `/d/tmp/ak1/arkcc_probe.exe` 保留下来当**反例二进制**：它把标记行留在原地、
+池字不带标记，链接器会按「不是 MOVW/MOVT 对」硬报错 —— 新门禁必须能把它判成 FAIL。
+
+#### 134.1 为什么不能只删掉那条拒绝
+
+标记行的全部意义是告诉链接器「这两条半字要加数据窗口位移」。池字是一整个字，链接器要改的
+是四个字节，所以必须新增两类重定位，而不是复用类型 6 / 15：
+
+| 类型 | 语义 | 与既有类型的关系 |
+| --- | --- | --- |
+| 6 | `.arkdata`：4 字节 **代码**，随后是 MOVW/MOVT 对，加数据窗口位移 | 保留不动 |
+| 15 | `.arkdatasym NAME`：同上的对，但值 = 该全局在最终镜像里的绝对地址 | 保留不动 |
+| **16** | `.arkdataw`：4 字节字（池字）加数据窗口位移 | 16 = 6 的字形态 |
+| **17** | `.arkdatasymw NAME`：4 字节字写该全局的最终绝对地址 | 17 = 15 的字形态 |
+
+#### 134.2 规则（冻结，最小且保守）
+
+1. `-fopt-litpool` 对标记对不再一律拒绝：仅当标记行 **紧贴** 在 `MOVW` 上一行，且池字能
+   落在本组的池里，才收编；标记行从站点搬走，改成池字前面的 `.arkdataw` / `.arkdatasymw`。
+   其余情况（区域超距、池满、标记行不紧贴、上一行是别的 `.ark*` 指令）保持原样。
+
+2. 池值身份必须带标记：`(value, kind, name)` 三元组。这是本节最容易写错的一处 —— 所有
+   `.arkdatasym` 对的烘焙值都是 **0**，只按值去重会把「`SystemCoreClock` 的地址」和
+   「`uwTickPrio` 的地址」并成同一个池字；同理一个恰好等于某个全局地址的普通常量也不能
+   与它共用一个池字。
+
+3. `.word` 里的烘焙值：类型 16 写该对原来的绝对地址（编译期窗口地址），链接器加位移；
+   类型 17 写 0，链接器写最终地址。汇编器侧两个新伪指令不占字节，与 `.arkdata` 相同。
+
+4. 链接器：`ld_relocate_data()` 除类型 6 外也处理 16（给 4 字节字加位移），
+   `ld_resolve_data_syms()` 除类型 15 外也处理 17（写最终地址）。二者都计入「本对象确实
+   带了一个可重定位地址」的判据 —— 否则一个只做池化的对象会被误判成「编译时没开
+   `--reloc-data`」而拒绝整个镜像。`resolve_refs_a()` / `arm_save_relocs()` / 链接期的
+   未解析引用扫描把 16 / 17 与 6 / 15 同等对待。
+
+#### 134.3 判据（冻结，跑后不改）
+
+| # | 判据 | 门槛 |
+| --- | --- | --- |
+| 1 | 两臂密度：`BASE` 不高于 9,886，`BASE + BOTH` ≤ 7,302（净 ≥ −60） | 必须 |
+| 2 | 95 个单元逐单元指令数不增加（允许相等） | 必须 |
+| 3 | 语义：`--reloc-data` 下同一 fixture 的 off / on / on 单独三臂都返回 Python 答案 | 必须 |
+| 4 | 链接器闭环：两个对象各自 `-c --reloc-data` 再 `-link --reloc-data`（第二个对象声明自己的 `.data`，迫使数据窗口平移，位移 ≠ 0），链接后的镜像在模拟器上返回 Python 答案 —— 池字没有被改会对错值 | 必须 |
+| 5 | 池字标记实测：on 臂的池块里，`LDR rD, .Llit_*` 指向的 `.word` 前面有 `.arkdataw` / `.arkdatasymw`，且标记数与收编的站点数与不同池值一一对上 | 必须 |
+| 6 | OFF IS OFF：默认构建与 `-fno-opt-litpool` 的汇编与镜像逐字节相等；不启用 `--reloc-data` 时 asm 与 S133 HEAD 逐字节相同 | 必须 |
+| 7 | 门禁能失败：新门禁在 `/d/tmp/ak1/arkcc_probe.exe`（标记留在站点、池字无标记）上至少 2 项 FAIL | 必须 |
+| 8 | 回归：`litpool`、`linkage`、`optcombo`、`arm-exec`、`rmir`、`bot2`、`isel2` 全绿 | 必须 |
+
+#### 134.4 撤回条款
+
+任一条判据不成立，则 `git checkout -- src/backend/arm/backend_arm.c src/compiler.c
+tests/run_litpool_tests.py` 回退，本节保留并在 §134.5 记录不成立的具体数字。判据 2 若
+出现单元变化，先判断是「收益回吐」（允许，写清数字）还是「新增指令」（不可接受）。
+
+若本节的净收益低于 −60，则密度线的结论改变：剩下的 1,632 条差距只能靠 emitter /
+真寄存器分配（`docs/RA_MODEL.md` 的 alpha-4 第 2~4 步）解决，文本级 pass 到此为止。
+
+#### 134.5 实测与判词
+
+跑在 95 个单元的 `BASE` 与 `BOTH`（`BEST + -fopt-bittest + -fopt-logbranch`）两臂上，
+老件 `arkcc_fix.exe` = S133 HEAD `68f794e`，新件 `arkcc_s134.exe` = 本节实现：
+
+| 臂 | 老（S133） | 新（S134） | 差值 |
+| --- | --- | --- | --- |
+| `BASE` 指令 | 9,886 | **9,792** | −94 |
+| `BASE` 字节 | 368,855 | **368,676** | −179 |
+| `BOTH` 指令 | 7,381 | **7,288** | −93 |
+| `BOTH` 字节 | 289,046 | **288,850** | −196 |
+
+标记账目（`BASE` 臂，按 `^\s+\.ark(data|dataw|datasym|datasymw)\b` 数行）：
+
+| | `.arkdata` | `.arkdatasym` | `.arkdataw` | `.arkdatasymw` | 合计 |
+| --- | --- | --- | --- | --- | --- |
+| 老 | 67 | 29 | 0 | 0 | 96 个站点 |
+| 新 | 9 | 0 | 20 | 18 | 9 个站点 + 38 个池字 |
+
+即 87 个站点被收编成 38 个池字（同值共池，67 普通 + 29 符号去重后落到 20 + 18），
+剩下 9 个站点照 §134.2 第 1 条「原样留下」（所在区域超过 `LP_REACH_INS` 或超出
+`LP_MAX_POOL`）。38 + 9 = 47 行标记，与实测 47 一致。
+
+逐单元（老 → 新，8 个单元下降、87 个不变、0 个上升 —— 判据 2）：
+
+| 单元 | 老 | 新 | 差 |
+| --- | --- | --- | --- |
+| `stm32f4xx_hal_flash.c` | 658 | 618 | −40 |
+| `stm32f4xx_hal.c` | 294 | 276 | −18 |
+| `stm32f4xx_hal_flash_ex.c` | 668 | 656 | −12 |
+| `stm32f4xx_hal_rcc.c` | 1,584 | 1,576 | −8 |
+| `system_stm32f4xx.c` | 126 | 119 | −7 |
+| `stm32f4xx_ll_utils.c` | 561 | 556 | −5 |
+| `stm32f4xx_hal_dma.c` | 1,392 | 1,390 | −2 |
+| `stm32f4xx_hal_rcc_ex.c` | 657 | 655 | −2 |
+| 合计 | 9,886 | 9,792 | **−94** |
+
+`-94` 的来源拆开是两件事，都要如实记：
+
+- **−87 是收编本身**：每个被收编的站点少一条 `MOVW` 或 `MOVT`（多数字面量在
+  `-fopt-basefold` 之后只需要 `MOVW`）。
+- **约 −7 是二阶效应（CBZ）**：`.arkdata` 标记行一直排在 `MOVW` 上一行，而
+  `-fopt-cbz` 的 `cbz_dot_meta()` 前缀表里没有 `.arkdata`，`ark_cbz_function()` 碰到
+  未知的 `.` 指令就 `bad = 1; break;`。于是「`MOVW` 装 0 / `CMP Rd,#0` / `BEQ`」这段
+  本来能熔成 `CBZ` 的序列被标记行挡断。标记搬进池区后这 7 处恢复熔并，可对账：
+  `isel2` 的 R2 站点 23 → 17、`bittest` 的融合 56 → 50、`addrfold` 的标志消费者
+  584 → 577 —— 三处差值都是 6~7，指向同一批站点。这条没有单独预注册，属本节实测
+  带出来的，若日后要单独做（把 `.arkdata*` 加进 `cbz_dot_meta()`）必须另立小节。
+
+判据逐条：
+
+| # | 结论 | 证据 |
+| --- | --- | --- |
+| 1 | 达成 | `BASE` 9,792 ≤ 9,886；`BOTH` 7,288 ≤ 7,302 |
+| 2 | 达成 | same 87 / better 8 / worse 0 |
+| 3 | 达成 | `tests/run_litpool_tests.py` 的 off / on / on-alone 三臂全部返回 Python 答案 |
+| 4 | 达成 | 三个对象 `-c --reloc-data` 再 `-link --reloc-data`，镜像在 unicorn 上 `returned=40`，等于 `LINK_WANT` |
+| 5 | 达成 | 池块里 20 个 `.arkdataw` + 18 个 `.arkdatasymw` 紧贴各自的 `.word`，站点侧 `pair_count == 0` |
+| 6 | 达成 | `norel.py`：12 个含 `.arkdata` 的单元在 `--reloc-data` 缺席时与 S133 HEAD 逐字节相同（diff 0）；`-fno-opt-litpool` 与默认构建 0 单元不同 |
+| 7 | 达成 | 反例二进制 `arkcc_probe.exe` 上 3 项 FAIL（`every pool word carries the moved marker`、`the marker sits directly above its .word`、`link: three objects build and link`） |
+| 8 | 达成 | 16 个既有门禁（`bot2` `rmemit` `ssaemit` `vemit` `rmir` `alloc` `isel2` `remat` `addrfold` `chainfold` `movtpair` `pushpop` `brclean` `deadblk` `bittest` `logbranch`）全部 rc=0、0 条 FAIL |
+
+判词：**达成，保留**。密度线到此 9,792（老 9,886），离 armcc 的 5,625（全语料）/
+5,272（186 个可比函数）仍然很远；但按 §134.4 的约定，剩下的差距不再属于文本层 ——
+文本 pass 的地址常量侧到此为止，后续只能走 emitter / 真寄存器分配（`docs/RA_MODEL.md`
+alpha-4 第 2~4 步）。
+
+#### 134.6 门禁与可裁剪性
+
+新增/改动的门禁全在 `tests/run_litpool_tests.py`：
+
+- **check 5（标记搬进池）**：老检查「被收编的站点上有 `.arkdata` 且紧贴 `.word`」改写为
+  「池块里 `.word` 前面是 `.arkdataw` / `.arkdatasymw`，站点侧 `pair_count == 0`，
+  标记数与不同池值数相等」。加了 8 行注释说明为什么判据换成池侧。
+- **check 5b（三对象链接 + 执行）**：`A.c` / `B.c` / `C.c` 各自 `-c --reloc-data`，
+  `B.c` 声明自己的 `.data` 迫使数据窗口平移。**链接命令的第一位必须是带
+  `--vector-table` 的 `C.obj`，且链接期必须保留 `--vector-table`** —— 先试过把
+  `--vector-table` 去掉，链接器报 `carries no usable vector table (SP=0x00000000
+  entry=0x00000000)`；把 `C.obj` 挪到第二位又报 `the first 1024 bytes of the linked
+  image are not a free vector-table hole`。这两条已在测试里写成 4 行注释。
+  镜像在 unicorn 上必须 `returned=40`（`LINK_WANT = (4+20+7+9) & 0xFF`）—— 池字没
+  被链接器加位移就会得到错值。
+
+**可裁剪**：`-fopt-litpool` 与其余文本 pass 一致地受 `ARKCC_FEATURE_OPT_LITPOOL` 守卫
+（`src/backend/arm/backend_arm.c:13475` 与 `:26046`，`src/main.c:877` 是拒绝分支）。
+`-DARKCC_FEATURE_OPT_LITPOOL=0` 的裁剪构建：①按名字拒绝 `-fopt-litpool`（`C3900U` +
+旗标名），②不传旗标时与全量构建逐字节相同。门禁 check 7 实测这两条，所以
+STM32 侧可以只留 0 号开关而不用背这套池化与两类新重定位。
+
+**已重钉的语料钉值**：`H.BASE` 含 `-fopt-litpool`（`tests/run_chainfold_tests.py`
+第 102–116 行），本节让 `BASE` 的地址常量进池，因此所有以 `H.BASE` 为基准的门禁钉值
+都漂移。这是预期变化、不是缺陷，共重钉 16 个文件：
+
+| 门禁 | 改动 |
+| --- | --- |
+| `bot2` / `rmemit` / `ssaemit` / `vemit` / `rmir` / `alloc` / `vregemit` | 只有计数：OFF 臂 9,374/352,130 → 9,280/351,951，各自 ON 臂同步 |
+| `isel2` | `WANT_SITES` 144 → 138、`WANT_RULES` R2 23 → 17、`WANT_TU[flash]` 10 → 4 |
+| `bittest` | `WANT_FUSED` / `WANT_ANDS` 56 → 50、`WANT_TU` 8 项 |
+| `addrfold` | `WANT_CONSUMERS` 584 → 577、四臂计数与 `WANT_TU` |
+| `movtpair` | `WANT_CORPUS_PAIRS` 102 → 15（池化把 MOVW/MOVT 对拆掉） |
+| `pushpop` | `WANT_OBJ_BYTES` 27,464 → 27,272 |
+| `brclean` / `deadblk` / `logbranch` / `chainfold` / `remat` | 各臂计数与 `WANT_TU` |
+
+重钉合计 17 个门禁文件（外加 `run_litpool_tests.py` 本身），实际 `git diff` 非空的
+`tests/*.py` 正好 18 个；另有 12 个 `tests/*.py` 在 `git status` 里显示 `M` 但
+`git diff` 为空（autocrlf 行尾假改动），**不提交**。
+
+**OFF IS OFF 的边界**：本节只改 `-fopt-litpool` 内部与链接器对 16/17 的处理，两者都在
+旗标缺席时完全不执行；`--reloc-data` 缺席时汇编文本与 S133 逐字节相同（判据 6 实测
+12 个单元 diff 0）。因此老对象文件与老链接命令的行为不变。

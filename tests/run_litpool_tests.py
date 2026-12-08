@@ -31,9 +31,19 @@ Checks, each of which a plausible wrong implementation would fail:
      its end, and it still assembles -- which is the reach gate, because the
      assembler rejects an out-of-range literal instead of silently truncating
      it.
-  5. THE LINKER'S PAIRS ARE LEFT ALONE.  With `--reloc-data` a data symbol's
-     address is materialised as `.arkdata` + `MOVW`/`MOVT`, and the linker
-     patches those two halfwords; that pair must come out byte-identical.
+  5. A MARKED PAIR MOVES TO THE POOL WITH ITS MARKER.  With `--reloc-data` a
+     data symbol's address is materialised as `.arkdata` + `MOVW`/`MOVT`: eight
+     bytes of code for a four-byte value.  `-fopt-litpool` moves it into a pool
+     word, and the marker has to move with it (`.arkdataw` / `.arkdatasymw`),
+     because what the linker rewrites is now those four bytes.  This check
+     fails on a pool word with no marker and on a marker left behind at the
+     site -- the first would link to address 0, the second would make the
+     linker patch an `LDR`.
+  5b. THE LINKED IMAGE IS STILL RIGHT.  Three objects, each declaring its own
+     `.data` so the linker shifts two windows by a non-zero delta: one object
+     reaches its own globals (`.arkdataw`, delta), one reaches another
+     object's (`.arkdatasymw`, final address) and one does both.  The value
+     only comes out right when every pool word was patched.
   6. THE ANSWER IS THE SAME.  Every executable fixture runs on the emulator in
      three arms (off / on / on alone) and must return the Python answer.
 
@@ -113,6 +123,43 @@ int main(void)
     return lp_setd(1) & 0xFF;
 }
 """
+
+# Three objects for the link check.  Each declares its own .data, so -link
+# shifts the windows of objects #1 and #2 by a non-zero delta: A reaches its
+# own globals (`.arkdataw`, delta), B reaches A's (.arkdatasymw, final
+# address) and its own, C does both.  Reading or writing through an unpatched
+# word lands in the wrong window, so the answer changes.
+LINK_A = """\
+int a_x = 1;
+int a_y = 2;
+int a_bump(int v) { a_x += v; return a_x; }
+"""
+
+LINK_B = """\
+extern int a_x, a_y;
+int b_own = 5;
+int b_fn(int v)
+{
+    b_own += v;
+    a_y += b_own;
+    return b_own + a_y + a_x;
+}
+"""
+
+LINK_C = """\
+extern int a_x, a_y;
+int b_fn(int v);
+int a_bump(int v);
+int m_own = 7;
+int main(void)
+{
+    int t = a_bump(3);      /* a_x = 4                       */
+    int u = b_fn(2);        /* b_own = 7, a_y = 9, u = 20     */
+    return (t + u + m_own + a_y) & 0xFF;   /* 4 + 20 + 7 + 9 = 40 */
+}
+"""
+
+LINK_WANT = (4 + 20 + 7 + 9) & 0xFF
 
 # Bigger than one PC-relative load can reach: 80 if/else blocks, one region
 # each (the then-block closes with an unconditional B), about 3,000
@@ -325,7 +372,7 @@ def main():
                     'regions: the pools remove instructions',
                     '%d -> %d' % (insn_count(t_r_off), insn_count(t_r_on)))
 
-        # --- 5. the linker's pairs are left alone --------------------------
+        # --- 5. a marked pair moves to the pool with its marker -----------
         run_extra = ['--reloc-data']
         t_k_off, _bk, ek1 = V.build(arkcc, work, 'arkdata', BASE + run_extra,
                                     'ark_off')
@@ -340,18 +387,72 @@ def main():
                 r'\.arkdata\r?\n\s+MOVW\s+r\d+,\s*#\d+\r?\n'
                 r'\s+MOVT\s+r\d+,\s*#\d+')
             got_off = triple.findall(f_off)
-            got_on = triple.findall(f_on)
             V.check(len(got_off) >= 1,
                     'arkdata: the fixture really produces a linker pair',
                     '%d triple(s)' % len(got_off))
-            V.check(got_off == got_on,
-                    'arkdata: the linker-patched pairs are byte-identical',
-                    '%d/%d triple(s)' % (len(got_off), len(got_on)))
-            V.check(f_off == f_on,
-                    'arkdata: a function whose only pair is a linker pair is '
-                    'left alone',
-                    '%d/%d line(s)' % (len(f_off.splitlines()),
-                                       len(f_on.splitlines())))
+            V.check(pair_count(f_on) == 0,
+                    'arkdata: the marked pair leaves the instruction stream',
+                    '%d pair(s) left of %d' % (pair_count(f_on),
+                                               pair_count(f_off)))
+            words = re.findall(r'^\.Llit_\d+_\d+_\d+:$', f_on, re.M)
+            marks = re.findall(r'^\s+\.arkdataw$', f_on, re.M)
+            V.check(len(marks) == len(words) > 0,
+                    'arkdata: every pool word carries the moved marker',
+                    '%d marker(s), %d word(s)' % (len(marks), len(words)))
+            V.check(re.search(r'\.arkdataw\r?\n\.Llit_\d+_\d+_\d+:\r?\n'
+                              r'\s+\.word\s+0x[0-9a-f]{8}', f_on) is not None,
+                    'arkdata: the marker sits directly above its .word')
+            V.check(insn_count(f_on) < insn_count(f_off),
+                    'arkdata: the load is one instruction instead of two',
+                    '%d -> %d' % (insn_count(f_off), insn_count(f_on)))
+
+        # --- 5b. the linked image is still right --------------------------
+        # -link wants the object that owns the vector table first, otherwise
+        # it cannot find the 1 KiB hole at the start of the image.  The build
+        # order below stays A, B, C (it reads like the dependency chain); the
+        # link order flips them.
+        link_vtab = []
+        link_plain = []
+        link_err = None
+        for name, body, vtab in (('lk_a', LINK_A, False),
+                                 ('lk_b', LINK_B, False),
+                                 ('lk_c', LINK_C, True)):
+            src = os.path.join(work, name + '.c')
+            if vtab:
+                V.write(src, body)      # the startup goes with main
+            else:
+                with open(src, 'w', newline='\n', encoding='utf-8') as fh:
+                    fh.write(body)
+            obj = os.path.join(work, name + '.obj')
+            cmd = ([arkcc, src, '-target', 'arm', '-c', '--reloc-data',
+                    '--reloc-text', '-O2', '-I', INC] + list(BASE) +
+                   run_extra + [FLAG, '-o', obj])
+            if vtab:
+                cmd.insert(4, '--vector-table')
+            rc, log = V.run(cmd, work)
+            if rc != 0:
+                link_err = '%s: %s' % (name, log.strip().splitlines()[:1])
+                break
+            (link_vtab if vtab else link_plain).append(obj)
+        img = os.path.join(work, 'lk.bin')
+        if not link_err:
+            link_objs = link_vtab + link_plain
+            rc, log = V.run([arkcc, '-link'] + link_objs +
+                            ['--reloc-data', '--reloc-text', '--vector-table',
+                             '-o', img], work)
+            if rc != 0:
+                link_err = 'link: %s' % log.strip().splitlines()[:1]
+        V.check(not link_err, 'link: three objects build and link', link_err or '')
+        if not link_err:
+            if not V.HAVE_UNICORN:
+                V.skip('link: the linked image returns the Python answer',
+                       'python package unicorn missing')
+            else:
+                with open(img, 'rb') as fh:
+                    st, val, detail = V.run_image(fh.read())
+                V.check(st == 'returned' and val == LINK_WANT,
+                        'link: the linked image returns the Python answer',
+                        '%s=%s want=%s' % (st, val, LINK_WANT))
 
         # --- 6. the answer is the same ------------------------------------
         cases = list(CASES) + [('regions', None, region_val())]

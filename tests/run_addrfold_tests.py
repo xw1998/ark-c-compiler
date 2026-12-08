@@ -82,14 +82,18 @@ STACK = ['-fopt-chainfold', '-fopt-pushpop']
 
 # S108: all four arms carry -fopt-bitmask in BASE; the mask fold removes the
 # same 25 instructions from each, so the deltas below are unchanged.
-WANT_OFF_INSNS = 9886
-WANT_OFF_BYTES = 368855
-WANT_ON_INSNS = 9847
-WANT_ON_BYTES = 368105
-WANT_STACK_INSNS = 9492
-WANT_STACK_BYTES = 354510
-WANT_STACK_ON_INSNS = 9453
-WANT_STACK_ON_BYTES = 353760
+# S134: -fopt-litpool now pools the link-time address constants (a marked
+# MOVW/MOVT pair becomes one LDR from a pool word), and the marker line
+# is no longer in the instruction stream.  The pins below are re-measured
+# on that build; the shift is not a change in what this pass does.
+WANT_OFF_INSNS = 9792
+WANT_OFF_BYTES = 368676
+WANT_ON_INSNS = 9753
+WANT_ON_BYTES = 367926
+WANT_STACK_INSNS = 9398
+WANT_STACK_BYTES = 354331
+WANT_STACK_ON_INSNS = 9359
+WANT_STACK_ON_BYTES = 353581
 
 WANT_SITES = 39
 WANT_A = 24
@@ -99,7 +103,7 @@ WANT_TU = {'main.c': 3, 'stm32f4xx_hal_dma.c': 22,
            'stm32f4xx_hal_dma_ex.c': 3, 'stm32f4xx_hal_flash.c': 1,
            'stm32f4xx_hal_rcc.c': 10}
 # Every flag consumer of the 31-flag corpus, and what provides its flags.
-WANT_CONSUMERS = 584
+WANT_CONSUMERS = 577        # S134: 7 of them became CBZ
 
 TU_DMA = 'stm32f4xx_hal_dma.c'
 

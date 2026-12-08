@@ -80,14 +80,18 @@ STACK = ['-fopt-chainfold', '-fopt-pushpop']
 # the re-materialisation of the mask register it overwrites; both arms move
 # down by 25 instructions in the base and the son arm picks one more site
 # (stm32f4xx_hal_rcc.c: 12 -> 13) that the fold had been masking.
-WANT_OFF_INSNS = 9886
-WANT_OFF_BYTES = 368855
-WANT_ON_INSNS = 9769
-WANT_ON_BYTES = 366499
-WANT_STACK_INSNS = 9492
-WANT_STACK_BYTES = 354510
-WANT_STACK_ON_INSNS = 9374
-WANT_STACK_ON_BYTES = 352130
+# S134: -fopt-litpool pools the link-time address constants now (the
+# `.arkdata` MOVW/MOVT pair becomes one LDR from a pool word), so every
+# arm of this gate loses 94 instructions and 179 bytes: 9,374/352,130
+# -> 9,280/351,951 on the S17 stack.
+WANT_OFF_INSNS = 9792
+WANT_OFF_BYTES = 368676
+WANT_ON_INSNS = 9675
+WANT_ON_BYTES = 366320
+WANT_STACK_INSNS = 9398
+WANT_STACK_BYTES = 354331
+WANT_STACK_ON_INSNS = 9280
+WANT_STACK_ON_BYTES = 351951
 
 WANT_SITES = 117
 WANT_MOV = 53

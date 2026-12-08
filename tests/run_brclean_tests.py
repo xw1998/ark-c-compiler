@@ -51,27 +51,31 @@ NOFLAG = ['-fno-opt-brclean']
 
 # S108: the corpus carries -fopt-bitmask (BASE), so the mask fold removes
 # 25 instructions before brclean ever runs; the pinned deltas are unchanged.
-WANT_OFF_INSNS = 9886
-WANT_OFF_BYTES = 368855
-WANT_ON_INSNS = 9694
-WANT_ON_BYTES = 362683
+# S134: -fopt-litpool now pools the link-time address constants (a marked
+# MOVW/MOVT pair becomes one LDR from a pool word), and the marker line
+# is no longer in the instruction stream.  The pins below are re-measured
+# on that build; the shift is not a change in what this pass does.
+WANT_OFF_INSNS = 9792
+WANT_OFF_BYTES = 368676
+WANT_ON_INSNS = 9600
+WANT_ON_BYTES = 362504
 WANT_DEL = 192
 
 # The 14 translation units the pass touches: insns off -> on.
 WANT_TU = {
-    'stm32f4xx_hal_dma.c': (1392, 1348),
-    'stm32f4xx_ll_utils.c': (561, 528),
-    'stm32f4xx_hal_rcc.c': (1584, 1563),
-    'stm32f4xx_hal_flash.c': (658, 639),
-    'stm32f4xx_hal_flash_ex.c': (668, 651),
+    'stm32f4xx_hal_dma.c': (1390, 1346),
+    'stm32f4xx_ll_utils.c': (556, 523),
+    'stm32f4xx_hal_rcc.c': (1576, 1555),
+    'stm32f4xx_hal_flash.c': (618, 599),
+    'stm32f4xx_hal_flash_ex.c': (656, 639),
     'stm32f4xx_hal_gpio.c': (563, 550),
     'stm32f4xx_hal_exti.c': (435, 423),
     'stm32f4xx_hal_pwr.c': (235, 227),
-    'stm32f4xx_hal_rcc_ex.c': (657, 650),
+    'stm32f4xx_hal_rcc_ex.c': (655, 648),
     'stm32f4xx_hal_cortex.c': (569, 562),
-    'stm32f4xx_hal.c': (294, 287),
+    'stm32f4xx_hal.c': (276, 269),
     'main.c': (132, 130),
-    'system_stm32f4xx.c': (126, 125),
+    'system_stm32f4xx.c': (119, 118),
     'stm32f4xx_hal_dma_ex.c': (1671, 1670),
 }
 

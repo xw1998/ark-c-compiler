@@ -57,18 +57,22 @@ FLAG = ['-fopt-deadblk']
 NOFLAG = ['-fno-opt-deadblk']
 
 # S108: the arms carry -fopt-bitmask in BASE, so every count is 25 smaller.
-WANT_OFF_INSNS = 9886
-WANT_OFF_BYTES = 368855
-WANT_ON_INSNS = 9484
-WANT_ON_BYTES = 361305
+# S134: -fopt-litpool now pools the link-time address constants (a marked
+# MOVW/MOVT pair becomes one LDR from a pool word), and the marker line
+# is no longer in the instruction stream.  The pins below are re-measured
+# on that build; the shift is not a change in what this pass does.
+WANT_OFF_INSNS = 9792
+WANT_OFF_BYTES = 368676
+WANT_ON_INSNS = 9390
+WANT_ON_BYTES = 361126
 WANT_DEL = 402
 
 # The 9 translation units the pass touches: insns off -> on.
 WANT_TU = {
-    'stm32f4xx_hal_rcc.c': (1584, 1339),
-    'stm32f4xx_hal_rcc_ex.c': (657, 576),
+    'stm32f4xx_hal_rcc.c': (1576, 1331),
+    'stm32f4xx_hal_rcc_ex.c': (655, 574),
     'stm32f4xx_hal_pwr_ex.c': (240, 208),
-    'stm32f4xx_hal_dma.c': (1392, 1372),
+    'stm32f4xx_hal_dma.c': (1390, 1370),
     'stm32f4xx_hal_cortex.c': (569, 559),
     'stm32f4xx_it.c': (24, 19),
     'main.c': (132, 129),

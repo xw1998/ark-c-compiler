@@ -123,10 +123,14 @@ CORPUS_DIRS = ['examples/ark_test/Core/Src',
 
 # S108: the corpus carries -fopt-bitmask (BASE), and the mask fold removes
 # four more instructions from every arm of this corpus.
-WANT_OFF_INSNS = 9886
-WANT_OFF_BYTES = 368855
-WANT_ON_INSNS = 9530
-WANT_ON_BYTES = 354797
+# S134: -fopt-litpool now pools the link-time address constants (a marked
+# MOVW/MOVT pair becomes one LDR from a pool word), and the marker line
+# is no longer in the instruction stream.  The pins below are re-measured
+# on that build; the shift is not a change in what this pass does.
+WANT_OFF_INSNS = 9792
+WANT_OFF_BYTES = 368676
+WANT_ON_INSNS = 9436
+WANT_ON_BYTES = 354618
 
 WANT_RUNS = 60
 WANT_REWRITE = 178

@@ -14318,3 +14318,222 @@ Croppability is unchanged: each switch keeps its own `ARKCC_FEATURE_OPT_*` macro
 side can still crop passes it does not need; this section only adds recognition inside
 `vg_scan()` and `ark_vreg_function()`, with no new global state and no new compile-time
 dependency.
+
+### 134. S134 pre-registration: address constants that the linker owns go through the literal pool
+
+After S133 the density line sits at 7,362 instructions (`BASE + BOTH`) against armcc's 5,625.
+The mnemonic census shows `MOVW`+`MOVT` 232 too high (ark 145 + 87 / arm 0). Those 87 pairs are
+not plain constants `-fopt-litpool` missed -- the pass already turns plain 32-bit constants into
+`LDR rD, .Llit_*`. What is left is the **marked** pair: refusal clause 5 of `-fopt-litpool` says
+a `.arkdata` / `.arkdatasym` pair has to stay a pair because the linker rewrites its two
+halfwords. armcc does not do that: it puts the address in a literal pool and gives the pool word
+a data relocation, so the linker rewrites those four bytes. This section does the same.
+
+#### 134.0 State and measurement (frozen)
+
+Census (`BASE + BOTH`, 95 units): 67 `.arkdata` + 29 `.arkdatasym` = **96** marked pairs, every
+one of them immediately preceded by its marker (the next line after the marker is the `MOVW`;
+no `.loc` in between). The shape is
+
+```
+    .arkdatasym SystemCoreClock
+    MOVW r12, #0
+    MOVT r12, #0
+    LDR r0, [r12]
+```
+
+i.e. two instructions per global address access; through a pool word it is one `LDR r0, .Llit_*`.
+
+Upper bound measured with a probe: the `lp_is_ark()` refusal is temporarily disabled and nothing
+else changes; the same corpus then reads `BASE` 9,886 -> **9,799** (-87) and `BASE + BOTH`
+7,362 -> **7,271** (-91). Five of the 96 are not collected (their region exceeds `LP_REACH_INS`,
+or the pool is full), which is the legitimate "leave it alone". The probe binary is kept as the
+**negative control** at `/d/tmp/arkcc_probe.exe`-style path `/d/tmp/ak1/arkcc_probe.exe`: it
+leaves the marker at the site and the pool word unmarked, so the linker reports "not a MOVW/MOVT
+pair" and refuses the image. The new gate must fail on it.
+
+#### 134.1 Why the refusal cannot simply be deleted
+
+The marker exists to tell the linker "add the data-window delta to these two halfwords". A pool
+word is a whole word, so the linker has four bytes to add to, and that needs two new relocation
+types rather than a reuse of type 6 / 15:
+
+| type | meaning | relation |
+| --- | --- | --- |
+| 6 | `.arkdata`: four bytes of **code** followed by a MOVW/MOVT pair; add the data delta | unchanged |
+| 15 | `.arkdatasym NAME`: same pair, value = that global's final absolute address | unchanged |
+| **16** | `.arkdataw`: a four-byte word (the pool word) gets the data delta | word form of 6 |
+| **17** | `.arkdatasymw NAME`: a four-byte word receives that global's final address | word form of 15 |
+
+#### 134.2 Rules (frozen, minimal and conservative)
+
+1. `-fopt-litpool` no longer refuses every marked pair: it collects one only when the marker
+   line sits **immediately** above the `MOVW` and the pool word fits its group's pool. The
+   marker moves from the site to in front of the pool word, as `.arkdataw` / `.arkdatasymw`.
+   Everything else (region out of reach, pool full, marker not adjacent, an unrelated `.ark*`
+   line above) keeps its old shape.
+
+2. Pool identity must include the marker: the key is `(value, kind, name)`. This is the easiest
+   place to get the slice wrong -- every `.arkdatasym` pair is baked as **0**, so keying on the
+   value alone would merge "the address of `SystemCoreClock`" with "the address of
+   `uwTickPrio`", and would also let a plain constant equal to some global's address share its
+   word.
+
+3. The value baked into `.word`: type 16 gets the pair's original absolute address (the
+   compile-time window address) and the linker adds the delta; type 17 gets 0 and the linker
+   writes the final address. The two new pseudo-ops occupy no bytes, like `.arkdata`.
+
+4. Linker: `ld_relocate_data()` handles 16 as well as 6 (add the delta to the four-byte word),
+   `ld_resolve_data_syms()` handles 17 as well as 15 (write the final address). Both count as
+   "this object really carries a relocatable address" -- otherwise an object that only pooled
+   its sites would be blamed for having been compiled without `--reloc-data` and the whole image
+   would be refused. `resolve_refs_a()`, `arm_save_relocs()` and the link-time unresolved scan
+   treat 16 / 17 exactly like 6 / 15.
+
+#### 134.3 Criteria (frozen, not to be changed after the run)
+
+| # | criterion | bar |
+| --- | --- | --- |
+| 1 | density: `BASE` no higher than 9,886, `BASE + BOTH` <= 7,302 (net >= -60) | required |
+| 2 | per-unit instruction count never increases on the 95 units (equality allowed) | required |
+| 3 | semantics: with `--reloc-data` the off / on / on-alone arms all return the Python answer | required |
+| 4 | linker closed loop: two objects each `-c --reloc-data`, then `-link --reloc-data` (the second object declares its own `.data`, forcing a non-zero window delta); the linked image returns the Python answer on the emulator -- a pool word left unpatched gets the wrong value | required |
+| 5 | pool marking: in the on arm each `LDR rD, .Llit_*` names a `.word` preceded by `.arkdataw` / `.arkdatasymw`, and the marker count, the collected site count and the distinct pool values agree one to one | required |
+| 6 | OFF IS OFF: the default build is byte-identical to `-fno-opt-litpool` in text and image; without `--reloc-data` the assembly is byte-identical to S133 HEAD | required |
+| 7 | the gate can fail: on the probe binary (marker left at the site, word unmarked) at least 2 checks FAIL | required |
+| 8 | regression: `litpool`, `linkage`, `optcombo`, `arm-exec`, `rmir`, `bot2`, `isel2` all green | required |
+
+#### 134.4 Withdrawal
+
+If any criterion fails, revert with `git checkout -- src/backend/arm/backend_arm.c
+src/compiler.c tests/run_litpool_tests.py`, keep this section and record the failing numbers in
+134.5. If criterion 2 shows a unit changing, decide first whether it is given-back gain
+(allowed, record it) or a new instruction (not acceptable).
+
+If the net gain is below -60, the conclusion for the density line changes: the remaining 1,632
+instructions can only come from the emitter / real register allocation (steps 2-4 of alpha-4 in
+`docs/RA_MODEL.md`); the text level is done.
+
+#### 134.5 Measurement and verdict
+
+Run over the 95 units in the `BASE` and `BOTH` (`BEST + -fopt-bittest + -fopt-logbranch`)
+arms; old binary `arkcc_fix.exe` = S133 HEAD `68f794e`, new binary `arkcc_s134.exe` =
+this section:
+
+| arm | old (S133) | new (S134) | delta |
+| --- | --- | --- | --- |
+| `BASE` instructions | 9,886 | **9,792** | -94 |
+| `BASE` bytes | 368,855 | **368,676** | -179 |
+| `BOTH` instructions | 7,381 | **7,288** | -93 |
+| `BOTH` bytes | 289,046 | **288,850** | -196 |
+
+Marker accounting (`BASE` arm, counting lines matching
+`^\s+\.ark(data|dataw|datasym|datasymw)\b`):
+
+| | `.arkdata` | `.arkdatasym` | `.arkdataw` | `.arkdatasymw` | total |
+| --- | --- | --- | --- | --- | --- |
+| old | 67 | 29 | 0 | 0 | 96 sites |
+| new | 9 | 0 | 20 | 18 | 9 sites + 38 pool words |
+
+87 sites were collected into 38 pool words (same values share a word: 67 plain + 29 symbol
+collapse to 20 + 18), and 9 sites stay as they were under rule 1 of 134.2 (the region
+exceeds `LP_REACH_INS`, or the pool exceeds `LP_MAX_POOL`). 38 + 9 = 47 marker lines, matching
+the measured 47.
+
+Per unit (old -> new; 8 units down, 87 unchanged, 0 up -- criterion 2):
+
+| unit | old | new | delta |
+| --- | --- | --- | --- |
+| `stm32f4xx_hal_flash.c` | 658 | 618 | -40 |
+| `stm32f4xx_hal.c` | 294 | 276 | -18 |
+| `stm32f4xx_hal_flash_ex.c` | 668 | 656 | -12 |
+| `stm32f4xx_hal_rcc.c` | 1,584 | 1,576 | -8 |
+| `system_stm32f4xx.c` | 126 | 119 | -7 |
+| `stm32f4xx_ll_utils.c` | 561 | 556 | -5 |
+| `stm32f4xx_hal_dma.c` | 1,392 | 1,390 | -2 |
+| `stm32f4xx_hal_rcc_ex.c` | 657 | 655 | -2 |
+| total | 9,886 | 9,792 | **-94** |
+
+The `-94` comes from two effects and both must be recorded:
+
+- **-87 is the collection itself**: each collected site loses one `MOVW` or `MOVT` (after
+  `-fopt-basefold` most literals need only `MOVW`).
+- **about -7 is a second-order effect (CBZ)**: the `.arkdata` marker always sat directly above
+  the `MOVW`, and the prefix table of `-fopt-cbz` (`cbz_dot_meta()`) does not list `.arkdata`;
+  `ark_cbz_function()` does `bad = 1; break;` on an unknown `.` directive. So the
+  "`MOVW` loads 0 / `CMP Rd,#0` / `BEQ`" sequence that should fuse into `CBZ` was cut. Once
+  the marker moved into the pool, those 7 sites fuse again, and it reconciles:
+  `isel2` rule R2 sites 23 -> 17, `bittest` fused 56 -> 50, `addrfold` flag consumers
+  584 -> 577 -- all three deltas are 6~7, pointing at the same sites. This was not
+  pre-registered on its own; it fell out of the measurement. Doing it deliberately (adding
+  `.arkdata*` to `cbz_dot_meta()`) needs its own section.
+
+Criteria:
+
+| # | result | evidence |
+| --- | --- | --- |
+| 1 | met | `BASE` 9,792 <= 9,886; `BOTH` 7,288 <= 7,302 |
+| 2 | met | same 87 / better 8 / worse 0 |
+| 3 | met | the off / on / on-alone arms in `tests/run_litpool_tests.py` all return the Python answer |
+| 4 | met | three objects `-c --reloc-data` then `-link --reloc-data`; the image returns `returned=40` = `LINK_WANT` on unicorn |
+| 5 | met | the pool block carries 20 `.arkdataw` + 18 `.arkdatasymw` directly above their `.word`s, and `pair_count == 0` on the site side |
+| 6 | met | `norel.py`: the 12 units that contain `.arkdata` are byte-identical to S133 HEAD without `--reloc-data` (diff 0); `-fno-opt-litpool` differs on 0 units |
+| 7 | met | the probe binary `arkcc_probe.exe` fails 3 checks (`every pool word carries the moved marker`, `the marker sits directly above its .word`, `link: three objects build and link`) |
+| 8 | met | the 16 existing gates (`bot2` `rmemit` `ssaemit` `vemit` `rmir` `alloc` `isel2` `remat` `addrfold` `chainfold` `movtpair` `pushpop` `brclean` `deadblk` `bittest` `logbranch`) all rc=0 with 0 FAIL |
+
+Verdict: **met, keep**. The density line now stands at 9,792 (was 9,886), still far from
+armcc's 5,625 (whole corpus) / 5,272 (186 comparable functions); but by the rule of 134.4 the
+remaining gap no longer belongs to the text level -- the address-constant side is finished
+here and only the emitter / real register allocation (steps 2-4 of alpha-4 in
+`docs/RA_MODEL.md`) can move it.
+
+#### 134.6 Gate and feature cropping
+
+Everything new or changed lives in `tests/run_litpool_tests.py`:
+
+- **check 5 (marker moved into the pool)**: the old "the collected site carries `.arkdata`
+  directly above its `.word`" becomes "inside the pool block each `.word` is preceded by
+  `.arkdataw` / `.arkdatasymw`, the site side shows `pair_count == 0`, and the marker count
+  equals the number of distinct pool values". Eight comment lines explain why the assertion
+  moved to the pool side.
+- **check 5b (three objects, link and run)**: `A.c` / `B.c` / `C.c` are each compiled with
+  `-c --reloc-data`; `B.c` declares its own `.data` to force a non-zero data-window delta.
+  **The first object on the `-link` command line must be the one built with
+  `--vector-table`, and `--vector-table` must stay on the link line** -- dropping it makes the
+  linker report `carries no usable vector table (SP=0x00000000 entry=0x00000000)`, and moving
+  `C.obj` to second place reports `the first 1024 bytes of the linked image are not a free
+  vector-table hole`. Both are recorded as four comment lines in the test. The image must
+  return `returned=40` (`LINK_WANT = (4+20+7+9) & 0xFF`) on unicorn -- a pool word the linker
+  failed to shift produces the wrong value.
+
+**Croppable**: `-fopt-litpool` is guarded by `ARKCC_FEATURE_OPT_LITPOOL` exactly like the
+other text passes (`src/backend/arm/backend_arm.c:13475` and `:26046`; the refusal branch is
+`src/main.c:877`). A cropped build with `-DARKCC_FEATURE_OPT_LITPOOL=0` (a) refuses
+`-fopt-litpool` by name (`C3900U` plus the flag), and (b) is byte-identical to the full build
+when the flag is absent. Check 7 measures both, so the STM32 side can keep switch 0 off
+without carrying the pooling or the two new relocation types.
+
+**Re-pinned corpus numbers**: `H.BASE` contains `-fopt-litpool`
+(`tests/run_chainfold_tests.py`, lines 102-116), and this section sends `BASE`'s address
+constants into the pool, so every gate pinned against `H.BASE` drifts. That is expected, not a
+defect; 16 files were re-pinned:
+
+| gate | change |
+| --- | --- |
+| `bot2` / `rmemit` / `ssaemit` / `vemit` / `rmir` / `alloc` / `vregemit` | counts only: OFF arm 9,374/352,130 -> 9,280/351,951, each ON arm follows |
+| `isel2` | `WANT_SITES` 144 -> 138, `WANT_RULES` R2 23 -> 17, `WANT_TU[flash]` 10 -> 4 |
+| `bittest` | `WANT_FUSED` / `WANT_ANDS` 56 -> 50, `WANT_TU` 8 entries |
+| `addrfold` | `WANT_CONSUMERS` 584 -> 577, four arm counts and `WANT_TU` |
+| `movtpair` | `WANT_CORPUS_PAIRS` 102 -> 15 (pooling splits MOVW/MOVT pairs) |
+| `pushpop` | `WANT_OBJ_BYTES` 27,464 -> 27,272 |
+| `brclean` / `deadblk` / `logbranch` / `chainfold` / `remat` | each arm's counts and `WANT_TU` |
+
+That is 17 gate files re-pinned (plus `run_litpool_tests.py` itself), matching the 18
+`tests/*.py` files whose `git diff` is non-empty; another 12 `tests/*.py` show as `M` in
+`git status` but have an empty `git diff` (autocrlf line-ending noise) and must **not** be
+committed.
+
+**Boundary of OFF IS OFF**: this section only changes the inside of `-fopt-litpool` and the
+linker's handling of 16/17, neither of which runs without its flag; without `--reloc-data` the
+assembly text is byte-identical to S133 (criterion 6 measured diff 0 on 12 units). Old object
+files and old link commands therefore behave unchanged.

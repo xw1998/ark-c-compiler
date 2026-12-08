@@ -98,10 +98,14 @@ ONARM = OFFARM + [FLAG]
 # counts moved down by a further 193 and the saving is 184 rather than 180.
 # S130: +1,144 bytes on both arms (one `.local <name>` line per file-static
 # function), so the 184-instruction saving is unchanged.
-WANT_OFF_INSNS = 7565
-WANT_OFF_BYTES = 293981
-WANT_ON_INSNS = 7381
-WANT_ON_BYTES = 289046
+# S134: -fopt-litpool now pools the link-time address constants (a marked
+# MOVW/MOVT pair becomes one LDR from a pool word), and the marker line
+# is no longer in the instruction stream.  The pins below are re-measured
+# on that build; the shift is not a change in what this pass does.
+WANT_OFF_INSNS = 7472
+WANT_OFF_BYTES = 293785
+WANT_ON_INSNS = 7288
+WANT_ON_BYTES = 288850
 WANT_SAVED = 184
 WANT_ITE_OFF = 40
 WANT_ITE_ON = 10
@@ -110,14 +114,14 @@ WANT_SHRUNK_FUNCS = 12
 # Units the lowering touches: instructions off -> on.  A unit that changes
 # without being listed here, or a listed unit that stops changing, fails.
 WANT_TU = {
-    'stm32f4xx_hal_dma.c': (1109, 1085),
+    'stm32f4xx_hal_dma.c': (1107, 1083),
     'stm32f4xx_hal_dma_ex.c': (1254, 1245),
     'stm32f4xx_hal_exti.c': (292, 278),
-    'stm32f4xx_hal_flash.c': (566, 560),
+    'stm32f4xx_hal_flash.c': (532, 526),
     'stm32f4xx_hal_gpio.c': (515, 508),
-    'stm32f4xx_hal_rcc.c': (1147, 1063),
-    'stm32f4xx_hal_rcc_ex.c': (463, 447),
-    'stm32f4xx_ll_utils.c': (414, 390),
+    'stm32f4xx_hal_rcc.c': (1139, 1055),
+    'stm32f4xx_hal_rcc_ex.c': (461, 445),
+    'stm32f4xx_ll_utils.c': (408, 384),
 }
 
 # --- fixtures -------------------------------------------------------------

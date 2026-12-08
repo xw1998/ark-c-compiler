@@ -60,13 +60,19 @@ failures, skips = [], []
 # S108: BASE carries -fopt-bitmask, so the -fopt-birthdest arm is 25 shorter
 # and the -fno-opt-birthdest arm is 25 shorter too (its four extra sites come
 # from the same mask fold, which the birthdest oracle then has to fold).
-WANT_ON_INSNS = 9886          # the S16 total, `-fopt-birthdest` on
-WANT_ON_BYTES = 368855
-WANT_NOBD_INSNS = 10039        # the same corpus with -fno-opt-birthdest
-WANT_NOBD_BYTES = 371150
+# S134: -fopt-litpool now pools the link-time address constants (a marked
+# MOVW/MOVT pair becomes one LDR from a pool word), and the marker line
+# is no longer in the instruction stream.  The pins below are re-measured
+# on that build; the shift is not a change in what this pass does.
+WANT_ON_INSNS = 9792          # the S16 total, `-fopt-birthdest` on
+WANT_ON_BYTES = 368676
+WANT_NOBD_INSNS = 9945        # the same corpus with -fno-opt-birthdest
+WANT_NOBD_BYTES = 370971
 WANT_BIRTHDEST_SITES = 153     # S16 attributed 158 renames to the switch
 
-WANT_CORPUS_PAIRS = 102
+# S134: 87 of the 102 adjacent pairs were the link-time address pairs, and
+# litpool now moves them into the pool, so only the literal pairs are left.
+WANT_CORPUS_PAIRS = 15
 WANT_CORPUS_MISMATCH = 0
 
 # The minimal wrong-code repro: `i % 6u` plus a read-back of a global the same
