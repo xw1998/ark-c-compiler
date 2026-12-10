@@ -31,7 +31,8 @@ programs on an STM32.
 | Stage 5 | `__user_initial_stackheap`, HAL redirection, full scatter linking support | ✅ done (`__user_initial_stackheap` + `putchar`/`fputc` UART redirection + malloc/free + scatter-aware vector table generation) |
 
 Build details for each roadmap stage are in [docs/STM32_BUILD.md](docs/STM32_BUILD.en.md) and
-[docs/MANUAL.md](docs/MANUAL.en.md). To understand the implementation from scratch (rather than just
+[docs/MANUAL.md](docs/MANUAL.en.md). **Known debt**, each entry with how to reproduce it, is
+in [docs/DEBT.md](docs/DEBT.en.md). To understand the implementation from scratch (rather than just
 use it), read [docs/从零写一个C编译器.md](docs/从零写一个C编译器.md) — a 19-chapter textbook (Chinese
 full text; [English summary](docs/from-scratch-c-compiler.en.md)): every
 chapter has "goals / prerequisites / body / summary / exercises"; every assembly listing, byte and

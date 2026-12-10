@@ -175,7 +175,7 @@ arkcc <file.c|file.s> [options]
 | `-o <file>` | 输出文件；未指定时默认为 `<input>.bin`（机器码）或 `<input>.gen.c`（c 后端 + `-S`） |
 | `-S` | 只输出文本汇编/源码，不做汇编与链接 |
 | `-c` | 只编译不链接，产出 `.ark_obj`（ARKOBJ2 容器）。C 源与 `.s/.S/.asm` 汇编源走同一条路径 |
-| `-E` | 只做预处理 |
+| `-E` | 只做预处理；输出带 `#line` 行标记（进文件 / 返回父文件 / 死区 ≥6 行时各一处），见 `docs/PP_MARKERS.md` |
 | `-link a.o b.o` | 链接多个 `.ark_obj`；任一对象带 `.data/.bss` 时做 SRAM 窗口重叠检查，重叠即报错不产出 |
 | `-target <name>` | 选择后端：`arm`（默认）、`x86_64`、`x86`、`riscv32`、`c`。别名：`amd64`/`x86-64` → `x86_64`；`i386`/`i686`/`x86_64-msvc`/`x86-msvc` → `x86` |
 | `-I <dir>` | 添加额外的 `#include` 搜索路径（可多次使用） |

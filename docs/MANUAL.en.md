@@ -198,7 +198,7 @@ arkcc <file.c|file.s> [options]
 | `-o <file>` | output file; defaults to `<input>.bin` (machine code) or `<input>.gen.c` (c backend + `-S`) |
 | `-S` | emit textual assembly/source only, no assembling or linking |
 | `-c` | compile without linking, producing a `.ark_obj` (ARKOBJ2 container). C sources and `.s/.S/.asm` assembly sources take the same path |
-| `-E` | preprocess only |
+| `-E` | preprocess only; the output carries `#line` markers (file entry / return from `#include` / a dead run of 6+ lines), see `docs/PP_MARKERS.en.md` |
 | `-link a.o b.o` | link several `.ark_obj` files; if any object carries `.data/.bss` the SRAM windows are checked for overlap and an overlap is an error with no output |
 | `-target <name>` | choose the backend: `arm` (default), `x86_64`, `x86`, `riscv32`, `c`. Aliases: `amd64`/`x86-64` → `x86_64`; `i386`/`i686`/`x86_64-msvc`/`x86-msvc` → `x86` |
 | `-I <dir>` | add an extra `#include` search path (repeatable) |

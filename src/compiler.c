@@ -1834,6 +1834,10 @@ int ark_frontend_unit(const ArkOptions *opts, IrProgram *shared,
 
     preproc_reset();
     preproc_set_main_file(opts->input_path);
+    /* -E is the only consumer of the line markers: the pipeline lexes this
+     * same buffer, where `# 12 "f.c"` would be a directive.  See
+     * docs/PP_MARKERS.md for what is emitted and why. */
+    preproc_set_markers(opts->preprocess_only ? 1 : 0);
     /* g_ir_cur_line is set by irgen from each AST node and read by ir_emit.
      * Nothing used to clear it, so a unit compiled after another one inherited
      * the previous unit's last line: --ipo let unit 2's prologue STORE carry

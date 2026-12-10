@@ -35,7 +35,7 @@ make -j4
 其余部分与 POSIX 完全一致。门禁：
 
 ```sh
-make test          # 95 个门禁目标，最后一个是 test-optcombo
+make test          # 96 个门禁目标，最后一个是 test-optcombo
 ```
 
 `make` 与 `make test` 里的 Python 步骤用 `$(PYTHON)`，默认 `python`；
@@ -317,7 +317,7 @@ HAL TU），共享旗标集先"按名剔除"——裁切构建拒绝的旗标在
 
 | 平台 | 怎么验的 | 状态 |
 | --- | --- | --- |
-| Windows 宿主（UCRT64 gcc 16.2，见 §2.1） | `make` + 95 个门禁目标 + 95 TU 对拍 | **已验**（2026-12-10 全量退出码 0，仅 conv_strtod 跳过） |
+| Windows 宿主（UCRT64 gcc 16.2，见 §2.1） | `make` + 96 个门禁目标 + 95 TU 对拍 | **已验**（2026-12-10 全量退出码 0，仅 conv_strtod 跳过） |
 | STM32H743（armclang + armlink + 真实 scatter） | `make stm32-check`，sram / sdram 两种布局 | **已验**（§4） |
 | Linux 宿主 | 本机没有可用的 Linux 环境（WSL 无发行版、无 clang/docker/`arm-none-eabi-gcc`） | **未验**，只做了 §3 的三条静态核对 |
 

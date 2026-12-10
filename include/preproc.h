@@ -13,6 +13,21 @@ void preproc_reset(void);
 void preproc_add_include_dir(const char *dir);
 void preproc_set_main_file(const char *path);
 
+/* -E output contract: echo `# <line> "<file>"` markers so the printed text can
+ * still be located after the fact (docs/PP_MARKERS.md).
+ *
+ * `#if 0` regions and headers used to shift every following line: a 3-line
+ * header included on line 1 made the error on line 3 print "line 6".  The
+ * preprocessed text the pipeline consumes cannot carry markers (they would be
+ * stray directives to the lexer), so this is opt-in and only -E turns it on.
+ * Markers are emitted at three places, matching measured armcc 5.06u7:
+ *   - entering a file (the translation unit or a header): `# 1 "h.h"`
+ *   - returning to the parent after an #include: `# 2 "m.c"`
+ *   - closing a run of >= 6 lines that produced no output: `# 10 "m.c"`
+ *     (shorter runs are padded with blank lines instead, also measured)
+ * Off = byte-identical output to before this feature. */
+void preproc_set_markers(int on);
+
 /* 覆盖 __DATE__ / __TIME__ 的取值（C99 6.10.8.1 允许实现决定它们的来源）。
  * 板上没有 RTC 时平台层只能返回固定串，于是"同一天编译两次时间相同"；需要
  * 可复现构建时也必须能钉死这两个值。传 0 表示恢复平台层给的默认值。

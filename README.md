@@ -26,6 +26,7 @@
 
 
 路线图各阶段的构建细节见 [docs/STM32_BUILD.md](docs/STM32_BUILD.md) 与 [docs/MANUAL.md](docs/MANUAL.md)。
+**已知欠账**（每条都写了复现方法）：[docs/DEBT.md](docs/DEBT.md)。
 想从零理解这套实现（而不是只想用），读 [docs/从零写一个C编译器.md](docs/从零写一个C编译器.md)——19 章教材体：每章有「本章目标 / 前置知识 / 正文 / 小结 / 习题」，书中全部汇编、字节、尺寸都是现场跑出来的，复现命令见后记。
 
 ## 里程碑：在 STM32 上编译、在 STM32 上跑

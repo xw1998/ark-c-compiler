@@ -1,0 +1,109 @@
+# Known debt (2026-12-10)
+
+Only gaps **reproduced on this machine** are listed, each with how it is seen. Things that were
+merely suspected do not belong here -- the failure this project fears most is "it looks right".
+
+Environment: `docs/BUILD.md` §2.1 (gcc 16.2 / GNU Make 4.4.1 / venv + unicorn 2.1.4, all under
+`D:\AItools`).
+
+---
+
+## 1. `-c` numbers lines wrongly after a header or a dead region (**the expensive one**)
+
+```c
+/* m.c */                       /* h.h is 3 lines */
+#include "h.h"
+int ok = 1;
+int bad = undefined_thing;     /* really line 3 */
+```
+
+```
+$ arkcc -c m.c -o m.o
+"m.c", line 6: Error:  #20: identifier "undefined_thing" is undefined
+```
+
+`line 6`. The header's 3 lines are spliced into the buffer and the lexer counts **the buffer**.
+`#if 0` fails the same way (the region collapses into two blank lines). The damage is not
+cosmetic: the reader is sent to a line that has nothing on it.
+
+**Why it was not fixed in passing**: it needs three things at once -- a lexer that understands
+`#line` and moves its own line counter, a `Token` that carries a file name, and a `diag` that can
+echo any file (today `src/diag.c` says "Only the main file is echoable"). That is a design
+change, not a patch, and it needs its own round.
+
+**Half of it is done**: the `-E` output contract (§3) makes the echoed text locatable; the
+internal pipeline is still wrong.
+
+## 2. The `#line` directive and `__FILE__` (same root as §1)
+
+- `#line 100 "x.c"` is still "accepted and ignored" (that comment is still in `src/preproc.c`).
+- `__FILE__` inside a header expands to the **main file name**:
+
+  ```
+  $ cat fh.h     ->  static const char *hn = __FILE__;
+  $ arkcc -E fmain.c | grep hn
+  static const char *hn = "fmain.c";   /* C99 requires "fh.h" */
+  ```
+
+Both wait for the `Token` file-name machinery of §1.
+
+## 3. `-E` line markers (**done, see docs/PP_MARKERS.md**)
+
+`#line N "f"` is emitted at three places: file entry, return from `#include`, and the end of a
+dead run of 6+ lines. `make test-ppmark` holds 11 assertions. An 8-line `#if 0` now yields
+`#line 10` instead of collapsing into two blank lines.
+
+## 4. Code density against armcc is stuck at 1.309x
+
+95-TU corpus, `-O2`, recommended pipeline: **7,362 instructions / 287,353 B** against armcc
+`-O2` on the same corpus at **5,625**, i.e. **1.309x** (`docs/EXPR_MODEL.md` §113). S110-S115
+consumed the four mechanical text-layer wastes (constant materialisation, dead blocks/frames,
+branches, barrel shifts). What is left -- `MOV +790 / LDR +728 / STR +308 / PUSH+POP +486` --
+has one root cause: **every value is written to a frame cell once and read back for each use**.
+Going further needs the alpha-5 full register allocator (a redesign of the three RMIR forms),
+not another peephole.
+
+## 5. Board debt (`docs/BOARD_VALIDATION.md` §8, still open)
+
+| Debt | Status |
+| --- | --- |
+| about 1.3 KB of arena per statement | large functions stay RAM limited on the board |
+| serial RX drops bytes / board occasionally unresponsive | the gate's auto-reset covers it; the register-level root cause is not located |
+| `aeabi_float.c` is not uploaded to the board | board cases take the VFP or integer path; soft float is covered by the host `test-softfloat` |
+| `pyocd -m` needs a fixed cwd | fixed (`reset_board()` pins it) |
+
+**Not verifiable on this machine**: with no probe/board attached none of the four can be
+measured, and `make stm32-check` needs armclang, which is not installed (§7).
+
+## 6. The gate has exactly one external dependency, now documented
+
+The ARM side of `test-arm-exec` / `test-softfloat` needs the Python package **unicorn** (a QEMU
+core). Without it those two gates print `skipped` and exit 0 -- the compiler itself never depends
+on it, but "all green" then means something slightly different. Install and pinned version are in
+`docs/BUILD.md` §2.1.
+
+## 7. Toolchains this machine does not have (environment debt, not code debt)
+
+| Missing | Effect |
+| --- | --- |
+| armclang / armlink (Keil MDK-ARM) | `make stm32-check` (two scatter layouts) cannot run; the H743 image size and RAM accounting cannot be reproduced |
+| `arm-none-eabi-gcc` / any cross gcc | none |
+| Linux / a WSL distro | the Linux-host row of `docs/BUILD.md` §3 stays a static review, not "it ran" |
+| `D:/Keil_v5/UV4/UV4.exe` | the board firmware build/flash commands cannot run here (kept in the docs; the path follows each machine) |
+
+Rule: all of these go under `D:\AItools`; the repository holds scripts only.
+
+## 8. The `arkcc.exe` in the repository is an untracked local artefact
+
+`.gitignore` line 55 ignores `arkcc.exe`, so every machine builds its own. Before 2026-12-10 the
+copy in the repository root was a 32-bit binary from an older toolchain whose behaviour no longer
+matched the sources (it has been rebuilt with gcc 16.2 and the old file backed up under
+`D:\AItools\tmp\objir\`). `docs/BUILD.md` §2.1 now states "rebuild with the same toolchain" as a
+rule.
+
+## 9. `--vectorize` is accepted and does nothing
+
+`--vectorize` / `--no_vectorize` are accepted for armcc compatibility (`src/config.c`), but there
+is no vectorizer and no `-fopt-*` switch behind them. The behavioural difference against armcc is
+real: armcc vectorises. They are kept so that an existing MDK project does not fail to build over
+a harmless flag.

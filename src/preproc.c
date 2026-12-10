@@ -1108,6 +1108,51 @@ static void handle_pragma_diag(const char *r) {
     }
 }
 
+/* === -E line markers ==================================================
+ *
+ * Why this exists: `-E` used to print a bare token stream, and `#if 0` blocks
+ * plus headers shifted every following line -- a 3-line header included on
+ * line 1 made an error on line 3 print as "line 6", and the echoed text had
+ * no way of being located at all.  Both come from the same fact: the printed
+ * text does not have to keep the original line numbers unless something says
+ * it does.
+ *
+ * The markers are the something, and they are opt-in: the internal pipeline
+ * lexes this same buffer, where a `#line 12 "f.c"` line would be a directive
+ * the lexer would have to learn about.  `-E` is the only consumer that wants
+ * them, so only `-E` turns them on.
+ * ====================================================================== */
+static int g_pp_mark;
+
+void preproc_set_markers(int on) { g_pp_mark = on ? 1 : 0; }
+
+/* A run of lines that produced no output is closed by a marker once it is this
+ * long; below it, blank lines are cheaper and just as exact. 6 is measured on
+ * armcc 5.06u7 (an 8-line `#if 0` yields `#line 10 "g.c"`, a 2-line one is
+ * padded). */
+#define PP_MARK_RESYNC 6
+
+/* Name to put in a marker for the file being read: g_pp_file is 0 for the
+ * translation unit, which is kept in g_main_file. */
+static const char *mark_file_name(void) {
+    return g_pp_file ? g_pp_file : g_main_file;
+}
+
+/* `#line <line> "<file>"` -- measured armcc 5.06u7 shape (C99 6.10.4).
+ * A backslash inside the quoted name has to be doubled so a consumer reading
+ * the marker back gets the path the compiler was given. */
+static void mark_put(char *out, int *out_len, int out_cap, int line,
+                     const char *file) {
+    buf_puts(out, out_len, out_cap, "#line ");
+    emit_int(out, out_len, out_cap, line);
+    buf_puts(out, out_len, out_cap, " \"");
+    while (file && *file) {
+        if (*file == '\\' || *file == '"') buf_putc(out, out_len, out_cap, '\\');
+        buf_putc(out, out_len, out_cap, *file++);
+    }
+    buf_puts(out, out_len, out_cap, "\"\n");
+}
+
 /* Main processing entry point.
  *
  * is_file separates a real file from a macro body being rescanned: only a real
@@ -1132,15 +1177,29 @@ static void process(const char *src, char *out, int *out_len, int out_cap,
     int active = 1;
     int saved_line = g_cur_line;
     int line_no = 1;
+    /* -E bookkeeping (unused when g_pp_mark is off). dead_from is the line where
+     * output stopped inside an #if 0 run; resume_at is the parent line to
+     * announce once an #include directive has written its own newline. */
+    int dead_from = 0;
+    int resume_at = 0;
 
 #define ACTIVE() (active)
 
+    /* -E: a file announces itself before its first line, because a header's
+     * numbering restarts at 1 and the parent's does not. */
+    if (is_file && g_pp_mark) mark_put(out, out_len, out_cap, 1, mark_file_name());
+
     while (*p) {
+        if (resume_at) {
+            mark_put(out, out_len, out_cap, resume_at, mark_file_name());
+            resume_at = 0;
+        }
         /* C99 phase 2: line continuation (backslash-newline) is removed
          * before any other processing. This applies to all code, not just
          * macro definitions (e.g. multi-line if statements in HAL sources). */
         if (*p == '\\' && (p[1] == '\n' || (p[1] == '\r' && p[2] == '\n'))) {
             p += (p[1] == '\r') ? 3 : 2;
+            if (g_pp_mark && !ACTIVE() && !dead_from) dead_from = line_no;
             line_no++;
             if (ACTIVE()) buf_putc(out, out_len, out_cap, ' ');
             continue;
@@ -1159,6 +1218,20 @@ static void process(const char *src, char *out, int *out_len, int out_cap,
         }
 
         if (is_pp_line) {
+            /* -E: only a directive can end a run of lines that produced no
+             * output (#else / #elif / #endif).  A long run is closed with a
+             * marker naming the directive's own line; a short one is padded,
+             * which keeps the same numbers for less bytes.  Either way the
+             * directive's newline below then lands on the line it names. */
+            if (g_pp_mark && dead_from) {
+                int gap = line_no - dead_from;
+                if (gap >= PP_MARK_RESYNC) {
+                    mark_put(out, out_len, out_cap, line_no, mark_file_name());
+                } else {
+                    while (gap-- > 0) buf_putc(out, out_len, out_cap, '\n');
+                }
+                dead_from = 0;
+            }
             char cmd[16];
             int n = 0;
             q = p + 1;
@@ -1348,6 +1421,11 @@ static void process(const char *src, char *out, int *out_len, int out_cap,
                                 process(inc_buf, out, out_len, out_cap, 1);
                                 g_inc_depth--;
                                 g_pp_file = caller_file;
+                                /* -E: the parent resumes on the line after the
+                                 * #include directive.  Announced at the top of
+                                 * the loop so the directive's own newline is
+                                 * already written when the marker lands. */
+                                if (g_pp_mark) resume_at = line_no + 1;
                             }
                         }
                     }
@@ -1645,7 +1723,10 @@ static void process(const char *src, char *out, int *out_len, int out_cap,
                     if (ACTIVE()) buf_putc(out, out_len, out_cap, *p);
                     p++;
                 }
-                if (*p == '\n') line_no++;
+                if (*p == '\n') {
+                    if (g_pp_mark && !ACTIVE() && !dead_from) dead_from = line_no;
+                    line_no++;
+                }
                 if (ACTIVE()) buf_putc(out, out_len, out_cap, *p);
                 p++;
             }
@@ -1667,7 +1748,10 @@ static void process(const char *src, char *out, int *out_len, int out_cap,
             if (ACTIVE()) { buf_putc(out, out_len, out_cap, *p); buf_putc(out, out_len, out_cap, p[1]); }
             p += 2;
             while (*p && !(*p == '*' && p[1] == '/')) {
-                if (*p == '\n') line_no++;
+                if (*p == '\n') {
+                    if (g_pp_mark && !ACTIVE() && !dead_from) dead_from = line_no;
+                    line_no++;
+                }
                 if (ACTIVE()) buf_putc(out, out_len, out_cap, *p);
                 p++;
             }
@@ -1958,7 +2042,10 @@ static void process(const char *src, char *out, int *out_len, int out_cap,
             continue;
         }
 
-        if (*p == '\n') line_no++;
+        if (*p == '\n') {
+            if (g_pp_mark && !ACTIVE() && !dead_from) dead_from = line_no;
+            line_no++;
+        }
         if (ACTIVE()) buf_putc(out, out_len, out_cap, *p);
         p++;
     }

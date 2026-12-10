@@ -38,7 +38,7 @@ With `OS=Windows_NT` the `Makefile` switches the output name to `arkcc.exe` and
 `RM` to `del /Q`; everything else is identical to POSIX. Gates:
 
 ```sh
-make test          # 95 gate targets, test-optcombo is the last one
+make test          # 96 gate targets, test-optcombo is the last one
 ```
 
 The Python steps use `$(PYTHON)`, default `python`. If your shell exports a
@@ -362,7 +362,7 @@ build really owns; (4) anti-false-green: the full build **accepts** all four swi
 
 | Platform | How it was checked | Status |
 | --- | --- | --- |
-| Windows host (UCRT64 gcc 16.2, see 2.1) | `make` + 95 gate targets + the 95-TU diff | **verified** (2026-12-10 full run exit 0, only conv_strtod skipped) |
+| Windows host (UCRT64 gcc 16.2, see 2.1) | `make` + 96 gate targets + the 95-TU diff | **verified** (2026-12-10 full run exit 0, only conv_strtod skipped) |
 | STM32H743 (armclang + armlink + real scatter) | `make stm32-check`, sram and sdram layouts | **verified** (section 4) |
 | Linux host | no usable Linux environment on this machine (WSL has no distro, no clang/docker/`arm-none-eabi-gcc`) | **not verified**; only the three static checks in section 3 |
 

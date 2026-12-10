@@ -144,3 +144,6 @@ ARKCC_BUG_REPORT_ROUND3.md
 ARKCC_BUG_REPORT_ROUND4.md
 FULL_CAPABILITY_FIX_GUIDE.md
 QUALITY_FIX_GUIDE.md
+
+# Scratch directories for gates (never on C:)
+.tmp_scan/
