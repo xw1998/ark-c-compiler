@@ -22,6 +22,7 @@
 #include "arkcc_config.h"
 #include "type.h"   /* type_set_pack/type_get_pack drive #pragma pack handling. */
 #include "diag.h"   /* codes, caret positioning, summary line. */
+#include "srcmap.h"   /* buffer line -> (file, source line) for diagnostics. */
 
 /* PP_BUF_SIZE and PP_MAX_INC_DEPTH come from arkcc_config.h (profile-aware).
  * STM32 profile: 64KB output / 8 include depth.
@@ -456,6 +457,7 @@ void preproc_reset(void) {
      * here is what lets the caller below trust a set flag after process(). */
     g_buf_dropped = 0;
     type_pack_reset();
+    srcmap_reset();
 }
 
 /* Public API used by cpu.c (built-in macro definitions): defines NAME as body.
@@ -1134,8 +1136,12 @@ void preproc_set_markers(int on) { g_pp_mark = on ? 1 : 0; }
 
 /* Name to put in a marker for the file being read: g_pp_file is 0 for the
  * translation unit, which is kept in g_main_file. */
-static const char *mark_file_name(void) {
+static const char *cur_file_name(void) {
     return g_pp_file ? g_pp_file : g_main_file;
+}
+
+static const char *mark_file_name(void) {
+    return cur_file_name();
 }
 
 /* `#line <line> "<file>"` -- measured armcc 5.06u7 shape (C99 6.10.4).
@@ -1168,6 +1174,11 @@ static void process(const char *src, char *out, int *out_len, int out_cap,
     if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF) {
         p += 3;
     }
+    /* srcmap: name this file so every output line it produces can be traced
+     * back to the source line the user wrote (see include/srcmap.h).  A macro
+     * rescan is not a file and has no identity of its own; its text stays
+     * attributed to the line that invoked it. */
+    const char *map_file = is_file ? srcmap_intern(cur_file_name()) : 0;
     /* Conditional compilation stack: tracks both taken state and skip mask. */
     int cond_stack[32];
     int cond_taken[32];   /* parent already-taken mask for skipping branches */
@@ -1194,6 +1205,11 @@ static void process(const char *src, char *out, int *out_len, int out_cap,
             mark_put(out, out_len, out_cap, resume_at, mark_file_name());
             resume_at = 0;
         }
+        /* srcmap: the text about to be written starts a new output line and
+         * belongs to source line `line_no`.  Recording only at the start of an
+         * output line is what lets srcmap_finish() count newlines once. */
+        if (is_file && map_file && (*out_len == 0 || out[*out_len - 1] == '\n'))
+            srcmap_note(*out_len, map_file, line_no);
         /* C99 phase 2: line continuation (backslash-newline) is removed
          * before any other processing. This applies to all code, not just
          * macro definitions (e.g. multi-line if statements in HAL sources). */
@@ -1673,7 +1689,43 @@ static void process(const char *src, char *out, int *out_len, int out_cap,
                 }
             }
             else if (ark_streq(cmd, "line")) {
-                /* #line: accepted and ignored (no line remapping yet). */
+                /* C99 6.10.4: `#line N ["file"]` makes the NEXT source line
+                 * number N (and, with the name, names the file for __FILE__
+                 * and for diagnostics).  The digits are read here and the
+                 * directive tail below advances line_no once more, so the
+                 * value stored is N-1. */
+                if (ACTIVE()) {
+                    const char *r = q;
+                    int n = 0;
+                    while (*r == ' ' || *r == '\t') r++;
+                    while (*r >= '0' && *r <= '9') { n = n * 10 + (*r - '0'); r++; }
+                    if (n <= 0) {
+                        /* Not a line-number form: reject the way an unknown
+                         * directive's operand is rejected. */
+                        pp_diag(g_pp_line, pp_col(q), 40, DIAG_SEV_ERROR, 0, 0, 0);
+                    } else {
+                        line_no = n - 1;
+                        while (*r == ' ' || *r == '\t') r++;
+                        if (*r == '"') {
+                            char lf[256];
+                            int fl = 0;
+                            r++;
+                            while (*r && *r != '"' && *r != '\n') {
+                                if (*r == '\\' && r[1]) r++;   /* \" and \\ */
+                                if (fl < 255) lf[fl++] = *r;
+                                r++;
+                            }
+                            lf[fl] = 0;
+                            if (fl > 0) {
+                                const char *iname = srcmap_intern(lf);
+                                if (iname) {
+                                    g_pp_file = iname;
+                                    if (is_file) map_file = iname;
+                                }
+                            }
+                        }
+                    }
+                }
             }
             else if (cmd[0] && ACTIVE()) {
                 /* armcc rejects directives it does not know; a bare '#' (null
@@ -1859,7 +1911,7 @@ static void process(const char *src, char *out, int *out_len, int out_cap,
             }
             if (ark_streq(name, "__FILE__")) {
                 buf_putc(out, out_len, out_cap, '"');
-                buf_puts(out, out_len, out_cap, g_main_file);
+                buf_puts(out, out_len, out_cap, cur_file_name());
                 buf_putc(out, out_len, out_cap, '"');
                 continue;
             }
@@ -2203,6 +2255,11 @@ char *preproc_process(const char *src) {
 #endif
     process(src_ptr, out, &out_len, PP_BUF_SIZE - 1, 1);
     out[out_len] = 0;
+    /* srcmap: turn the recorded byte offsets into buffer line numbers.  Doing
+     * it here, on the finished buffer, costs one pass and needs no second
+     * buffer.  A map that could not be built reports srcmap_active()==0 and
+     * every consumer keeps the old buffer-relative numbering. */
+    srcmap_finish(out);
     /* buf_putc() drops the byte that does not fit and sets g_buf_dropped.  The
      * macro-expansion paths already report their own overflow, but a plain line,
      * a #include body or a string literal that runs past the buffer used to be

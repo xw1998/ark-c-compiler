@@ -15,6 +15,7 @@
  */
 #include "diag.h"
 #include "platform.h"
+#include "srcmap.h"   /* buffer line -> (file, source line) */
 
 /* arkcc_config.h is not pulled in by diag.h/common.h, and every feature gate
  * below is an #if on a macro from it: without this include ARKCC_FEATURE_DIAG_SINK
@@ -459,7 +460,12 @@ static void echo_pad_modern(Line *l) {
  * immediately after -- one diagnostic, one line, no state carried over. */
 static const char *g_echo_line;
 
-static void echo_source(const DiagLoc *loc) {
+/* `phys_line` > 0 means `loc` has already been translated to the file the user
+ * wrote: the text to echo is still at `phys_line` of the preprocessed buffer
+ * (g.src), which holds the header's or the dead-zone's neighbours verbatim.
+ * 0 means "no translation happened", and the old rule applies: only a line of
+ * the main file can be echoed. */
+static void echo_source(const DiagLoc *loc, int phys_line) {
     const char *start, *end, *p;
     Line l;
 
@@ -468,8 +474,12 @@ static void echo_source(const DiagLoc *loc) {
         start = g_echo_line;
     } else {
         if (g.echo_disabled || !g.src) return;
-        if (loc->file && !str_eq(loc->file, g.main_file)) return;
-        start = find_line(g.src, loc->line);
+        if (phys_line > 0) {
+            start = find_line(g.src, phys_line);
+        } else {
+            if (loc->file && !str_eq(loc->file, g.main_file)) return;
+            start = find_line(g.src, loc->line);
+        }
         if (!start) return;
     }
     end = start;
@@ -670,21 +680,42 @@ static void report(DiagSeverity sev, int code, const DiagLoc *loc,
                    DiagShape shape) {
     Line m;
     int ends_line = 0;
+    DiagLoc translated;
+    const DiagLoc *use = loc;
+    int phys = 0;
 
     if (!admit(sev, code)) return;
+
+    /* Translate the buffer-relative line the lexer recorded into the file and
+     * line the user wrote (include/srcmap.h).  The preprocessor's own
+     * diagnostics already carry the right file, and the #1-D echo override owns
+     * its line outright, so both are left alone.  When the map is unusable the
+     * position stays buffer-relative, exactly as before this module existed. */
+    if (loc && loc->line > 0 && !g_echo_line && srcmap_active() &&
+        (!loc->file || str_eq(loc->file, g.main_file))) {
+        const char *f = 0;
+        int l = 0;
+        if (srcmap_resolve(loc->line, &f, &l)) {
+            translated = *loc;
+            translated.file = f;
+            translated.line = l;
+            use = &translated;
+            phys = loc->line;   /* echo reads the text at this buffer line */
+        }
+    }
 
     line_reset(&m);
     expand(&m, tpl, args, nargs, &ends_line);
     line_truncate(&m);
 
     g.counts[sev]++;
-    emit_diag(sev, loc, code_str, m.buf, ends_line, shape);
+    emit_diag(sev, use, code_str, m.buf, ends_line, shape);
 
     /* armcc prints the source echo and caret in ARM/GNU styles only; IDE style
      * is a single line per problem (measured). An end-of-source diagnostic has
      * no character to point at, so it never echoes either. */
     if (g.style != DIAG_STYLE_IDE && shape != DIAG_SHAPE_EOF &&
-        (is_error_class(sev) || sev == DIAG_SEV_WARNING)) echo_source(loc);
+        (is_error_class(sev) || sev == DIAG_SEV_WARNING)) echo_source(use, phys);
 }
 
 /* Most diagnostics come from the frontend: either anchored to a source line,

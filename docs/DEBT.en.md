@@ -8,7 +8,7 @@ Environment: `docs/BUILD.md` §2.1 (gcc 16.2 / GNU Make 4.4.1 / venv + unicorn 2
 
 ---
 
-## 1. `-c` numbers lines wrongly after a header or a dead region (**the expensive one**)
+## 1. `-c` numbers lines wrongly after a header or a dead region (**done, see docs/SOURCE_POSITIONS.md**)
 
 ```c
 /* m.c */                       /* h.h is 3 lines */
@@ -26,15 +26,16 @@ $ arkcc -c m.c -o m.o
 `#if 0` fails the same way (the region collapses into two blank lines). The damage is not
 cosmetic: the reader is sent to a line that has nothing on it.
 
-**Why it was not fixed in passing**: it needs three things at once -- a lexer that understands
-`#line` and moves its own line counter, a `Token` that carries a file name, and a `diag` that can
-echo any file (today `src/diag.c` says "Only the main file is echoable"). That is a design
-change, not a patch, and it needs its own round.
+**Done (2026-12-10)**: not by the "lexer understands `#line` + `Token` carries a file name +
+`diag` echoes any file" route first imagined, but with a **side line map**: the preprocessor
+records, beside the output buffer, which file and line produced each line
+(`include/srcmap.h`, `src/srcmap.c`); the diagnostic layer translates the buffer line into the
+position the user wrote, and the echo still reads its text from the preprocessed buffer at the
+buffer line. `Token`, the AST, `.loc`, object bytes and `-E` output are untouched, so old and new
+products are byte-identical; `make test-srcmap` asserts both directions with 14 checks. Why the
+route changed: `docs/SOURCE_POSITIONS.md` §3.
 
-**Half of it is done**: the `-E` output contract (§3) makes the echoed text locatable; the
-internal pipeline is still wrong.
-
-## 2. The `#line` directive and `__FILE__` (same root as §1)
+## 2. The `#line` directive and `__FILE__` (**done, see docs/SOURCE_POSITIONS.md**)
 
 - `#line 100 "x.c"` is still "accepted and ignored" (that comment is still in `src/preproc.c`).
 - `__FILE__` inside a header expands to the **main file name**:
@@ -45,7 +46,11 @@ internal pipeline is still wrong.
   static const char *hn = "fmain.c";   /* C99 requires "fh.h" */
   ```
 
-Both wait for the `Token` file-name machinery of §1.
+**Done (2026-12-10)**: `#line N ["file"]` works for real in the preprocessor per C99 6.10.4
+(the next source line is N; the name becomes `__FILE__` and the diagnostic file name from then
+on), and `__FILE__` expands to "the current file" instead of `g_main_file`. `make test-srcmap`
+asserts `__LINE__==100`, `__FILE__=="virt.c"` and a diagnostic after `#line` printing
+`"virt.c", line 102`.
 
 ## 3. `-E` line markers (**done, see docs/PP_MARKERS.md**)
 

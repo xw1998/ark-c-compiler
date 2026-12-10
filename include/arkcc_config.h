@@ -1157,6 +1157,20 @@
 #   define ARKCC_FEATURE_EOF_NL_WARN      1
 #endif
 
+/* ARKCC_FEATURE_LINE_MAP: report a diagnostic at the file and line the user
+ * wrote, even when the text the lexer saw came from a header or from after an
+ * `#if 0` block: the preprocessor records where each buffer line came from
+ * (include/srcmap.h) and the diagnostic layer translates the position when it
+ * prints. Nothing the lexer counts moves, so no `.loc` directive and no object
+ * byte changes.
+ *
+ * Set to 0 to get back the old buffer-relative numbering exactly (an error in
+ * a header named the main file with a concatenated line number).
+ * tests/run_srcmap_tests.py asserts both directions. */
+#ifndef ARKCC_FEATURE_LINE_MAP
+#   define ARKCC_FEATURE_LINE_MAP         1
+#endif
+
 #ifndef ARKCC_FEATURE_MACRO_BODY_DYN
 #   define ARKCC_FEATURE_MACRO_BODY_DYN    1
 #endif
