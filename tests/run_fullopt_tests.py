@@ -11,8 +11,11 @@ pipeline are now part of it:
     -fopt-isel2       (S54)   the in-place instruction-selection peephole that
                               deletes the one instruction a bad shape leaves
                               behind.
+    -fopt-boolfold    (S121)  value-form "materialise 0/1, then test for zero"
+                              folds into the branch that tests it (added in
+                              S137, together with its own gate).
 
-Both are default-off and each has its own gate (tests/run_logbranch_tests.py,
+All three are default-off and each has its own gate (tests/run_logbranch_tests.py,
 tests/run_isel2_tests.py) with its own OFF-IS-OFF, refusal and execution
 checks.  What those gates cannot say is whether the two *compose*: whether
 turning both on still changes only what each one claims, still never lengthens
@@ -65,7 +68,11 @@ BEST = ['-fopt-bot2', '-fopt-chainfold', '-fopt-pushpop', '-fopt-addrfold',
         '-fopt-spill']
 LOGB = ['-fopt-logbranch']
 ISEL = ['-fopt-isel2']
-BOTH = LOGB + ISEL
+# S137: -fopt-boolfold (S121) joins the recommended pipeline.  Its own gate
+# (tests/run_boolfold_tests.py) proves the fold and its refusals; here it is
+# measured exactly where it ships, on top of the other two switches.
+BOOLF = ['-fopt-boolfold']
+BOTH = LOGB + ISEL + BOOLF
 NOBOTH = ['-fno-opt-logbranch', '-fno-opt-isel2']
 
 # S130: every pin below gains 1,144 bytes -- one `.local <name>` line per
@@ -76,21 +83,21 @@ NOBOTH = ['-fno-opt-logbranch', '-fno-opt-isel2']
 WANT_OFF = (7522, 294545)
 WANT_LOGB = (7341, 289658)
 WANT_ISEL = (7453, 293571)
-WANT_BOTH = (7269, 288636)
+WANT_BOTH = (7176, 286276)
 
 # Every TU the pair changes, and by how much.  Nothing else may move.
 WANT_TU = {
-    'stm32f4xx_hal_rcc.c': -106,
+    'stm32f4xx_hal_rcc.c': -171,
     'stm32f4xx_hal_dma.c': -32,
     'stm32f4xx_ll_utils.c': -24,
-    'stm32f4xx_hal_rcc_ex.c': -22,
+    'stm32f4xx_hal_rcc_ex.c': -42,
     'stm32f4xx_hal_gpio.c': -20,
     'stm32f4xx_hal_exti.c': -17,
     'stm32f4xx_hal_flash.c': -10,
     'stm32f4xx_hal_dma_ex.c': -9,
     'stm32f4xx_hal_flash_ex.c': -8,
     'stm32f4xx_hal_pwr.c': -4,
-    'stm32f4xx_hal_pwr_ex.c': -1,
+    'stm32f4xx_hal_pwr_ex.c': -9,
 }
 WANT_SAVED = sum(WANT_TU.values())
 

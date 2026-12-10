@@ -12,10 +12,10 @@ that tested `u` now tests `t`, and the constants, the extra compare and the
 two branches around them disappear.  This gate pins the four properties that
 make that safe:
 
-  1. OFF IS OFF.  The recommended pipeline (BOTH below) and the same
-     pipeline with -fno-opt-boolfold are byte-identical on all 95 corpus
-     units, with the corpus totals pinned at 7,269 instructions / 287,876
-     bytes.
+  1. OFF IS OFF.  The recommended pipeline without this switch (PIPELINE
+     below) and the same pipeline with -fno-opt-boolfold are byte-identical
+     on all 95 corpus units, with the corpus totals pinned at 7,269
+     instructions / 287,876 bytes.
   2. IT FIRES, AND ONLY WHERE THE FROZEN SHAPE IS.  With the switch on
      exactly three units change, each by its pinned amount (-65 / -20 / -8,
      corpus net -93 instructions and -2,360 bytes), the other 92 are
@@ -61,15 +61,19 @@ IMG_ARM = ['-target', 'arm', '--vector-table', '-O2', '-mcpu', 'Cortex-M4']
 # The value form only exists behind best-of-two; the pass lives inside it.
 VALUE_FORM = ['-fopt-bot2']
 
-# The recommended pipeline (alpha-5).  boolfold runs inside it, so the gate
-# measures it exactly where it is meant to ship.
-BOTH = ['-fopt-bot2', '-fopt-chainfold', '-fopt-pushpop', '-fopt-addrfold',
-        '-fopt-remat', '-fopt-deadblk', '-fopt-brclean', '-fopt-ldhoist',
-        '-fopt-spill', '-fopt-logbranch', '-fopt-isel2']
+# The recommended pipeline (alpha-5) *without* this switch -- the "off" arm
+# this gate measures against.
+PIPELINE = ['-fopt-bot2', '-fopt-chainfold', '-fopt-pushpop', '-fopt-addrfold',
+            '-fopt-remat', '-fopt-deadblk', '-fopt-brclean', '-fopt-ldhoist',
+            '-fopt-spill', '-fopt-logbranch', '-fopt-isel2']
+# S137: the switch is now part of the recommended pipeline, so BOTH here is
+# the shipping pipeline and it is measured exactly where it ships.
+BOTH = PIPELINE + [FLAG]
 
-PIN_OFF = (7269, 287876)     # BOTH (S134: -fopt-litpool moved address
+PIN_OFF = (7269, 287876)     # PIPELINE (S134: -fopt-litpool moved address
                              # constants into the pool, all 3 units below moved)
-PIN_ON = (7176, 285516)      # BOTH + FLAG (delta -93 / -2,360)
+PIN_ON = (7176, 285516)      # PIPELINE + FLAG (delta -93 / -2,360); since
+                             # S137 this is the recommended pipeline (BOTH)
 CHANGED = {
     'stm32f4xx_hal_rcc.c':     (1053, 988),
     'stm32f4xx_hal_rcc_ex.c':  (445, 425),
@@ -253,8 +257,8 @@ def main():
               str(len(units)))
 
         # --- 1. off is off --------------------------------------------------
-        base, e1 = H.corpus_build(arkcc, work, BOTH, 'off', units)
-        nofl, e2 = H.corpus_build(arkcc, work, BOTH + ['-fno-opt-boolfold'],
+        base, e1 = H.corpus_build(arkcc, work, PIPELINE, 'off', units)
+        nofl, e2 = H.corpus_build(arkcc, work, PIPELINE + ['-fno-opt-boolfold'],
                                   'nofl', units)
         if e1 or e2:
             check(False, 'both no-flag arms build', str((e1 or e2)[:1]))
@@ -270,7 +274,7 @@ def main():
                   '%d instructions / %d bytes' % (tot_i, tot_b))
 
         # --- 2. it fires only in the frozen shape ---------------------------
-        onf, e3 = H.corpus_build(arkcc, work, BOTH + [FLAG], 'on', units)
+        onf, e3 = H.corpus_build(arkcc, work, BOTH, 'on', units)
         if not (e1 or e3):
             tot_i = sum(H.insn_count(t) for t in onf.values())
             tot_b = sum(len(t) for t in onf.values())

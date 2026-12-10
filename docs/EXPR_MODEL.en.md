@@ -11681,7 +11681,7 @@ arkcc.exe -target arm -O2 -mcpu Cortex-M4 -S ... \
 ```
 
 (`...` stands for the 31 switches of `BASE`, listed as `PASSES` and `S16` in
-`tests/run_chainfold_tests.py`.)
+`tests/run_chainfold_tests.py`.  Since S137 this line ends with `-fopt-boolfold`; see §137.)
 
 ### 109.8 Attribution and next step
 
@@ -14537,3 +14537,102 @@ committed.
 linker's handling of 16/17, neither of which runs without its flag; without `--reloc-data` the
 assembly text is byte-identical to S133 (criterion 6 measured diff 0 on 12 units). Old object
 files and old link commands therefore behave unchanged.
+
+### 137. S137 `-fopt-boolfold` joins the recommended pipeline: the density line goes 1.292x -> **1.276x** (2026-12-10)
+
+#### 137.1 The decision
+
+Section 121 shipped `-fopt-boolfold` as a standalone, default-off switch and left one
+explicit TODO: "verify it for a while as its own switch, then decide whether it joins the
+recommended pipeline once OFF IS OFF and the gates are stable." Sections 121-136 kept the
+regression green and the measured delta is still -93 instructions / -2,360 bytes, so this
+section closes that TODO with S121's own words: **from here on `-fopt-boolfold` is part of the
+recommended pipeline.**
+
+The pipeline therefore carries twelve switches (on top of the 31 in `BASE`):
+
+```
+-fopt-bot2 -fopt-chainfold -fopt-pushpop -fopt-addrfold -fopt-remat
+-fopt-deadblk -fopt-brclean -fopt-ldhoist -fopt-spill
+-fopt-logbranch -fopt-isel2 -fopt-boolfold
+```
+
+#### 137.2 Readings (95 TUs, `-O2`, via `H.corpus_build`)
+
+| Arm | Insns | Bytes (`len(utf-8)`) |
+| --- | --- | --- |
+| `BEST` (nine) | 7,522 | 294,545 |
+| `BEST + logbranch + isel2` (the pipeline after S134) | 7,269 | 288,636 |
+| 　+ `-fopt-boolfold` (**the new pipeline**) | **7,176** | **286,276** |
+
+Per TU (new pipeline against `BEST`: eleven units change, net -346):
+
+| TU | delta | TU | delta |
+| --- | --- | --- | --- |
+| `stm32f4xx_hal_rcc.c` | -171 | `stm32f4xx_hal_exti.c` | -17 |
+| `stm32f4xx_hal_rcc_ex.c` | -42 | `stm32f4xx_hal_flash.c` | -10 |
+| `stm32f4xx_hal_dma.c` | -32 | `stm32f4xx_hal_dma_ex.c` | -9 |
+| `stm32f4xx_ll_utils.c` | -24 | `stm32f4xx_hal_flash_ex.c` | -8 |
+| `stm32f4xx_hal_gpio.c` | -20 | `stm32f4xx_hal_pwr_ex.c` | -9 |
+| `stm32f4xx_hal_pwr.c` | -4 | | |
+
+The pass's own share is still S121's -93 / -2,360, confined to three units: `rcc.c` -65,
+`rcc_ex.c` -20, `pwr_ex.c` -8.
+
+#### 137.3 Gate changes
+
+- `tests/run_fullopt_tests.py`: `BOTH` gains `-fopt-boolfold`; `WANT_BOTH` is repinned to
+  `(7176, 286276)` and `WANT_TU` to the eleven rows above (net -346). `WANT_OFF` /
+  `WANT_LOGB` / `WANT_ISEL` do not move -- the switch is added to the `BOTH` arm only.
+- `tests/run_boolfold_tests.py`: `BOTH` used to be both "the off arm" and "the recommended
+  pipeline". This section splits them -- `PIPELINE` (eleven switches, the off arm,
+  `PIN_OFF = (7269, 287876)`) and `BOTH = PIPELINE + [FLAG]` (the shipping pipeline,
+  `PIN_ON = (7176, 285516)`). No number moved; only which arm is called `BOTH`. Note that
+  this gate counts bytes as `len(text)`, 760 fewer than fullopt's `len(text.encode('utf-8'))`;
+  the two baselines are not interchangeable.
+- `Makefile`: `test-boolfold` has existed since S121 but was **never in the `test` aggregate**,
+  so sixteen sections of regression never ran it. It is in the aggregate now.
+
+#### 137.4 Reproducing
+
+```
+make test-boolfold test-fullopt ARKCC=arkcc.exe EXE=.exe \
+     TMP='D:/AItools/tmp' TEMP='D:/AItools/tmp' PYTHON=/path/to/python
+```
+
+`TMP` / `TEMP` must be passed as **make arguments**: msys2 make does not hand same-named
+environment variables to the recipe, the recipe's Python then falls back to
+`C:\Windows\Temp`, and `run_boolfold_tests.py`'s "cropped build" check silently skips with
+`Cannot create temporary file in C:\Windows\` (a skip, not a failure).
+
+#### 137.5 The gap to armcc: the text layer is exhausted
+
+The new pipeline's **7,176** against armcc `-O2` on the same corpus at **5,625**, i.e.
+**1.276x** (1.292x after S134; the 1.309x in §113 is the pre-S134 accounting). To squeeze
+more this round re-measured the whole text layer, and the conclusion matches §122-§129 and is
+stronger:
+
+- Turning each of `BASE`'s 33 passes on top of the value form yields **+0 every time**
+  (`-fopt-ssaemit` and `-fopt-rmemit` each cost +966: they are the value form's alternative
+  path, not additive passes).
+- The peepholes left over are all small: 22 `UBFX` opportunities (29 saved), 15 `MOVW`/`MOVT`
+  pairs, 109 post-emit `MOV r0,rX`, 19 same-block slot forwards, `-fopt-bittest` -1,
+  `-fopt-boolfold` -93. Apart from boolfold they all sit below the project's 200-instruction
+  landing threshold (§128/§129 were withdrawn on exactly that criterion).
+- The root cause is unchanged: **the emitter owns neither the local variables nor a cached
+  global base**. In the `HAL_GPIO_Init` 155 -> 256 and `HAL_RCC_OscConfig` 336 -> 491 kind of
+  gap, armcc materialises a base into `r9` once at function entry and derives `[r9,#off]` from
+  it, keeping C locals in r2-r12; we re-`LDR rX, .Llit_*` in every statement and leave locals in
+  `[sp,#n]` cells. The shape in the new pipeline's 7,176 is: 847 pool loads, 478 `MOV rr`,
+  only 103/97 `[sp,#n]` LDR/STR (armcc: 6/40) and a +280 gap on the slot-read `LDR reg` form.
+  **Note that the `[sp]` item itself is only 200 instructions**, so "put locals in registers"
+  cannot be cashed there; the money is in §128.5's `LDR reg` +280 and the pool loads +371.
+- Crossing 1.0x therefore lives in the alpha-5 emitter rewrite (mem2reg level: let the value
+  form own C locals and keep base registers across calls), a redesign of the three RMIR
+  forms -- not another peephole.
+
+**This section does not change that**: the recommended pipeline is 1.276x and has not passed
+armcc; `docs/DEBT.md` §4 is updated to say so. The next cut is already pinned down with numbers
+in §128.4/§128.5: pool-load deduplication has an ideal bound of 412 instructions but the text
+layer can cash only 95 (< the 200 criterion); the real way in is to let the **allocator** pick a
+cache register and the emitter own locals -- i.e. alpha-5.

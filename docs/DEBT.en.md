@@ -58,15 +58,26 @@ asserts `__LINE__==100`, `__FILE__=="virt.c"` and a diagnostic after `#line` pri
 dead run of 6+ lines. `make test-ppmark` holds 11 assertions. An 8-line `#if 0` now yields
 `#line 10` instead of collapsing into two blank lines.
 
-## 4. Code density against armcc is stuck at 1.309x
+## 4. Code density against armcc is stuck at 1.276x (the text layer is exhausted; the emitter does not own locals)
 
-95-TU corpus, `-O2`, recommended pipeline: **7,362 instructions / 287,353 B** against armcc
-`-O2` on the same corpus at **5,625**, i.e. **1.309x** (`docs/EXPR_MODEL.md` §113). S110-S115
-consumed the four mechanical text-layer wastes (constant materialisation, dead blocks/frames,
-branches, barrel shifts). What is left -- `MOV +790 / LDR +728 / STR +308 / PUSH+POP +486` --
-has one root cause: **every value is written to a frame cell once and read back for each use**.
-Going further needs the alpha-5 full register allocator (a redesign of the three RMIR forms),
-not another peephole.
+95-TU corpus, `-O2`, recommended pipeline (twelve switches since S137, `-fopt-boolfold`
+included): **7,176 instructions / 286,276 B** against armcc `-O2` on the same corpus at
+**5,625**, i.e. **1.276x** (`docs/EXPR_MODEL.md` §137). Before S137 that was 7,269 / 288,636
+(1.292x); the 1.309x in §113 is the pre-`-fopt-litpool` (pre-S134) accounting.
+
+S110-S137 consumed the mechanical text-layer wastes (constant materialisation, dead
+blocks/frames, branches, barrel shifts, boolean materialisation, logical conditions, in-place
+selection), and that layer is now **measured out**: turning each of `BASE`'s 33 passes on top of
+the value form yields `+0` every time, and the peepholes left over cap at 29 (`UBFX`), 15
+(`MOVW`/`MOVT`), 109 (`MOV r0,rX`) and 19 (same-block slot forwarding) -- all below the
+project's 200-instruction landing threshold (§122-§129).
+
+The root cause is that **the emitter does not own local variables**: armcc loads a global base
+into `r9` once at function entry and derives `r10/r11/lr` from it, keeps C locals in registers
+and uses `UBFX`; the value form makes each C local a frame cell (`STR r0,[sp,#24]` /
+`LDR r7,[sp,#24]` over and over) and reloads the global base for every use. Crossing 1.0x needs
+the alpha-5 full register allocator / a mem2reg-level rewrite (a redesign of the three RMIR
+forms), not another peephole. **armcc is not beaten yet.**
 
 ## 5. Board debt (`docs/BOARD_VALIDATION.md` §8, still open)
 

@@ -10107,7 +10107,8 @@ arkcc.exe -target arm -O2 -mcpu Cortex-M4 -S ... \
     -fopt-logbranch -fopt-isel2
 ```
 
-（`...` 处填 `BASE` 的 31 个旗标，见 `tests/run_chainfold_tests.py` 的 `PASSES` 与 `S16`。）
+（`...` 处填 `BASE` 的 31 个旗标，见 `tests/run_chainfold_tests.py` 的 `PASSES` 与 `S16`。
+S137 起这一行末尾再加 `-fopt-boolfold`，见 §137。）
 
 ### 109.8 归因与下一步
 
@@ -11162,8 +11163,8 @@ phi 常量、再被分支判零，既不满足「单条比较后紧接分支」�
 | `stm32f4xx_hal_rcc_ex.c` | 447 → 427（−20） |
 | `stm32f4xx_hal_pwr_ex.c` | 169 → 161（−8） |
 
-`-fopt-boolfold` 默认关，**尚未**加入 BOTH：先按独立开关验证一段时间，等 OFF IS
-OFF 与门禁稳定后再决定是否并入推荐管线。
+`-fopt-boolfold` 默认关。**S137 已把它并入推荐管线**（见 §137），本节留档当时的
+判断与原钉值。
 
 #### 121.3 门禁
 
@@ -12546,3 +12547,91 @@ STM32 侧可以只留 0 号开关而不用背这套池化与两类新重定位�
 **OFF IS OFF 的边界**：本节只改 `-fopt-litpool` 内部与链接器对 16/17 的处理，两者都在
 旗标缺席时完全不执行；`--reloc-data` 缺席时汇编文本与 S133 逐字节相同（判据 6 实测
 12 个单元 diff 0）。因此老对象文件与老链接命令的行为不变。
+
+### 137. S137 `-fopt-boolfold` 并入推荐管线：密度线 1.292× → **1.276×**（2026-12-10）
+
+#### 137.1 决策
+
+§121 把 `-fopt-boolfold` 做成独立、默认关的开关，并留下一句明确的待办：「先按独立
+开关验证一段时间，等 OFF IS OFF 与门禁稳定后再决定是否并入推荐管线」。§121–§136
+十六节的回归与普查都保持绿，本节的实测差额也稳定在 −93 指令 / −2,360 字节，
+于是按 §121 的原话把决策关掉：**`-fopt-boolfold` 自本节起是推荐管线的一部分。**
+
+推荐管线因此从 11 个旗标变成 12 个（`BASE` 的 31 个之外）：
+
+```
+-fopt-bot2 -fopt-chainfold -fopt-pushpop -fopt-addrfold -fopt-remat
+-fopt-deadblk -fopt-brclean -fopt-ldhoist -fopt-spill
+-fopt-logbranch -fopt-isel2 -fopt-boolfold
+```
+
+#### 137.2 读数（95 TU，`-O2`，`H.corpus_build`）
+
+| 臂 | 指令 | 字节（`len(utf-8)`） |
+| --- | --- | --- |
+| `BEST`（9 个） | 7,522 | 294,545 |
+| `BEST + logbranch + isel2`（S134 后的推荐管线） | 7,269 | 288,636 |
+| 　+ `-fopt-boolfold`（**新推荐管线**） | **7,176** | **286,276** |
+
+逐 TU（新管线相对 `BEST`，共 11 个单元变化，净 −346）：
+
+| TU | Δ | TU | Δ |
+| --- | --- | --- | --- |
+| `stm32f4xx_hal_rcc.c` | −171 | `stm32f4xx_hal_exti.c` | −17 |
+| `stm32f4xx_hal_rcc_ex.c` | −42 | `stm32f4xx_hal_flash.c` | −10 |
+| `stm32f4xx_hal_dma.c` | −32 | `stm32f4xx_hal_dma_ex.c` | −9 |
+| `stm32f4xx_ll_utils.c` | −24 | `stm32f4xx_hal_flash_ex.c` | −8 |
+| `stm32f4xx_hal_gpio.c` | −20 | `stm32f4xx_hal_pwr_ex.c` | −9 |
+| `stm32f4xx_hal_pwr.c` | −4 | | |
+
+boolfold 自己那一份仍是 §121 的 −93 / −2,360，只落在三个 TU：
+`rcc.c` −65、`rcc_ex.c` −20、`pwr_ex.c` −8。
+
+#### 137.3 门禁改动
+
+- `tests/run_fullopt_tests.py`：`BOTH` 增加 `-fopt-boolfold`；`WANT_BOTH` 重钉为
+  `(7176, 286276)`，`WANT_TU` 重钉为上面的 11 项（净 −346）。`WANT_OFF` /
+  `WANT_LOGB` / `WANT_ISEL` 不变——boolfold 只加在 `BOTH` 这臂上，另外三臂的旗标没动。
+- `tests/run_boolfold_tests.py`：原来 `BOTH` 既当「关」臂又当「推荐管线」，本节把两者
+  拆开——`PIPELINE`（11 个旗标，关臂，`PIN_OFF = (7269, 287876)`）与
+  `BOTH = PIPELINE + [FLAG]`（开臂＝现在出货的推荐管线，`PIN_ON = (7176, 285516)`）。
+  钉值一个没变，改的只是「哪一臂叫 BOTH」。注意这个门禁的字节口径是 `len(text)`，
+  比 fullopt 的 `len(text.encode('utf-8'))` 少 760——两处基数不同，不要互相套用。
+- `Makefile`：`test-boolfold` 自 S121 起就存在，但**一直没进 `test` 聚合目标**，
+  等于十六节回归里从来没跑过它。本节把它加进去。
+
+#### 137.4 复现
+
+```
+make test-boolfold test-fullopt ARKCC=arkcc.exe EXE=.exe      TMP='D:/AItools/tmp' TEMP='D:/AItools/tmp' PYTHON=/path/to/python
+```
+
+`TMP`/`TEMP` 必须作为 **make 参数**传：msys2 make 不会把同名环境变量交给 recipe，
+recipe 里的 Python 于是回落到 `C:\Windows\Temp`，`run_boolfold_tests.py` 的「裁剪构建」
+一项会以 `Cannot create temporary file in C:\Windows\` 静默 skip（不是失败）。
+
+#### 137.5 与 armcc 的差距：文本层已经穷尽
+
+新管线 **7,176 条**对 armcc `-O2` 同一语料的 **5,625 条**，比值 **1.276×**（S134 后曾
+1.292×，§113 记录的 1.309× 是 S134 之前的口径）。本轮为了再挤一点，把文本层重新量了一遍，
+结论和 §122–§129 一致、且更强：
+
+- 把 `BASE` 的 33 个 pass 在值形态上逐个增开，**全部 `+0`**（`-fopt-ssaemit` /
+  `-fopt-rmemit` 各自 `+966`，说明它们本来就是值形态的替代路径，不是叠加项）。
+- 剩下的可做 peephole，上界都很小：`UBFX` 机会 22 处（省 29）、`MOVW`/`MOVT` 对 15、
+  `MOV r0,rX` 后置 109、同块槽位前向 19、`-fopt-bittest` −1、`-fopt-boolfold` −93。
+  除 boolfold 外全部低于项目 200 条的落地门槛（§128/§129 已按同一判据撤回）。
+- 根因仍是「发射器不拥有局部变量、也不缓存全局基址」：`HAL_GPIO_Init` 155 → 256、
+  `HAL_RCC_OscConfig` 336 → 491 这类差额里，armcc 在函数入口把基址一次进 `r9` 再派生
+  `[r9,#off]`，局部变量常驻 r2–r12；我方每个语句重新 `LDR rX, .Llit_*`，局部变量留在
+  `[sp,#n]` 槽里反复存取。同一份普查（新管线 7,176 条）里的形态是：池装载 847 条、
+  `MOV rr` 478 条、`[sp,#n]` 的 LDR/STR 只有 103/97（对比 armcc 6/40）、槽读形态的
+  `LDR reg` 差 +280。**注意 `[sp]` 这一项本身只有 200 条**，所以「让局部变量进寄存器」
+  的可兑现额度并不在这一项上，而在 §128.5 指出的 `LDR reg` +280 与池装载 +371 上。
+- 因此跨过 1.0× 不在文本层，而在 alpha-5 的发射器重写（mem2reg 级：让值形态拥有
+  C 局部变量、跨调用保留基址寄存器）。这是重设计三条 RMIR 形式的工作量，不是这一刀。
+
+**本节不改变这一点**：推荐管线仍是 1.276×，尚未超过 armcc；`docs/DEBT.md` §4 按此更新。
+下一刀已经在 §128.4/§128.5 用数字定位过：池装载去重的理想上界 412 条，文本层能兑现
+只有 95（<200 判据），真正的入口是让**分配器**挑缓存寄存器并让发射器拥有局部变量，
+也就是 alpha-5。
