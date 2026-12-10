@@ -201,7 +201,7 @@ Scope: `examples/*.c` × `-O0/-O1/-O2` × `arm/x86-64`, all with `-S`,
 `480 = 80 example sources × 3 levels × 2 targets`.  Under the default profile
 all 480 outputs are identical.
 
-Then the heavier one: the self-host gate (27 of the compiler's own translation
+Then the heavier one: the self-host gate (34 of the compiler's own translation
 units → flat image → the self-compiled compiler runs on unicorn → its object is
 compared **byte for byte** with the host's) still passes, at
 `fnv=28c333dc` / 2,130 B -- the same baseline number as 0.8.4.

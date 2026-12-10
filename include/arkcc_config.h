@@ -1235,7 +1235,15 @@
                                                    * 17847 bytes, larger than the 16384-byte source
                                                    * buffer" -- a silent gap, not a compile error. */
 # else
-#   define ARK_SRC_BUF_SIZE       (1024 * 1024)   /* 1 MB source buffer */
+#   define ARK_SRC_BUF_SIZE       (4 * 1024 * 1024) /* 4 MB source buffer.
+                                                     * 1 MB was measured short: this compiler
+                                                     * self-hosts, and src/backend/arm/
+                                                     * backend_arm.c passed 1.4 MB, so
+                                                     * `make test-x86-64-selfhost` answered
+                                                     * "input file is 1489621 bytes, larger
+                                                     * than the 1048576-byte source buffer".
+                                                     * g_src is a static array (host), so a
+                                                     * larger buffer only costs .bss. */
 # endif
 #endif
 #ifndef ARK_ASM_BUF_SIZE
@@ -1251,14 +1259,34 @@
                                                    * "unknown mnemonic P" instead of "buffer too
                                                    * small".  *_emit now refuses (see compiler.c). */
 # else
-#   define ARK_ASM_BUF_SIZE      (8 * 1024 * 1024)  /* 8 MB asm buffer */
+#   define ARK_ASM_BUF_SIZE      (16 * 1024 * 1024) /* 16 MB asm buffer.
+                                                      * 8 MB was measured short: the x86_64
+                                                      * emission for src/backend/arm/
+                                                      * backend_arm.c (1.5 MB of source) is
+                                                      * 11,629,818 bytes, so the old 8 MB
+                                                      * buffer answered "the x86_64 backend's
+                                                      * output is larger than the 8388608-byte
+                                                      * assembly buffer".  16 MB leaves 1.4x
+                                                      * headroom.  g_asm is a static array, so
+                                                      * host RAM is the only cost. */
 # endif
 #endif
 #ifndef ARK_CODE_BUF_SIZE
 # if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN
 #   define ARK_CODE_BUF_SIZE     (32 * 1024)      /* 32 KB code buffer */
 # else
-#   define ARK_CODE_BUF_SIZE     (4 * 1024 * 1024)  /* 4 MB code buffer */
+#   define ARK_CODE_BUF_SIZE     (24 * 1024 * 1024) /* 24 MB code buffer.  4 MB was
+                                                     * measured short: one TU of this
+                                                     * compiler (src/backend/arm/
+                                                     * backend_arm.c) encodes to
+                                                     * 16,885,468 bytes of x86-64, and
+                                                     * the assembler now refuses instead
+                                                     * of truncating, so the old 4 MB
+                                                     * answered "the 'x86_64' backend's
+                                                     * encoding does not fit the
+                                                     * 4194304-byte code buffer".
+                                                     * g_code is a static array (host),
+                                                     * so only .bss grows. */
 # endif
 #endif
 #ifndef ARK_LINK_BUF_SIZE
@@ -1283,7 +1311,15 @@
                                                    * at 4 KB the symbol table silently wrote
                                                    * 66 bytes past the end of obj_buf */
 # else
-#   define ARK_OBJ_BUF_SIZE      (ARK_ASM_BUF_SIZE + 16)
+#   define ARK_OBJ_BUF_SIZE      (ARK_CODE_BUF_SIZE + 2 * 1024 * 1024)
+                                                   /* object = 12 + code + symtab +
+                                                    * relocs, so it is bounded by the
+                                                    * code buffer, not the asm buffer.
+                                                    * Measured on backend_arm.c: 16,885,468
+                                                    * code + 101,815 of tables.  A
+                                                    * 2 MB margin covers a table-heavy
+                                                    * unit and still refuses loudly
+                                                    * (write_ark_obj checks). */
 # endif
 #endif
 

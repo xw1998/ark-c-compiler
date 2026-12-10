@@ -28032,6 +28032,7 @@ static void emit_ldr_str_a(ArmAsm *a, int kind, int is_load, int rt,
     };
     int sz;
     unsigned base;
+    ArmMemOp mm;   /* function scope on purpose: `m` is pointed at it below */
 
     if (!is_load && (kind == 3 || kind == 4)) {
         diag_tool(DIAG_SEV_ERROR, "arkcc",
@@ -28068,7 +28069,7 @@ static void emit_ldr_str_a(ArmAsm *a, int kind, int is_load, int rt,
     /* A writeback with a register index is unencodable: fall back to the plain
      * register-offset form so the object still has the right size. */
     {
-        ArmMemOp mm = *m;
+        mm = *m;
         if (mm.wb && mm.rm >= 0) mm.wb = 0;
         sz = ldr_str_size2_a(kind, rt, &mm);
         m = &mm;

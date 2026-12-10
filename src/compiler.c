@@ -891,6 +891,13 @@ static int obj_put_sym(unsigned char *buf, int ol, const char *nm,
     return ol;
 }
 
+/* Bytes one symbol record occupies: u32 name length, the name with its NUL,
+ * u32 offset, u8 type, u8 weak.  Kept next to obj_put_sym() so the size cannot
+ * drift from what that function writes. */
+static int obj_sym_rec_size(const char *nm) {
+    return 4 + ark_strlen(nm) + 1 + 4 + 1 + 1;
+}
+
 /* Reserved symbol names that describe the object's SRAM footprint rather than
  * a code label. The -link stage consumes them instead of adding them to the
  * resolution table (their "offset" field is an absolute address, not an
@@ -1145,6 +1152,47 @@ static int write_ark_obj(const ArkBackend *be, const ArkOptions *opts,
             *d++ = (char)(nib < 10 ? '0' + nib : 'a' + (nib - 10));
         }
         *d = 0;
+    }
+
+    /* The code body has its own check above; the two tables had none at all.
+     * A unit whose symbol or relocation table did not fit therefore wrote past
+     * obj_buf and still reported success -- the same silent-truncation shape
+     * the x86-64 assembler had with the code buffer (S135).  Size both tables
+     * here, before a single byte is appended, and refuse instead.  The loops
+     * below would walk the same entries anyway; this only repeats the length
+     * arithmetic, using the same helper obj_put_sym() writes with. */
+    {
+        int need = 4;                        /* symbol count */
+        int k;
+        if (p_sym_count) {
+            int sc = p_sym_count();
+            for (k = 0; k < sc; k++) {
+                const char *sn = p_sym_name(k);
+                if (p_sym_local && p_sym_local(k))
+                    sn = obj_local_name(p_sym_name(k), local_suffix);
+                need += obj_sym_rec_size(sn);
+            }
+            /* The optional descriptors are RAM_START/RAM_END/TEXT_BASE/ISA,
+             * each shorter than 25 characters, i.e. under 40 bytes. */
+            need += 4 * 40;
+        }
+        need += 4;                           /* relocation count */
+        if (p_reloc_count) {
+            int rc = p_reloc_count();
+            for (k = 0; k < rc; k++) {
+                const char *rn = p_reloc_name(k);
+                if (obj_sym_is_local(p_sym_local, p_sym_count, p_sym_name, rn))
+                    rn = obj_local_name(p_reloc_name(k), local_suffix);
+                need += 4 + ark_strlen(rn) + 1 + 4 + 1;
+            }
+        }
+        if (ol + need + 1024 > (int)sizeof(obj_buf)) {
+            diag_tool(DIAG_SEV_ERROR, target,
+                      "the symbol and relocation tables do not fit the object "
+                      "buffer (raise ARK_OBJ_BUF_SIZE and rebuild arkcc)",
+                      0,0,0,0,0,0);
+            return ARK_ERR_IO;
+        }
     }
 
     /* Write symbol table for object backends (ARM/x86) */
@@ -3025,10 +3073,15 @@ int ark_compile(const ArkOptions *opts) {
                      * `const char *a = "abc"; return a[0] - 80;` linked as
                      * two objects without --reloc-text returns -22 instead of
                      * 17, with no other diagnostic.  RV32 references are all
-                     * PC-relative, so the warning does not apply there. */
+                     * PC-relative, so the warning does not apply there.  It
+                     * does not apply to x86-64 either: in -c mode every
+                     * absolute address the assembler bakes is exported as an
+                     * X86_RELOC_SELF_BASE relocation (see backend_x86_64.c),
+                     * so the linker does rewrite them and saying otherwise was
+                     * a false alarm on a passing link. */
                     int moved_no_base = 0;
                     int wi;
-                    if (!ld_isa_rv32) {
+                    if (!ld_isa_rv32 && !is_x64_link) {
                         for (wi = 1; wi < opts->link_input_count && wi < LD_MAX_OBJS; wi++) {
                             if (g_ld_code_base[wi] != 0 && !g_ld_have_text_base[wi])
                                 moved_no_base++;
@@ -3268,6 +3321,14 @@ int ark_compile(const ArkOptions *opts) {
         g_x86_obj_mode = opts->compile_only ? 1 : 0;
 #endif
         code_size = be2->assemble(asm_text, g_code, ARK_CODE_BUF_SIZE);
+        if (code_size == ARK_ASM_BUF_TOO_SMALL) {
+            char ob[12];
+            diag_tool(DIAG_SEV_ERROR, opts->input_path,
+                      "the '%s' backend's encoding does not fit the %s-byte code "
+                      "buffer (raise ARK_CODE_BUF_SIZE and rebuild arkcc)",
+                      be2->name, diag_num(ob, ARK_CODE_BUF_SIZE), 0,0,0,0);
+            return ARK_ERR_ASM;
+        }
         if (code_size < 0) {
             diag_tool(DIAG_SEV_ERROR, opts->input_path, "assembly failed", 0,0,0,0,0,0);
             return ARK_ERR_ASM;
@@ -3445,6 +3506,14 @@ int ark_emit_program(const ArkOptions *opts, IrProgram *ir, const ArkBackend *be
             g_x86_obj_mode = 1;
 #endif
             code_len = be->assemble(g_asm, g_code, ARK_CODE_BUF_SIZE);
+            if (code_len == ARK_ASM_BUF_TOO_SMALL) {
+                char ob[12];
+                diag_tool(DIAG_SEV_ERROR, g_ld_image,
+                          "the '%s' backend's encoding does not fit the %s-byte code "
+                          "buffer (raise ARK_CODE_BUF_SIZE and rebuild arkcc)",
+                          be->name, diag_num(ob, ARK_CODE_BUF_SIZE), 0,0,0,0);
+                return ARK_ERR_ASM;
+            }
             if (code_len < 0) {
                 diag_tool(DIAG_SEV_ERROR, g_ld_image, "assembly failed", 0,0,0,0,0,0);
                 return ARK_ERR_ASM;
@@ -3530,6 +3599,14 @@ int ark_emit_program(const ArkOptions *opts, IrProgram *ir, const ArkBackend *be
     g_x86_obj_mode = 0;
 #endif
     code_size = be->assemble(g_asm, g_code, ARK_CODE_BUF_SIZE);
+    if (code_size == ARK_ASM_BUF_TOO_SMALL) {
+        char ob[12];
+        diag_tool(DIAG_SEV_ERROR, "arkcc",
+                  "the '%s' backend's encoding does not fit the %s-byte code "
+                  "buffer (raise ARK_CODE_BUF_SIZE and rebuild arkcc)",
+                  be->name, diag_num(ob, ARK_CODE_BUF_SIZE), 0,0,0,0);
+        return ARK_ERR_ASM;
+    }
     if (code_size < 0) {
         diag_tool(DIAG_SEV_ERROR, "arkcc", "assembly failed", 0,0,0,0,0,0);
         return ARK_ERR_ASM;

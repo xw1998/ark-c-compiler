@@ -42,6 +42,42 @@ make test          # 四十余组，最后一个是 test-live
 本机需要显式清掉 PYTHONPATH/PYTHONHOME 时用
 `make PYTHON="C:/.../python.exe -X utf8"`。
 
+### 2.1 本机工具链（`D:\AItools`，不往 C 盘装）
+
+本机所有工具、SDK、编译器一律装在 `D:\AItools`，仓库里只放脚本；
+`source /d/AItools/env.sh` 会把 `AITOOLS`、`TMP`/`TEMP`/`TMPDIR` 等指到 D 盘。
+arkcc 只依赖 **gcc + make + python + pip 包 unicorn**，本机这四样的位置是：
+
+| 用途 | 路径 |
+|------|------|
+| gcc 16.2（x86_64 + UCRT，能写中文开头路径） | `D:/AItools/msys2/msys64/ucrt64/bin/gcc.exe` |
+| GNU make 4.4.1 | `D:/AItools/msys2/msys64/usr/bin/make.exe` |
+| 门禁用 Python（venv） | `D:/AItools/venv/arkcc/Scripts/python.exe` |
+| 门禁唯一外部包 | `unicorn 2.1.4`（装在上述 venv 里） |
+
+完整一行（`TMP` 三项必须作为 make 变量给，见下）：
+
+```sh
+export PATH="/d/AItools/msys2/msys64/ucrt64/bin:/d/AItools/msys2/msys64/usr/bin:$PATH"
+make test CC=gcc PYTHON="D:/AItools/venv/arkcc/Scripts/python.exe -X utf8" \
+     ARKCC=arkcc.exe EXE=.exe \
+     TMP='D:\AItools\tmp' TEMP='D:\AItools\tmp' TMPDIR='D:\AItools\tmp'
+```
+
+两条实测出来的坑，写在这里是因为它们都表现为**看起来像代码 bug 的失败**：
+
+1. **MSYS2 的 make 会把 `TMP`/`TEMP`/`TMPDIR` 从子进程环境里摘掉**（shell 里
+   `export` 了也没用），于是 gcc 与 Python 的 `tempfile` 退回 `C:\Windows\` 并报
+   `Cannot create temporary file`。当作 make 的**命令行变量**传（上例）才会进子进程。
+2. **`make` 在 Git Bash 里看不到 `OS=Windows_NT`**，所以 `$(ARKCC)` 仍是 `arkcc` 而不是
+   `arkcc.exe`，直接 `make test` 会在 `test-stdlib` 报 "arkcc not found"。
+   显式给 `ARKCC=arkcc.exe EXE=.exe` 即可（产物名只是名字，不改变判据）。
+
+另外，门禁里 `-DARKCC_FEATURE_*=0` 的裁剪版是用 **PATH 上的 `gcc`** 现场编译的，
+所以仓库里那份 `arkcc.exe` 必须由**同一个** gcc 构建；用别的工具链（例如旧的 32 位
+MinGW）编出来的 `arkcc.exe` 会让 “OFF IS OFF 逐字节一致” 这类比对出现无意义的差异。
+换工具链后先重建 `arkcc.exe` 再跑门禁。
+
 ---
 
 ## 3. Linux 宿主
@@ -120,15 +156,22 @@ mdk/STM32H743_ArkCC/ArkCC.uvprojx
 | 宏 | 宿主 | STM32 默认 | 无 SDRAM 回退 | 它是什么 |
 |----|------|-----------|--------------|----------|
 | `ARK_POOL_SIZE` | 256 MB | 64 KB | 64 KB | bump arena（`-link` 从中切两块 link buffer） |
-| `ARK_SRC_BUF_SIZE` | 1 MB | 32 KB | 32 KB | 源文本（AEABI runtime 17.8 KB，16 KB 时实测不够） |
-| `ARK_ASM_BUF_SIZE` | 8 MB | 256 KB | 96 KB | 汇编文本（AEABI `-O0` 实测 92,259 B） |
-| `ARK_CODE_BUF_SIZE` | 4 MB | 32 KB | 32 KB | 机器码 |
-| `ARK_OBJ_BUF_SIZE` | 8 MB+16 | 16 KB | 16 KB | 单个目标文件镜像 |
+| `ARK_SRC_BUF_SIZE` | 4 MB | 32 KB | 32 KB | 源文本（AEABI runtime 17.8 KB，16 KB 时实测不够；宿主档要装下 `backend_arm.c` 的 1.49 MB） |
+| `ARK_ASM_BUF_SIZE` | 16 MB | 256 KB | 96 KB | 汇编文本（AEABI `-O0` 实测 92,259 B；x86-64 编 `backend_arm.c` 实测 11,629,818 B） |
+| `ARK_CODE_BUF_SIZE` | 24 MB | 32 KB | 32 KB | 机器码（x86-64 编 `backend_arm.c` 实测 16,885,468 B） |
+| `ARK_OBJ_BUF_SIZE` | 24 MB+2 MB | 16 KB | 16 KB | 单个目标文件镜像（= 代码 + 符号/重定位表） |
 | `ARK_LINK_BUF_SIZE` | 64 MB | 16 KB | 16 KB | 最大输入对象 / 链接输出（`arena ≥ 2×`） |
 | `RAMFS_SLOTS` × `RAMFS_SLOT_SIZE` | — | 12 × 32 KB | 2 × 16 KB | 板上 RAM 文件槽 |
 | `ARK_LINK_MAX_SYMS` / `_RELOCS` | 16384 | 512 | 128 / 128 | 链接符号/重定位表（每项 136/140 B） |
 | `PP_BUF_SIZE` | 4 MB | 64 KB | 24 KB | 预处理输出 |
 | `PP_INC_BUF` × `PP_MAX_INC_DEPTH` | 1 MB × 32 | 16 KB × 8 | 8 KB × 4 | 每层 include 缓冲 |
+
+宿主档这四项在 S135 才按实测抬上来：编译器要能编自己，而它自己的
+`src/backend/arm/backend_arm.c` 一份就占 1.49 MB 源码 / 11.6 MB 汇编文本 /
+16.9 MB 机器码。缓冲不够以前是**静默截断**（`xa_emit()` 只夹住写入、仍然计入
+`pc`），现在 x86-64 汇编器在 pass1 算出总长后直接返回 `ARK_ASM_BUF_TOO_SMALL`(-2)，
+`compiler.c` 把它报成"后端编码装不下 N 字节代码缓冲，请抬 `ARK_CODE_BUF_SIZE`"。
+目标文件的两个表（符号、重定位）以前一个字节都不检查，现在也先算长度再拒绝。
 
 三条不能乱动的硬墙：
 

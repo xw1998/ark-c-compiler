@@ -1514,7 +1514,7 @@ powershell -ExecutionPolicy Bypass -File examples\run_tests.ps1
 | `run_asm_test.ps1` | `.s/.asm` 输入路径 | 产物尺寸 + ARKOBJ2 头 + 与 armasm 黄金字节逐字节相同（28 条指令，含 `BKPT`、三操作数 `MUL`、6 条**低寄存器** extend 形式）+ 未知助记符与三寄存器 `MUL` 都必须失败 | `pass=18 fail=0` |
 | `run_tests_x86.ps1` | `x86` / `x86_64` 后端 | emit 成功、GAS 语法接受、`x86` 的真别名（`i386`/`i686`/`*-msvc`）字节等价、`x86_64` **必须不是** `x86` 的别名且产物含 64 位寄存器、三条负向对照 | `pass=85 fail=0 skip=2`（`gcc` 不在 PATH 时两项 SKIP） |
 | `tests/run_x86_64_image_tests.py` | `x86_64` 执行级 | 39 个单文件用例的 `main` 返回值 == 程序之外算出的常量（含初始化全局数组 / 字符串指针 / 静态函数指针表三个**静态绝对寻址**锚点，`sizeof` 成员数组、`sret` 拷贝、指针数组初始化三个自举期才暴露的锚点，以及 `[symbol+disp]` 的单 TU / 跨 TU 两条锚点）；三个双对象 `-c` + `-link` 跨 TU 用例；未解析符号必须被拒且不留镜像；期望值 +1 必须判 DIFF | `44 passed, 0 failed, 0 skipped`（`make test-x86-64`），详见 6.3.1 |
-| `tests/run_x86_64_selfhost.py` | `x86_64` **自举** | 编译器把自己 24 个 TU 编成对象、链成平铺镜像、在 unicorn 上跑起来，再编一份 payload，产物必须与宿主对象**逐字节**相同（长度 + fnv-1a）；同一 payload 的汇编文本另行对比，用来把差异定位到代码生成还是汇编器 | `PASS self-host: byte-identical object`（2130 B / `fnv=28c333dc`），`make test-x86-64-selfhost`，详见 [X86_64_BACKEND.md](X86_64_BACKEND.md) §7.1 |
+| `tests/run_x86_64_selfhost.py` | `x86_64` **自举** | 编译器把自己 34 个 TU 编成对象、链成平铺镜像、在 unicorn 上跑起来，再编一份 payload，产物必须与宿主对象**逐字节**相同（长度 + fnv-1a）；同一 payload 的汇编文本另行对比，用来把差异定位到代码生成还是汇编器 | `PASS self-host: byte-identical object`（2130 B / `fnv=28c333dc`），`make test-x86-64-selfhost`，详见 [X86_64_BACKEND.md](X86_64_BACKEND.md) §7.1 |
 | `run_link_test.ps1` | `-c` + `-link` 多对象 | ARKOBJ2 头、RAM 描述符、**输出不是原始对象拼接**、镜像长度 == 两对象代码长度之和、重叠必须报错且不留产物 | `pass=17 fail=0` |
 | `run_arm_exec_test.ps1` | ARM **执行级**（编译→链接→QEMU 真跑） | 向量表 SP/reset 向量合法（reset 向量必须带 Thumb 位）、两个不同负载分别返回 8 与 3、负向对照必须被拒；QEMU 缺失时 `exit 2` | `pass=13 fail=0` |
 
@@ -2292,7 +2292,7 @@ A：是的。`__packed` 指针（如 `__packed int *p`）会生成逐字节 load
 A：项目提供 `bootstrap_build.ps1` 自举脚本：用 arkcc 编译自身 24 个源文件为 `.gen.c`，再用 gcc 编译为 `.o` 并链接得到 `arkcc_bootstrap.exe`；随后可继续用 `arkcc_bootstrap.exe` 编译一次自身，形成 bootstrap13/14/15 三代稳定自举。v0.8.0 已通过完整三代自举验证。
 
 x86-64 侧另有一条**执行级**自举门禁：`make test-x86-64-selfhost`（`tests/run_x86_64_selfhost.py`）。
-它不借宿主 C 编译器：arkcc 用 `-target x86_64 -c` 把自身 24 个 TU 编成对象、`-link` 成平铺镜像，
+它不借宿主 C 编译器：arkcc 用 `-target x86_64 -c` 把自身 34 个 TU 编成对象、`-link` 成平铺镜像，
 在 unicorn 的 64 位核上跑那份**自举出来的编译器**，再让它编一份 payload；产物与宿主 arkcc 的对象
 逐字节相同（2130 字节、`fnv=28c333dc`）才算过。它同时把自举编译器生成的汇编文本与宿主 `-S` 逐行对比，
 用来区分"差异在代码生成"还是"差异在汇编器"——2026-11-12 的第 11 条静默错答案（`sizeof` 一个成员数组被折成 4）

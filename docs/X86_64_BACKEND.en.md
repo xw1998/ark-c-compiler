@@ -463,13 +463,13 @@ python tests/run_x86_64_selfhost.py --arkcc ./arkcc.exe
 
 This gate has four steps, each of which can fail independently:
 
-1. **Self-compilation**: the x86-64 arm uses `-c` to compile **24 of its own translation units**
-   (`src/*.c` minus `main.c`/`registry.c`, plus the four backends and `registry.c`); any single one
-   failing to compile is a FAIL, with no downgrade.
-2. **Link the image**: the 24 objects + `tests/selfhost/selfprobe.c` (standing in for `port/host/*`) +
+1. **Self-compilation**: the x86-64 arm uses `-c` to compile **34 of its own translation units**
+   (`src/*.c` minus `main.c`/`registry.c`, plus `src/backend/*.c`, the four backend directories and
+   `registry.c`); any single one failing to compile is a FAIL, with no downgrade.
+2. **Link the image**: the 34 objects + `tests/selfhost/selfprobe.c` (standing in for `port/host/*`) +
    `tests/selfhost/libcstub.c` (standing in for libc's memory/string/`vsnprintf` entry points; any real
    file or stream call records `g_stub_hits`, and the gate requires it to be 0) are joined with
-   `-link -v` into a roughly 6.0 MB flat image at base 0x400000.
+   `-link -v` into a roughly 26 MB flat image at base 0x400000.
 3. **Run the self-hosted compiler under unicorn**: the probe puts the payload source in
    `g_payload_src` and writes output into a RAM buffer, so the whole "read file / write file" host I/O
    is replaced — what remains is exactly **front end / optimisation / backend / assembler / object
@@ -487,14 +487,47 @@ array".
 Current measurement:
 
 ```
-self-compiled 24 translation units
-built self-host image: 6256161 bytes
+self-compiled 34 translation units
+built self-host image: 25986599 bytes
 asm  : text identical (877 lines)
 probe: ark_compile rc=0 object=2130 bytes fnv=28c333dc
 probe: libc stubs hit 0 (expected 0), unknown printf conversions 0
 host : object=2130 bytes fnv=28c333dc
 PASS self-host: byte-identical object
 ```
+
+**S135: how this gate went red, and where the root cause was** (spelled out because the first
+verdict was wrong). After the source tree grew to 34 TUs the gate went red, and what was visible was
+an image that died on its first run:
+
+```
+FAIL unicorn: Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x9f6a49
+```
+
+`0x9f6a49` minus the image base is the **RIP**, and it lands inside the image's string data (the
+bytes there are `"ovsx..."`). That looks like "it jumped into data", so the first verdict was "the
+x86-64 backend has no `--reloc-text`, so absolute addresses baked into linked objects are never
+patched". **That verdict was wrong.** The real cause sits earlier: `ARK_CODE_BUF_SIZE` was still
+4 MB, while the x86-64 encoding of `src/backend/arm/backend_arm.c` alone is 16,885,468 bytes.
+`xa_emit()` only suppressed the *store* once the buffer was full but still incremented `pc`, so the
+assembler returned a length far past the buffer; the object writer then reported "object output too
+large for buffer", but by then the 12.9 MB beyond the 4 MB had never been written into `g_code` —
+a silent truncation. The fix is not `--reloc-text`:
+
+- the silent truncation in `xa_emit()` became a decidable refusal: `x86_assemble_mode()` returns
+  `ARK_ASM_BUF_TOO_SMALL` (-2) as soon as pass1 knows the total, and the three call sites in
+  `compiler.c` report "the backend's encoding does not fit the N-byte code buffer, raise
+  `ARK_CODE_BUF_SIZE` and rebuild";
+- the host profile was raised against measurements to 4 MB source / 16 MB assembly / 24 MB machine
+  code / object = code + 2 MB (see [BUILD.en.md](BUILD.en.md) §5);
+- before S135 the object writer checked **nothing at all** for the symbol and relocation tables; it
+  now sizes them and refuses.
+
+One false warning went away with it: `-link` used to print, for x86-64 too, "carry no --reloc-text
+sites ... the linker cannot check the absolute addresses baked into them". But an x86-64 `-c` object
+exports every absolute address it bakes as an `X86_RELOC_SELF_BASE` relocation, so the linker **does**
+rewrite them; the sentence was a false alarm for this ISA (RV32 already skipped it because every RV32
+reference is PC-relative). `is_x64_link` now skips it too.
 
 **What this gate proves and does not prove** (anything less would be an overstatement):
 

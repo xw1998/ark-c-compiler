@@ -45,6 +45,46 @@ The Python steps use `$(PYTHON)`, default `python`. If your shell exports a
 `PYTHONPATH`/`PYTHONHOME` that breaks the interpreter, pass
 `make PYTHON="C:/.../python.exe -X utf8"`.
 
+### 2.1 This machine's toolchain (`D:\AItools`, nothing on C:)
+
+Every tool, SDK and compiler lives under `D:\AItools`; the repository only
+holds scripts. `source /d/AItools/env.sh` points `AITOOLS` and
+`TMP`/`TEMP`/`TMPDIR` at D:. arkcc needs **gcc + make + python + the pip
+package unicorn**; on this machine they are:
+
+| Use | Path |
+|-----|------|
+| gcc 16.2 (x86_64 + UCRT, handles non-ASCII paths) | `D:/AItools/msys2/msys64/ucrt64/bin/gcc.exe` |
+| GNU make 4.4.1 | `D:/AItools/msys2/msys64/usr/bin/make.exe` |
+| gate Python (venv) | `D:/AItools/venv/arkcc/Scripts/python.exe` |
+| the only external package | `unicorn 2.1.4` (in that venv) |
+
+The one-liner (`TMP` et al. must be make variables, see below):
+
+```sh
+export PATH="/d/AItools/msys2/msys64/ucrt64/bin:/d/AItools/msys2/msys64/usr/bin:$PATH"
+make test CC=gcc PYTHON="D:/AItools/venv/arkcc/Scripts/python.exe -X utf8" \
+     ARKCC=arkcc.exe EXE=.exe \
+     TMP='D:\AItools\tmp' TEMP='D:\AItools\tmp' TMPDIR='D:\AItools\tmp'
+```
+
+Two measured traps, written down because both look like code bugs:
+
+1. **MSYS2's make drops `TMP`/`TEMP`/`TMPDIR` from child environments** (exporting
+them in the shell does nothing), so gcc and Python's `tempfile` fall back to
+`C:\Windows\` and fail with `Cannot create temporary file`. Passing them as make
+**command-line variables** (as above) is what puts them back in the children.
+2. **`make` does not see `OS=Windows_NT` under Git Bash**, so `$(ARKCC)` stays
+`arkcc` instead of `arkcc.exe` and a plain `make test` stops at `test-stdlib`
+with "arkcc not found". Give `ARKCC=arkcc.exe EXE=.exe` explicitly (the name
+does not change any assertion).
+
+Also: the cropped builds (`-DARKCC_FEATURE_*=0`) are compiled on the spot with
+the `gcc` found on PATH, so the checked-in `arkcc.exe` must come from the **same**
+gcc. A binary from another toolchain (an old 32-bit MinGW, say) makes byte-level
+comparisons such as "OFF IS OFF, byte-identical" differ for no good reason.
+Rebuild `arkcc.exe` after changing toolchains, then run the gates.
+
 ---
 
 ## 3. Linux host
@@ -134,15 +174,25 @@ STM32 profile default, and the no-SDRAM fallback (the one the gate uses).
 | Macro | Host | STM32 default | No-SDRAM fallback | What it is |
 |-------|------|---------------|-------------------|------------|
 | `ARK_POOL_SIZE` | 256 MB | 64 KB | 64 KB | bump arena (`-link` carves two link buffers from it) |
-| `ARK_SRC_BUF_SIZE` | 1 MB | 32 KB | 32 KB | source text (AEABI runtime is 17.8 KB; 16 KB measured short) |
-| `ARK_ASM_BUF_SIZE` | 8 MB | 256 KB | 96 KB | assembler text (AEABI `-O0` measured 92,259 B) |
-| `ARK_CODE_BUF_SIZE` | 4 MB | 32 KB | 32 KB | machine code |
-| `ARK_OBJ_BUF_SIZE` | 8 MB+16 | 16 KB | 16 KB | one object image |
+| `ARK_SRC_BUF_SIZE` | 4 MB | 32 KB | 32 KB | source text (AEABI runtime is 17.8 KB; 16 KB measured short; the host profile has to hold `backend_arm.c` at 1.49 MB) |
+| `ARK_ASM_BUF_SIZE` | 16 MB | 256 KB | 96 KB | assembler text (AEABI `-O0` measured 92,259 B; x86-64 on `backend_arm.c` measured 11,629,818 B) |
+| `ARK_CODE_BUF_SIZE` | 24 MB | 32 KB | 32 KB | machine code (x86-64 on `backend_arm.c` measured 16,885,468 B) |
+| `ARK_OBJ_BUF_SIZE` | 24 MB + 2 MB | 16 KB | 16 KB | one object image (code + symbol/relocation tables) |
 | `ARK_LINK_BUF_SIZE` | 64 MB | 16 KB | 16 KB | largest input object / linked image (`arena >= 2x`) |
 | `RAMFS_SLOTS` x `RAMFS_SLOT_SIZE` | -- | 12 x 32 KB | 2 x 16 KB | on-board RAM file slots |
 | `ARK_LINK_MAX_SYMS` / `_RELOCS` | 16384 | 512 | 128 / 128 | link symbol/relocation tables (136/140 B per entry) |
 | `PP_BUF_SIZE` | 4 MB | 64 KB | 24 KB | preprocessed output |
 | `PP_INC_BUF` x `PP_MAX_INC_DEPTH` | 1 MB x 32 | 16 KB x 8 | 8 KB x 4 | per-include buffer |
+
+The four host sizes were raised in S135 against measurements, not guesses: the
+compiler has to compile itself, and its own `src/backend/arm/backend_arm.c` is
+1.49 MB of source, 11.6 MB of assembly text and 16.9 MB of machine code. A short
+buffer used to **truncate silently** (`xa_emit()` only suppressed the store but
+still counted `pc`); the x86-64 assembler now returns `ARK_ASM_BUF_TOO_SMALL`
+(-2) right after pass1 knows the size, and `compiler.c` reports it as "the
+backend's encoding does not fit the N-byte code buffer, raise
+`ARK_CODE_BUF_SIZE`". The object writer's symbol and relocation tables were not
+checked at all and are now sized and refused before a byte is appended.
 
 Three walls that must not be lowered:
 

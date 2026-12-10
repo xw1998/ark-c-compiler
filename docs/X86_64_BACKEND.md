@@ -423,11 +423,11 @@ python tests/run_x86_64_selfhost.py --arkcc ./arkcc.exe
 
 这条门禁走的是四步，每一步都能独立失败：
 
-1. **自编译**：x86-64 臂用 `-c` 把 **27 个自源 TU**（`src/*.c` 去掉 `main.c`/`registry.c`
-   再加四个后端与 `registry.c`）编成对象；任何一份编不过就 FAIL，不降级。
-2. **链接镜像**：24 个对象 + `tests/selfhost/selfprobe.c`（顶替 `port/host/*`）+ 
+1. **自编译**：x86-64 臂用 `-c` 把 **34 个自源 TU**（`src/*.c` 去掉 `main.c`/`registry.c`，
+   加 `src/backend/*.c`、四个后端目录与 `registry.c`）编成对象；任何一份编不过就 FAIL，不降级。
+2. **链接镜像**：34 个对象 + `tests/selfhost/selfprobe.c`（顶替 `port/host/*`）+ 
    `tests/selfhost/libcstub.c`（顶替 libc 的内存/字符串/`vsnprintf` 入口；任何真正的
-文件或流调用都会记 `g_stub_hits`，而门禁要求它是 0）用 `-link -v` 拼成约 6.0 MB 平铺镜像，
+文件或流调用都会记 `g_stub_hits`，而门禁要求它是 0）用 `-link -v` 拼成约 26 MB 平铺镜像，
    基址 0x400000。
 3. **在 unicorn 上跑自举编译器**：探针把 payload 源码放在 `g_payload_src`、输出写进
    RAM 缓冲，所以整条"读文件/写文件"的宿主 I/O 都被替换掉了——留下的正是
@@ -443,14 +443,42 @@ python tests/run_x86_64_selfhost.py --arkcc ./arkcc.exe
 当前实测：
 
 ```
-self-compiled 24 translation units
-built self-host image: 6256161 bytes
+self-compiled 34 translation units
+built self-host image: 25986599 bytes
 asm  : text identical (877 lines)
 probe: ark_compile rc=0 object=2130 bytes fnv=28c333dc
 probe: libc stubs hit 0 (expected 0), unknown printf conversions 0
 host : object=2130 bytes fnv=28c333dc
 PASS self-host: byte-identical object
 ```
+
+**S135：这条门禁是怎么红的、根因在哪**（写清楚，因为第一版判词是错的）。源树长到 34 个
+TU 之后门禁变红，当时看到的是镜像跑起来就死：
+
+```
+FAIL unicorn: Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x9f6a49
+```
+
+`0x9f6a49` 减掉镜像基址是 **RIP**，落在镜像的字符串数据里（那里字节是 `"ovsx…"`），
+看起来像"跳进了数据"，于是当时判成"x86-64 后端缺 `--reloc-text`，链接后的绝对地址没有
+人补丁"。**那个判词是错的。** 真正的原因在更前面：`ARK_CODE_BUF_SIZE` 还是 4 MB，而
+x86-64 编 `src/backend/arm/backend_arm.c` 一份就要 16,885,468 字节机器码。`xa_emit()`
+只夹住"写不写"，**仍然把 `pc` 加一**，于是汇编器回了一个远大于缓冲区的长度，对象写出时
+`code_len + ol > sizeof(obj_buf)` 报 "object output too large for buffer" —— 但在此之前，
+4 MB 之外的 12.9 MB 根本没有被写进 `g_code`（静默截断）。修法不是加 `--reloc-text`：
+
+- `xa_emit()` 的静默截断改成**可判定的拒绝**：`x86_assemble_mode()` 在 pass1 算出总长后
+  立刻 `if (a.pc > cap) return ARK_ASM_BUF_TOO_SMALL;`（-2），`compiler.c` 三个调用点把它
+  报成"后端编码装不下 N 字节代码缓冲，请抬 `ARK_CODE_BUF_SIZE` 并重建"。
+- 宿主档按实测抬到 4 MB 源码 / 16 MB 汇编 / 24 MB 机器码 / 目标 = 机器码 + 2 MB
+  （见 [BUILD.md](BUILD.md) §5）。
+- 对象写在 S135 之前**对符号表和重定位表一个字节都不检查**，现在先算长度再拒绝。
+
+顺带纠掉一条假警告：`-link` 以前对 x86-64 也会打
+"carry no --reloc-text sites ... the linker cannot check the absolute addresses baked into them"，
+但 x86-64 的 `-c` 对象把每一处烘焙进来的绝对地址都导出成 `X86_RELOC_SELF_BASE`，链接器
+**确实**会改写它们，所以这句话对 x86-64 是假警报（RV32 本来就跳过，理由是全部 PC 相对）。
+现在 `is_x64_link` 也跳过。
 
 **这条门禁证明了什么、没证明什么**（不写清楚就等于夸大）：
 

@@ -5632,6 +5632,15 @@ static int x86_assemble_mode(const char *asm_text, unsigned char *out, int cap, 
     a.mode64 = mode64;
     a.obj = g_x86_obj_mode ? 1 : 0;
     pass1_x(&a);
+    /* pass1 already knows the exact byte count, so the capacity check belongs
+     * here, before pass2 writes anything.  xa_emit() suppresses the store once
+     * pc reaches out_cap but still counts the byte, so an overflow used to come
+     * back as a length far past the end of the caller's buffer; the driver then
+     * wrote a body that was silently cut at the buffer end (measured: the
+     * 16,885,468-byte encoding of backend_arm.c against a 4 MB g_code).
+     * -2 says "the buffer is too small", which the driver reports with a
+     * different message than a bad instruction. */
+    if (a.pc > cap) return ARK_ASM_BUF_TOO_SMALL;
     pass2_x(&a);
     resolve_refs_x(&a);
     x86_save_syms(&a);

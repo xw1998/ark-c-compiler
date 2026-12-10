@@ -28,13 +28,20 @@ struct LinkContext {
 #define ARK_ABI_SYSV 0
 #define ARK_ABI_MSVC 1
 
+/* assemble() refuses with this, instead of writing a truncated body, when the
+ * encoding is larger than the caller's buffer (raise ARK_CODE_BUF_SIZE). */
+#define ARK_ASM_BUF_TOO_SMALL  (-2)
+
 typedef struct ArkBackend {
     const char *name;            /* "arm", "x86_64", "riscv32", "c" */
     const char *triple;          /* description string */
     int  pointer_size;           /* bytes */
     /* IR -> text assembly. Returns bytes written (excluding terminating NUL); -1 on failure. */
     int  (*emit_asm)(IrProgram *m, char *out, int cap);
-    /* Text assembly -> machine code. Returns -1 on failure. */
+    /* Text assembly -> machine code. Returns the byte count, -1 on a bad
+     * instruction, or ARK_ASM_BUF_TOO_SMALL when the encoding does not fit
+     * `cap`.  The assembler must not truncate: a short body written out as if
+     * it were complete is a wrong image from a build that printed nothing. */
     int  (*assemble)(const char *asm_text, unsigned char *out, int cap);
     /* Linker relocation. Returns -1 on failure. */
     int  (*link)(unsigned char *code, int size, struct LinkContext *lc);

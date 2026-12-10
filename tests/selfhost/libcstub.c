@@ -363,6 +363,61 @@ double strtod(const char *s, char **endp) {
     }
 }
 
+/* --- string scanning the parser asks for ----------------------------- */
+
+/* `preproc.c` and `main.c` scan include paths and option text with strrchr,
+ * and the option readers go through strtol / strtoul.  All three are plain
+ * C, so the stub can be the real thing instead of a shout. */
+char *strrchr(const char *s, int c) {
+    const char *last = 0;
+    for (;;) {
+        if (*s == (char)c) last = s;
+        if (!*s) break;
+        s++;
+    }
+    return (char *)last;
+}
+
+unsigned long strtoul(const char *s, char **endp, int base) {
+    const char *p = s;
+    unsigned long v = 0;
+    int any = 0;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (*p == '+') p++;
+    else if (*p == '-') p++;            /* magnitude only, like C's strtoul */
+    if ((base == 0 || base == 16) && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+        p += 2;
+        base = 16;
+    } else if (base == 0) {
+        base = (p[0] == '0') ? 8 : 10;
+    }
+    for (;;) {
+        int d;
+        char c = *p;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (c >= 'a' && c <= 'z') d = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'Z') d = c - 'A' + 10;
+        else break;
+        if (d >= base) break;
+        v = v * (unsigned long)base + (unsigned long)d;
+        any = 1;
+        p++;
+    }
+    if (endp) *endp = (char *)(any ? p : s);
+    return v;
+}
+
+long strtol(const char *s, char **endp, int base) {
+    const char *p = s;
+    int neg = 0;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (*p == '+' || *p == '-') { neg = (*p == '-'); }
+    {
+        unsigned long v = strtoul(s, endp, base);
+        return neg ? -(long)v : (long)v;
+    }
+}
+
 /* --- no environment, no heap ----------------------------------------- */
 
 /* A flat image has no environment block and no allocator; NULL / no-op are
@@ -372,20 +427,49 @@ char *getenv(const char *name) { (void)name; return 0; }
 static unsigned char g_heap[1 << 20];
 static unsigned int g_heap_used = 0;
 
+/* Each block carries its own 16-byte header so realloc() can be honest on a
+ * flat heap: the header holds the requested size, and the payload keeps the
+ * same 16-byte alignment the bare bump allocator gave it. */
 void *malloc(size_t n) {
-    unsigned int want = (n + 15u) & ~15u;
+    unsigned int want = (unsigned int)((n + 16u + 15u) & ~15u);
+    unsigned char *base;
+    if ((size_t)want < n) { g_stub_hits++; return 0; }   /* n near SIZE_MAX */
     if (g_heap_used + want > sizeof(g_heap)) {
         g_stub_hits++;
         return 0;
     }
-    {
-        void *p = &g_heap[g_heap_used];
-        g_heap_used += want;
-        return p;
-    }
+    base = &g_heap[g_heap_used];
+    *(unsigned int *)base = (unsigned int)n;
+    g_heap_used += want;
+    return base + 16;
+}
+
+void *realloc(void *old, size_t n) {
+    unsigned int oldn;
+    void *p;
+    if (!old) return malloc(n);
+    if (n == 0) return 0;               /* free() drops nothing, so nothing to do */
+    oldn = *(unsigned int *)((unsigned char *)old - 16);
+    p = malloc(n);
+    if (!p) return 0;                   /* malloc already counted the miss */
+    return memcpy(p, old, (size_t)oldn < n ? (size_t)oldn : n);
 }
 
 void free(void *p) { (void)p; }
+
+/* The allocator above is flat (free() drops nothing), so calloc is
+ * malloc+memset and nothing more.  `src/backend/arm/backend_arm.c`
+ * calls calloc in its data-flow passes, which is why the stub has to
+ * exist: the image would otherwise fail to link with 30 unresolved
+ * `calloc` references. */
+void *calloc(size_t n, size_t sz) {
+    size_t total = n * sz;
+    void *p;
+    if (sz != 0 && total / sz != n) { g_stub_hits++; return 0; }
+    p = malloc(total);
+    if (!p) return 0;           /* malloc already counted the miss */
+    return memset(p, 0, total);
+}
 
 /* --- shouted stubs --------------------------------------------------- */
 
