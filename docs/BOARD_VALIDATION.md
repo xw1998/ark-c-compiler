@@ -207,7 +207,7 @@ app.bin: Error: unresolved symbol "nope"
 
 ```bash
 # 1) 宿主：编译器本体 + 全部门禁
-export PATH="/d/mingw/MinGW/bin:$PATH"
+export PATH="/d/AItools/msys2/msys64/ucrt64/bin:/d/AItools/msys2/msys64/usr/bin:$PATH"   # 见 BUILD §2.1
 env -u PYTHONPATH -u PYTHONHOME make PYTHON="<python>" test
 
 # 2) 固件：编译 + 烧录（UV4 批处理，-j0 让 warning 不算失败）

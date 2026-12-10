@@ -98,7 +98,7 @@ make test PYTHON=python3
 开发机（Windows / Git Bash）上的等价命令：
 
 ```sh
-export PATH="/d/mingw/MinGW/bin:$PATH"
+export PATH="/d/AItools/msys2/msys64/ucrt64/bin:/d/AItools/msys2/msys64/usr/bin:$PATH"   # 见 BUILD §2.1
 make test PYTHON="C:/Users/<you>/AppData/Local/Programs/Python/Python310/python.exe"
 ```
 

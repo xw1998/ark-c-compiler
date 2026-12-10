@@ -12,7 +12,7 @@
 
 | 目标 | 命令 | 工具链 | 产物 |
 |------|------|--------|------|
-| Windows 宿主 | `make` | MinGW gcc | `arkcc.exe` |
+| Windows 宿主 | `make` | UCRT64 gcc 16.2（§2.1） | `arkcc.exe` |
 | Linux 宿主 | `make CC=gcc` | 系统 gcc | `arkcc` |
 | H743 独立镜像（无 SDRAM） | `make stm32-check` | armclang + armlink | 体积/内存核算 |
 | H743 板级固件 | Keil `mdk/STM32H743_ArkCC/ArkCC.uvprojx` | ARM Compiler 6 | `.hex` |
@@ -26,7 +26,7 @@
 ## 2. Windows 宿主
 
 ```sh
-export PATH="/d/mingw/MinGW/bin:$PATH"
+export PATH="/d/AItools/msys2/msys64/ucrt64/bin:/d/AItools/msys2/msys64/usr/bin:$PATH"   # 见 BUILD §2.1
 make -j4
 ./arkcc.exe examples/hello.c -target arm -S -o hello.s
 ```
@@ -35,7 +35,7 @@ make -j4
 其余部分与 POSIX 完全一致。门禁：
 
 ```sh
-make test          # 四十余组，最后一个是 test-live
+make test          # 95 个门禁目标，最后一个是 test-optcombo
 ```
 
 `make` 与 `make test` 里的 Python 步骤用 `$(PYTHON)`，默认 `python`；
@@ -317,7 +317,7 @@ HAL TU），共享旗标集先"按名剔除"——裁切构建拒绝的旗标在
 
 | 平台 | 怎么验的 | 状态 |
 | --- | --- | --- |
-| Windows 宿主（MinGW gcc） | `make` + 四十余组门禁 + 95 TU 对拍 | **已验** |
+| Windows 宿主（UCRT64 gcc 16.2，见 §2.1） | `make` + 95 个门禁目标 + 95 TU 对拍 | **已验**（2026-12-10 全量退出码 0，仅 conv_strtod 跳过） |
 | STM32H743（armclang + armlink + 真实 scatter） | `make stm32-check`，sram / sdram 两种布局 | **已验**（§4） |
 | Linux 宿主 | 本机没有可用的 Linux 环境（WSL 无发行版、无 clang/docker/`arm-none-eabi-gcc`） | **未验**，只做了 §3 的三条静态核对 |
 

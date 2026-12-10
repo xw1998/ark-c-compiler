@@ -223,7 +223,7 @@ program would jump into the vector table.
 
 ```bash
 # 1) host: the compiler itself plus every gate
-export PATH="/d/mingw/MinGW/bin:$PATH"
+export PATH="/d/AItools/msys2/msys64/ucrt64/bin:/d/AItools/msys2/msys64/usr/bin:$PATH"   # see BUILD §2.1
 env -u PYTHONPATH -u PYTHONHOME make PYTHON="<python>" test
 
 # 2) firmware: build + flash (UV4 batch; -j0 keeps warnings from failing the build)

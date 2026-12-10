@@ -109,7 +109,7 @@ make test PYTHON=python3
 The equivalent on a developer machine (Windows / Git Bash):
 
 ```sh
-export PATH="/d/mingw/MinGW/bin:$PATH"
+export PATH="/d/AItools/msys2/msys64/ucrt64/bin:/d/AItools/msys2/msys64/usr/bin:$PATH"   # see BUILD §2.1
 make test PYTHON="C:/Users/<you>/AppData/Local/Programs/Python/Python310/python.exe"
 ```
 
