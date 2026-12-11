@@ -392,6 +392,17 @@
 #   define ARKCC_FEATURE_OPT_GBASE 1
 # endif
 #endif
+/* ARKCC_FEATURE_OPT_UBFX: -fopt-ubfx, S142 -- `(x & M) >> n`, an AND
+ * that keeps a contiguous run of bits and a logical shift that brings
+ * it down to bit 0, becomes one UBFX.  Off by default; the crop follows
+ * the other value-form switches onto the STM32 profile. */
+#ifndef ARKCC_FEATURE_OPT_UBFX
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN
+#   define ARKCC_FEATURE_OPT_UBFX 0   板上裁掉：只在宿主/交叉编译用
+# else
+#   define ARKCC_FEATURE_OPT_UBFX 1
+# endif
+#endif
 /* ARKCC_FEATURE_OPT_DEADINS: -fopt-deadins, S13 block-local dead code --
  * delete a dead register write and a CMP/CMN/TST/TEQ whose flags nothing in
  * the same block reads (docs/EXPR_MODEL.md section 14.2).  Same tables as

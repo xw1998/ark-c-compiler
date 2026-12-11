@@ -6770,6 +6770,82 @@ static int rme_pow2_shift(int c, int *sh) {
     *sh = k;
     return 1;
 }
+/* S142: `(x & M) >> n` is a bit-field extract when M's set bits are one
+ * contiguous run that starts exactly at bit n.  Returns 1 and the field width
+ * when so; the width is what UBFX's `#width` field takes (1..32). */
+static int rme_ubfx_width(unsigned m, int n, int *pw) {
+    unsigned long long mm = m;
+    int w = 0;
+    if (n < 0 || n > 31) return 0;
+    if (m == 0u) return 0;
+    if (mm & ((1ull << n) - 1ull)) return 0;      /* bits below n must be clear */
+    mm >>= n;
+    if ((mm & (mm + 1ull)) != 0ull) return 0;     /* one run of ones from bit 0 */
+    while (mm) { w++; mm >>= 1; }
+    if (w < 1 || n + w > 32) return 0;
+    *pw = w;
+    return 1;
+}
+/* S142: -fopt-ubfx.  `(x & M) >> n` is one UBFX.  The rewrite runs before
+ * liveness: the shift is pointed straight at x and marked (its width lands in
+ * `val`, which RM_ALU otherwise leaves at 0), and the AND is turned into a
+ * NOP so its result never becomes a live range -- its register disappears and
+ * the M constant dies with the only reader it had.  The shift amount stays a
+ * normal immediate that the constant fold then folds like any other.  Only a
+ * single-use AND result and a single-use M qualify: if either is read anywhere
+ * else the value still has to exist. */
+static void rme_ubfx_pass(RInst *ins, int n, int nv) {
+    int *use, *kid, i, j, w;
+    if (n <= 0 || nv <= 0) return;
+    use = (int *)calloc((size_t)nv, sizeof(int));
+    kid = (int *)malloc((size_t)nv * sizeof(int));
+    if (!use || !kid) { free(use); free(kid); return; }
+    for (i = 0; i < nv; i++) { use[i] = 0; kid[i] = -1; }
+    for (i = 0; i < n; i++) {
+        const RInst *r = &ins[i];
+        if (r->op == RM_NOP) continue;
+        if (r->defs_dst && r->dst >= 0 && r->dst < nv) {
+            if (kid[r->dst] < 0) kid[r->dst] = i;
+            else kid[r->dst] = -2;   /* more than one definition */
+        }
+        for (j = 0; j < r->nsrc && j < 2; j++)
+            if (r->src[j] >= 0 && r->src[j] < nv) use[r->src[j]]++;
+        if (r->args)
+            for (j = 0; j < r->nargs; j++)
+                if (r->args[j] >= 0 && r->args[j] < nv) use[r->args[j]]++;
+    }
+    for (i = 0; i < n; i++) {
+        RInst *r = &ins[i];
+        int andi, mv, nsh, ash;
+        if (r->op != RM_ALU || (int)(r->aux & ~0x100) != (int)TOK_SHR) continue;
+        if (!(r->aux & 0x100)) continue;                /* logical shift only */
+        if (r->src[0] < 0 || r->src[0] >= nv || use[r->src[0]] != 1) continue;
+        andi = kid[r->src[0]];
+        if (andi < 0 || andi >= n || ins[andi].op != RM_ALU) continue;
+        if ((int)(ins[andi].aux & ~0x100) != (int)TOK_BAND) continue;
+        if (ins[andi].src[0] == ins[andi].dst) continue;  /* in-place: no op */
+        if (ins[andi].nsrc < 2) continue;
+        mv = r->src[1];                                  /* shift amount */
+        if (mv < 0 || mv >= nv || use[mv] != 1 || kid[mv] < 0) continue;
+        if (ins[kid[mv]].op != RM_MOVI) continue;
+        nsh = (int)ins[kid[mv]].val;
+        mv = ins[andi].src[1];                           /* the mask */
+        if (mv < 0 || mv >= nv || use[mv] != 1 || kid[mv] < 0) continue;
+        if (ins[kid[mv]].op != RM_MOVI) continue;
+        ash = (int)ins[kid[mv]].val;
+        if (!rme_ubfx_width((unsigned)ash, nsh, &w)) continue;
+        r->src[0] = ins[andi].src[0];                    /* read x at the shift */
+        r->val = (long long)w;                           /* width, seen at emit */
+        ins[andi].op = RM_NOP;
+        ins[andi].defs_dst = 0;
+        ins[andi].nsrc = 0;
+        ins[andi].args = 0;
+        ins[andi].nargs = 0;
+        use[ins[andi].dst] = 0;
+    }
+    free(use);
+    free(kid);
+}
 /* S92: drop pure definitions nobody reads.
  *
  * A fold that rewrites the one instruction reading an address leaves the
@@ -9083,6 +9159,11 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
         rme_addrkeep(&F, f->name);
     }
 #endif
+#if ARKCC_FEATURE_OPT_UBFX
+    /* S142: rewrite (x & M) >> n to UBFX before the live ranges exist, so
+     * the AND leaves no register behind and M keeps no live range. */
+    if (g_config.enable_opt_ubfx) rme_ubfx_pass(ins, n, nv);
+#endif
     F.W = (nv + 63) / 64;
     if (F.W < 1) F.W = 1;
     if (rme_liveness(&F) != 0) goto done;
@@ -9482,6 +9563,25 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
                 break;
             }
             d = rme_def_reg(&F, r->dst);
+#if ARKCC_FEATURE_OPT_UBFX
+            /* S142: the marked shift is a bit-field extract rewritten to
+             * UBFX before liveness; `val` carries the field width. */
+            if (g_config.enable_opt_ubfx && r->val > 0 &&
+                tok == (int)TOK_SHR && (r->aux & 0x100)) {
+                int nsh;
+                if (rme_foldable_const(kid, kuse, kisconst, kval, nv,
+                                       r->src[1], &nsh)) {
+                    a = rme_use_reg(&F, &tb, r->src[0], 2);
+                    if (a >= 0) {
+                        snprintf(t, sizeof t, "    UBFX r%d, r%d, #%d, #%d\n",
+                                 d, a, nsh, (int)r->val);
+                        asmbuf_puts(&tb, t);
+                        rme_store_dst(&F, &tb, r->dst, d);
+                    }
+                    break;
+                }
+            }
+#endif
 #if ARKCC_FEATURE_OPT_STRENGTH
             /* S140: the multiply by a power of two that constprep just turned
              * into a shift -- `x * 2^k` = `x << k`, exact in 32 bits. */
@@ -29699,6 +29799,10 @@ static void pass1_a(ArmAsm *a) {
                 pc += add_branch_a(a, pc, bcond, bname) ? 2 : 4;
             }
 #endif
+            else if (strieq_a(first, "UBFX")) {
+                /* UBFX (S142) is always the 32-bit T1 form: 4 bytes. */
+                pc += 4;
+            }
             else {
                 pc += op_size_a(first);
             }
@@ -31013,6 +31117,34 @@ static void pass2_a(ArmAsm *a) {
             } else {
                 out16(a, 0xF380u | (unsigned)(rd & 0xF));
                 out16(a, 0x8800u | (unsigned)sysm);
+            }
+        }
+        else if (strieq_a(first, "UBFX")) {
+            /* UBFX Rd, Rn, #lsb, #width.  S142's `(x & M) >> n` rewrite emits
+             * this, so it has to assemble with --asm-extra off (the same rule
+             * as MRS/MSR: the compiler must assemble its own output).  T1:
+             *   1111 0011 1100 Rn 0 imm3 Rd imm2 width-1 */
+            int rd = parse_reg_a(&p);
+            int rn, lsb = -1, width = -1;
+            eat_comma_a(&p);
+            rn = parse_reg_a(&p);
+            eat_comma_a(&p);
+            if (*p == '#') lsb = parse_imm_a(&p);
+            eat_comma_a(&p);
+            if (*p == '#') width = parse_imm_a(&p);
+            if (rd < 0 || rn < 0 || lsb < 0 || lsb > 31 ||
+                width < 1 || width > 32) {
+                diag_tool(DIAG_SEV_ERROR, "arkcc",
+                          "UBFX wants Rd, Rn, #lsb (0-31), #width (1-32)",
+                          0,0,0,0,0,0);
+                a->hard_errors++;
+                out16(a, 0xBF00); out16(a, 0xBF00);
+            } else {
+                out16(a, 0xF3C0u | (unsigned)(rn & 0xF));
+                out16(a, (unsigned)(((lsb >> 2) & 7) << 12) |
+                          (unsigned)((rd & 0xF) << 8) |
+                          (unsigned)((lsb & 3) << 6) |
+                          (unsigned)((width - 1) & 0x1F));
             }
         }
 #if ARKCC_FEATURE_ASM_EXTRA

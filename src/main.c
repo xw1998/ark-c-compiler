@@ -656,6 +656,14 @@ int main(int argc, char **argv) {
             return 1;
         }
 #endif
+#if !ARKCC_FEATURE_OPT_UBFX
+        else if (strcmp(a, "-fopt-ubfx") == 0) {
+            fprintf(stderr,
+                    "Fatal error: C3900U: -fopt-ubfx is not compiled into "
+                    "this build (rebuild with -DARKCC_FEATURE_OPT_UBFX=1)\n");
+            return 1;
+        }
+#endif
 #if !ARKCC_FEATURE_OPT_STACKFRAME
         else if (strcmp(a, "-fopt-stackframe") == 0) {
             fprintf(stderr,
