@@ -6167,6 +6167,16 @@ static int g_rm_text = 0;
 static void emit_sp_adjust(AsmBuffer *b, int amount, int is_sub);
 static void emit_gvar_addr32(AsmBuffer *b, int rd, const char *name);
 
+/* S141 (-fopt-gbase): deciding on a data-section base needs the same symbol
+ * table the text emitter reads, the base itself needs the same 32-bit
+ * materialiser, and the window question needs the .data/.bss bounds -- all
+ * three are defined at the bottom of the file with the rest of the
+ * global-object machinery. */
+static int  gvar_kind(const char *name, unsigned *addr, int *size);
+static int  addr_in_own_data(unsigned addr);
+static void emit_mov_addr32(AsmBuffer *b, int rd, unsigned addr, int marked);
+static int  gbase_window_ok(unsigned addr);
+
 /* ============ 0.9.3 alpha-5: the register-machine emitter (-fopt-rmemit) ==
  *
  * Sections 55-72 measured the problem and priced the answer: the stack machine
@@ -6390,6 +6400,44 @@ static int rme_used_mask(const RmeFn *F) {
     for (i = 0; i < F->nv; i++)
         if (F->reg[i] >= 0) m |= 1 << F->reg[i];
     return m;
+}
+
+/* S141: -fopt-gbase keeps one data base in a pool register the allocation did
+ * not use, so every mask that decides what rme_prologue/rme_epilogue save has
+ * to include it: the base is a callee-saved register this function clobbers,
+ * and the first thing the callee may do is call.  g_gb_reg stays -1 for every
+ * function the pass did not fire on, and then the other two are never read. */
+static int g_gb_reg  = -1;      /* the base register itself */
+static int g_gb_slot = -1;      /* its index in F->pool */
+static unsigned g_gb_base = 0;  /* the address it holds */
+
+static int rme_used_mask_gb(const RmeFn *F) {
+    int m = rme_used_mask(F);
+    if (g_gb_reg >= 0) m |= 1 << g_gb_slot;
+    return m;
+}
+
+/* The address a value-form instruction touches, when -fopt-gbase may fold it
+ * onto the base: a global this unit defines, inside this unit's own data
+ * window, so the offset to the base is a compile-time constant and the linker
+ * moves both by the same delta.  Everything else -- an external symbol, a
+ * __at object in a custom section, an address the allocator rematerialises
+ * instead of homing -- reports 0 and keeps the old sequence. */
+static int rme_gb_use(const RInst *r, const RmeFn *F, unsigned *addr) {
+    const char *nm = 0;
+    unsigned a = 0;
+    int sz = 4;
+    if (r->op == RM_LOADSYM) nm = r->name;
+    else if (r->op == RM_STORE && r->name) nm = r->name;
+    else if (r->op == RM_LEASYMBOL) {
+        if (r->dst >= 0 && r->dst < F->nv && F->spill[r->dst] == -2) return 0;
+        nm = r->name;
+    }
+    if (!nm) return 0;
+    if (gvar_kind(nm, &a, &sz) != 1) return 0;
+    if (!addr_in_own_data(a)) return 0;
+    *addr = a;
+    return 1;
 }
 
 /* PUSH/POP of exactly the registers in use.  `lr` stands in for `pc` between
@@ -9124,12 +9172,64 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
     F.frame = (local_size + 4 * nspill + 7) & ~7;
     if (F.frame > 4000) goto done;
 
+    /* S141: -fopt-gbase.  A function whose globals of this unit's data window
+     * pay back the setup (two accesses and at least three saved
+     * instructions) materialises one base -- a pool register the
+     * allocation left free -- and then reaches every one of them by a 12-bit
+     * offset, instead of paying a MOVW/MOVT pair per access.  The base is
+     * callee-saved and pushed with the rest of the used set, so it survives
+     * the calls the function makes; that is the whole point of the pass. */
+    g_gb_reg = -1;
+    g_gb_slot = -1;
+    g_gb_base = 0;
+#if ARKCC_FEATURE_OPT_GBASE
+    if (g_config.enable_opt_gbase && !F.leaf) {
+        unsigned lo = 0xFFFFFFFFu, a = 0;
+        int hit = 0, win = 0, gain = 0, um = 0, j, z;
+        for (z = 0; z < n; z++) {
+            if (!rme_gb_use(&ins[z], &F, &a)) continue;
+            /* .data and .bss must be one window: a scatter file that gives
+             * +ZI a region of its own makes the offset link-dependent. */
+            if (!gbase_window_ok(a)) { hit = 0; break; }
+            hit++;
+            if (a < lo) lo = a;
+        }
+        if (hit >= 2) {
+            for (z = 0; z < n; z++)
+                if (rme_gb_use(&ins[z], &F, &a) && a - lo <= 4095u) {
+                    win++;
+                    /* a load or a store loses its whole MOVW/MOVT pair; an
+                     * address (RM_LEASYMBOL) loses only the pair, and with
+                     * -fopt-litpool on it loses nothing at all -- count it
+                     * as zero so the price below is never overstated */
+                    if (ins[z].op != RM_LEASYMBOL) gain += 2;
+                }
+            um = rme_used_mask(&F);
+            for (j = 0; j < F.np; j++)
+                if (F.pool[j] > 3 && !(um & (1 << j))) break;
+            /* the base costs two instructions to materialise (one with
+             * -fopt-litpool); only the accesses that pay that back are worth
+             * a live register across the calls */
+            if (j < F.np && win >= 2 && gain >= 3) {
+                g_gb_reg  = F.pool[j];
+                g_gb_slot = j;
+                g_gb_base = lo;
+            }
+        }
+    }
+#endif
+
     /* ----------------------------- emission ----------------------------- */
     asmbuf_init(&tb);
     asmbuf_puts(&tb, f->name);
     asmbuf_puts(&tb, ":\n");
     if (dbg) asmbuf_puts(&tb, "    .cfi_startproc\n");
-    rme_prologue(&F, &tb, rme_used_mask(&F));
+    rme_prologue(&F, &tb, rme_used_mask_gb(&F));
+    if (g_gb_reg >= 0) {
+        /* One materialisation, after the push and before every use; with
+         * -fopt-litpool the pair collapses into a single LDR. */
+        emit_mov_addr32(&tb, g_gb_reg, g_gb_base, addr_in_own_data(g_gb_base));
+    }
     /* home the incoming argument registers before anything reads them */
     {
     int mv_d[8], mv_s[8], nmv = 0;
@@ -9141,7 +9241,7 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
      * A leaf pushes nothing; it still owns its frame. */
     int save_words = 0;
     if (!F.leaf) {
-        int q, nm = 0, mk = rme_used_mask(&F);
+        int q, nm = 0, mk = rme_used_mask_gb(&F);
         /* S113: rme_save_list pushes only the callee-saved pool members, so
          * the argument image past the fourth sits below exactly those. */
         for (q = 0; q < F.np; q++) if (F.pool[q] > 3 && (mk & (1 << q))) nm++;
@@ -9281,19 +9381,36 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
             else a = rme_use_reg(&F, &tb, r->src[0], 2);
             if (a < 0) break;
             if (r->name) {
-                int gt = F.leaf ? F.tp : 3;
-                emit_gvar_addr32(&tb, gt, r->name);
-                snprintf(t, sizeof t, "    %s r%d, [r%d]\n", rme_st_mn(w), a, gt);
-                asmbuf_puts(&tb, t);
+                unsigned ga = 0;
+                if (g_gb_reg >= 0 && rme_gb_use(r, &F, &ga) &&
+                    ga - g_gb_base <= 4095u) {
+                    snprintf(t, sizeof t, "    %s r%d, [r%d, #%d]\n",
+                             rme_st_mn(w), a, g_gb_reg, (int)(ga - g_gb_base));
+                    asmbuf_puts(&tb, t);
+                } else {
+                    int gt = F.leaf ? F.tp : 3;
+                    emit_gvar_addr32(&tb, gt, r->name);
+                    snprintf(t, sizeof t, "    %s r%d, [r%d]\n",
+                             rme_st_mn(w), a, gt);
+                    asmbuf_puts(&tb, t);
+                }
             } else {
                 rme_str_off(&tb, rme_st_mn(w), a, (int)r->val);
             }
             break;
         case RM_LOADSYM: {
-            int gt = F.leaf ? F.tp : 2;
-            emit_gvar_addr32(&tb, gt, r->name);
-            d = rme_def_reg(&F, r->dst);
-            snprintf(t, sizeof t, "    LDR r%d, [r%d]\n", d, gt);
+            unsigned ga = 0;
+            if (g_gb_reg >= 0 && rme_gb_use(r, &F, &ga) &&
+                ga - g_gb_base <= 4095u) {
+                d = rme_def_reg(&F, r->dst);
+                snprintf(t, sizeof t, "    LDR r%d, [r%d, #%d]\n",
+                         d, g_gb_reg, (int)(ga - g_gb_base));
+            } else {
+                int gt = F.leaf ? F.tp : 2;
+                emit_gvar_addr32(&tb, gt, r->name);
+                d = rme_def_reg(&F, r->dst);
+                snprintf(t, sizeof t, "    LDR r%d, [r%d]\n", d, gt);
+            }
             asmbuf_puts(&tb, t);
             rme_store_dst(&F, &tb, r->dst, d);
             break;
@@ -9303,7 +9420,20 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
             if (r->dst >= 0 && r->dst < nv && F.spill[r->dst] == -2) break;
 #endif
             d = rme_def_reg(&F, r->dst);
-            emit_gvar_addr32(&tb, d, r->name);
+            {
+                unsigned ga = 0;
+                if (g_gb_reg >= 0 && rme_gb_use(r, &F, &ga) &&
+                    ga - g_gb_base <= 4095u) {
+                    int go = (int)(ga - g_gb_base);
+                    if (go == 0)
+                        snprintf(t, sizeof t, "    MOV r%d, r%d\n", d, g_gb_reg);
+                    else
+                        snprintf(t, sizeof t, "    ADD r%d, r%d, #%d\n",
+                                 d, g_gb_reg, go);
+                    asmbuf_puts(&tb, t);
+                } else
+                    emit_gvar_addr32(&tb, d, r->name);
+            }
             rme_store_dst(&F, &tb, r->dst, d);
             break;
         case RM_LEAFUNC:
@@ -9636,7 +9766,7 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
             } else {
                 asmbuf_puts(&tb, "    MOV r0, #0\n");
             }
-            rme_epilogue(&F, &tb, rme_used_mask(&F));
+            rme_epilogue(&F, &tb, rme_used_mask_gb(&F));
             break;
         case RM_GETARG:
         case RM_PARAM:
@@ -9651,7 +9781,7 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
      * when it does, this one is unreachable but harmless. */
     if (ins[n - 1].op != RM_RET) {
         asmbuf_puts(&tb, "    MOV r0, #0\n");
-        rme_epilogue(&F, &tb, rme_used_mask(&F));
+        rme_epilogue(&F, &tb, rme_used_mask_gb(&F));
     }
     if (dbg) {
         asmbuf_puts(&tb, "    .cfi_endproc\n");
@@ -21922,6 +22052,16 @@ static void emit_gvar_addr32(AsmBuffer *b, int rd, const char *name) {
         }
     }
     emit_mov_imm(b, rd, 0);
+}
+
+/* S141: is a base-register window stable at link time?  This unit lays .data
+ * and .bss out contiguously, and --reloc-data moves the whole window by one
+ * delta, so a compile-time offset between two objects inside it stays valid.
+ * A scatter file that gives +ZI a region of its own breaks that, and a __at
+ * object sits outside the window altogether. */
+static int gbase_window_ok(unsigned addr) {
+    if (g_bss_sram_start != g_data_sram_end) return 0;
+    return addr_in_own_data(addr);
 }
 
 /* --- --reg-top: keep the top of the IR stack in r0 ------------------------

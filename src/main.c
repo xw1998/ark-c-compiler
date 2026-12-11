@@ -648,6 +648,14 @@ int main(int argc, char **argv) {
             return 1;
         }
 #endif
+#if !ARKCC_FEATURE_OPT_GBASE
+        else if (strcmp(a, "-fopt-gbase") == 0) {
+            fprintf(stderr,
+                    "Fatal error: C3900U: -fopt-gbase is not compiled into "
+                    "this build (rebuild with -DARKCC_FEATURE_OPT_GBASE=1)\n");
+            return 1;
+        }
+#endif
 #if !ARKCC_FEATURE_OPT_STACKFRAME
         else if (strcmp(a, "-fopt-stackframe") == 0) {
             fprintf(stderr,
