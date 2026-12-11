@@ -403,6 +403,21 @@
 #   define ARKCC_FEATURE_OPT_UBFX 1
 # endif
 #endif
+/* ARKCC_FEATURE_OPT_ARGHINT: -fopt-arghint, S143 -- the allocator is told
+ * where the ABI already puts a value (an incoming argument's own register, an
+ * outgoing argument that dies at its call), so the homing move and the
+ * argument move are then idioms for nothing.  With it the live-range widening
+ * also stops at a block end unless the value is live OUT of the block: a
+ * value read only inside a block does not hold its register past the last
+ * read.  Off by default; the crop follows the other value-form switches onto
+ * the STM32 profile. */
+#ifndef ARKCC_FEATURE_OPT_ARGHINT
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN
+#   define ARKCC_FEATURE_OPT_ARGHINT 0   /* 板上裁掉：只在宿主/交叉编译用 */
+# else
+#   define ARKCC_FEATURE_OPT_ARGHINT 1
+# endif
+#endif
 /* ARKCC_FEATURE_OPT_DEADINS: -fopt-deadins, S13 block-local dead code --
  * delete a dead register write and a CMP/CMN/TST/TEQ whose flags nothing in
  * the same block reads (docs/EXPR_MODEL.md section 14.2).  Same tables as

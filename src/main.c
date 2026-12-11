@@ -656,6 +656,14 @@ int main(int argc, char **argv) {
             return 1;
         }
 #endif
+#if !ARKCC_FEATURE_OPT_ARGHINT
+        else if (strcmp(a, "-fopt-arghint") == 0) {
+            fprintf(stderr,
+                    "Fatal error: C3900U: -fopt-arghint is not compiled into "
+                    "this build (rebuild with -DARKCC_FEATURE_OPT_ARGHINT=1)\n");
+            return 1;
+        }
+#endif
 #if !ARKCC_FEATURE_OPT_UBFX
         else if (strcmp(a, "-fopt-ubfx") == 0) {
             fprintf(stderr,

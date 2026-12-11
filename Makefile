@@ -52,7 +52,7 @@ $(ARKCC): $(SRC) $(wildcard include/*.h)
 # (stdlib / install / reloc-text / x86-64) execute code and memlint checks the
 # diagnostics the compiler prints; those are what actually say "this works",
 # the rest only say "this still compiles".
-test: test-arm test-c test-x86 test-riscv test-stdlib test-install test-reloc-text test-x86-64 test-memlint test-enumcheck test-cvmember test-pipeline test-unusedresult test-mir test-loop test-modern test-atomic test-ipo test-constglobal test-objir test-partiallink test-deadinline test-strinit test-layout test-complit test-knr test-bitfield test-dblprec test-floatlit test-softfloat test-arm-exec test-buffers test-ppmark test-srcmap test-tailmerge test-tailcall test-divconst test-xblock test-sizeweight test-inline test-vstack test-addr test-strength test-cbz test-branch test-imm test-peep test-cbranch test-copyprop test-cmat test-slotreg test-opalloc test-live test-spill test-ldhoist test-pair test-stackframe test-deadins test-userasm test-movimm test-litpool test-coalesce test-voldmb test-volmem test-constcond test-boolmat test-exit test-bitmask test-ladder test-regbirth test-chainfold test-brclean test-bittest test-boolfold test-addrkeep test-gvn test-gbase test-ubfx test-logbranch test-orphanframe test-deadblk test-movtpair test-pushpop test-objects test-addrfold test-remat test-vregemit test-alloc test-option test-rstack test-subpostinc test-crop test-vemit test-rmemit test-ssaemit test-bot2 test-isel2 test-rmir test-regdef test-fullopt test-linkage test-optcombo
+test: test-arm test-c test-x86 test-riscv test-stdlib test-install test-reloc-text test-x86-64 test-memlint test-enumcheck test-cvmember test-pipeline test-unusedresult test-mir test-loop test-modern test-atomic test-ipo test-constglobal test-objir test-partiallink test-deadinline test-strinit test-layout test-complit test-knr test-bitfield test-dblprec test-floatlit test-softfloat test-arm-exec test-buffers test-ppmark test-srcmap test-tailmerge test-tailcall test-divconst test-xblock test-sizeweight test-inline test-vstack test-addr test-strength test-cbz test-branch test-imm test-peep test-cbranch test-copyprop test-cmat test-slotreg test-opalloc test-live test-spill test-ldhoist test-pair test-stackframe test-deadins test-userasm test-movimm test-litpool test-coalesce test-voldmb test-volmem test-constcond test-boolmat test-exit test-bitmask test-ladder test-regbirth test-chainfold test-brclean test-bittest test-boolfold test-addrkeep test-gvn test-gbase test-ubfx test-arghint test-framelea test-logbranch test-orphanframe test-deadblk test-movtpair test-pushpop test-objects test-addrfold test-remat test-vregemit test-alloc test-option test-rstack test-subpostinc test-crop test-vemit test-rmemit test-ssaemit test-bot2 test-isel2 test-rmir test-regdef test-fullopt test-linkage test-optcombo
 
 test-arm: $(ARKCC)
 	./$(ARKCC) examples/hello.c -target arm -S -o $(NULLDEV)
@@ -437,6 +437,19 @@ test-gbase: $(ARKCC)
 # the cropped-out refusal.
 test-ubfx: $(ARKCC)
 	$(PYTHON) tests/run_ubfx_tests.py ./$(ARKCC)
+# Gate for -fopt-arghint (S143): the allocator honours where the ABI already
+# puts a value -- an incoming argument's own register, an outgoing argument
+# that dies at its call -- and the interval widening stops at a block end
+# unless the value is live out -- see docs/ARGHINT.md.  Pins OFF IS OFF on the
+# 95-unit corpus, the pinned instruction net, the fixtures that must NOT move
+# and the cropped-out refusal.
+test-arghint: $(ARKCC)
+	$(PYTHON) tests/run_arghint_tests.py ./$(ARKCC)
+# Gate for S144: a taken frame address (RM_LEA) keeps the value form's frame
+# instead of letting S88's footprint shrink collapse it to nothing -- see
+# docs/FRAMELEA.md.
+test-framelea: $(ARKCC)
+	$(PYTHON) tests/run_framelea_tests.py ./$(ARKCC)
 
 # Gate for text-level dead block deletion (S84): -fopt-deadblk rebuilds the
 # control-flow graph on the final text and deletes the arms no path from the

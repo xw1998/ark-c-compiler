@@ -58,12 +58,13 @@ asserts `__LINE__==100`, `__FILE__=="virt.c"` and a diagnostic after `#line` pri
 dead run of 6+ lines. `make test-ppmark` holds 11 assertions. An 8-line `#if 0` now yields
 `#line 10` instead of collapsing into two blank lines.
 
-## 4. Code density against armcc is stuck at 1.276x (the text layer is exhausted; the emitter does not own locals)
+## 4. Code density against armcc is stuck at 1.275x (the text layer is exhausted; the emitter does not own locals)
 
 95-TU corpus, `-O2`, recommended pipeline (twelve switches since S137, `-fopt-boolfold`
-included): **7,176 instructions / 286,276 B** against armcc `-O2` on the same corpus at
-**5,625**, i.e. **1.276x** (`docs/EXPR_MODEL.md` §137). Before S137 that was 7,269 / 288,636
-(1.292x); the 1.309x in §113 is the pre-`-fopt-litpool` (pre-S134) accounting.
+included): **7,172 instructions / 285,395 B** against armcc `-O2` on the same corpus at
+**5,625**, i.e. **1.275x** (`docs/EXPR_MODEL.md` §137). Before S137 that was 7,269 / 288,636
+(1.292x); the 1.309x in §113 is the pre-`-fopt-litpool` (pre-S134) accounting; before S142 it
+was 7,176 / 286,276.
 
 S110-S137 consumed the mechanical text-layer wastes (constant materialisation, dead
 blocks/frames, branches, barrel shifts, boolean materialisation, logical conditions, in-place
@@ -79,6 +80,24 @@ is **below the 200-instruction criterion, so it stays default-off and out of the
 pipeline** (`docs/EXPR_MODEL.md` §138). It confirms the semantics of that road are right, but
 `-fopt-litpool` has already squeezed each merge down to one instruction, so the remaining budget
 only cashes with an emitter rewrite. With the switch on, the ratio is 7,025 / 5,625 = 1.249x.
+
+After S141/S142 three more value-form switches landed, all default-off, all below the
+200-instruction threshold and each recorded honestly in its own document: `-fopt-gbase`
+(S141, keeps one data-segment base across calls, -11 instructions, `docs/GBASE.md`),
+`-fopt-ubfx` (S142, fuses `(x & M) >> n` into `UBFX`, -21 instructions, `docs/UBFX.md`) and
+`-fopt-arghint` (S143, parameter/argument register hints plus a tighter interval widening,
+-31 instructions, `docs/ARGHINT.md`). S143 also measured the remaining budget: in a
+non-leaf function only `r0/r1` in the pool can carry a hint, because `r2/r3` are the emitter's
+scratch registers -- making all four argument registers pay off means moving the emit
+sequences that borrow `r2/r3` onto `r12`, which is an alpha-5 emitter rewrite, not another
+hint.
+
+S144 (no switch, a pure bug fix) repaired the value form's frame collapse: S88 recomputed
+the frame from "the local accesses that are left", but `&a` becomes `RM_LEA`, not a LOAD or
+STORE, so `int a[2]` was accounted as 0 bytes, the frame shrank to zero, the object sat on
+the saved registers and `POP {r4, pc}` restored `pc` from `a[1]` (the simulator reported
+`fetch from unmapped`). No function in the corpus looks like that, so the totals did not move
+by a single byte. `docs/FRAMELEA.md`.
 
 The root cause is that **the emitter does not own local variables**: armcc loads a global base
 into `r9` once at function entry and derives `r10/r11/lr` from it, keeps C locals in registers

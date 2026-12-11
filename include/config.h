@@ -74,6 +74,7 @@ typedef struct {
     int enable_opt_gvn;            /* -fopt-gvn: 值形态全局值编号：同操作数的纯计算跨块共用（S139） */
     int enable_opt_gbase;          /* -fopt-gbase: 值形态跨调用保留数据段基址寄存器（S141） */
     int enable_opt_ubfx;           /* -fopt-ubfx: (x&M)>>n 合成 UBFX（S142） */
+    int enable_opt_arghint;        /* -fopt-arghint: 参数/实参寄存器提示（S143） */
     int enable_opt_inline;   /* --autoinline / -O2 */
     int enable_opt_vectorize;/* --vectorize / -O2 */
     int opt_level;          /* 0=none, 1=basic, 2=aggressive */

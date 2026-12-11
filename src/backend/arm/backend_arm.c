@@ -8353,7 +8353,9 @@ static int rme_liveness(RmeFn *F) {
         for (i = 0; i < nv; i++) {
             if (RME_BGET(lin + (size_t)b * W, i) ||
                 RME_BGET(lout + (size_t)b * W, i)) {
-                if (F->lastuse[i] < F->bend[b] - 1) F->lastuse[i] = F->bend[b] - 1;
+                if ((!g_config.enable_opt_arghint ||
+                     RME_BGET(lout + (size_t)b * W, i)) &&
+                    F->lastuse[i] < F->bend[b] - 1) F->lastuse[i] = F->bend[b] - 1;
                 if (F->defpos[i] < 0 || F->bstart[b] < F->defpos[i])
                     F->defpos[i] = F->bstart[b];
             }
@@ -8373,8 +8375,16 @@ static int rme_liveness(RmeFn *F) {
  * register; a value that does not is cheapest in r0/r1, because those are
  * otherwise idle and taking one leaves a callee register for a value that
  * needs one.  Returns -1 when no slot of the right class is free. */
-static int rme_pick_reg(const RmeFn *F, const int *used, int np, int cross) {
+static int rme_pick_reg(const RmeFn *F, const int *used, int np, int cross,
+                        int hintreg) {
     int j;
+    /* S143: a value the ABI already puts somewhere -- an incoming argument, or
+     * an outgoing argument that dies at its call -- is cheapest exactly where
+     * it lands, because the homing or the argument move then costs nothing. */
+    if (hintreg >= 0)
+        for (j = 0; j < np; j++)
+            if (!used[j] && F->pool[j] == hintreg &&
+                (!cross || F->pool[j] > 3)) return j;
     if (!cross) {
         for (j = 0; j < np; j++)
             if (!used[j] && F->pool[j] <= 3) return j;
@@ -8389,7 +8399,7 @@ static int rme_pick_reg(const RmeFn *F, const int *used, int np, int cross) {
  * register is the one spilled (the standard choice); the number of spill loads
  * is then bounded by the number of uses, not by the function size. */
 static int rme_alloc(RmeFn *F, int local_size) {
-    int *order = 0, *active = 0, *uses = 0, *cross = 0;
+    int *order = 0, *active = 0, *uses = 0, *cross = 0, *hint = 0;
     int nv = F->nv, i, j, na = 0;
     int used[RME_NREG];
     int np = F->np ? F->np : RME_NREG;
@@ -8410,6 +8420,26 @@ static int rme_alloc(RmeFn *F, int local_size) {
             if (F->defpos[j] >= 0 && F->defpos[j] < i && F->lastuse[j] > i)
                 cross[j] = 1;
     }
+    hint = (int *)malloc((size_t)(nv > 0 ? nv : 1) * sizeof(int));
+    if (!hint) { free(order); free(active); free(uses); free(cross); return -1; }
+    for (i = 0; i < nv; i++) hint[i] = -1;
+#if ARKCC_FEATURE_OPT_ARGHINT
+    if (g_config.enable_opt_arghint)
+    for (i = 0; i < F->n; i++) {
+        const RInst *r = &F->ins[i];
+        if ((r->op == RM_PARAM || r->op == RM_GETARG) && r->defs_dst &&
+            r->dst >= 0 && r->dst < nv) {
+            int aren = (int)(r->aux & 0xFF);
+            if (aren >= 0 && aren < 4 && hint[r->dst] < 0) hint[r->dst] = aren;
+        } else if (r->op == RM_CALL && r->args) {
+            for (j = 0; j < r->nargs && j < 4; j++) {
+                int v = r->args[j];
+                if (v >= 0 && v < nv && F->lastuse[v] == (int)i &&
+                    hint[v] < 0) hint[v] = j;
+            }
+        }
+    }
+#endif
     /* S112: how many times each value is read.  The spill decision below turns
      * on it: a live range with one read in a whole function costs one reload
      * to spill, while the parameter pointer read thirty times costs thirty.
@@ -8451,7 +8481,7 @@ static int rme_alloc(RmeFn *F, int local_size) {
             }
             na = w;
         }
-        pick = rme_pick_reg(F, used, np, cross[v]);
+        pick = rme_pick_reg(F, used, np, cross[v], hint[v]);
         if (pick < 0) {
             int victim = -1;
             long vcost, cost = 0;
@@ -8482,7 +8512,7 @@ static int rme_alloc(RmeFn *F, int local_size) {
                     for (j = 0; j < np; j++) used[j] = 0;
                     for (j = 0; j < na; j++)
                         if (F->reg[active[j]] >= 0) used[F->reg[active[j]]] = 1;
-                    pick = rme_pick_reg(F, used, np, cross[v]);
+                    pick = rme_pick_reg(F, used, np, cross[v], hint[v]);
                 }
             }
 #endif
@@ -8538,7 +8568,7 @@ static int rme_alloc(RmeFn *F, int local_size) {
                 for (j = 0; j < np; j++) used[j] = 0;
                 for (j = 0; j < na; j++)
                     if (F->reg[active[j]] >= 0) used[F->reg[active[j]]] = 1;
-                pick = rme_pick_reg(F, used, np, cross[v]);
+                pick = rme_pick_reg(F, used, np, cross[v], hint[v]);
             }
             if (pick < 0) {
 #if ARKCC_FEATURE_OPT_ADDRKEEP
@@ -8554,7 +8584,7 @@ static int rme_alloc(RmeFn *F, int local_size) {
         F->reg[v] = pick;
         active[na++] = v;
     }
-    free(order); free(active); free(uses); free(cross);
+    free(order); free(active); free(uses); free(cross); free(hint);
     return F->nspill;
 }
 
@@ -9194,10 +9224,19 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
      * `val` is the byte offset), so nothing is assumed about which slots the
      * translation promoted: a cell with no access left needs no bytes. */
     if (valform) {
-        int hi = 0, z2;
+        int hi = 0, z2, lea = 0;
         for (z2 = 0; z2 < n; z2++) {
             const RInst *r2 = &ins[z2];
             int w2, e2;
+            /* S144: a taken frame address (`&a`, and every aggregate whose
+             * address is passed on) is an RM_LEA, not a LOAD/STORE, so its
+             * object is invisible to the footprint below -- `int a[2]` at
+             * offset 0 reads as zero bytes and the frame would collapse to
+             * nothing, letting the object sit on top of the saved registers
+             * (`POP {r4, pc}` then restores pc from a[1]).  One LEA means
+             * the object layout is not in the stream, so keep the frame the
+             * stack machine asked for. */
+            if (r2->op == RM_LEA) { lea = 1; break; }
             if ((r2->op != RM_LOAD && r2->op != RM_STORE) || r2->name != 0 ||
                 r2->val < 0)
                 continue;
@@ -9206,7 +9245,7 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
             e2 = (int)r2->val + w2;
             if (e2 > hi) hi = e2;
         }
-        if (hi < local_size) local_size = hi;
+        if (!lea && hi < local_size) local_size = hi;
     }
     /* S89: pick the register set.  A function that makes no call, needs no
      * scratch of its own (global address in r0/r1, remainder in r3, a folded
