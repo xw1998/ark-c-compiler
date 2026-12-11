@@ -80,10 +80,13 @@ NOBOTH = ['-fno-opt-logbranch', '-fno-opt-isel2']
 # S134: -fopt-litpool pools address constants, so all four totals move; the
 # pair still saves 253 rather than 256 (three sites where logbranch's control
 # flow exposes an isel2 shape) and the joint claim is unchanged.
-WANT_OFF = (7522, 294545)
-WANT_LOGB = (7341, 289658)
-WANT_ISEL = (7453, 293571)
-WANT_BOTH = (7176, 286276)
+# S140: -fopt-strength emits LSL for `x * 2^k`, so all four totals move by
+# exactly -4 instructions / -121 bytes; the pair still saves 253 and the
+# joint saving stays -346.
+WANT_OFF = (7518, 294424)
+WANT_LOGB = (7337, 289537)
+WANT_ISEL = (7449, 293450)
+WANT_BOTH = (7172, 286155)
 
 # Every TU the pair changes, and by how much.  Nothing else may move.
 WANT_TU = {

@@ -65,15 +65,15 @@ BEST = ['-fopt-bot2', '-fopt-chainfold', '-fopt-pushpop', '-fopt-addrfold',
 # S108: both arms carry -fopt-bitmask in BASE, so every count and digest moved
 # by the mask fold; cortex.c no longer differs between the arms (its single
 # instruction was a mask AND), so nine units change rather than ten.
-WANT_ON_INSNS = 7522        # S134: -fopt-litpool pools address constants
-WANT_ON_BYTES = 30088
-WANT_OFF_INSNS = 7542        # the same build without the pass, so OFF IS OFF
+WANT_ON_INSNS = 7518        # S134: -fopt-litpool; S140: strength LSL (-4)
+WANT_ON_BYTES = 30072
+WANT_OFF_INSNS = 7538        # the same build without the pass, so OFF IS OFF
 WANT_DEL = 20
 # S130: the digests move because the .s text gained one `.local <name>` line
 # per file-static function; instruction counts and oracle verdicts are
 # unchanged.
-WANT_SHA_ON = 'ed39b920ccf62688'
-WANT_SHA_OFF = '866799a8982527ae'
+WANT_SHA_ON = '6b6fbf660ce0cd28'
+WANT_SHA_OFF = '878723a9483b2055'
 
 # Frame adjustments left in the switch-on text (S86 measured 49/92 as well on
 # the old emitter; the arm-to-arm delta is NOT a per-pass delta because the off

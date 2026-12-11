@@ -78,9 +78,10 @@ WANT_OFF_INSNS = 9280
 WANT_OFF_BYTES = 351951
 
 # 2. the switch given: the pinned best-of-two measurement.
-# S134: same −99 / −280 shift as the switch-off arm.
-WANT_ON_INSNS = 7783
-WANT_ON_BYTES = 302240
+# S134: same -99 / -280 shift as the switch-off arm.
+# S140: -fopt-strength emits LSL for `x * 2^k` (-4 pins / -121 bytes).
+WANT_ON_INSNS = 7779
+WANT_ON_BYTES = 302119
 
 REFUSED_RE = re.compile(r'C3900U: (\S+) is not compiled into this build')
 

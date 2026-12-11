@@ -365,6 +365,20 @@
 #   define ARKCC_FEATURE_OPT_STACKFRAME 1
 # endif
 #endif
+
+/* ARKCC_FEATURE_OPT_GVN: -fopt-gvn, S139 value-form global value numbering
+ * -- a pure computation (RM_ALU / RM_ALU1 / RM_TRUNC) whose operands are the
+ * same values as an earlier one in a dominating block is folded onto it, so
+ * the duplicate definition and the copies its readers would need disappear.
+ * Off by default; the crop follows the other value-form switches onto the
+ * STM32 profile. */
+#ifndef ARKCC_FEATURE_OPT_GVN
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN
+#   define ARKCC_FEATURE_OPT_GVN   0   /* 板上裁掉：只在宿主/交叉编译用 */
+# else
+#   define ARKCC_FEATURE_OPT_GVN   1
+# endif
+#endif
 /* ARKCC_FEATURE_OPT_DEADINS: -fopt-deadins, S13 block-local dead code --
  * delete a dead register write and a CMP/CMN/TST/TEQ whose flags nothing in
  * the same block reads (docs/EXPR_MODEL.md section 14.2).  Same tables as

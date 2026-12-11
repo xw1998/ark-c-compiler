@@ -14,8 +14,8 @@ make that safe:
 
   1. OFF IS OFF.  The recommended pipeline without this switch (PIPELINE
      below) and the same pipeline with -fno-opt-boolfold are byte-identical
-     on all 95 corpus units, with the corpus totals pinned at 7,269
-     instructions / 287,876 bytes.
+     on all 95 corpus units, with the corpus totals pinned at 7,265
+     instructions / 287,755 bytes.
   2. IT FIRES, AND ONLY WHERE THE FROZEN SHAPE IS.  With the switch on
      exactly three units change, each by its pinned amount (-65 / -20 / -8,
      corpus net -93 instructions and -2,360 bytes), the other 92 are
@@ -70,9 +70,10 @@ PIPELINE = ['-fopt-bot2', '-fopt-chainfold', '-fopt-pushpop', '-fopt-addrfold',
 # the shipping pipeline and it is measured exactly where it ships.
 BOTH = PIPELINE + [FLAG]
 
-PIN_OFF = (7269, 287876)     # PIPELINE (S134: -fopt-litpool moved address
+PIN_OFF = (7265, 287755)     # PIPELINE (S140: -fopt-strength value-form
+                             # pow2 rule shaved 4; S134: -fopt-litpool moved address
                              # constants into the pool, all 3 units below moved)
-PIN_ON = (7176, 285516)      # PIPELINE + FLAG (delta -93 / -2,360); since
+PIN_ON = (7172, 285395)      # PIPELINE + FLAG (delta -93 / -2,360); since
                              # S137 this is the recommended pipeline (BOTH)
 CHANGED = {
     'stm32f4xx_hal_rcc.c':     (1053, 988),

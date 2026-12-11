@@ -262,6 +262,29 @@ preferable to an unsound fold.
 `ldr r3, [r4, r5, lsl #2]`, and its output is byte-identical to GNU `arm-none-eabi-as`
 (39 instructions all identical), so this is not our assembler talking to itself.
 
+### 6.6 R5: emit `LSL` directly for `x * 2^k` in the value form
+
+After text-level R1–R4 only 9 `MUL`s remain in the corpus, all from the stack
+machine's **two-operand** shape (`MOV r0, #4` + `MUL r0, r1`), where the MOV is
+the constant carrier itself and cannot be removed. What can still be saved is
+the value-form (RMIR) path: the constant lives as a standalone `RM_MOVI` value,
+so `rme_constprep` recognises "`RM_ALU` multiply with a power-of-two constant
+on the other side", marks the constant `skip` (never materialised), and the
+emitter writes `LSL rD, rA, #n`.
+
+The rule hangs off `-fopt-strength` (gated both by
+`ARKCC_FEATURE_OPT_STRENGTH` and `g_config.enable_opt_strength`) because its
+meaning is exactly "multiply by 2^k becomes a shift"; no new switch.
+`rme_foldable_const()` requires a single-use constant, so a definition that GVN
+merged into a shared one is not folded (that would need every reader rewritten,
+which is a separate rule).
+
+Measured: the recommended pipeline drops **7,164 → 7,160** (-4; counted per
+instruction line in the value-form pipeline, which is a different counter from
+the corpus pins in `make test-gvn` -- do not compare the two). The gain is
+small because the text layer already eats most adjacent `MOV #2^k` + `MUL`
+shapes; the value form only adds the not-materialised-constant segment.
+
 ## 7. Known gaps versus AC5
 
 1. **The index scale is not folded into the addressing mode** — **resolved (0.9.1-wip)**.

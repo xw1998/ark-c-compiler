@@ -6713,6 +6713,15 @@ static int rme_foldable_const(const int *kid, const int *kuse, const int *kiscon
     *out = kval[v];
     return 1;
 }
+/* S140: a constant that is 2^k for some k >= 1, in [2, 2^31]. */
+static int rme_pow2_shift(int c, int *sh) {
+    unsigned u = (unsigned)c;
+    int k = 0;
+    if (u < 2u || (u & (u - 1u)) != 0u) return 0;
+    while ((u >> k) != 1u) k++;
+    *sh = k;
+    return 1;
+}
 /* S92: drop pure definitions nobody reads.
  *
  * A fold that rewrites the one instruction reading an address leaves the
@@ -6820,6 +6829,20 @@ static void rme_constprep(RmeFn *F, int *kid, int *kuse, int *kisconst,
             int tok = (int)(r->aux & ~0x100u);
             if (rme_foldable_const(kid, kuse, kisconst, kval, nv, r->src[1], &cvv) &&
                 rme_can_fold_imm(tok, cvv)) { skip[kid[r->src[1]]] = 1; continue; }
+#if ARKCC_FEATURE_OPT_STRENGTH
+            /* S140: `x * 2^k` is `x << k`.  The constant becomes the shift
+             * amount, so its MOVI goes with it.  Gated by -fopt-strength,
+             * the switch that already means "scaling by 2^k is a shift" in
+             * the indexed-access path. */
+            if (g_config.enable_opt_strength && tok == (int)TOK_MUL &&
+                !rme_cc_of(tok, 0)) {
+                int sh;
+                if (rme_foldable_const(kid, kuse, kisconst, kval, nv, r->src[1], &cvv) &&
+                    rme_pow2_shift(cvv, &sh)) { skip[kid[r->src[1]]] = 1; continue; }
+                if (rme_foldable_const(kid, kuse, kisconst, kval, nv, r->src[0], &cvv) &&
+                    rme_pow2_shift(cvv, &sh)) { skip[kid[r->src[0]]] = 1; continue; }
+            }
+#endif
             /* S108: `x & ~K` has no AND-immediate form when ~K does not
              * encode, but BIC takes K itself.  The emitter writes the BIC;
              * dropping the complement here means its MOVI never exists and no
@@ -7610,7 +7633,7 @@ static int rme_addrkeep(RmeFn *F, const char *fname)
         for (j = 0; j < ndef; j++) {                /* drop the duplicates */
             RInst *r;
             if (root[j] == j) continue;
-            r = &F->ins[def[j].idx];
+            r = (RInst *)&F->ins[def[j].idx];
             r->op = RM_NOP;
             r->defs_dst = 0;
             r->dst = -1;
@@ -7625,6 +7648,460 @@ static int rme_addrkeep(RmeFn *F, const char *fname)
     return merges;
 }
 #endif /* ARKCC_FEATURE_OPT_ADDRKEEP */
+
+#if ARKCC_FEATURE_OPT_GVN
+/* S139: -fopt-gvn -- global value numbering over the value form.
+ *
+ * The value form is SSA: every computed value has exactly one definition, so
+ * "same expression" is decidable by comparing the operands themselves.  The
+ * only fold it had (sse_opt) ran one block at a time, so `GPIO_Init->Mode & 3`
+ * and every `1 << position` was computed again in each branch that reads one
+ * (S139.2).  This pass keys every pure computation on (op, aux, val, src0,
+ * src1) and folds a definition onto an earlier one of the same key when the
+ * earlier one's block dominates it.  Folding is renaming: the readers of the
+ * duplicate are pointed at the kept value and the duplicate becomes RM_NOP, so
+ * the allocator never sees it.
+ *
+ * Only computations are numbered.  A load reads memory and carries neither the
+ * address nor the proof that nothing stored in between, so it is left alone
+ * (sse_opt's in-block rule still applies), and a call, a store, a phi and an
+ * edge copy all stay exactly as they were. */
+typedef struct RmeGv {
+    int idx, blk;          /* instruction index, block of the definition */
+    int op, aux, val;
+    int src[2];
+    int root;
+} RmeGv;
+
+static int rme_gv_comm(int tok) {
+    return tok == (int)TOK_PLUS || tok == (int)TOK_BAND ||
+           tok == (int)TOK_BOR || tok == (int)TOK_BXOR;
+}
+
+static int rme_gv_cand(const RInst *r) {
+    if (!r->defs_dst || r->dst < 0) return 0;
+    switch (r->op) {
+    case RM_ALU: case RM_ALU1: case RM_TRUNC:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int rme_gv_same(const RmeGv *a, const RmeGv *b) {
+    if (a->op != b->op || a->aux != b->aux || a->val != b->val) return 0;
+    if (a->src[0] == b->src[0] && a->src[1] == b->src[1]) return 1;
+    if (a->op == RM_ALU && rme_gv_comm(a->aux & ~0x100) &&
+        a->src[0] == b->src[1] && a->src[1] == b->src[0]) return 1;
+    return 0;
+}
+
+/* Dominator sets for the merge test -- the same iterative rule rme_addrkeep
+ * uses, kept separate so neither switch depends on the other being built. */
+static unsigned long long *rme_gv_doms(RmeFn *F, int *Wb_io) {
+    int nblk = F->nblk, b, k, t, Wb = (nblk + 63) / 64, entry, guard, changed;
+    int *ecnt = 0, *eoff = 0, *elist = 0, *efill = 0;
+    unsigned long long *dom = 0;
+    if (Wb < 1) return 0;
+    dom = (unsigned long long *)calloc((size_t)nblk * Wb, sizeof(unsigned long long));
+    ecnt = (int *)calloc((size_t)nblk, sizeof(int));
+    if (!dom || !ecnt) { free(dom); free(ecnt); return 0; }
+    for (b = 0; b < nblk; b++) {
+        int s[2], ns = 0;
+        if (F->bend[b] > F->bstart[b]) {
+            const RInst *term = &F->ins[F->bend[b] - 1];
+            if (F->tgt[F->bend[b] - 1] >= 0 &&
+                (term->op == RM_JMP || term->op == RM_BR || term->op == RM_CMPBR))
+                s[ns++] = F->bof[F->tgt[F->bend[b] - 1]];
+            if (term->op != RM_JMP && term->op != RM_RET) {
+                int fs = F->ftsucc[b];
+                if (fs >= 0 && ns < 2) s[ns++] = fs;
+            }
+        } else if (F->ftsucc[b] >= 0) {
+            s[ns++] = F->ftsucc[b];
+        }
+        for (k = 0; k < ns; k++) {
+            if (s[k] < 0 || s[k] >= nblk) { free(dom); free(ecnt); return 0; }
+            ecnt[s[k]]++;
+        }
+    }
+    eoff = (int *)malloc((size_t)(nblk + 1) * sizeof(int));
+    efill = (int *)malloc((size_t)nblk * sizeof(int));
+    if (!eoff || !efill) { free(dom); free(ecnt); free(eoff); free(efill); return 0; }
+    for (b = 0, k = 0; b < nblk; b++) { eoff[b] = k; k += ecnt[b]; efill[b] = eoff[b]; }
+    eoff[nblk] = k;
+    elist = (int *)malloc((size_t)(k > 0 ? k : 1) * sizeof(int));
+    if (!elist) {
+        free(dom); free(ecnt); free(eoff); free(efill);
+        return 0;
+    }
+    for (b = 0; b < nblk; b++) {
+        int s[2], ns = 0;
+        if (F->bend[b] > F->bstart[b]) {
+            const RInst *term = &F->ins[F->bend[b] - 1];
+            if (F->tgt[F->bend[b] - 1] >= 0 &&
+                (term->op == RM_JMP || term->op == RM_BR || term->op == RM_CMPBR))
+                s[ns++] = F->bof[F->tgt[F->bend[b] - 1]];
+            if (term->op != RM_JMP && term->op != RM_RET) {
+                int fs = F->ftsucc[b];
+                if (fs >= 0 && ns < 2) s[ns++] = fs;
+            }
+        } else if (F->ftsucc[b] >= 0) {
+            s[ns++] = F->ftsucc[b];
+        }
+        for (k = 0; k < ns; k++) elist[efill[s[k]]++] = b;
+    }
+    for (b = 0; b < nblk; b++)
+        for (t = 0; t < Wb; t++) dom[(size_t)b * Wb + t] = ~0ULL;
+    entry = F->bof[0];
+    if (entry < 0 || entry >= nblk) {
+        free(dom); free(ecnt); free(eoff); free(efill); free(elist);
+        return 0;
+    }
+    guard = nblk * 8 + 16;
+    do {
+        changed = 0;
+        for (b = 0; b < nblk; b++) {
+            unsigned long long *db = dom + (size_t)b * Wb;
+            int p;
+            if (b == entry) {
+                for (t = 0; t < Wb; t++) db[t] = 0;
+                RME_BSET(db, entry);
+                continue;
+            }
+            if (ecnt[b] == 0) continue;
+            for (t = 0; t < Wb; t++) {
+                unsigned long long v = ~0ULL;
+                for (p = eoff[b]; p < eoff[b] + ecnt[b]; p++)
+                    v &= dom[(size_t)elist[p] * Wb + t];
+                if (t == (b >> 6)) v |= 1ULL << ((unsigned)b & 63u);
+                if (v != db[t]) { db[t] = v; changed = 1; }
+            }
+        }
+    } while (changed && --guard > 0);
+    free(ecnt); free(eoff); free(efill); free(elist);
+    *Wb_io = Wb;
+    return dom;
+}
+
+/* Returns the number of definitions folded away. */
+static int rme_gvn(RmeFn *F) {
+    int n = F->n, nv = F->nv, nblk = F->nblk;
+    int Wb = 0, round, i, j, k, merges = 0;
+    unsigned long long *dom;
+    RmeGv *def = 0;
+    int *root = 0, *subst = 0;
+
+    if (!g_config.enable_opt_gvn) return 0;
+    if (n <= 0 || nv <= 0 || nblk <= 0) return 0;
+    dom = rme_gv_doms(F, &Wb);
+    if (!dom) return 0;
+    def = (RmeGv *)calloc((size_t)n, sizeof(RmeGv));
+    root = (int *)malloc((size_t)(n > 0 ? n : 1) * sizeof(int));
+    subst = (int *)malloc((size_t)(nv > 0 ? nv : 1) * sizeof(int));
+    if (!def || !root || !subst) {
+        free(dom); free(def); free(root); free(subst);
+        return 0;
+    }
+    for (round = 0; round < 8; round++) {
+        int ndef = 0, changed = 0;
+        for (i = 0; i < n; i++) {
+            const RInst *r = &F->ins[i];
+            if (!rme_gv_cand(r)) continue;
+            if (ndef >= 4096) { ndef = 0; break; }   /* quadratic guard */
+            def[ndef].idx = i;
+            def[ndef].blk = F->bof[i];
+            def[ndef].op = r->op;
+            def[ndef].aux = r->aux;
+            def[ndef].val = r->val;
+            def[ndef].src[0] = r->nsrc > 0 ? r->src[0] : -1;
+            def[ndef].src[1] = r->nsrc > 1 ? r->src[1] : -1;
+            root[ndef] = ndef;
+            ndef++;
+        }
+        if (ndef <= 1) break;
+        for (j = 1; j < ndef; j++) {
+            for (i = 0; i < j; i++) {
+                if (root[i] != i) continue;
+                if (!rme_gv_same(&def[i], &def[j])) continue;
+                if (!rme_ak_first(def[i].blk, def[i].idx, def[j].blk, def[j].idx,
+                                 dom, Wb)) continue;
+                root[j] = i;
+                changed = 1;
+                break;
+            }
+        }
+        if (!changed) break;
+        for (i = 0; i < nv; i++) subst[i] = -1;
+        for (j = 0; j < ndef; j++) {
+            int i0 = j;
+            if (root[j] == j) continue;
+            while (root[i0] != i0) i0 = root[i0];
+            root[j] = i0;
+        }
+        for (j = 0; j < ndef; j++) {
+            int v, rv;
+            if (root[j] == j) continue;
+            v = F->ins[def[j].idx].dst;
+            rv = F->ins[def[root[j]].idx].dst;
+            if (v >= 0 && v < nv) subst[v] = rv;
+            merges++;
+        }
+        for (i = 0; i < n; i++) {
+            RInst *r = &F->ins[i];
+            for (k = 0; k < r->nsrc && k < 2; k++)
+                if (r->src[k] >= 0 && r->src[k] < nv && subst[r->src[k]] >= 0)
+                    r->src[k] = subst[r->src[k]];
+            if (r->args)
+                for (k = 0; k < r->nargs; k++)
+                    if (r->args[k] >= 0 && r->args[k] < nv && subst[r->args[k]] >= 0)
+                        r->args[k] = subst[r->args[k]];
+        }
+        for (j = 0; j < ndef; j++) {
+            RInst *r;
+            if (root[j] == j) continue;
+            r = &F->ins[def[j].idx];
+            r->op = RM_NOP;
+            r->defs_dst = 0;
+            r->dst = -1;
+            r->val = 0;
+        }
+    }
+    free(dom); free(def); free(root); free(subst);
+    return merges;
+}
+/* S139.2: loads.  A load has no operand to key on beyond its address, so it
+ * needs the other half of the proof: the same address, and nothing that could
+ * write that memory between the two occurrences.  The rule is the textbook
+ * one -- an earlier load of the same key in a dominating block, with a
+ * kill-free path to the later one -- with the kill set written in the terms
+ * the value form uses:
+ *
+ *   RM_LOAD    (a frame word)   killed by a frame store, a call, a store
+ *                               through a computed address, a volatile access
+ *   RM_LOADSYM (a global word)  killed by a global store, a call, a store
+ *                               through a computed address, a volatile access
+ *   RM_LOADIDX (computed addr)  killed by any store, a call, a volatile access
+ *
+ * Availability is a must-analysis (in[b] = AND of out[p] over the
+ * predecessors, out[p] = in[p] && !kill[p]) run once per kept load: a C
+ * function holds few loads and the alternative -- a bitmask per byte of frame
+ * -- would cost a bit per offset.  A block's kill is coarse (any frame store
+ * kills every frame load) which only ever loses a fold.
+ *
+ * Only cross-block repeats are folded here; sse_opt already folds the ones in
+ * a single block.  Folding is the same rename-and-nop as above.
+ */
+typedef struct RmeGvL {
+    int idx, blk;
+    int op, aux;
+    long long val;
+    int src0, src1;
+    const char *name;
+    int pre, post;          /* kill masks before/after it inside its block */
+    int root;
+} RmeGvL;
+
+/* 1 = the instruction writes a frame word, 2 = a global word, 3 = both. */
+static int rme_gv_kmask(const RInst *r) {
+    if (r->aux & IR_AUX_VOLATILE) return 3;
+    switch (r->op) {
+    case RM_STORE:    return r->name ? 2 : 1;
+    case RM_STOREIDX: case RM_CALL: case RM_BFLDS: return 3;
+    default:          return 0;
+    }
+}
+
+static int rme_gv_lcand(const RInst *r) {
+    if (!r->defs_dst || r->dst < 0) return 0;
+    if (r->aux & (IR_AUX_VOLATILE | IR_AUX_SLOT64 | IR_AUX_COMPLEX)) return 0;
+    switch (r->op) {
+    case RM_LOAD: return 1;
+    case RM_LOADSYM: return 2;
+    case RM_LOADIDX: return 3;
+    default: return 0;
+    }
+}
+
+static int rme_gv_lsame(const RmeGvL *a, const RmeGvL *b) {
+    if (a->op != b->op || a->aux != b->aux || a->val != b->val) return 0;
+    if (a->name != b->name) return 0;
+    return a->src0 == b->src0 && a->src1 == b->src1;
+}
+
+/* Predecessor lists, built from the same edges rme_gv_doms walks. */
+static int rme_gv_preds(RmeFn *F, int **off_io, int **cnt_io, int **list_io) {
+    int nblk = F->nblk, b, t, e, nedge = 0, ns, s[2];
+    int *from = 0, *to = 0, *cnt = 0, *off = 0, *fill = 0, *list = 0;
+    if (nblk <= 0) return -1;
+    from = (int *)malloc((size_t)(2 * nblk) * sizeof(int));
+    to   = (int *)malloc((size_t)(2 * nblk) * sizeof(int));
+    cnt  = (int *)calloc((size_t)nblk, sizeof(int));
+    off  = (int *)malloc((size_t)(nblk + 1) * sizeof(int));
+    fill = (int *)malloc((size_t)nblk * sizeof(int));
+    if (!from || !to || !cnt || !off || !fill) {
+        free(from); free(to); free(cnt); free(off); free(fill);
+        return -1;
+    }
+    for (b = 0; b < nblk; b++) {
+        ns = 0;
+        if (F->bend[b] > F->bstart[b]) {
+            const RInst *term = &F->ins[F->bend[b] - 1];
+            if (F->tgt[F->bend[b] - 1] >= 0 &&
+                (term->op == RM_JMP || term->op == RM_BR || term->op == RM_CMPBR))
+                s[ns++] = F->bof[F->tgt[F->bend[b] - 1]];
+            if (term->op != RM_JMP && term->op != RM_RET) {
+                int fs = F->ftsucc[b];
+                if (fs >= 0 && ns < 2) s[ns++] = fs;
+            }
+        } else if (F->ftsucc[b] >= 0) {
+            s[ns++] = F->ftsucc[b];
+        }
+        for (t = 0; t < ns; t++) {
+            if (s[t] < 0 || s[t] >= nblk) continue;
+            from[nedge] = b; to[nedge] = s[t]; nedge++;
+        }
+    }
+    for (e = 0; e < nedge; e++) cnt[to[e]]++;
+    for (b = 0, e = 0; b < nblk; b++) { off[b] = e; e += cnt[b]; fill[b] = off[b]; }
+    off[nblk] = e;
+    list = (int *)malloc((size_t)(nedge > 0 ? nedge : 1) * sizeof(int));
+    if (!list) { free(from); free(to); free(cnt); free(off); free(fill); return -1; }
+    for (e = 0; e < nedge; e++) list[fill[to[e]]++] = from[e];
+    free(from); free(to); free(fill);
+    *off_io = off; *cnt_io = cnt; *list_io = list;
+    return 0;
+}
+
+/* Returns the number of loads folded away. */
+static int rme_gvn_loads(RmeFn *F) {
+    int n = F->n, nv = F->nv, nblk = F->nblk, Wb = 0;
+    int i, j, b, k, t, ndef = 0, merges = 0, changed, guard;
+    unsigned long long *dom;
+    RmeGvL *ld = 0;
+    int *poff = 0, *pcnt = 0, *plist = 0, *kmask = 0, *in = 0, *out = 0;
+    int *subst = 0;
+
+    if (!g_config.enable_opt_gvn) return 0;
+    if (n <= 0 || nv <= 0 || nblk <= 0) return 0;
+    dom = rme_gv_doms(F, &Wb);
+    if (!dom) return 0;
+    if (rme_gv_preds(F, &poff, &pcnt, &plist) != 0) { free(dom); return 0; }
+    ld    = (RmeGvL *)calloc((size_t)n, sizeof(RmeGvL));
+    kmask = (int *)calloc((size_t)nblk, sizeof(int));
+    in    = (int *)malloc((size_t)nblk * sizeof(int));
+    out   = (int *)malloc((size_t)nblk * sizeof(int));
+    subst = (int *)malloc((size_t)(nv > 0 ? nv : 1) * sizeof(int));
+    if (!ld || !kmask || !in || !out || !subst) goto done;
+
+    for (i = 0; i < n; i++) {
+        const RInst *r = &F->ins[i];
+        int m = rme_gv_kmask(r);
+        if (m && r->blk >= 0 && r->blk < nblk) kmask[r->blk] |= m;
+    }
+    for (i = 0; i < n; i++) {
+        const RInst *r = &F->ins[i];
+        int cls = rme_gv_lcand(r), pre = 0, post = 0;
+        if (!cls) continue;
+        if (r->blk < 0 || r->blk >= nblk) continue;
+        if (ndef >= 8192) break;                 /* quadratic guard */
+        for (k = F->bstart[r->blk]; k < F->bend[r->blk]; k++) {
+            if (k == i) continue;
+            if ((rme_gv_kmask(&F->ins[k]) & cls) == 0) continue;
+            if (k < i) pre = 1; else post = 1;
+        }
+        ld[ndef].idx  = i;
+        ld[ndef].blk  = r->blk;
+        ld[ndef].op   = r->op;
+        ld[ndef].aux  = r->aux;
+        ld[ndef].val  = r->val;
+        ld[ndef].src0 = r->nsrc > 0 ? r->src[0] : -1;
+        ld[ndef].src1 = r->nsrc > 1 ? r->src[1] : -1;
+        ld[ndef].name = r->name;
+        ld[ndef].pre  = pre;
+        ld[ndef].post = post;
+        ld[ndef].root = ndef;
+        ndef++;
+    }
+    if (ndef <= 1) goto done;
+
+    for (j = 0; j < ndef; j++) {
+        int cls = ld[j].op == RM_LOAD ? 1 : (ld[j].op == RM_LOADSYM ? 2 : 3);
+        int best = -1;
+        if (ld[j].pre) continue;                 /* a kill sits above it */
+        for (i = 0; i < j; i++) {
+            if (ld[i].root != i) continue;
+            if (!rme_gv_lsame(&ld[i], &ld[j])) continue;
+            if (!rme_ak_first(ld[i].blk, ld[i].idx, ld[j].blk, ld[j].idx,
+                              dom, Wb)) continue;
+            if (ld[i].blk == ld[j].blk) {
+                if (ld[i].post) continue;        /* a kill sits between them */
+                best = i;
+                break;
+            }
+            /* must-analysis from ld[i]: is a kill-free path the only kind? */
+            for (b = 0; b < nblk; b++) { in[b] = 1; out[b] = 1; }
+            out[ld[i].blk] = ld[i].post ? 0 : 1;
+            guard = nblk * 4 + 8;
+            do {
+                changed = 0;
+                for (b = 0; b < nblk; b++) {
+                    int v, ov;
+                    if (b == ld[i].blk || pcnt[b] == 0) continue;
+                    v = 1;
+                    for (t = poff[b]; t < poff[b] + pcnt[b]; t++)
+                        v &= out[plist[t]];
+                    if (v != in[b]) { in[b] = v; changed = 1; }
+                    ov = in[b] && !(kmask[b] & cls);
+                    if (ov != out[b]) { out[b] = ov; changed = 1; }
+                }
+            } while (changed && --guard > 0);
+            if (!in[ld[j].blk]) continue;
+            best = i;
+            break;
+        }
+        if (best >= 0) { ld[j].root = best; merges++; }
+    }
+    if (merges == 0) goto done;
+
+    for (i = 0; i < nv; i++) subst[i] = -1;
+    for (j = 0; j < ndef; j++) {
+        int i0 = j, v, rv;
+        while (ld[i0].root != i0) i0 = ld[i0].root;
+        ld[j].root = i0;
+        if (i0 == j) continue;
+        v  = F->ins[ld[j].idx].dst;
+        rv = F->ins[ld[i0].idx].dst;
+        if (v >= 0 && v < nv && rv >= 0) subst[v] = rv;
+    }
+    for (i = 0; i < n; i++) {
+        RInst *r = &F->ins[i];
+        for (k = 0; k < r->nsrc && k < 2; k++)
+            if (r->src[k] >= 0 && r->src[k] < nv && subst[r->src[k]] >= 0)
+                r->src[k] = subst[r->src[k]];
+        if (r->args)
+            for (k = 0; k < r->nargs; k++)
+                if (r->args[k] >= 0 && r->args[k] < nv && subst[r->args[k]] >= 0)
+                    r->args[k] = subst[r->args[k]];
+    }
+    for (j = 0; j < ndef; j++) {
+        RInst *r;
+        if (ld[j].root == j) continue;
+        r = &F->ins[ld[j].idx];
+        r->op = RM_NOP;
+        r->defs_dst = 0;
+        r->dst = -1;
+        r->val = 0;
+    }
+
+done:
+    free(dom); free(ld); free(kmask); free(in); free(out); free(subst);
+    free(poff); free(pcnt); free(plist);
+    return merges;
+}
+
+#endif /* ARKCC_FEATURE_OPT_GVN */
+
 
 /* Conservative live ranges.  A value's range must cover every block where it is
  * live in or live out, plus every definition and use, because the linear scan
@@ -8539,6 +9016,12 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
             if (F.tgt[i] < 0) goto done;
         }
     }
+#if ARKCC_FEATURE_OPT_GVN
+    /* S139: fold the same computation to one definition across blocks before
+     * the live ranges are computed, so the allocator prices one value, not
+     * one per branch that recomputed it. */
+    if (g_config.enable_opt_gvn) { rme_gvn(&F); rme_gvn_loads(&F); }
+#endif
 #if ARKCC_FEATURE_OPT_ADDRKEEP
     /* S138: share repeated address materialisations before the live ranges are
      * computed, so the allocator sees the merged value like any other. */
@@ -8869,6 +9352,27 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
                 break;
             }
             d = rme_def_reg(&F, r->dst);
+#if ARKCC_FEATURE_OPT_STRENGTH
+            /* S140: the multiply by a power of two that constprep just turned
+             * into a shift -- `x * 2^k` = `x << k`, exact in 32 bits. */
+            if (g_config.enable_opt_strength && tok == (int)TOK_MUL &&
+                !rme_cc_of(tok, 0)) {
+                int sh = 0, srcv = -1;
+                if (rme_foldable_const(kid, kuse, kisconst, kval, nv, r->src[1], &cvv) &&
+                    rme_pow2_shift(cvv, &sh)) srcv = r->src[0];
+                else if (rme_foldable_const(kid, kuse, kisconst, kval, nv, r->src[0], &cvv) &&
+                         rme_pow2_shift(cvv, &sh)) srcv = r->src[1];
+                if (srcv >= 0) {
+                    a = rme_use_reg(&F, &tb, srcv, 2);
+                    if (a >= 0) {
+                        snprintf(t, sizeof t, "    LSL r%d, r%d, #%d\n", d, a, sh);
+                        asmbuf_puts(&tb, t);
+                        rme_store_dst(&F, &tb, r->dst, d);
+                    }
+                    break;
+                }
+            }
+#endif
             /* S108: `x & ~K` has no AND-immediate form when ~K is not an
              * encoding, yet BIC takes K itself.  Folding here stops the
              * complement from being materialised into a register at all, so

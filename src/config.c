@@ -121,6 +121,7 @@ void config_init(void) {
     g_config.enable_opt_bot2        = 0;
     g_config.enable_opt_boolfold    = 0;
     g_config.enable_opt_addrkeep    = 0;
+    g_config.enable_opt_gvn         = 0;
     g_config.enable_opt_copyprop  = 0;
     g_config.enable_opt_live      = 0;
     g_config.enable_opt_inline    = ARKCC_FEATURE_OPT_INLINE;
@@ -620,6 +621,8 @@ void config_apply_args(int argc, char **argv) {
                 g_config.enable_opt_boolfold            = enable;
             else if (ark_streq(name, "opt-addrkeep") || ark_streq(name, "addrkeep"))
                 g_config.enable_opt_addrkeep            = enable;
+            else if (ark_streq(name, "opt-gvn") || ark_streq(name, "gvn"))
+                g_config.enable_opt_gvn                 = enable;
             else if (ark_streq(name, "opt-inline") || ark_streq(name, "autoinline"))
                 g_config.enable_opt_inline              = enable;
             else if (ark_streq(name, "opt-vectorize") || ark_streq(name, "vectorize"))
@@ -694,9 +697,9 @@ void config_print(void) {
     ark_log("  opt_isel2=%d\n", g_config.enable_opt_isel2);
     ark_log("  opt_rmemit=%d\n", g_config.enable_opt_rmemit);
     ark_log("  opt_ssaemit=%d\n", g_config.enable_opt_ssaemit);
-    ark_log("  opt_bot2=%d opt_boolfold=%d opt_addrkeep=%d\n",
+    ark_log("  opt_bot2=%d opt_boolfold=%d opt_addrkeep=%d opt_gvn=%d\n",
             g_config.enable_opt_bot2, g_config.enable_opt_boolfold,
-            g_config.enable_opt_addrkeep);
+            g_config.enable_opt_addrkeep, g_config.enable_opt_gvn);
     ark_log("  opt_constcond=%d\n", g_config.enable_opt_constcond);
     ark_log("  opt_exit=%d\n", g_config.enable_opt_exit);
     ark_log("  opt_boolmat=%d\n", g_config.enable_opt_boolmat);

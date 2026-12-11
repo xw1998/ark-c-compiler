@@ -14,9 +14,9 @@ What this gate pins:
 
   1. OFF IS OFF.  The recommended pipeline without the switch and the same
      pipeline with -fno-opt-addrkeep are byte-identical on all 95 corpus
-     units, totals 7,176 instructions / 285,516 bytes.
+     units, totals 7,172 instructions / 285,395 bytes.
   2. IT FIRES, AND NOTHING GETS WORSE.  With the switch on the corpus drops to
-     the pinned 7,025 instructions / 282,211 bytes (net -151 / -3,305), the
+     the pinned 7,020 instructions / 282,113 bytes (net -152 / -3,282), the
      changed set is exactly the twelve pinned units, each by its pinned
      amount, and no unit grows a single instruction.
   3. DOMINANCE IS THE RULE.  A fixture that materialises one wide constant
@@ -62,13 +62,13 @@ PIPELINE = ['-fopt-bot2', '-fopt-chainfold', '-fopt-pushpop', '-fopt-addrfold',
             '-fopt-spill', '-fopt-logbranch', '-fopt-isel2', '-fopt-boolfold']
 BOTH = PIPELINE + [FLAG]
 
-PIN_OFF = (7176, 285516)     # PIPELINE (S137 total; `len`, not UTF-8 bytes)
-PIN_ON = (7025, 282211)      # PIPELINE + FLAG: -151 instructions / -3,305 bytes
+PIN_OFF = (7172, 285395)     # PIPELINE (S140 total; `len`, not UTF-8 bytes)
+PIN_ON = (7020, 282113)      # PIPELINE + FLAG: -152 instructions / -3,282 bytes
 CHANGED = {
     'gpio.c':                  (45, 43),
     'main.c':                  (92, 77),
     'stm32f4xx_hal_cortex.c':  (409, 407),
-    'stm32f4xx_hal_exti.c':    (278, 273),
+    'stm32f4xx_hal_exti.c':    (274, 268),
     'stm32f4xx_hal_flash.c':   (524, 509),
     'stm32f4xx_hal_flash_ex.c': (486, 475),
     'stm32f4xx_hal_pwr.c':     (186, 179),
