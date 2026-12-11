@@ -70,6 +70,7 @@ typedef struct {
     int enable_opt_ssaemit;        /* -fopt-ssaemit: 值级优化的寄存器机发射（S76） */
     int enable_opt_bot2;           /* -fopt-bot2: 逐函数 best-of-two（栈机 vs 值形态，S79） */
     int enable_opt_boolfold;       /* -fopt-boolfold: 值形态「先物化 0/1 布尔再判零」折叠（S121） */
+    int enable_opt_addrkeep;       /* -fopt-addrkeep: 值形态地址物化跨块共用，由分配器决定是否占寄存器（S138） */
     int enable_opt_inline;   /* --autoinline / -O2 */
     int enable_opt_vectorize;/* --vectorize / -O2 */
     int opt_level;          /* 0=none, 1=basic, 2=aggressive */

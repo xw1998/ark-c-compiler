@@ -52,7 +52,7 @@ $(ARKCC): $(SRC) $(wildcard include/*.h)
 # (stdlib / install / reloc-text / x86-64) execute code and memlint checks the
 # diagnostics the compiler prints; those are what actually say "this works",
 # the rest only say "this still compiles".
-test: test-arm test-c test-x86 test-riscv test-stdlib test-install test-reloc-text test-x86-64 test-memlint test-enumcheck test-cvmember test-pipeline test-unusedresult test-mir test-loop test-modern test-atomic test-ipo test-constglobal test-objir test-partiallink test-deadinline test-strinit test-layout test-complit test-knr test-bitfield test-dblprec test-floatlit test-softfloat test-arm-exec test-buffers test-ppmark test-srcmap test-tailmerge test-tailcall test-divconst test-xblock test-sizeweight test-inline test-vstack test-addr test-strength test-cbz test-branch test-imm test-peep test-cbranch test-copyprop test-cmat test-slotreg test-opalloc test-live test-spill test-ldhoist test-pair test-stackframe test-deadins test-userasm test-movimm test-litpool test-coalesce test-voldmb test-volmem test-constcond test-boolmat test-exit test-bitmask test-ladder test-regbirth test-chainfold test-brclean test-bittest test-boolfold test-logbranch test-orphanframe test-deadblk test-movtpair test-pushpop test-objects test-addrfold test-remat test-vregemit test-alloc test-option test-rstack test-subpostinc test-crop test-vemit test-rmemit test-ssaemit test-bot2 test-isel2 test-rmir test-regdef test-fullopt test-linkage test-optcombo
+test: test-arm test-c test-x86 test-riscv test-stdlib test-install test-reloc-text test-x86-64 test-memlint test-enumcheck test-cvmember test-pipeline test-unusedresult test-mir test-loop test-modern test-atomic test-ipo test-constglobal test-objir test-partiallink test-deadinline test-strinit test-layout test-complit test-knr test-bitfield test-dblprec test-floatlit test-softfloat test-arm-exec test-buffers test-ppmark test-srcmap test-tailmerge test-tailcall test-divconst test-xblock test-sizeweight test-inline test-vstack test-addr test-strength test-cbz test-branch test-imm test-peep test-cbranch test-copyprop test-cmat test-slotreg test-opalloc test-live test-spill test-ldhoist test-pair test-stackframe test-deadins test-userasm test-movimm test-litpool test-coalesce test-voldmb test-volmem test-constcond test-boolmat test-exit test-bitmask test-ladder test-regbirth test-chainfold test-brclean test-bittest test-boolfold test-addrkeep test-logbranch test-orphanframe test-deadblk test-movtpair test-pushpop test-objects test-addrfold test-remat test-vregemit test-alloc test-option test-rstack test-subpostinc test-crop test-vemit test-rmemit test-ssaemit test-bot2 test-isel2 test-rmir test-regdef test-fullopt test-linkage test-optcombo
 
 test-arm: $(ARKCC)
 	./$(ARKCC) examples/hello.c -target arm -S -o $(NULLDEV)
@@ -403,6 +403,18 @@ test-chainfold: $(ARKCC)
 # with -DARKCC_FEATURE_OPT_BOOLFOLD=0 refuses the flag by name (C3900U).
 test-boolfold: $(ARKCC)
 	$(PYTHON) tests/run_boolfold_tests.py ./$(ARKCC)
+
+# Gate for -fopt-addrkeep (S138): the value form merges repeated address
+# materialisations (wide RM_MOVI constants and the RM_LEA family) of one
+# function onto the first definition whenever it dominates the later one, and
+# lets the linear scan decide whether the merged value keeps a register -- a
+# value that loses it is rebuilt at its uses with no stack word.  The gate pins
+# OFF IS OFF on the 95-unit corpus, the pinned -151 instruction drop in exactly
+# twelve units, that no unit grows, dominance fixtures with emulator values,
+# and that a build cropped with -DARKCC_FEATURE_OPT_ADDRKEEP=0 refuses the flag
+# by name (C3900U).
+test-addrkeep: $(ARKCC)
+	$(PYTHON) tests/run_addrkeep_tests.py ./$(ARKCC)
 
 # Gate for text-level dead block deletion (S84): -fopt-deadblk rebuilds the
 # control-flow graph on the final text and deletes the arms no path from the

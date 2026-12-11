@@ -72,6 +72,14 @@ the value form yields `+0` every time, and the peepholes left over cap at 29 (`U
 (`MOVW`/`MOVT`), 109 (`MOV r0,rX`) and 19 (same-block slot forwarding) -- all below the
 project's 200-instruction landing threshold (§122-§129).
 
+`-fopt-addrkeep` (S138) moved "materialise each address once per function" out of the text
+layer into the value form and lets the allocator decide whether the merged value keeps a
+register: **7,176 -> 7,025** (-151 instructions / -3,305 bytes, twelve units, none grew), which
+is **below the 200-instruction criterion, so it stays default-off and out of the recommended
+pipeline** (`docs/EXPR_MODEL.md` §138). It confirms the semantics of that road are right, but
+`-fopt-litpool` has already squeezed each merge down to one instruction, so the remaining budget
+only cashes with an emitter rewrite. With the switch on, the ratio is 7,025 / 5,625 = 1.249x.
+
 The root cause is that **the emitter does not own local variables**: armcc loads a global base
 into `r9` once at function entry and derives `r10/r11/lr` from it, keeps C locals in registers
 and uses `UBFX`; the value form makes each C local a frame cell (`STR r0,[sp,#24]` /

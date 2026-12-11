@@ -14636,3 +14636,127 @@ armcc; `docs/DEBT.md` §4 is updated to say so. The next cut is already pinned d
 in §128.4/§128.5: pool-load deduplication has an ideal bound of 412 instructions but the text
 layer can cash only 95 (< the 200 criterion); the real way in is to let the **allocator** pick a
 cache register and the emitter own locals -- i.e. alpha-5.
+
+### 138. S138 `-fopt-addrkeep`: address-materialisation dedup handed to the allocator (value form, 2026-12-10, -151 instructions / -3,305 bytes, **below the criterion, default off**)
+
+#### 138.1 The decision: move it out of the text layer
+
+Section 128 pre-registered `-fopt-addrcache` (text-level "dedup pool loads per function") and
+withdrew it on the census: only 93 in-block duplicates existed, and once a text-level pass
+deletes an `LDR rX, .Llit_k` the register assignment is already frozen -- actually cashing it
+means re-ordering instructions and proving the `LDR` cannot change the flags, i.e. a
+half-finished allocator on the final text. Section 137.5 says the same thing: the +371 pool
+loads / +280 `LDR reg` gap does not live in the text layer.
+
+This section does the same job one layer up: **merge defs in the value form (RMIR) and let the
+linear scan decide whether the merged value gets a register**. The new switch `-fopt-addrkeep`
+is off by default and can be cropped out (`ARKCC_FEATURE_OPT_ADDRKEEP`, `0` in the STM32_MIN
+profile). It never adds a stack word and never emits a `STR`: a merged value that loses the
+register is marked `spill == -2`, a sentinel meaning "rebuild it at the next use"
+(`rme_remat_addr`), so **the merge cannot make things worse by construction** -- the worst case
+falls back to the original instruction count.
+
+#### 138.2 Census and design
+
+Same measurement setup as §128: 95 TUs, `-O2`, the recommended twelve-switch pipeline.
+
+- `.Llit` loads: **847**; distinct constants per function: **331**; function-level (cross-block)
+  upper bound: **516**; in-block duplicates: only **93**. So the "materialise each address once
+  per function" budget is in the hundreds.
+- In RMIR the repeated address/wide constants are **`RM_MOVI` (32-bit constants)**, not
+  `LEASYMBOL` -- that is why the first run reported `defs 0 merges 0`: matching only the `RM_LEA`
+  family matches nothing. The key now includes `RM_MOVI` (only when `rme_ak_wide(val)`: `>
+  0xFFFF` and not a positive/negative imm12) plus `RM_LEA / RM_LEASYMBOL / RM_LEAFUNC /
+  RM_LEASTR`.
+- Pass placement: after the CFG is built (`bstart/bend/bof/tgt/ftsucc/lay/laypos`) and before
+  `rme_liveness`, which must see the merged live ranges. Steps: predecessor table -> iterative
+  dominator sets -> collect defs -> merge each def onto a **dominating** root (`rme_ak_first`)
+  -> path compression -> fill `F->rmop/rmname/rmval/rmcnt` -> rewrite every `src[]`/`args[]` ->
+  turn duplicate defs into `RM_NOP` with `defs_dst = 0, dst = -1`.
+- Allocator (`rme_alloc`): when no register is free it **first evicts a live remat value for
+  free** (`uses[u] <= F->rmcnt[u]`, i.e. rematerialising is statically no worse; `spill[u] = -2;
+  reg[u] = -1;`), then re-picks; remat values are **excluded** from the ordinary victim search
+  (spilling one would emit a `STR` the original text never had). Both fallbacks try `spill[v] =
+  -2` before ordinary spilling.
+- Emission: `MOVI/LEA/LEASYMBOL/LEAFUNC/LEASTR` skip the instruction entirely when the dst is
+  `-2`; an `RM_CALL` argument with `-2` is rebuilt straight into `rj` via `rme_remat_addr`;
+  `rme_use_reg` rematerialises on sight of `-2`.
+- The leaf candidate (r0-r3 pool) is dropped whenever any value is `spill == -2`: rematerialising
+  uses r2/r3 as scratch and the leaf pool treats them as value registers.
+- One trap that was hit: roots with `rmcnt <= 1` must have `rmop` cleared (a value with no second
+  use has nothing to rematerialise for), but the cleanup was first placed **before** `rmcnt++`,
+  so every value lost its `rmop`, remat never fired and the pressure had no backstop --
+  `exti.c` grew by 2. After the fix -98 became **-151** with no unit growing.
+
+#### 138.3 Measurement (95 TUs, `-O2`, `len(text)`, `H.corpus_build`)
+
+| arm | instructions | bytes |
+| --- | --- | --- |
+| recommended pipeline (S137, twelve switches) | 7,176 | 285,516 |
+| 　+ `-fopt-addrkeep` | **7,025** | **282,211** |
+
+Net **-151 instructions / -3,305 bytes**, **twelve units changed, none grew**, the other 83 are
+byte-identical. The corpus performs **223 merges**, of which **14** end up cashed as remat
+values. Per unit:
+
+| TU | off | on | TU | off | on |
+| --- | --- | --- | --- | --- | --- |
+| `gpio.c` | 45 | 43 | `pwr_ex.c` | 161 | 156 |
+| `main.c` | 92 | 77 | `rcc.c` | 988 | 937 |
+| `hal_cortex.c` | 409 | 407 | `rcc_ex.c` | 425 | 410 |
+| `hal_exti.c` | 278 | 273 | `ll_utils.c` | 384 | 366 |
+| `hal_flash.c` | 524 | 509 | `system_stm32f4xx.c` | 112 | 107 |
+| `hal_flash_ex.c` | 486 | 475 | `hal_pwr.c` | 186 | 179 |
+
+223 merges cash only 151 instructions for two reasons: `-fopt-litpool` already folds
+`MOVW/MOVT` into `LDR rX, .Llit_k`, so **deleting one def saves 1 instruction, not 2**; the rest
+is eaten by the 14 remat values and the extra register pressure.
+
+#### 138.4 Gate
+
+New `tests/run_addrkeep_tests.py` (`make test-addrkeep`, also added to the `test` aggregate):
+
+1. **OFF IS OFF**: recommended pipeline vs the same pipeline plus `-fno-opt-addrkeep` are
+   byte-identical on all 95 units, total pinned at `(7,176, 285,516)`.
+2. **ON ONLY GOES DOWN**: the total is pinned at `(7,025, 282,211)`; the changed set is exactly
+   the twelve units above, each by its pinned amount; no unit grows; the other 83 are
+   byte-identical.
+3. **DOMINANCE IS THE RULE**: the `trigger` fixture materialises one wide constant twice in the
+   same block (a RAM address the emulator can read); the on arm loses one materialisation
+   (`MOVW+MOVT` is at least 2, measured -3) and both arms return 3. The `sibling` fixture
+   materialises once per arm of an `if` (no dominance) and is byte-identical in both arms, both
+   returning 0.
+4. **CROPPED OUT, REFUSED**: a build with `-DARKCC_FEATURE_OPT_ADDRKEEP=0` refuses
+   `-fopt-addrkeep` by name (`C3900U`) and writes the same text as the full build when the flag
+   is absent.
+
+#### 138.5 Reproduction
+
+```
+make test-addrkeep ARKCC=arkcc.exe EXE=.exe \
+     TMP='D:/AItools/tmp' TEMP='D:/AItools/tmp' \
+     PYTHON=/path/to/python
+```
+
+`TMP`/`TEMP` must be **make arguments** (same reason as §137.4).
+
+#### 138.6 Conclusion: -151 < 200, it does not join the pipeline
+
+The project criterion is "a pass must be worth 200+ instructions before it joins the recommended
+pipeline"; -151 misses it, so:
+
+- **`-fopt-addrkeep` stays default-off**; `run_fullopt_tests.py`'s `BOTH` and the pipeline pins
+  are **untouched**, and the pipeline is still 1.276x (7,176 vs armcc's 5,625).
+- The switch is kept (croppable by name via `-D`, refused with C3900U), with its own gate and
+  this section, so a later, bigger rework can reuse it.
+- **If enabled**, the ratio is 7,025 / 5,625 = **1.249x**. Closing the rest still needs about
+  1,400 instructions, in the place §128.5/§137.5 pointed at: give the value form ownership of C
+  locals (mem2reg level) and keep base registers across calls. The 223 merges show the
+  **semantics** of "one materialisation per address per function" is right, but litpool has
+  already squeezed its value down to one instruction per merge; the remaining room only cashes
+  with an emitter rewrite.
+- The smallest visible next increment along this line is **hoisting a def to a block that
+  dominates sibling branches** (hoisting same-key defs out of sibling arms), which needs
+  re-ordering the instruction array (this implementation only merges same-key defs, it never
+  moves instructions), plus keeping base registers live across `RM_CALL` -- both are alpha-5
+  territory.

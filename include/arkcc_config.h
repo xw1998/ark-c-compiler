@@ -336,6 +336,21 @@
 #   define ARKCC_FEATURE_OPT_BOOLFOLD   1
 # endif
 #endif
+/* ARKCC_FEATURE_OPT_ADDRKEEP: -fopt-addrkeep, S138 value-form address
+ * materialisation sharing -- repeated `RM_LEASYMBOL / RM_LEAFUNC / RM_LEASTR`
+ * definitions of the same symbol inside one function collapse onto the first
+ * one when its block dominates the later one, and the allocator (not the text)
+ * decides whether the merged value keeps a register.  A value that loses the
+ * register is rematerialised at its uses (no stack word, no store), so the
+ * worst case costs exactly the text the switch arrived with.  Off by default;
+ * the crop follows the other value-form switches onto the STM32 profile. */
+#ifndef ARKCC_FEATURE_OPT_ADDRKEEP
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN
+#   define ARKCC_FEATURE_OPT_ADDRKEEP   0   /* 板上裁掉：只在宿主/交叉编译用 */
+# else
+#   define ARKCC_FEATURE_OPT_ADDRKEEP   1
+# endif
+#endif
 /* ARKCC_FEATURE_OPT_STACKFRAME: -fopt-stackframe, S13 frame bookkeeping --
  * delete `MOV r6, sp` / `MOV sp, r6` and address the frame through sp
  * instead, and delete a `SUB sp, sp, #N` / `ADD sp, sp, #N` pair that builds
