@@ -117,6 +117,24 @@ stays out of the pipeline (`docs/WIDEPOOL.md`). Its value is that the "all four 
 registers are allocatable" premise is now validated -- the real payoff still waits for an
 emitter that no longer borrows `r2/r3` and an allocator that knows who uses them, i.e. alpha-5.
 
+S146 (an experiment, measured and reverted) finished the other half of S145's sentence: the
+emitter no longer borrows `r2/r3` by number but picks its scratch per instruction. After
+allocation it builds one 13-bit live-register mask per instruction from `defpos..lastuse`, and
+each instruction takes its scratch from the registers the mask proves free -- and, when
+callee-saved, that the prologue already pushes; if none is left a flag is set and the whole
+function is emitted again with the old pool (the old text stays byte-identical). `r2/r3` can
+then hold values even in a function that spills or rebuilds an address. On the 95 units the
+result is **worse**: `-fopt-widepool -fopt-scratch` alone is 7,169 -> **7,171** (+2), and with
+`-fopt-arghint` it is 7,106 -> **7,127** (+21); eight units change, only `stm32f4xx_hal_rcc.c`
+(-6) and `stm32f4xx_hal_flash_ex.c` (-1) get shorter, while a call-crossing function such as
+`HAL_DMA_Start_IT` grows by two `MOV`s -- the parameters are moved into callee-saved registers
+at entry and back into `r2/r3` before the call. The root cause is that a value live across a
+call still cannot live in `r2/r3` (the allocator's cross rule is unchanged), so the two extra
+registers the wide pool gives a spilling function do not pay for the argument round trip. That
+is exactly why S145's "accept the wide pool only when `nspill == 0`" was not caution but the
+boundary of this road. The code is reverted under "criteria not met, revert"; the numbers stay
+in this section and in `docs/WIDEPOOL.md` section 4.1.
+
 The root cause is that **the emitter does not own local variables**: armcc loads a global base
 into `r9` once at function entry and derives `r10/r11/lr` from it, keeps C locals in registers
 and uses `UBFX`; the value form makes each C local a frame cell (`STR r0,[sp,#24]` /

@@ -95,6 +95,35 @@ to r0/r1. All fifteen units **do not grow**, net -35.
 - The switch stays because it is the groundwork for that rewrite: a value form
   that owns its locals needs r2/r3 in the pool.
 
+## 4.1 S146 measured (and reverted): a per-point scratch does not pay
+
+The natural next step after S145 is "move the sequences that borrow `r2/r3` onto other
+registers and let the allocator know who uses them": after allocation build one 13-bit
+live-register mask per instruction from `defpos..lastuse`, and take each instruction's scratch
+from the registers the mask proves free (`r12` first, then `r2/r3/r0/r1`, then the `r4-r11`
+the prologue already pushes); when none is left, emit the whole function again with the old
+pool. The wide pool then no longer needs `nspill == 0`.
+
+Readings on the 95 units (recommended-pipeline accounting):
+
+| Arm | widepool | widepool + scratch |
+| --- | --- | --- |
+| alone | 7,169 | **7,171** (+2) |
+| with `-fopt-arghint` | 7,106 | **7,127** (+21) |
+
+Eight units change: `stm32f4xx_hal_rcc.c` -6 and `stm32f4xx_hal_flash_ex.c` -1 get shorter;
+the rest grow (`hal` +1, `hal_cortex` +1, `hal_dma` +2, `hal_dma_ex` +1, `hal_rcc_ex` +3,
+`system` +1). The growth has one direct cause: a value live across a call still cannot live in
+`r2/r3` (the allocator's cross rule is unchanged), so the wide pool moves those parameters
+into callee-saved registers at entry and back into `r2/r3` before the call -- two `MOV`s per
+call-crossing parameter, which cancels what the two extra registers save in spills. In other
+words, S145's `nspill == 0` gate was not caution but the boundary of this road: making `r2/r3`
+pay requires changing the cross rule as well (a caller-saved register that lives across a call
+needs somewhere else to be), which is the alpha-5 allocator rewrite, not a scratch picker.
+
+Following "criteria not met, revert", this code is reverted; `docs/DEBT.md` section 4 keeps the
+same numbers as evidence that alpha-5 should not walk this road again.
+
 ## 5. Gate (`tests/run_widepool_tests.py`, 22 checks)
 
 1. **OFF IS OFF**: pipeline vs `-fno-opt-widepool` byte-identical on all 95
