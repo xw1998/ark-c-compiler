@@ -189,6 +189,19 @@ in that slot conflicts with it (cross-call values still stay out of r0–r3). Me
 density gain above the 200-instruction bar since S143; `make test-split` is all green and the
 cropped build refuses the flag by name. Numbers in `docs/SPLIT.md`.
 
+S150 (an experiment, measured and reverted) tried to finish S149's "allowed" into "preferred":
+record `phsrc[dst] = src` for every `RM_PEDGE` and, when a join value is allocated after its
+source already has a register, offer that register as `rme_pick_reg`'s hint (an S143 ABI hint
+still wins). Six arms: `split` 6,984 (-188), `split+arghint` 6,951 (-221), `split+hint`
+**6,979 (-193)**, `split+hint+arghint` **6,946 (-226)**, `split+hint+arghint+wide`
+**6,924 (-248)** -- the hint is worth 3-5 instructions, far below the 200 bar; per unit 1
+shorter, 93 unchanged, 1 longer (`hal_dma.c` 1,017 -> 1,018). The reason is that S149's
+**post-allocation merge already is the complete "prefer"**: it reads the final register table
+and does not depend on scan order, while the hint only acts at allocation time (a back edge's
+source is not allocated yet, or the slot is held by a still-conflicting value; either way the
+hint degrades to none). Reverted under the rule; `-fopt-splithint` no longer exists; numbers in
+`docs/SPLITHINT.md`.
+
 The root cause is that **the emitter does not own local variables**: armcc loads a global base
 into `r9` once at function entry and derives `r10/r11/lr` from it, keeps C locals in registers
 and uses `UBFX`, and a join simply lands on a register that already exists; the value form

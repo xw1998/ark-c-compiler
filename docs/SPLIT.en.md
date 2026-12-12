@@ -83,9 +83,10 @@ conflict / always zero) so no implicit declaration is left behind.
 ## 6. Next
 
 - The merge happens **after** allocation; the allocator itself only *allows* sharing, it does not
-  *prefer* it. Passing the edge source as a hint into `rme_pick_reg` may take a few dozen more —
-  S148's hint version failed because hint and liveness chased each other, and with per-block
-  extents that chase no longer has a cause.
+  *prefer* it. S150 passed the edge source as a hint into `rme_pick_reg` and measured **3–5
+  instructions** (-248 against -245) and was reverted: the post-allocation merge reads the final
+  register table and does not depend on scan order, so it has already done the preferring. See
+  `docs/SPLITHINT.md`.
 - The remaining gap is still register supply: twelve registers carry 6,927 instructions over 95
   TUs, still 1,302 short of 5,625.
 - The real bulk sits outside the value form: indirect calls (`BLX r12`) and a 64-bit mixed value
