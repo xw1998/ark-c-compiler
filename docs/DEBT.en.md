@@ -153,12 +153,37 @@ four attempts (S143 hint / S145 wide pool / S146 per-point scratch / S147 new ho
 wall from different angles: r0–r3 are the cheap seat for **non-cross-call** values and the
 emitter's scratch, not a home for cross-call values.
 
+S148 (an experiment, measured and reverted) followed "the emitter does not own local variables"
+downward and ended up refuting the premise itself: `[sp,#N]` appears only 202 times in
+recommended-pipeline asm across the corpus (105 `LDR` + 97 `STR`), with 31 forward-foldable
+store->load pairs at the same offset, while the same text holds 1,063 `MOV`s (478 of them reg,reg)
+and 933 `RM_PEDGE` copies, 837 of which have a source used by edge copies only. The real "local
+variable cost" is therefore in **edge copies and phi materialisation**, not frame cells. S148
+tried letting a phi edge copy share a register with its source (the emitter already prints no
+`MOV` when `a == d`). Version one expressed that as an allocator hint (reusing S143's `hint[]`
+and running the allocation twice): `hint=651 acc=275 coal=0` -- a hint is a guess made before
+the pass, the source is itself re-allocated in pass two, the two never meet, and from pass three
+they chase each other's registers. Version two rewrote homes after the linear scan, checkably
+(the source truly dies at the copy, `realuse == i`, and the new home has no other tenant across
+the join range): 413 candidates, 379 rejected on interval conflict, 13 on `cross`, **21**
+coalesced. Measured: **-20** alone (7,172 -> 7,152), -53 with `-fopt-arghint` (7,119), -90 with
+`-fopt-arghint -fopt-widepool` (7,082). The root cause is register supply: a join value's live
+range runs from the predecessor edge to its last read after the join, so the new home must be
+free across **all of it**, and ten registers (twelve with the wide pool) cannot supply one -- the
+wide pool's two registers lifting -20 to -90 is the same point from the other side. Reverted
+under the rule; numbers in `docs/PHICOAL.md`.
+
 The root cause is that **the emitter does not own local variables**: armcc loads a global base
 into `r9` once at function entry and derives `r10/r11/lr` from it, keeps C locals in registers
-and uses `UBFX`; the value form makes each C local a frame cell (`STR r0,[sp,#24]` /
-`LDR r7,[sp,#24]` over and over) and reloads the global base for every use. Crossing 1.0x needs
-the alpha-5 full register allocator / a mem2reg-level rewrite (a redesign of the three RMIR
-forms), not another peephole. **armcc is not beaten yet.**
+and uses `UBFX`, and a join simply lands on a register that already exists; the value form
+materialises one value per assignment arm and pays a `MOV` into the join value's home, and
+reloads the global base for every use. S148 refined the measurement: frame cells account for
+only 202 accesses (31 forward-foldable pairs); the volume is 933 edge copies (837 pure edge
+values) and 1,063 `MOV`s (478 reg,reg), and removing them is limited by **register supply** --
+the join value's whole live range must be free in one register and the pool has ten (twelve).
+Crossing 1.0x needs the alpha-5 full register allocator / a mem2reg-level rewrite with interval
+splitting (a redesign of the three RMIR forms), not another peephole. **armcc is not beaten yet**
+(best arm 7,082 / 5,625 = 1.259x).
 
 ## 5. Board debt (`docs/BOARD_VALIDATION.md` §8, still open)
 

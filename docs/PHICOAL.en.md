@@ -1,0 +1,110 @@
+# `-fopt-phicoal`: sharing a register between a phi edge copy and its source (S148, measured negative, reverted)
+
+> Status: **measured negative, code reverted**. No option is left behind and it is not part of
+> the recommended pipeline. Alone it saves **20 instructions** (7,172 -> 7,152), 53 with
+> `-fopt-arghint` and 90 with `-fopt-arghint -fopt-widepool`, far below the 200-instruction bar.
+> Recorded here under the same rule as S138/S141–S147.
+
+## 1. What it tried to fix
+
+S148 started from the DEBT line "the emitter does not own local variables" -- the repeated
+`STR rX,[sp,#N]` / `LDR rY,[sp,#N]` pairs. The first census measured that claim and found that
+**frame cells are not where the cost is**:
+
+| Measurement | Reading |
+| --- | ---: |
+| `[sp,#N]` accesses in recommended-pipeline asm, whole corpus | 202 (105 `LDR` + 97 `STR`) out of 7,172 |
+| of those, forward-foldable store->load pairs at the same offset | 31 |
+| `MOV` in the same text | 1,063, of which **478 are reg,reg** |
+| `RM_PEDGE` (phi edge copies) | 933, of which **837 have a source used only by edge copies** |
+
+In other words the value form's real "local variable cost" is in **edge copies and phi
+materialisation**, not in frame cells. The armcc comparison agrees: `stm32f4xx_hal_dma.c` is 707
+instructions against our 1,082, and the gap is concentrated in `MOV` (+126), branches (+48),
+`CMP` (+18) and `ADD` (+45); per function, `HAL_DMA_IRQHandler` 171 vs 332,
+`DMA_CheckFifoParam` 40 vs 92, `HAL_DMA_UnRegisterCallback` 39 vs 67 -- each assignment arm
+carries one or two extra `MOV rX,rY`.
+
+So the goal was: **let a phi edge copy share a register with its source**, which turns the copy
+into `MOV r4,r4` and the RM emitter already refuses to print that (`a == d`). All that was
+missing was for the allocator to put both in the same home.
+
+## 2. What changed (now reverted)
+
+| Location | Change |
+| --- | --- |
+| `RmeFn` / `rme_alloc` | added `realuse[]`: the last *true* read of each vreg, as opposed to the `lastuse` that `rme_liveness` widens to block ends |
+| tail of `rme_alloc` | one pass over RM_PEDGE after allocation: if the source dies at the copy and both sides are allocated, move the join value's home onto the source's register |
+| conflict test | the new home must be free across the join value's whole live range: no other vreg in that register may overlap it (the source itself is exempt, at the copy its value *is* the join value); a `cross` join value refuses r0–r3 |
+| `config.h` / `arkcc_config.h` / `config.c` / `main.c` | `-fopt-phicoal`, off by default, `C3900U` when cropped out |
+
+### 2.1 The first version was a hint, and it failed instructively
+
+The first version pushed "the source's register" through the allocator's existing `hint[]`
+channel (the one S143 `-fopt-arghint` uses) and ran the allocation twice: pass one learns where
+each source landed, pass two hands that to the join value. Measured:
+
+```
+hint=651  acc=275  coal=0
+```
+
+651 hints, 275 accepted, **not one edge copy coalesced**. A hint is a guess made before the
+pass: the source itself is re-allocated in pass two, so the join value lands on the source's
+*old* register and the two are apart again; by pass three they chase each other
+(`pass=3 coal=0`) and never converge. That reading is what killed "implement coalescing as a
+hint".
+
+### 2.2 The second version rewrote homes after the scan
+
+The version that shipped was a deterministic, checkable rewrite of the homes after the linear
+scan: the source truly dies at the copy (`realuse[ps] == i`), both sides are allocated, and the
+new home has no other tenant over the join value's range. Its census:
+
+| Counter | Value |
+| --- | ---: |
+| candidate edges (source dies here + both allocated) | 413 |
+| rejected by interval conflict | **379** |
+| rejected because `cross` (join value spans a call, new home in r0–r3) | 13 |
+| actually coalesced | **21** |
+
+21 coalesced copies is about 21 `MOV`s, and the measured drop is 20 instructions. The arithmetic
+lines up.
+
+## 3. Four arms (95 TUs, `-O2`, 12 recommended-pipeline flags)
+
+| arm | insns | bytes |
+| --- | ---: | ---: |
+| off | 7,172 | 285,395 |
+| `-fopt-arghint` | 7,141 | 284,583 |
+| **`-fopt-phicoal`** | **7,152** | — (only instruction counts were captured that run) |
+| **`arghint + phicoal`** | **7,119** | 284,195 |
+| `widepool + arghint` | 7,106 | 282,626 |
+| **`arghint + widepool + phicoal`** | **7,082** | 282,184 |
+
+## 4. Root cause: not too many copies, too few registers
+
+379 of 413 candidates died on the interval conflict. A join value's live range runs **from the
+first predecessor's edge copy to its last read after the join**, and across that stretch r4–r11
+are long since taken; the source's register only becomes free *after* the copy, while the join
+value needs it *from* the copy onwards. That is:
+
+> the edge-copy `MOV`s are real (413 of them), but removing one needs a home that is free across
+> the **whole join range**, not at the instant of the copy. The pool has ten registers (twelve
+> with the wide pool) and cannot supply one.
+
+`-fopt-widepool`'s two extra registers lift the result from 20 to 90 instructions, which is the
+same point from the other side: every two extra registers coalesce another batch. It also
+explains why armcc wins on this family of functions -- it does not materialise one value per
+arm, its C locals stay in registers and a join simply lands on a register that already exists.
+
+Reverted under "criteria not met, revert"; the numbers stay here and in `docs/DEBT.md`.
+
+## 5. Next candidates (none done)
+
+| Candidate | Upper bound | Note |
+| --- | ---: | --- |
+| RM emitter support for indirect calls (`BLX r12`) + aligning plan/build's void-call stack rule | ~80–120 | exactly one function in the corpus benefits (`HAL_DMA_IRQHandler` 171 vs 332); `rme_eligible` refuses `call_indirect` outright today |
+| 64-bit mixed value form | < 100 | 4 functions, 343 IR instructions |
+| **splitting** the join value's live range at the edge | ceiling 413 | needs interval splitting, which is alpha-5's core capability, not a peephole |
+
+The conclusion is unchanged: **armcc is not beaten yet** (7,082 / 5,625 = 1.259x on the best arm).
