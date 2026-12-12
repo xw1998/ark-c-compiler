@@ -8432,6 +8432,16 @@ static int rme_liveness(RmeFn *F) {
                 int lo = RME_BGET(lout + (size_t)b * W, j);
                 size_t k2 = (size_t)j * nblk + b;
                 if (!li && !lo) continue;
+                /* S151: a value merely live through a block (no def, use or
+                 * PEDGE of its own in it) still holds its register from the
+                 * block entry to its exit.  Without marking the block in
+                 * bmask the extent written to blo/bhi below was never
+                 * consulted: rme_split_conflict() skips a block the value is
+                 * not "in", so a loop-carried value and an edge copy in a
+                 * block between two of its uses could be handed the same
+                 * register.  The block's live-in/out set is exactly the set
+                 * the per-block extents are meant to cover. */
+                RME_BSET(F->bmask + (size_t)b * W, j);
                 if (li && (F->blo[k2] < 0 || F->bstart[b] < F->blo[k2]))
                     F->blo[k2] = F->bstart[b];
                 if (lo && (F->bhi[k2] < 0 || F->bend[b] - 1 > F->bhi[k2]))

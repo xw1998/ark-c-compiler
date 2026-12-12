@@ -1,10 +1,11 @@
 # `-fopt-split`: splitting a join value's live range at the block edge (S149, kept)
 
-> Status: **kept, on by request of the recommended measurement arm**. Alone it saves 188
-> instructions (7,172 -> 6,984), 221 with `-fopt-arghint` and 245 with
-> `-fopt-arghint -fopt-widepool` -- the first per-block-interval result since S143 above the
-> 200-instruction bar. It is **off by default** and not part of the recommended pipeline flags
-> yet; every number below comes from the four-arm measurement in §3.
+> Status: **kept**. Alone it saves 164 instructions (7,172 -> 7,008), 194 with
+> `-fopt-arghint` and 235 with `-fopt-arghint -fopt-widepool`. These are the **sound** numbers
+> re-measured in S151 after the soundness fix in §6; the S149 commit recorded 188/221/245,
+> which were measured on the defect that let a live-through block be skipped (it miscompiled,
+> see §6). It is **off by default** and not part of the recommended pipeline flags yet; every
+> number below comes from the four-arm measurement in §3.
 
 ## 1. What it fixes
 
@@ -54,12 +55,13 @@ disappear.
 | --- | ---: | ---: | ---: |
 | baseline | 7,172 | 285,395 | -- |
 | `-fopt-arghint` | 7,141 | 284,583 | −31 |
-| `-fopt-split` | 6,984 | 278,365 | **−188** |
-| `-fopt-split -fopt-arghint` | 6,951 | 277,832 | **−221** |
-| `-fopt-split -fopt-arghint -fopt-widepool` | **6,927** | 276,122 | **−245** |
+| `-fopt-split` | 7,008 | 279,367 | −164 |
+| `-fopt-split -fopt-arghint` | 6,978 | 278,903 | −194 |
+| `-fopt-split -fopt-arghint -fopt-widepool` | **6,937** | 276,870 | **−235** |
 
-Best arm 6,927 vs armcc 5,625 = **1.231×** (S148 ended at 1.259×). Per unit: **12 shorter,
-83 unchanged, 0 longer**.
+Best arm 6,937 vs armcc 5,625 = **1.233×**. Per unit: **14 shorter, 81 unchanged, 0 longer**.
+(S149 originally recorded 6,927 / −245 / 1.231× and 12/83/0; those came from the unsound
+extent build and are corrected here.)
 
 ## 4. Blast radius
 
@@ -74,7 +76,8 @@ conflict / always zero) so no implicit declaration is left behind.
 `tests/run_split_tests.py` (`make test-split`):
 
 1. `-fno-opt-split` is byte-identical to the default build (asm and image);
-2. two fixtures (branch join, join inside a loop) return the Python-computed answer under
+2. three fixtures (branch join, join inside a loop, and the live-through loop-carried
+   pointer `sp_carry`) return the Python-computed answer under
    unicorn;
 3. the split build changes at least one fixture's text, and no fixture gets longer;
 4. the full density flag combination still returns the correct answers;
@@ -84,10 +87,35 @@ conflict / always zero) so no implicit declaration is left behind.
 
 - The merge happens **after** allocation; the allocator itself only *allows* sharing, it does not
   *prefer* it. S150 passed the edge source as a hint into `rme_pick_reg` and measured **3–5
-  instructions** (-248 against -245) and was reverted: the post-allocation merge reads the final
+  instructions** (S151-corrected baseline: -238 against -235) and was reverted: the post-allocation merge reads the final
   register table and does not depend on scan order, so it has already done the preferring. See
   `docs/SPLITHINT.md`.
-- The remaining gap is still register supply: twelve registers carry 6,927 instructions over 95
+- The remaining gap is still register supply: twelve registers carry 6,937 instructions over 95
   TUs, still 1,302 short of 5,625.
 - The real bulk sits outside the value form: indirect calls (`BLX r12`) and a 64-bit mixed value
   form are still unsupported.
+
+## 6. S151 fix: `bmask` omitted live-through blocks (soundness)
+
+The per-block extents gate `rme_split_conflict()` on `bmask` (which blocks a value is "in").
+The builder set `bmask` only for the **def / use / PEDGE** block of a value; a block the value
+merely **passes through** (live-in and live-out, with no def, use or PEDGE of its own) was
+written to `blo/bhi` but never to `bmask`. The conflict test then skipped that block outright
+and waved through an illegal share at a block edge:
+
+- a cross-block loop-invariant (say an array pointer taken before the loop and read once per
+  iteration) holds its register while it passes through the header block; an edge copy in that
+  block was handed the same register and clobbered it.
+- Minimal repro (`sp_carry` in `tests/run_split_tests.py`): `int *q = sp_data;` with
+  `s += q[i] + i;` in the loop. The defect emits `MOV r0, r2` (s's edge copy) over `q`'s
+  register r0 in the header, the `LDR` reads the wrong address, and unicorn aborts with
+  `UC_ERR_READ_UNMAPPED`.
+
+**Fix**: also `RME_BSET(F->bmask + b*W, j)` in the lin/lout loop, so a live-through block joins
+`bmask` -- exactly the "live in / defined / used in" set §1 already describes. Ten lines;
+`-fno-opt-split` stays byte-identical (`bmask` is only allocated with the switch on).
+
+The fix moves the real result from 6,927 (−245) back to 6,937 (−235): the ten instructions
+between them are exactly the illegal shares the defect dropped, now charged back. S149 had
+passed the full `make test` before this -- no fixture then covered "an edge copy inside a
+live-through block"; `sp_carry` closes that blind spot.

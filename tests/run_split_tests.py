@@ -88,9 +88,29 @@ int main(void)
 }
 """
 
+# A value that is live *through* a block it neither defines, uses, nor runs a
+# PEDGE in: the loop-invariant pointer `q` is read in the loop body, but the
+# header block between two reads only carries it.  A per-block split that
+# forgot to record the live-in/out blocks handed an edge copy the pointer's
+# register there, and the load then read from the wrong address.  The answer is
+# 0+1+...+7 = 28 (the array is zeroed), so a clobbered pointer reads nothing.
+SP_CARRY = """\
+int sp_data[8];
+static int sp_zero;
+static int sp_side2(int x) { return x + sp_zero; }
+int main(void)
+{
+    int *q = sp_data;
+    int i, s = 0;
+    for (i = 0; i < 8; i++) s += q[i] + i;
+    return s + sp_side2(0);
+}
+"""
+
 CASES = [
     ('sp_phi', SP_PHI, 28),      # (3 + 10) + 3*5
     ('sp_loop', SP_LOOP, 12),    # 0 + 3 + 4 + 5
+    ('sp_carry', SP_CARRY, 28),  # 0 + 1 + ... + 7
 ]
 
 check = V.check
