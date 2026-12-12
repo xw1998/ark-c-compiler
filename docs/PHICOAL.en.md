@@ -99,12 +99,12 @@ arm, its C locals stay in registers and a join simply lands on a register that a
 
 Reverted under "criteria not met, revert"; the numbers stay here and in `docs/DEBT.md`.
 
-## 5. Next candidates (none done)
+## 5. Next candidates (all measured, none shipped)
 
 | Candidate | Upper bound | Note |
 | --- | ---: | --- |
-| RM emitter support for indirect calls (`BLX r12`) + aligning plan/build's void-call stack rule | ~80–120 | exactly one function in the corpus benefits (`HAL_DMA_IRQHandler` 171 vs 332); `rme_eligible` refuses `call_indirect` outright today |
-| 64-bit mixed value form | < 100 | 4 functions, 343 IR instructions |
+| RM emitter support for indirect calls (`BLX r12`) + aligning plan/build's void-call stack rule | ~80–120 | exactly one function in the corpus benefits (`HAL_DMA_IRQHandler` 171 vs 332); `rme_eligible` refuses `call_indirect` outright today; **measured 0 (S151, `docs/CALLIND.md`), reverted** |
+| 64-bit mixed value form | < 100 | 4 functions, 373 IR instructions; **measured -79 (S152, `docs/RMIR64.md`), reverted** |
 | **splitting** the join value's live range at the edge | ceiling 413 | needs interval splitting, which is alpha-5's core capability, not a peephole |
 
-The conclusion is unchanged: **armcc is not beaten yet** (7,082 / 5,625 = 1.259x on the best arm).
+The conclusion is unchanged: **armcc is not beaten yet** (best arm 6,937 / 5,625 = 1.233x, after the S151 fix).

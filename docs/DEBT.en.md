@@ -236,6 +236,17 @@ register with an edge copy on the boundary and was clobbered. **Plain split misc
 the ten instructions between them are exactly the illegal shares the defect dropped. Details in
 `docs/SPLIT.md` §6.
 
+### S152: 64-bit mixed value form (measured -79, reverted)
+
+S152 measured the path "let the value form handle 64-bit values": `rme_eligible` today rejects
+any function containing a 64-bit value (`RM_R_64`), which covers 4 functions and 373 IR ops in the
+corpus. With lo/hi word-pair C equivalents under the BASE 12 switches: `HAL_FLASH_Program`
+66->42, `_IT` 51->31, `FLASH_Program_DoubleWord` 44->9 (three functions 161->82, **-79**);
+`HAL_RCC_GetSysClockFreq` gets *slower*, 84->109 (four locals spill heavily in the value form and
+the prologue grows to `PUSH {r4-r12, lr}`). Total -54 to -79, **below the 200 bar**, so it is not
+implemented and `backend_arm.c` is untouched; only the numbers and implementation notes in
+`docs/RMIR64.md` remain. Reproduce: `D:/AItools/tmp/s152_measure.py`, `s152/dw32.c`, `rcc32.c`.
+
 ## 5. Board debt (`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |

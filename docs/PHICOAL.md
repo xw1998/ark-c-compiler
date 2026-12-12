@@ -89,12 +89,12 @@ hint=651  acc=275  coal=0
 
 按"判据不达标即撤回"还原代码；读数留在本节与 `docs/DEBT.md`。
 
-## 5. 下一步候选（都还没做）
+## 5. 下一步候选（都已实测，均未进管线）
 
 | 候选 | 上界 | 说明 |
 | --- | ---: | --- |
-| RM 发射器支持间接调用（`BLX r12`） + plan/build 的 void 栈口径对齐 | ~−80~−120 | 全语料只有 `HAL_DMA_IRQHandler` 一个函数受益（171 vs 332），`rme_eligible` 现在直接拒绝 `call_indirect` |
-| 64-bit 混合值形态 | < −100 | 4 个函数、343 条 IR |
+| RM 发射器支持间接调用（`BLX r12`） + plan/build 的 void 栈口径对齐 | ~−80~−120 | 全语料只有 `HAL_DMA_IRQHandler` 一个函数受益（171 vs 332），`rme_eligible` 现在直接拒绝 `call_indirect`；**实测 0（S151，`docs/CALLIND.md`），已撤回** |
+| 64-bit 混合值形态 | < −100 | 4 个函数、373 条 IR；**实测 −79（S152，`docs/RMIR64.md`），已撤回** |
 | 让 join 值的 live range **在边处切分** | 上限 413 | 需要区间分裂（linear scan 的 splits），实际是 alpha-5 的核心能力，不是 peephole |
 
-结论不变：**尚未超过 armcc**（7,082 / 5,625 = 1.259×，最好的一臂）。
+结论不变：**尚未超过 armcc**（最好的一臂 6,937 / 5,625 = 1.233×，S151 修正后）。

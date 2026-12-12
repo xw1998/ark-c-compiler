@@ -187,6 +187,16 @@ S151 让值形态发射器支持间接调用 `BLX r12`（callee 落 r12、`ORR #
 收益从 6,927（−245）校正为 **6,937（−235）**：差出的 10 条正是缺陷错共享掉、必须补回的正确
 指令。细节见 `docs/SPLIT.md` §6。
 
+### S152：64 位混合值形态（实测 −79，撤回）
+
+S152 量了「让值形态支持 64 位值」这条路：今天 `rme_eligible` 对带 64 位值的函数整体拒绝
+（`RM_R_64`），全语料涉及 4 个函数、373 条 IR。用 lo/hi 两字的 C 结构等价物在 BASE 12 开关
+下实测：`HAL_FLASH_Program` 66→42、`_IT` 51→31、`FLASH_Program_DoubleWord` 44→9（3 个
+161→82，**−79**）；`HAL_RCC_GetSysClockFreq` 反而 84→109（4 个局部变量在值形态下大量 spill，
+prologue 涨到 `PUSH {r4-r12, lr}`）。合计 −54～−79，**低于 200 门槛**，按规则不实现、不动
+`backend_arm.c`，只留 `docs/RMIR64.md` 的读数与实现要点。复现：`D:/AItools/tmp/s152_measure.py`、
+`s152/dw32.c`、`rcc32.c`。
+
 ## 5. 板端欠账（`docs/BOARD_VALIDATION.md` §8，仍然成立）
 
 | 欠账 | 现状 |
