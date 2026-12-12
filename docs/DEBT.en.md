@@ -135,6 +135,24 @@ is exactly why S145's "accept the wide pool only when `nspill == 0`" was not cau
 boundary of this road. The code is reverted under "criteria not met, revert"; the numbers stay
 in this section and in `docs/WIDEPOOL.md` section 4.1.
 
+S147 (an experiment, measured and reverted) turned to the **home** of cross-call values: it
+opened the allocator's `cross` rule so a cross-call value may also land in r0–r3, with the
+emitter storing it before an RM_CALL and loading it back afterwards, one `kslot` frame word per
+such value. Round one also let `kallow` into the `-fopt-arghint` hint branch and it was
+disastrous: `arghint + callkeep` went 7,141 -> **7,400** (+228, all 13 units grew, `hal_rcc.c`
++95, `hal_dma` +35) -- a cross-call argument that should move into a callee-saved register on
+entry stayed in r0 because of the hint, adding one `STR`/`LDR` pair per call site. Round two took
+the hint out of `kallow` and relaxed the victim guard, and all four pairs (alone / `arghint` /
+`widepool` / `arghint+widepool`) came out at **+3** with exactly one unit changing
+(`stm32f4xx_hal_rcc.c` 988 -> 991). The reason is arithmetic, not implementation: `kallow` only
+fires when r4–r11 are all occupied, exactly one function in the corpus qualifies, and it does
+not spill at all -- callee-saved costs 0 per call while r0–r3 costs at least 2, so only a
+cross-call value that would otherwise spill *and* is called fewer times than it is used can pay,
+and that condition never fired. Reverted under the same rule; numbers in `docs/CALLKEEP.md`. The
+four attempts (S143 hint / S145 wide pool / S146 per-point scratch / S147 new home) hit the same
+wall from different angles: r0–r3 are the cheap seat for **non-cross-call** values and the
+emitter's scratch, not a home for cross-call values.
+
 The root cause is that **the emitter does not own local variables**: armcc loads a global base
 into `r9` once at function entry and derives `r10/r11/lr` from it, keeps C locals in registers
 and uses `UBFX`; the value form makes each C local a frame cell (`STR r0,[sp,#24]` /
