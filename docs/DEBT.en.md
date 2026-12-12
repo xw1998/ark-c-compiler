@@ -99,6 +99,24 @@ the saved registers and `POP {r4, pc}` restored `pc` from `a[1]` (the simulator 
 `fetch from unmapped`). No function in the corpus looks like that, so the totals did not move
 by a single byte. `docs/FRAMELEA.md`.
 
+S145 (`-fopt-widepool`, default off) pushed S143's measured budget one step further: all
+four argument registers join the non-leaf pool (`rme_wide_pool`, 12 entries), and every emit
+sequence that needs scratch (stack arguments, global address loads, the global-store fold)
+uses `r12` under the wide pool. The wide pool is only accepted when `nspill == 0` and no
+`spill == -2` shows up; otherwise the old pool is re-run, so the old text stays byte-identical.
+The measurement says the road is longer than expected: `-fopt-widepool` alone is only
+**7,172 -> 7,169** (-3 instructions), and three units get one extra `MOV r12` (`main.c`
+92->93, `stm32f4xx_hal_flash_ex.c` 486->487, `stm32f4xx_ll_utils.c` 384->387); combined with
+`-fopt-arghint` it is **7,141 -> 7,106** (-35 instructions, 15 units changed, none longer).
+The cost is that the usable pool drops from 8 callee-saved registers to 6, so the five
+genuinely spilling functions in the corpus (`HAL_DMAEx_MultiBufferStart_IT` spills 70 values)
+still spill with 12 entries and are not rescued; the 1,342-byte shrink is only typography
+(`r2` is two characters shorter than `r10`) and is not a code-size measure. Both measurements
+are far below the 200-instruction bar, so following precedent the switch is default-off and
+stays out of the pipeline (`docs/WIDEPOOL.md`). Its value is that the "all four argument
+registers are allocatable" premise is now validated -- the real payoff still waits for an
+emitter that no longer borrows `r2/r3` and an allocator that knows who uses them, i.e. alpha-5.
+
 The root cause is that **the emitter does not own local variables**: armcc loads a global base
 into `r9` once at function entry and derives `r10/r11/lr` from it, keeps C locals in registers
 and uses `UBFX`; the value form makes each C local a frame cell (`STR r0,[sp,#24]` /

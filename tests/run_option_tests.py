@@ -51,7 +51,7 @@ PASSES = ['-fopt-coalesce', '-fopt-addr', '-fopt-branch', '-fopt-cbranch',
           '-fopt-vreg',
           '-fopt-cmat', '-fopt-pair', '-fopt-litpool', '-fopt-frame',
           '-fopt-voldmb', '-fopt-volbar', '-fopt-constcond', '-fopt-boolmat',
-          '-fopt-exit', '-fopt-bitmask', '-fopt-arghint']
+          '-fopt-exit', '-fopt-bitmask', '-fopt-arghint', '-fopt-widepool']
 
 BAD = ['-fopt-bogus', '-fno-opt-bogus', '-fopt-']
 

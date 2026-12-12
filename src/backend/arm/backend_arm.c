@@ -6234,14 +6234,19 @@ static void rme_stats_init(void) {
     g_rme_stats = (e && *e && *e != '0') ? 1 : 0;
 }
 
-#define RME_NREG 10
+#define RME_NREG 12      /* widest pool an allocation may ever see */
+#define RME_NPOOL 10     /* the pool a non-leaf used before S145 */
 /* S101: r11 joined the pool.  Section 44.2 priced an eight-register pool
  * (r4-r11) but the allocator only ever handed out seven; on this corpus the
  * eighth register is worth 106 instructions, because the functions that
  * spill are the ones with more live values than r4-r10 can hold.  The
  * emitter never names r11 itself (the frame lives on sp, the leaf scratch is
  * r12, the non-leaf scratch is r2), so it is a plain callee-saved slot. */
-static const int rme_pool[RME_NREG] = { 4, 5, 6, 7, 8, 9, 10, 11, 0, 1 };
+static const int rme_pool[RME_NPOOL] = { 4, 5, 6, 7, 8, 9, 10, 11, 0, 1 };
+/* S145: the wider pool.  r2/r3 were the emitter's non-leaf scratch; every use
+ * of them is a value that is spilled or an address that is rebuilt, so a
+ * function whose allocation needs neither can hold values there. */
+static const int rme_wide_pool[RME_NREG] = { 4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 2, 3 };
 
 #define RME_BSET(p, i) ((p)[(unsigned)(i) >> 6] |= (1ULL << ((unsigned)(i) & 63u)))
 #define RME_BGET(p, i) ((int)(((p)[(unsigned)(i) >> 6] >> ((unsigned)(i) & 63u)) & 1ULL))
@@ -6272,6 +6277,8 @@ typedef struct RmeFn {
     int np;
     int tp;
     int leaf;            /* 1: pool is caller-saved, prologue may vanish    */
+    int wide;            /* 1: pool holds r2/r3, so the emitter has no
+                          * scratch left and only r12 may be named         */
     int leafplan;        /* the call-free half of the leaf choice, known
                           * before allocation (see rme_constprep)           */
     /* S138 (-fopt-addrkeep): the address materialisation a value shares, and
@@ -8402,7 +8409,7 @@ static int rme_alloc(RmeFn *F, int local_size) {
     int *order = 0, *active = 0, *uses = 0, *cross = 0, *hint = 0;
     int nv = F->nv, i, j, na = 0;
     int used[RME_NREG];
-    int np = F->np ? F->np : RME_NREG;
+    int np = F->np ? F->np : RME_NPOOL;
     if (nv <= 0) return 0;
     order = (int *)malloc((size_t)(nv > 0 ? nv : 1) * sizeof(int));
     active = (int *)malloc((size_t)(nv + 1) * sizeof(int));
@@ -9266,6 +9273,7 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
          * nothing.  That half of the choice was settled before the constant
          * fold ran; allocation now decides the rest. */
         int cand = F.leafplan;
+        F.wide = 0;
         if (cand) {
             F.pool = rme_caller_pool; F.np = 4; F.tp = 12; F.leaf = 1;
             nspill = rme_alloc(&F, local_size);
@@ -9283,9 +9291,32 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
 #endif
         }
         if (!cand) {
-            F.pool = rme_pool; F.np = RME_NREG; F.tp = 12; F.leaf = 0;
-            nspill = rme_alloc(&F, local_size);
-            if (nspill < 0) goto done;
+            /* S145: r2/r3 join the non-leaf pool.  They cannot hold a value
+             * across a call (the allocator's cross test already keeps those in
+             * r4-r11) and nothing pushes them, but the emitter names them as
+             * the scratch of a spilled value or a rebuilt address.  So the
+             * wide pool is only taken when allocation asks for no scratch at
+             * all: no spill, no rebuilt address.  Otherwise the old pool runs
+             * a second time and the text is exactly the old text. */
+            int q, wok = 0;
+#if ARKCC_FEATURE_OPT_WIDEPOOL
+            wok = g_config.enable_opt_widepool;
+#endif
+            if (wok) {
+                F.pool = rme_wide_pool; F.np = RME_NREG; F.tp = 12;
+                F.leaf = 0; F.wide = 1;
+                nspill = rme_alloc(&F, local_size);
+                if (nspill < 0) goto done;
+                if (nspill > 0) wok = 0;
+                for (q = 0; wok && q < nv; q++)
+                    if (F.spill[q] == -2) wok = 0;
+            }
+            if (!wok) {
+                F.pool = rme_pool; F.np = RME_NPOOL; F.tp = 12;
+                F.leaf = 0; F.wide = 0;
+                nspill = rme_alloc(&F, local_size);
+                if (nspill < 0) goto done;
+            }
         }
     }
     F.nspill = nspill;
@@ -9382,7 +9413,7 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
              * value lives.  `w` is 4 (rme_eligible refuses any other width),
              * so a plain LDR is the whole narrowing. */
             int off = save_words + F.frame + 4 * (aren - 4);
-            int rd = -1, t2 = F.leaf ? F.tp : 2;
+            int rd = -1, t2 = (F.leaf || F.wide) ? F.tp : 2;
             if (r->dst >= 0 && F.reg[r->dst] >= 0) rd = F.pool[F.reg[r->dst]];
             if (rd >= 0) {
                 rme_ldr_off(&tb, "LDR", rd, off);
@@ -9487,7 +9518,7 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
         case RM_STORE:
             w = (int)(r->aux & 0xFF);
             if (w == 0) w = 4;
-            if (!(F.leaf && r->name) &&
+            if (!((F.leaf || F.wide) && r->name) &&
                 rme_foldable_const(kid, kuse, kisconst, kval, nv, r->src[0], &c) &&
                 skip[kid[r->src[0]]]) {
                 /* A global store needs the temp for the address as well, and a
@@ -9508,7 +9539,7 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
                              rme_st_mn(w), a, g_gb_reg, (int)(ga - g_gb_base));
                     asmbuf_puts(&tb, t);
                 } else {
-                    int gt = F.leaf ? F.tp : 3;
+                    int gt = (F.leaf || F.wide) ? F.tp : 3;
                     emit_gvar_addr32(&tb, gt, r->name);
                     snprintf(t, sizeof t, "    %s r%d, [r%d]\n",
                              rme_st_mn(w), a, gt);
@@ -9526,7 +9557,7 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
                 snprintf(t, sizeof t, "    LDR r%d, [r%d, #%d]\n",
                          d, g_gb_reg, (int)(ga - g_gb_base));
             } else {
-                int gt = F.leaf ? F.tp : 2;
+                int gt = (F.leaf || F.wide) ? F.tp : 2;
                 emit_gvar_addr32(&tb, gt, r->name);
                 d = rme_def_reg(&F, r->dst);
                 snprintf(t, sizeof t, "    LDR r%d, [r%d]\n", d, gt);
