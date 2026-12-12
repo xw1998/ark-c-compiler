@@ -58,7 +58,7 @@ asserts `__LINE__==100`, `__FILE__=="virt.c"` and a diagnostic after `#line` pri
 dead run of 6+ lines. `make test-ppmark` holds 11 assertions. An 8-line `#if 0` now yields
 `#line 10` instead of collapsing into two blank lines.
 
-## 4. Code density against armcc is stuck at 1.275x (the text layer is exhausted; the emitter does not own locals)
+## 4. Code density against armcc is stuck at 1.231x (interval splitting landed; register supply and emitter semantics remain)
 
 95-TU corpus, `-O2`, recommended pipeline (twelve switches since S137, `-fopt-boolfold`
 included): **7,172 instructions / 285,395 B** against armcc `-O2` on the same corpus at
@@ -173,17 +173,34 @@ free across **all of it**, and ten registers (twelve with the wide pool) cannot 
 wide pool's two registers lifting -20 to -90 is the same point from the other side. Reverted
 under the rule; numbers in `docs/PHICOAL.md`.
 
+S149 (`-fopt-split`, off by default, measured and kept) took S148's root cause apart: the
+interval conflict is not a miscalculation, it is that one `[defpos, lastuse]` pair cannot express
+"this value stops needing a register at a block edge". Liveness is no longer `free`d right after
+use; each value keeps a per-block bitmap `bmask` plus the occupied extent `blo`/`bhi` inside a
+block (live-out widened to the block end, live-in to the block start, in-block def/use at the
+exact position). The conflict test becomes "same block, both present, and the extents really
+overlap", with the single allowed overlap being the edge copy itself (the source ends at the
+`RM_PEDGE`, the join value starts at the same instruction). The allocator's `used[]` mask and
+eviction candidates therefore stop being blocked by non-overlapping values, and after allocation
+a pass over every `RM_PEDGE` moves the join value onto the source's slot whenever no other value
+in that slot conflicts with it (cross-call values still stay out of r0–r3). Measured: baseline
+7,172 -> **6,984** alone (-188), **6,951** with `-fopt-arghint` (-221), **6,927** with
+`-fopt-arghint -fopt-widepool` (-245); per unit 12 shorter, 83 unchanged, **0 longer**. First
+density gain above the 200-instruction bar since S143; `make test-split` is all green and the
+cropped build refuses the flag by name. Numbers in `docs/SPLIT.md`.
+
 The root cause is that **the emitter does not own local variables**: armcc loads a global base
 into `r9` once at function entry and derives `r10/r11/lr` from it, keeps C locals in registers
 and uses `UBFX`, and a join simply lands on a register that already exists; the value form
 materialises one value per assignment arm and pays a `MOV` into the join value's home, and
 reloads the global base for every use. S148 refined the measurement: frame cells account for
 only 202 accesses (31 forward-foldable pairs); the volume is 933 edge copies (837 pure edge
-values) and 1,063 `MOV`s (478 reg,reg), and removing them is limited by **register supply** --
-the join value's whole live range must be free in one register and the pool has ten (twelve).
-Crossing 1.0x needs the alpha-5 full register allocator / a mem2reg-level rewrite with interval
-splitting (a redesign of the three RMIR forms), not another peephole. **armcc is not beaten yet**
-(best arm 7,082 / 5,625 = 1.259x).
+values) and 1,063 `MOV`s (478 reg,reg). S149 then removed part of the "whole live range"
+constraint: once the join value's range is split at the block edge, it can share a home that is
+free over just one stretch, which lifts -188 to -245 -- but the register count is unchanged, and
+twelve registers carry 6,927 instructions over 95 TUs, still 1,302 short of 5,625. Crossing 1.0x
+needs the alpha-5 full register allocator / the allocator preferring to share / a mem2reg-level
+rewrite, not another peephole. **armcc is not beaten yet** (best arm 6,927 / 5,625 = 1.231x).
 
 ## 5. Board debt (`docs/BOARD_VALIDATION.md` §8, still open)
 

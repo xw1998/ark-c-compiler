@@ -126,6 +126,7 @@ void config_init(void) {
     g_config.enable_opt_ubfx        = 0;
     g_config.enable_opt_arghint     = 0;
     g_config.enable_opt_widepool    = 0;
+    g_config.enable_opt_split       = 0;
     g_config.enable_opt_copyprop  = 0;
     g_config.enable_opt_live      = 0;
     g_config.enable_opt_inline    = ARKCC_FEATURE_OPT_INLINE;
@@ -635,6 +636,8 @@ void config_apply_args(int argc, char **argv) {
                 g_config.enable_opt_arghint             = enable;
             else if (ark_streq(name, "opt-widepool") || ark_streq(name, "widepool"))
                 g_config.enable_opt_widepool            = enable;
+            else if (ark_streq(name, "opt-split") || ark_streq(name, "split"))
+                g_config.enable_opt_split               = enable;
             else if (ark_streq(name, "opt-inline") || ark_streq(name, "autoinline"))
                 g_config.enable_opt_inline              = enable;
             else if (ark_streq(name, "opt-vectorize") || ark_streq(name, "vectorize"))
@@ -715,6 +718,7 @@ void config_print(void) {
             g_config.enable_opt_addrkeep, g_config.enable_opt_gvn,
             g_config.enable_opt_gbase, g_config.enable_opt_ubfx,
             g_config.enable_opt_arghint, g_config.enable_opt_widepool);
+    ark_log("  opt_split=%d\n", g_config.enable_opt_split);
     ark_log("  opt_constcond=%d\n", g_config.enable_opt_constcond);
     ark_log("  opt_exit=%d\n", g_config.enable_opt_exit);
     ark_log("  opt_boolmat=%d\n", g_config.enable_opt_boolmat);

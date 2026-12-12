@@ -6290,6 +6290,15 @@ typedef struct RmeFn {
     int *rmop, *rmcnt;
     const char **rmname;
     long long *rmval;
+    /* S149 (-fopt-split): per-value, per-block live extents.  `bmask` is the
+     * value's live-in/live-out/def/use set over blocks; `blo`/`bhi` are the
+     * first and last instruction it occupies inside each of them.  The
+     * linear [defpos, lastuse] pair below cannot say that a value stops
+     * needing its register at a block boundary, so two values that only
+     * meet there look like they conflict; these can.  All three are NULL
+     * unless the switch is on. */
+    unsigned long long *bmask;
+    int *blo, *bhi;
 } RmeFn;
 
 /* --- emitting helpers ---------------------------------------------------- */
@@ -8373,6 +8382,63 @@ static int rme_liveness(RmeFn *F) {
         if (F->defpos[i] < 0) F->defpos[i] = 0;
         if (F->lastuse[i] < F->defpos[i]) F->lastuse[i] = F->defpos[i];
     }
+#if ARKCC_FEATURE_OPT_SPLIT
+    /* S149 (-fopt-split): keep the liveness answer instead of throwing it
+     * away.  Every value gets the set of blocks it is live in (or defined or
+     * used in) and, inside each, the instruction range it occupies.  A value
+     * live OUT of a block holds its register to the block end; one that is
+     * only live IN stops at its last read.  That is the edge the linear pair
+     * cannot express, and it is exactly where a phi's edge copy sits. */
+    if (g_config.enable_opt_split) {
+        size_t cells = (size_t)(nv > 0 ? nv : 1) * (size_t)(nblk > 0 ? nblk : 1);
+        F->bmask = (unsigned long long *)calloc((size_t)nblk * W + 1, sizeof(unsigned long long));
+        F->blo = (int *)malloc(cells * sizeof(int));
+        F->bhi = (int *)malloc(cells * sizeof(int));
+        if (!F->bmask || !F->blo || !F->bhi) {
+            free(lin); free(lout); free(luse); free(ldef);
+            return -1;
+        }
+        for (i = 0; i < (int)cells; i++) { F->blo[i] = -1; F->bhi[i] = -1; }
+        for (i = 0; i < n; i++) {
+            const RInst *r = &ins[i];
+            int b2 = F->bof ? F->bof[i] : 0;
+            size_t k2;
+            if (b2 < 0 || b2 >= nblk) continue;
+            if (r->op != RM_PHI && r->defs_dst && r->dst >= 0 && r->dst < nv) {
+                k2 = (size_t)r->dst * nblk + b2;
+                RME_BSET(F->bmask + (size_t)b2 * W, r->dst);
+                if (F->blo[k2] < 0 || i < F->blo[k2]) F->blo[k2] = i;
+                if (i > F->bhi[k2]) F->bhi[k2] = i;
+            }
+            for (j = 0; j < r->nsrc && j < 2; j++)
+                if (r->src[j] >= 0 && r->src[j] < nv) {
+                    k2 = (size_t)r->src[j] * nblk + b2;
+                    RME_BSET(F->bmask + (size_t)b2 * W, r->src[j]);
+                    if (F->blo[k2] < 0 || i < F->blo[k2]) F->blo[k2] = i;
+                    if (i > F->bhi[k2]) F->bhi[k2] = i;
+                }
+            if (r->args)
+                for (j = 0; j < r->nargs; j++)
+                    if (r->args[j] >= 0 && r->args[j] < nv) {
+                        k2 = (size_t)r->args[j] * nblk + b2;
+                        RME_BSET(F->bmask + (size_t)b2 * W, r->args[j]);
+                        if (F->blo[k2] < 0 || i < F->blo[k2]) F->blo[k2] = i;
+                        if (i > F->bhi[k2]) F->bhi[k2] = i;
+                    }
+        }
+        for (b = 0; b < nblk; b++)
+            for (j = 0; j < nv; j++) {
+                int li = RME_BGET(lin + (size_t)b * W, j);
+                int lo = RME_BGET(lout + (size_t)b * W, j);
+                size_t k2 = (size_t)j * nblk + b;
+                if (!li && !lo) continue;
+                if (li && (F->blo[k2] < 0 || F->bstart[b] < F->blo[k2]))
+                    F->blo[k2] = F->bstart[b];
+                if (lo && (F->bhi[k2] < 0 || F->bend[b] - 1 > F->bhi[k2]))
+                    F->bhi[k2] = F->bend[b] - 1;
+            }
+    }
+#endif
     free(lin); free(lout); free(luse); free(ldef);
     return 0;
 }
@@ -8400,6 +8466,17 @@ static int rme_pick_reg(const RmeFn *F, const int *used, int np, int cross,
         if (!used[j] && (!cross || F->pool[j] > 3)) return j;
     return -1;
 }
+
+/* S149 (-fopt-split).  A build cropped with -DARKCC_FEATURE_OPT_SPLIT=0 has
+ * no extents to consult, so every value conflicts with every other, which is
+ * exactly the linear scan's own answer, and no join is merged. */
+#if ARKCC_FEATURE_OPT_SPLIT
+static int rme_split_merge(RmeFn *F);
+static int rme_split_conflict(const RmeFn *F, int u, int v);
+#else
+#define rme_split_conflict(F, u, v) 1
+#define rme_split_merge(F) 0
+#endif
 
 /* Linear scan, no splitting: values that do not fit are spilled to the words
  * past the C locals.  A value whose range is longer than the one holding a
@@ -8483,7 +8560,14 @@ static int rme_alloc(RmeFn *F, int local_size) {
             for (j = 0; j < na; j++) {
                 int u = active[j];
                 if (F->lastuse[u] < F->defpos[v]) continue;      /* expired */
-                if (F->reg[u] >= 0) used[F->reg[u]] = 1;
+                /* S149: an interval that overlaps is not a clash if the two
+                 * values are never live in the same block at the same
+                 * instruction.  Their registers can then be the same one,
+                 * which is the whole point of the per-block extents. */
+                if (F->reg[u] >= 0 &&
+                    !(g_config.enable_opt_split &&
+                      !rme_split_conflict(F, u, v)))
+                    used[F->reg[u]] = 1;
                 active[w++] = u;
             }
             na = w;
@@ -8540,6 +8624,10 @@ static int rme_alloc(RmeFn *F, int local_size) {
                  * already offered above; spilling it to memory costs a store
                  * the text never had. */
                 if (F->rmop && F->rmop[u]) continue;
+                /* S149: giving up a value that is not actually live at v's
+                 * range frees no register for v -- leave it alone. */
+                if (g_config.enable_opt_split && !rme_split_conflict(F, u, v))
+                    continue;
                 uc = ((long)(uses[u] + 1) * 1024) /
                      (long)(F->lastuse[u] - F->defpos[u] + 1);
                 if (victim < 0 || uc < cost) { victim = j; cost = uc; }
@@ -8591,9 +8679,85 @@ static int rme_alloc(RmeFn *F, int local_size) {
         F->reg[v] = pick;
         active[na++] = v;
     }
+    if (g_config.enable_opt_split) rme_split_merge(F);
     free(order); free(active); free(uses); free(cross); free(hint);
     return F->nspill;
 }
+
+#if ARKCC_FEATURE_OPT_SPLIT
+/* S149 (-fopt-split): do two values ever want their register at the same
+ * time?  The linear scan answers "yes" whenever the two [defpos, lastuse]
+ * pairs touch, even if the two values sit in different branches.  Here the
+ * answer comes from the per-block extents: a block that both values are live
+ * in, and an instruction range inside it that both cover, is a real clash.
+ * One instruction is allowed to be the boundary: the phi's edge copy reads
+ * the source and writes the join value at the same index, so a range that
+ * ends there and a range that starts there are the same register, not two. */
+static int rme_split_conflict(const RmeFn *F, int u, int v)
+{
+    int b, nb = F->nblk, W = F->W;
+    if (!F->bmask || !F->blo || !F->bhi || nb <= 0) return 1;
+    for (b = 0; b < nb; b++) {
+        size_t iu, iv;
+        int lo1, hi1, lo2, hi2;
+        if (!RME_BGET(F->bmask + (size_t)b * W, u)) continue;
+        if (!RME_BGET(F->bmask + (size_t)b * W, v)) continue;
+        iu = (size_t)u * nb + b; iv = (size_t)v * nb + b;
+        lo1 = F->blo[iu]; hi1 = F->bhi[iu];
+        lo2 = F->blo[iv]; hi2 = F->bhi[iv];
+        if (lo1 < 0 || hi1 < 0 || lo2 < 0 || hi2 < 0) continue;
+        if (hi1 < lo2 || hi2 < lo1) continue;
+        if (hi1 == lo2 && hi1 < F->n && F->ins[hi1].op == RM_PEDGE &&
+            F->ins[hi1].dst == v && F->ins[hi1].nsrc > 0 &&
+            F->ins[hi1].src[0] == u) continue;
+        if (hi2 == lo1 && lo1 < F->n && F->ins[lo1].op == RM_PEDGE &&
+            F->ins[lo1].dst == u && F->ins[lo1].nsrc > 0 &&
+            F->ins[lo1].src[0] == v) continue;
+        return 1;
+    }
+    return 0;
+}
+
+/* S149 (-fopt-split): let a join value live in the register of the source it
+ * is copied from, whenever that register is not wanted by anyone while the
+ * join value needs it.  The allocator has already handed every value a home,
+ * so this is a check against the finished assignment, not a guess: every
+ * other value in that register must be disjoint from the join value per
+ * rme_split_conflict.  A join value that lives across a call may not take
+ * r0-r3, same rule as rme_pick_reg. */
+static int rme_split_merge(RmeFn *F)
+{
+    int i, j, merged = 0, nv = F->nv;
+    if (!F->bmask || !F->blo || !F->bhi) return 0;
+    for (i = 0; i < F->n; i++) {
+        const RInst *r = &F->ins[i];
+        int d, s, slot, ok = 1;
+        if (r->op != RM_PEDGE || r->nsrc < 1) continue;
+        d = r->dst; s = r->src[0];
+        if (d < 0 || s < 0 || d >= nv || s >= nv) continue;
+        if (F->defpos[d] < 0 || F->defpos[s] < 0) continue;
+        if (F->reg[d] < 0 || F->reg[s] < 0) continue;
+        if (F->reg[d] == F->reg[s]) continue;
+        slot = F->reg[s];
+        if (F->pool && F->pool[slot] <= 3) {
+            int z;
+            for (z = 0; z < F->n; z++)
+                if (F->ins[z].op == RM_CALL && F->defpos[d] < z &&
+                    F->lastuse[d] > z) break;
+            if (z < F->n) continue;
+        }
+        for (j = 0; j < nv; j++) {
+            if (j == d) continue;
+            if (F->reg[j] != slot) continue;
+            if (rme_split_conflict(F, d, j)) { ok = 0; break; }
+        }
+        if (!ok) continue;
+        F->reg[d] = slot;
+        merged++;
+    }
+    return merged;
+}
+#endif /* ARKCC_FEATURE_OPT_SPLIT */
 
 #if ARKCC_FEATURE_OPT_BOT2
 /* S79 best-of-two: the two numbers the choice between the emitters is made
@@ -9977,6 +10141,7 @@ done:
     free(F.defpos); free(F.lastuse); free(F.reg); free(F.spill);
     free(F.lay); free(F.laypos); free(F.ftsucc);
     free(F.rmop); free(F.rmcnt); free(F.rmname); free(F.rmval);
+    free(F.bmask); free(F.blo); free(F.bhi);
     free(kid); free(kuse); free(kisconst); free(kval); free(skip); free(nreg);
     free(ins);
     rm_plan_free(&plan);

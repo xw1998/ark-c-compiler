@@ -433,6 +433,19 @@
 #   define ARKCC_FEATURE_OPT_WIDEPOOL 1
 # endif
 #endif
+/* ARKCC_FEATURE_OPT_SPLIT: -fopt-split, S149 -- the join value of a phi is
+ * allowed to keep the register of the source it is copied from wherever the
+ * two never want that register at the same instruction.  The linear scan
+ * cannot express "stops at the block edge", so it sees a clash that is not
+ * there; the per-block live extents in rme_liveness can.  Off by default;
+ * the crop follows the other value-form switches onto the STM32 profile. */
+#ifndef ARKCC_FEATURE_OPT_SPLIT
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN
+#   define ARKCC_FEATURE_OPT_SPLIT 0    /* 板上裁掉：只在宿主/交叉编译用 */
+# else
+#   define ARKCC_FEATURE_OPT_SPLIT 1
+# endif
+#endif
 /* ARKCC_FEATURE_OPT_DEADINS: -fopt-deadins, S13 block-local dead code --
  * delete a dead register write and a CMP/CMN/TST/TEQ whose flags nothing in
  * the same block reads (docs/EXPR_MODEL.md section 14.2).  Same tables as
