@@ -297,6 +297,26 @@ the 8-function ledger, the five reasons, the IRQ measurement with its semantics 
 reproduction; the `docs/PHICOAL.md` candidate table gets one closing row. Scripts in
 `D:/AItools/tmp/s155/`; the probe was undone with `git checkout --`.
 
+### S156: Allocator model (replacing linear scan has ceiling <=200, net 120 against armcc; value form spills nothing; not implemented)
+
+Measuring "replace linear scan with graph colouring / coalescing" ends at **zero realisable
+headroom, a ceiling that lands exactly on 200, and a net of only 120 against armcc**. Adding a
+temporary `spill=%d` (`F->nspill`) to the value emitter `ark_rmemit_function` statistics line and
+running all 95 TUs in the official `BASE+BEST` gives `taken=189 / left=23 / spill_vals=0` — of 212
+functions the 189 taken by the value form **spill not one value**; the alpha-2 pressure
+(`ARKCC_RMIR_LS=1`) only spills (`spills=37`, 28 functions) when starved to 5 registers, is
+`spills8=0` at 8, and the current 10/12 pool has no supply gap. The 95 `pp_spill` lines that really
+stay on the stack **all sit in 9 stack-machine functions** (`HAL_DMA_IRQHandler` 52,
+`HAL_DMAEx_MultiBufferStart_IT` 30, `HAL_FLASH_IRQHandler` 5, `FLASH_Program_DoubleWord` 2, four
+IRQs 1 each) — the stack-machine emitter's account (S155 IRQ admission -78), which the value-form
+allocator cannot touch. The only thing left to squeeze is register-to-register `MOV` coalescing,
+whose text-level renamable ceiling is **200** (stack machine 22, value form 178; 142 are
+ABI-forced argument destinations, the pool-dest conservative subset only 58); the `MOV` net gap
+against armcc is 120 — even the optimistic 200 cannot clear the bar. So not implemented, no code
+change: `docs/ALLOCMODEL.md` (four pieces of evidence, family ledger, reproduction) plus one closing
+row in the `docs/PHICOAL.md` candidate table; scripts in `D:/AItools/tmp/s156/`, probe undone with
+`git checkout --`.
+
 ## 5. Board debt (`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |

@@ -237,6 +237,21 @@ PVD/NMI/SYSTICK 各 −5、`stm32f4xx_it.c` 8 个弱处理各 −1），发射�
 `docs/RMECOV.md`（口径纠正、8 函数账本、五类原因、IRQ 放行实测与语义核对、复现）与
 `docs/PHICOAL.md` 候选表一行。脚本 `D:/AItools/tmp/s155/`，插桩已 `git checkout --` 还原。
 
+### S156：分配模型（换掉线性扫描的上界 ≤200、对 armcc 净值 120，值形态零溢出，不实现）
+
+「换掉线性扫描、上图着色/拷贝合并」量下来的结论是**余量为零、上界恰好卡在 200、净对 armcc
+只有 120**。给值形态发射器 `ark_rmemit_function` 统计行临时加 `spill=%d`（`F->nspill`）后，
+官方 `BASE+BEST` 跑全部 95 TU 得 `taken=189 / left=23 / spill_vals=0`——212 个函数里被值形态
+接管的 189 个**一个值都没有溢出**；alpha-2 压力（`ARKCC_RMIR_LS=1`）给 5 个寄存器才出
+`spills=37`（28 函数），给 8 个 `spills8=0`，现行池 10/12 无供给缺口。真正还落栈的 95 条
+`pp_spill` **全落在 9 个栈机函数**（`HAL_DMA_IRQHandler` 52、`HAL_DMAEx_MultiBufferStart_IT` 30、
+`HAL_FLASH_IRQHandler` 5、`FLASH_Program_DoubleWord` 2、其余 IRQ 各 1），是栈机发射器的账
+（S155 IRQ 放行 −78），换值形态分配器碰不到。唯一还能榨的寄存器间 `MOV` 合并，文本层可重命名
+上界实测 **200**（栈机 22、值形态 178；其中参数目的 142 为 ABI 半强制、池目的保守子集仅 58），
+对 armcc 的 `MOV` 净差 120——即便乐观取 200 也跨不过门槛。故不实现、不改代码，只留
+`docs/ALLOCMODEL.md`（四证据、家族账、复现）与 `docs/PHICOAL.md` 候选表一行；脚本
+`D:/AItools/tmp/s156/`，插桩已 `git checkout --` 还原。
+
 ## 5. 板端欠账（`docs/BOARD_VALIDATION.md` §8，仍然成立）
 
 | 欠账 | 现状 |
