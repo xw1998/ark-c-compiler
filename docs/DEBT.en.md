@@ -361,6 +361,29 @@ they contend for the same r8-r11 set, already filled on hot slots by `-fopt-rega
 **Cannot clear 200**; not implemented, no code change; only `docs/EXPRMAT.md` / `.en.md` and one candidate row.
 Scripts `D:/AItools/tmp/s158/{build,ircensus,ircensus2,census2,census3}.py`.
 
+### S159: calling-convention/ABI side (reclaimable 69, net +40; marshalling suffix 290 vs 157; does not clear 200)
+
+The "calling-convention/ABI side" is two things: the cost of placing arguments into `r0-r3` (or the stack) at the
+call site, and the `MOV` cost of moving the result out of `r0` at the return point. This layer was attacked three
+times before, each <200 or a regression: `ARGHINT` (S143, argument-register hints, implemented), `CALLKEEP`
+(S147, keep values resident in `r0-r3` across calls, measured **+3 and reverted**), `TAILCALL` (implemented),
+`CALLIND` (S151, measured 0). This round measures the residual: **size** via the "contiguous marshalling suffix"
+(scan back from each `BL` to the first instruction that neither writes `r0-r3` nor stores to the stack) — across
+212 functions and 6,937 instructions it totals **290** (armcc 157), 4.2% of the text (armcc 2.8%), 1.59 per call
+(armcc 1.03); breakdown `LDR` 63/33, `MOV #imm` 43/20, `MOV reg` 80/56, `ALU` 94/24, stack 10/24; most of the
+`LDR`/`ALU` gap is "compute into a temp then `MOV r0,x`", the S158 register-placement account, not ABI moving.
+**Reclaimable**, counted per instruction over 184 common functions (ark 6,424 / arm 5,026): argument side
+`arg_reg_src_dead` (source dead after the call, coalescible) **34** vs 22, `prologue_param_notlive` (callee
+parameter not live across a call, could stay in place) **12** vs 5; return side `ret_mov_keepable` (result need
+not move) **10** vs 0, `ret_mov_dead` 3 vs 2, `ret_str_sp` (return stored straight to stack) **7** vs 0,
+`ret_spill_reload` (stored then reloaded) **3** vs 0. **Reclaimable total 69** (argument 46 + return 23), armcc
+29 under the same metric, **net +40**. Samples: `FLASH_Program_DoubleWord` has `MOV r3,r0; MOV r0,r5; MOV r1,r7;
+MOV r2,r4` before a call with all four sources dead; `HAL_DMA_DeInit` entry `MOV r4,r0; CBNZ r4` where `r4` is not
+live across a call, so `CBNZ r0` would do. **Conclusion**: 69 is only 5.3% of the 1,312 to cut — under a third of
+200 — and cashing it in needs "resident in r0-r3", the very mechanism S147 disproved as +3. **It cannot clear
+200**; not implemented, no code change, only `docs/ABIMAT.md` / `.en.md` and one candidate-table row. Repro
+scripts `D:/AItools/tmp/s159/{armbuild,abi_final,abi4,abi5}.py`.
+
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |

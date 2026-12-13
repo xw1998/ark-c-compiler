@@ -287,6 +287,24 @@ r8-r11，而 `-fopt-regalloc` 已占满热点槽。历史佐证同量级（`docs
 2,223 的 6.5%）。**不能突破 200**，不实现、不改代码，只留 `docs/EXPRMAT.md` / `.en.md` 与候选表一行。
 复现脚本 `D:/AItools/tmp/s158/{build,ircensus,ircensus2,census2,census3}.py`。
 
+### S159：调用约定/ABI 侧（可回收 69 条、净值 +40，marshalling 后缀 290 vs 157，不能突破 200）
+
+「调用约定/ABI 侧」指两件事：调用点把实参摆进 `r0-r3`（或栈）的开销、返回点把结果从 `r0` 搬到使用位置的
+`MOV` 开销。这一层此前已被三轮啃过且都 <200 或负收益：`ARGHINT`（S143，已实现参数寄存器提示）、
+`CALLKEEP`（S147，让值跨调用常住 `r0-r3`，实测 **+3 已撤回**）、`TAILCALL`（已实现）、`CALLIND`（S151，实测 0）。
+本轮量残余：**规模**用「连续 marshalling 后缀」（从 `BL` 往前扫到首个非写 `r0-r3`/压栈的指令）——全语料
+212 函数 6,937 条里共 **290 条**（armcc 157），占文本 4.2%（armcc 2.8%），均 1.59 条/调用（armcc 1.03）；
+分项 `LDR` 63/33、`MOV #imm` 43/20、`MOV reg` 80/56、`ALU` 94/24、压栈 10/24；`LDR`/`ALU` 的大头是「先算进临时再
+`MOV r0,x`」，属 S158 的落寄存器账，不是 ABI 搬运。**可回收**在 184 个共有函数（ark 6,424 / arm 5,026）上逐条数：
+参数侧 `arg_reg_src_dead`（源调用后已死，可合并）**34** vs 22、`prologue_param_notlive`（被调方参数不跨调用，
+可留原地）**12** vs 5；返回值侧 `ret_mov_keepable`（结果不必搬）**10** vs 0、`ret_mov_dead` 3 vs 2、
+`ret_str_sp`（返回即落栈）**7** vs 0、`ret_spill_reload`（落栈又装回）**3** vs 0。**可回收合计 69**
+（参数 46 + 返回 23），armcc 同口径 29，**净值 +40**。样本：`FLASH_Program_DoubleWord` 调用前 `MOV r3,r0;
+MOV r0,r5; MOV r1,r7; MOV r2,r4` 四条源全死；`HAL_DMA_DeInit` 入口 `MOV r4,r0; CBNZ r4` 的 `r4` 不跨调用、
+可 `CBNZ r0`。**结论**：69 只占要砍的 1,312 的 5.3%，连 200 三分之一都不到；且拿满这条量所需「常住 r0-r3」
+机制正是 S147 实证的 +3 负收益。**不能突破 200**，不实现、不改代码，只留 `docs/ABIMAT.md` / `.en.md`
+与候选表一行。复现脚本 `D:/AItools/tmp/s159/{armbuild,abi_final,abi4,abi5}.py`。
+
 ## 5. 板端欠账（`docs/BOARD_VALIDATION.md` §8，仍然成立）
 
 | 欠账 | 现状 |
