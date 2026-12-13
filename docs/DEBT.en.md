@@ -340,6 +340,27 @@ implementation and no change to `backend_arm.c`; only `docs/POOL.md` / `.en.md`,
 (correcting `pool 0`). Script `D:/AItools/tmp/s157/pool.py`; the armcc side must set
 `TMP=TEMP=TMPDIR=D:/AItools/tmp` (otherwise it reports a wrong total of 4,575).
 
+### S158: whole IR/expression materialisation model (text-level strictly 60 / loosely 176 foldable; the 19% expansion-rate press lives in register allocation, contending for r8-r11; does not clear 200)
+
+The "whole IR/expression materialisation model" is not a switch but the question "how many instructions each
+IR operation expands into". Measured from both ends: **IR side** with `ARKCC_DUMP_IR=1` per TU, 95 TUs /
+212 functions / **16,588 IR operations** collapse into **6,937** assembly instructions (0.418 per op, ~2.4
+ops fused; minus `LABEL` 1,719 + `FUNC_BEGIN`/`FUNC_END` 424 leaves 14,445 executable, 0.480); the trunk is
+`PUSH_INT` 4,946 + `BINARY` 2,615 + `PUSH_VAR` 1,427 + `LOAD_IDX` 1,119, with `PUSH_*`/`POP`/`DUP` already
+fused in pairs. Reaching 5,625 needs the expansion rate pressed a further **19.0%** (0.418→0.339), not a
+peephole-sized quantity. **Text side**, on the final 6,937, a two-metric census of "single materialisation,
+then foldable" shapes gives **strict (single def/single use in the block) only 60** (address 11, in-block
+load CSE 38, shift into operand 2, ITE to branch 9) and **loose (consumed within the next 1–2) 176**
+(address 46, load CSE 38, shift 28, ITE 36, slot reload 28). The drops 46→11 and 28→2 are exactly "value
+shared by several uses" — address materialisation **is already efficient**, not waste; at least 61 of the 176
+loose are pseudo-opportunities, leaving a true ceiling of ~115. The other family, cross-block residency
+(constants 185/149, `MOV` coalescing 200 net 120, frame spill 59, rme 78), **cannot be added to these 60**:
+they contend for the same r8-r11 set, already filled on hot slots by `-fopt-regalloc`. History matches
+(`docs/EXPR_MODEL.md` §103.4: only 2 of 816 `MOV #imm` consumed by the next three-address instruction, only
+32 of 128 `ADD/SUB rD,rS,#imm` followed by an access; §104.2's five text rewrites total 145 = 6.5% of 2,223).
+**Cannot clear 200**; not implemented, no code change; only `docs/EXPRMAT.md` / `.en.md` and one candidate row.
+Scripts `D:/AItools/tmp/s158/{build,ircensus,ircensus2,census2,census3}.py`.
+
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |
