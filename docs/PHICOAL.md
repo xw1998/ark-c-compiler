@@ -100,4 +100,6 @@ hint=651  acc=275  coal=0
 | rme 覆盖率（放行 `is_irq` / 汇合栈深 / 64 位） | 上限 78 | 栈机只剩 **8 个函数、620 条**（`MOV r6, sp` 判定，`[r6/r7]` 访存≠帧访问）；放行 `is_irq` 实测 **−78**（6,937→6,859，语义逐函数核对、无一变长）；`MX_GPIO_Init` 值形态 +2、`FLASH_Program_DoubleWord` 已在 S152、`HAL_DMA_IRQHandler` 按 `EXPR_MODEL` §57.5 保持拒绝 → 78 < 200，**不实现**（`docs/RMECOV.md`，S155） |
 | 换掉线性扫描分配模型（图着色 / 拷贝合并 / 更宽池） | 上限 200（净值 120） | 值形态全语料**零溢出**（`taken 189 / left 23 / spill 0`），alpha-2 给 8 寄存器即 `spills8=0`；95 条 `pp_spill` 全在 9 个栈机函数（栈机账，S155 −78，换值形态分配器碰不到）；文本层可合并 `MOV` 上界 200（param 142 ABI 半强制、pool 保守子集仅 58），`MOV` 净差 vs armcc 120 → ≤200 且净值 <200，**不实现**（`docs/ALLOCMODEL.md`，S156） |
 
+| 常量池 / 常量常驻寄存器（S157） | 上限 185（+15 对 = 200） | 「`pool 0 vs 391`」是 S156 分类器只认 `[pc` 的口径错：arkcc 用符号形式 `LDR rX,.Llit_N`，实际 **846 vs 391**（多 455）；`-fopt-litpool` 已在 `BASE`，关掉它 6,937→8,359，**已兑现 −1,422**；`-fopt-constcache` 兑现 0（候选已被池化 + `--reloc-data` poison）；剩 15 对 `MOVW/MOVT` 是 `.arkdata` 链接器补丁值；重复装载 458 次/181 站点/62 函数，其中 219 在 `HAL_DMAEx_MultiBufferStart_IT`（栈机账，S155）；常量常驻 r8-r11 上界 185（每常量 PUSH/POP）/ 149（每函数共享），15+185=200 恰等于门槛 → **不实现**（`docs/POOL.md`） |
+
 结论不变：**尚未超过 armcc**（最好的一臂 6,937 / 5,625 = 1.233×，S151 修正后）。

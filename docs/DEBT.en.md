@@ -317,7 +317,30 @@ change: `docs/ALLOCMODEL.md` (four pieces of evidence, family ledger, reproducti
 row in the `docs/PHICOAL.md` candidate table; scripts in `D:/AItools/tmp/s156/`, probe undone with
 `git checkout --`.
 
-## 5. Board debt (`docs/BOARD_VALIDATION.md` §8, still open)
+### S157: Constant pool ("pool 0" was a counting artifact; the pool is in use, 846 vs 391; litpool already delivers -1,422; headroom ceiling 185; not implemented)
+
+The starting point "constant pool pool 0 vs 391" is itself a **classifier artifact**: arkcc emits
+32-bit constants through a symbol-form literal pool (`LDR rX, .Llit_N` plus trailing `.word`), while
+the S156 family classifier only recognised the direct `LDR rX,[pc,#imm]` form and booked 846 pool
+loads into `mem`. Recounted by symbol form: **arkcc pool loads 846, armcc 391** — arkcc has 455
+more, so "recover 391" is the wrong direction. The pool channel is already harvesting gains:
+`-fopt-litpool` lives in `BASE`, and turning it off takes the corpus from **6,937 to 8,359
+(+1,422)**; `-fno-opt-constcache` stays at 6,937 (candidate pairs already pooled + `--reloc-data`
+poison; 0 gain). Only two pieces remain: the 15 `MOVW/MOVT` pairs all sit in 4
+`__arkcc_init_globals` as `.arkdata`/`.arkdatasym` linker patch values (litpool rejects them by
+design; rewriting as pool loads is worth only those 15); and the **458 repeated loads of the same
+constant / 181 sites / 62 functions**, of which 219 are in `HAL_DMAEx_MultiBufferStart_IT` (1,175 vs
+447, S155 stack-machine coverage debt, gap 728). Ceiling for keeping constants resident in a
+callee-saved register: per-constant dedicated PUSH/POP (Sigma max(0,c-3), c>=4) **185**, per-function
+shared PUSH/POP top-4 **149**; and since `-fopt-regalloc` already uses r8-r11 for hot slots, the
+landable figure is nearer 149. Optimistically **15 + 185 = 200, exactly the bar**, with both ends
+assuming zero extra MOVs and all high registers free — **it cannot clear the bar**, so by rule no
+implementation and no change to `backend_arm.c`; only `docs/POOL.md` / `.en.md`, one row in the
+`docs/PHICOAL.md` candidate table, and a footnote under the `docs/ALLOCMODEL.md` §3 family table
+(correcting `pool 0`). Script `D:/AItools/tmp/s157/pool.py`; the armcc side must set
+`TMP=TEMP=TMPDIR=D:/AItools/tmp` (otherwise it reports a wrong total of 4,575).
+
+## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |
 | --- | --- |

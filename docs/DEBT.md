@@ -252,6 +252,24 @@ PVD/NMI/SYSTICK 各 −5、`stm32f4xx_it.c` 8 个弱处理各 −1），发射�
 `docs/ALLOCMODEL.md`（四证据、家族账、复现）与 `docs/PHICOAL.md` 候选表一行；脚本
 `D:/AItools/tmp/s156/`，插桩已 `git checkout --` 还原。
 
+### S157：常量池（「pool 0」是口径错，池已在用 846 vs 391，litpool 已兑现 −1,422，余量上界 185，不实现）
+
+「常量池 pool 0 vs 391」这个起点本身是**分类器口径错**：arkcc 的 32 位常量走符号形式字面量池
+（`LDR rX, .Llit_N` + 尾部 `.word`），S156 的家族分类器只认 `LDR rX,[pc,#imm]` 直写形式，把
+846 条池装载误记进 `mem`。按符号形式重数：**arkcc 池装载 846、armcc 391**，arkcc 反而多 455，
+「补回 391」的方向不存在。池通道也早已在吃收益：`-fopt-litpool` 在 `BASE` 里，关掉它全语料
+从 **6,937 涨到 8,359（+1,422）**；`-fno-opt-constcache` 仍是 6,937（候选对已被池化 + `--reloc-data`
+poison，0 收益）。剩下只有两块：15 对 `MOVW/MOVT` 全在 4 个 `__arkcc_init_globals`，是
+`.arkdata`/`.arkdatasym` 链接器补丁值（litpool 按设计拒收，改写成池只值这 15 条）；同一常量
+重复装载 **458 次 / 181 站点 / 62 函数**，其中 219 在 `HAL_DMAEx_MultiBufferStart_IT`（1,175 vs 447，
+属 S155 栈机覆盖率账，差 728）。把常量常驻 callee-saved 寄存器的上界：每常量独立 PUSH/POP
+（Σmax(0,c−3), c≥4）**185**，每函数共享 PUSH/POP 取 top-4 **149**；且 `-fopt-regalloc` 已占用
+r8-r11 热点槽，实际可落地更接近 149。乐观合计 **15 + 185 = 200，正好等于门槛**，两端都是
+零额外 MOV、高寄存器全空的理想假设——**不能突破**，按规则不实现、不改 `backend_arm.c`，只留
+`docs/POOL.md` / `.en.md`，`docs/PHICOAL.md` 候选表一行，`docs/ALLOCMODEL.md` §3 家族表脚注
+（纠正 `pool 0`）。复现脚本 `D:/AItools/tmp/s157/pool.py`；armcc 侧必须设
+`TMP=TEMP=TMPDIR=D:/AItools/tmp`（否则得 4,575 的错总数）。
+
 ## 5. 板端欠账（`docs/BOARD_VALIDATION.md` §8，仍然成立）
 
 | 欠账 | 现状 |

@@ -100,9 +100,13 @@ Instruction families over 95 TUs (arkcc best arm 6,937, armcc `-O2` 5,625):
 | total memory (`mem`) | 2,276 | 1,560 | +716 | frame / constant / global / pointer |
 | literal-pool loads (`pool`) | 0 | 391 | -391 | armcc uses a literal pool, arkcc goes `MOVW/MOVT` |
 
-- **`MOV` is the family the allocator model is most directly about**, gap 120. Note `pool` is
-  `-391` (arkcc is *fewer*, no literal pool) — that is another line (constant-pool completeness),
-  not the allocator.
+- **`MOV` is the family the allocator model is most directly about**, gap 120.
+- > **Footnote (S157 correction)**: this table earlier said `pool` = `arkcc 0 / armcc 391`;
+  > that was the classifier only recognising the direct `LDR rX, [pc, #imm]` form and missing
+  > arkcc's symbol form `LDR rX, .Llit_N`. Recounted by symbol form: **arkcc 846 / armcc 391**
+  > (arkcc 455 more); pooling already delivers -1,422 (turn off `-fopt-litpool`: 6,937 -> 8,359),
+  > see `docs/POOL.md` (S157). The `mem` row's +716 includes these 846 pool loads, so families
+  > must not be summed across.
 - `pp_spill` 93 and `frame` 62 look like allocator business (spill and frame), but §4 shows they
   **all come from 9 stack-machine functions**, which the value-form allocator never touches.
 
@@ -214,5 +218,4 @@ readings are kept, and `docs/PHICOAL.md` gets one closing row.
 - **What it means for later**: the allocator-line switches (`-fopt-regalloc` / `-fopt-split` /
   `-fopt-widepool`) are maxed out (S149 split took -235, S145 widepool -90); the remaining MOV
   headroom is ABI moves + pool coalescing, net 120. To genuinely clear 200 the dimension must
-  change (whole IR / expression materialisation model, constant-pool completeness `pool 0 vs
-  391`, 64-bit mixed value form), not more searching inside the allocator.
+  change (whole IR / expression materialisation model, constant-in-register `185`, 64-bit mixed value form), not more searching inside the allocator.
