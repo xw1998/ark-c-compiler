@@ -261,6 +261,23 @@ code change; only `docs/EDGESPLIT.md` (ledger, skip reasons, reproduction) is ad
 splitting". Reproduce with `D:/AItools/tmp/s153/{measure,stats2,mov,xcheck}.py`; the probes were undone
 with `git checkout --`.
 
+### S154: frame / spill headroom (spills already 0, frame ceiling 59, no new mechanism)
+
+The "frame / spill" line turns out to have **no headroom in the recommended configuration**.
+Spill side: with `-fopt-split -fopt-arghint -fopt-widepool` all **187 value-form functions report
+`nspill = 0`**, and frame bytes drop from 1,076 B to 892 B (i.e. locals only); 110 of the
+baseline's 145 spill slots belong to the value-form *candidate* for
+`HAL_DMAEx_MultiBufferStart_IT`, which `-fopt-bot2` discards, so the final text never paid it —
+the spill gain was already inside S149's -235. Frame side: the best arm has `PUSH` 170 / `POP` 228
+/ `SUB` 28 / `ADD` 60, where one `PUSH` per function and one `POP` per return path are the floor;
+only the 88 frame adjustments can move — folding the frame into `PUSH` is pinned by Thumb's
+ascending register encoding to the 7 frames of at most 16 B (ceiling 14), and a shared epilogue
+helps only framed functions (ceiling 45), **59 < 200** in total. So no new pass and no code
+change; `docs/FRAMESPILL.md` carries the four-arm measurement, both ledgers, both ceilings and
+the reproduction, plus one closing row in the `docs/PHICOAL.md` candidate table. Reproduce with
+`D:/AItools/tmp/s154/{batch,fr,tail,fold,spm,s154b}.py`; the probe was undone with
+`git checkout --`.
+
 ## 5. Board debt (`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |

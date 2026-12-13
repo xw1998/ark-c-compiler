@@ -208,6 +208,20 @@ S153 不造第二套机制，只量天花板：插桩数出全语料 566 个 phi
 `docs/PHICOAL.md` 候选表里「需要区间分裂」改成「S149 已实现，剩余上界 199」。复现脚本
 `D:/AItools/tmp/s153/{measure,stats2,mov,xcheck}.py`，插桩已 `git checkout --` 还原。
 
+### S154：装帧与溢出策略的余量（溢出已为 0，装帧上界 59，不新增机制）
+
+「装帧/溢出」这条线量下来的结论是**推荐配置下已无余量**。溢出侧：在
+`-fopt-split -fopt-arghint -fopt-widepool` 下值形态的 187 个函数**全部 `nspill = 0`**，帧字节
+从 1,076 B 降到 892 B（等价「只剩局部变量」）；基线的 145 个溢出槽里 110 个属于
+`HAL_DMAEx_MultiBufferStart_IT` 的值形态候选，而该候选本来就被 `-fopt-bot2` 淘汰、最终文本
+根本不付这笔，所以溢出收益早已计入 S149 的 −235。装帧侧：最好一臂 `PUSH` 170 / `POP` 228 /
+`SUB` 28 / `ADD` 60，`PUSH` 是每函数 1 条、`POP` 是每返回路径 1 条的地板，可动的只有帧调整
+88 条——「帧折进 `PUSH`」受 Thumb 寄存器升序编码约束只能覆盖 ≤16 B 的 7 个小帧（上界 14）、
+「共享尾声」只对有帧函数有效（上界 45），合计 **59 < 200**。故不新增 pass、不改代码，只留
+`docs/FRAMESPILL.md`（四臂实测、溢出/帧两本账、两条路径的上界与复现），并在
+`docs/PHICOAL.md` 候选表补一行收口。复现脚本 `D:/AItools/tmp/s154/{batch,fr,tail,fold,spm,s154b}.py`，
+插桩已 `git checkout --` 还原。
+
 ## 5. 板端欠账（`docs/BOARD_VALIDATION.md` §8，仍然成立）
 
 | 欠账 | 现状 |
