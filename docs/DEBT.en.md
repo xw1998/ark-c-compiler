@@ -278,6 +278,25 @@ the reproduction, plus one closing row in the `docs/PHICOAL.md` candidate table.
 `D:/AItools/tmp/s154/{batch,fr,tail,fold,spm,s154b}.py`; the probe was undone with
 `git checkout --`.
 
+### S155: rme coverage (IRQ admission -78, the rest cannot move or is already booked, not implemented)
+
+Measuring "can the last stack-machine functions move to the value form" ends at **8 functions /
+620 instructions of stack machine** (8.9%) out of 95 TUs and 212 functions. Counting fix first:
+`[r6]/[r7]` accesses are **not** frame accesses — of the three final text shapes only the stack
+machine uses a frame pointer, while both value emitters use r6/r7 as value registers, so the only
+reliable test is `MOV r6, sp`. The 8 functions fall into five groups: 5 are `is_irq` rejected
+wholesale by `rme_eligible`, and admitting them measures **-78** (6,937 -> 6,859:
+`HAL_FLASH_IRQHandler` -42, `HAL_GPIO_EXTI_IRQHandler` -13, PVD/NMI/SYSTICK -5 each, and the 8 weak
+handlers in `stm32f4xx_it.c` -1 each). The emitted text returns exactly like the stack machine
+(`POP {.., pc}` / `BX lr`, every callee-saved register it uses saved); semantics were checked per
+function and nothing got longer, but 78 < 200. `MX_GPIO_Init` is 2 instructions *worse* in the
+value form; `FLASH_Program_DoubleWord` is 64-bit (S152 booked -35); `HAL_DMA_IRQHandler` (333
+instructions) stays rejected per `docs/EXPR_MODEL.md` 57.5 (join depth mismatch plus 8 `BLX ip`
+callbacks). So no implementation and no code change: `docs/RMECOV.md` carries the counting fix,
+the 8-function ledger, the five reasons, the IRQ measurement with its semantics check and the
+reproduction; the `docs/PHICOAL.md` candidate table gets one closing row. Scripts in
+`D:/AItools/tmp/s155/`; the probe was undone with `git checkout --`.
+
 ## 5. Board debt (`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |

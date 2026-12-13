@@ -222,6 +222,21 @@ S153 不造第二套机制，只量天花板：插桩数出全语料 566 个 phi
 `docs/PHICOAL.md` 候选表补一行收口。复现脚本 `D:/AItools/tmp/s154/{batch,fr,tail,fold,spm,s154b}.py`，
 插桩已 `git checkout --` 还原。
 
+### S155：rme 覆盖率（IRQ 放行 −78，其余不可迁或已记账，不实现）
+
+「最后几个栈机函数能不能迁到值形态」量下来的结论：95 TU / 212 个函数里**栈机只剩 8 个、
+620 条**（8.9%）。先纠正口径：`[r6]/[r7]` 访存**不是**帧访问数——三种最终文本里只有栈机
+用帧指针，值形态与值驻留发射器都拿 r6/r7 当值寄存器，判定栈机只能用 `MOV r6, sp`。
+这 8 个函数五类去向：5 个是 `is_irq` 被 `rme_eligible` 一刀拒收，放行后实测 **−78**
+（6,937 → 6,859，`HAL_FLASH_IRQHandler` −42、`HAL_GPIO_EXTI_IRQHandler` −13、
+PVD/NMI/SYSTICK 各 −5、`stm32f4xx_it.c` 8 个弱处理各 −1），发射文本与栈机同款收尾
+（`POP {…, pc}` / `BX lr`、用到的 callee-saved 全保存），语义已逐函数核对、无一变长，
+但 78 < 200；`MX_GPIO_Init` 值形态反而多 2 条；`FLASH_Program_DoubleWord` 是 64 位
+（S152 已量 −35）；`HAL_DMA_IRQHandler`（333 条）按 `docs/EXPR_MODEL.md` §57.5 的定论
+保持拒绝（汇合处栈深不一致 + 8 处 `BLX ip`）。故不实现、不改代码，只留
+`docs/RMECOV.md`（口径纠正、8 函数账本、五类原因、IRQ 放行实测与语义核对、复现）与
+`docs/PHICOAL.md` 候选表一行。脚本 `D:/AItools/tmp/s155/`，插桩已 `git checkout --` 还原。
+
 ## 5. 板端欠账（`docs/BOARD_VALIDATION.md` §8，仍然成立）
 
 | 欠账 | 现状 |
