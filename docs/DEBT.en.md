@@ -247,6 +247,20 @@ the prologue grows to `PUSH {r4-r12, lr}`). Total -54 to -79, **below the 200 ba
 implemented and `backend_arm.c` is untouched; only the numbers and implementation notes in
 `docs/RMIR64.md` remain. Reproduce: `D:/AItools/tmp/s152_measure.py`, `s152/dw32.c`, `rcc32.c`.
 
+### S153: headroom of splitting the join value at the edges (ceiling 199, no new mechanism)
+
+"Splitting the join value's live range at the edges" was **already shipped in S149** (`-fopt-split`'s
+per-block extents + `rme_split_conflict` + `rme_split_merge`); after S151 fixed its soundness defect
+it measures -235 (7,172 -> 6,937). S153 builds no second mechanism and only measures the ceiling:
+probes count 566 phi nodes and 1,120 edges corpus-wide, 663 edge `MOV`s in the final text with split
+off and only **199** with `split+arghint+wide`. The bound of 199 is below the 200 bar, and part of it
+must be paid anyway (spilled sources/joins 34, call-crossing joins in r0-r3 21), while the 96 genuine
+conflicts need interval splitting that inserts one copy per split point - net 0. So no new pass and no
+code change; only `docs/EDGESPLIT.md` (ledger, skip reasons, reproduction) is added, and the
+`docs/PHICOAL.md` candidate row now says "shipped in S149, 199 left" instead of "needs interval
+splitting". Reproduce with `D:/AItools/tmp/s153/{measure,stats2,mov,xcheck}.py`; the probes were undone
+with `git checkout --`.
+
 ## 5. Board debt (`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |

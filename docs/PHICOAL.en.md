@@ -105,6 +105,6 @@ Reverted under "criteria not met, revert"; the numbers stay here and in `docs/DE
 | --- | ---: | --- |
 | RM emitter support for indirect calls (`BLX r12`) + aligning plan/build's void-call stack rule | ~80–120 | exactly one function in the corpus benefits (`HAL_DMA_IRQHandler` 171 vs 332); `rme_eligible` refuses `call_indirect` outright today; **measured 0 (S151, `docs/CALLIND.md`), reverted** |
 | 64-bit mixed value form | < 100 | 4 functions, 373 IR instructions; **measured -79 (S152, `docs/RMIR64.md`), reverted** |
-| **splitting** the join value's live range at the edge | ceiling 413 | needs interval splitting, which is alpha-5's core capability, not a peephole |
+| **splitting** the join value's live range at the edge | ceiling 199 | **already shipped in S149 and made sound in S151** (`-fopt-split`, measured -235, see `docs/SPLIT.md`); S153 measured what is left: only **199** edge `MOV`s corpus-wide, so any edge mechanism caps below 200 — **no new mechanism** (`docs/EDGESPLIT.md`) |
 
 The conclusion is unchanged: **armcc is not beaten yet** (best arm 6,937 / 5,625 = 1.233x, after the S151 fix).

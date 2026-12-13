@@ -95,6 +95,6 @@ hint=651  acc=275  coal=0
 | --- | ---: | --- |
 | RM 发射器支持间接调用（`BLX r12`） + plan/build 的 void 栈口径对齐 | ~−80~−120 | 全语料只有 `HAL_DMA_IRQHandler` 一个函数受益（171 vs 332），`rme_eligible` 现在直接拒绝 `call_indirect`；**实测 0（S151，`docs/CALLIND.md`），已撤回** |
 | 64-bit 混合值形态 | < −100 | 4 个函数、373 条 IR；**实测 −79（S152，`docs/RMIR64.md`），已撤回** |
-| 让 join 值的 live range **在边处切分** | 上限 413 | 需要区间分裂（linear scan 的 splits），实际是 alpha-5 的核心能力，不是 peephole |
+| 让 join 值的 live range **在边处切分** | 上限 199 | **S149 已实现、S151 修正**（`-fopt-split`，实测 −235，见 `docs/SPLIT.md`）；S153 量化剩余边拷贝：全语料只剩 **199** 条边 `MOV`，即任何边机制的上界 < 200，**不新增机制**（`docs/EDGESPLIT.md`） |
 
 结论不变：**尚未超过 armcc**（最好的一臂 6,937 / 5,625 = 1.233×，S151 修正后）。

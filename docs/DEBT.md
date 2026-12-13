@@ -197,6 +197,17 @@ prologue 涨到 `PUSH {r4-r12, lr}`）。合计 −54～−79，**低于 200 门
 `backend_arm.c`，只留 `docs/RMIR64.md` 的读数与实现要点。复现：`D:/AItools/tmp/s152_measure.py`、
 `s152/dw32.c`、`rcc32.c`。
 
+### S153：join 值的边切分余量（上界 199，不新增机制）
+
+「join 值的 live range 在边处切分」**S149 已经实现**（`-fopt-split` 的 per-block extents +
+`rme_split_conflict` + `rme_split_merge`），S151 修健全性缺陷后实测 −235（7,172 → 6,937）。
+S153 不造第二套机制，只量天花板：插桩数出全语料 566 个 phi、1,120 条边，不开 split 时最终
+文本有 663 条边 `MOV`，开 `split+arghint+wide` 后只剩 **199** 条。上界 199 < 200 门槛，且其中
+溢出（34）、跨调用落 r0–r3（21）按 ABI 必须付，真冲突（96）要区间分裂、每次分裂插一条 copy，
+净 0。故不新增 pass、不改代码，只留 `docs/EDGESPLIT.md`（含复现与跳过原因表），并把
+`docs/PHICOAL.md` 候选表里「需要区间分裂」改成「S149 已实现，剩余上界 199」。复现脚本
+`D:/AItools/tmp/s153/{measure,stats2,mov,xcheck}.py`，插桩已 `git checkout --` 还原。
+
 ## 5. 板端欠账（`docs/BOARD_VALIDATION.md` §8，仍然成立）
 
 | 欠账 | 现状 |

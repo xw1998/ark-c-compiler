@@ -93,7 +93,11 @@ conflict / always zero) so no implicit declaration is left behind.
 - The remaining gap is still register supply: twelve registers carry 6,937 instructions over 95
   TUs, still 1,302 short of 5,625.
 - The real bulk sits outside the value form: indirect calls (`BLX r12`) and a 64-bit mixed value
-  form are still unsupported.
+  form are still unsupported (both measured and reverted: `docs/CALLIND.md`, `docs/RMIR64.md`).
+- **S153 measured how much this mechanism has left**: 566 phi nodes / 1,120 edges corpus-wide,
+  663 edge `MOV`s in the final text with split off and only **199** with it on -- that is the
+  ceiling for any "edge split / edge merge" mechanism, below the 200 bar, so no second mechanism
+  is built. Skip reasons and the argument are in `docs/EDGESPLIT.md`.
 
 ## 6. S151 fix: `bmask` omitted live-through blocks (soundness)
 
