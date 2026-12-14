@@ -2192,7 +2192,173 @@ static int lv_same(AsmBuffer *b, const int *ls, const int *ll,
     return !strcmp(r, t);
 }
 
-static int lv_pass(AsmBuffer *b, int from, unsigned retmask, int af_only) {
+#if ARKCC_FEATURE_OPT_KEEP
+/* ------------------ literal / frame-slot value retention (S164) ----------
+ * A key -- a `.Llit_*` pool symbol or a `[r6, #off]` frame slot nothing in
+ * the region writes -- that a function loads more than once is loaded ONCE
+ * into a callee-saved register, and every later load of the same key
+ * disappears; the consumer of a dropped load reads the kept register instead.
+ * The stack machine re-materialises every value from r0 at each use, so this
+ * is the one dimension where the text shortens without changing the register
+ * machine at all (docs/IRVREG.md section 5.1 measured this at 501 gross).
+ *
+ * What makes it trustworthy:
+ *   - the kept register is not live at the first load, is written nowhere in
+ *     the region, and is dead after the last consumer (the live pass's own
+ *     `la[]` answers all three);
+ *   - the destination of a dropped load has exactly one consumer, that
+ *     consumer names it once, sits in the same basic block, and the register
+ *     is dead after it, so nothing else ever reads the value;
+ *   - a frame key's slot is not stored to anywhere in the region, and no call
+ *     sits in it (a callee cannot reach our frame, but nothing here guesses);
+ *   - a caller-saved keeper (r0-r3) is used only in a region with no call;
+ *   - registers are cherry-picked at 4,5,7,8,9,10,11 and never r6, sp, lr, pc;
+ *   - the PUSH/POP lists are widened by the keepers (one instruction either
+ *     way), and the AAPCS 8-byte alignment is restored with a pad register --
+ *     if it cannot be, the whole function is left byte-identical.
+ * Off by default (-fopt-keep); a build without it never enters this code.
+ */
+#define KEEP_MAX_KEYS 192
+#define KEEP_MAX_PER  32
+#define KEEP_KEY_LEN  44
+
+/* `{r4, r5, lr}` -> ordered array; -1 if the list is not modelled exactly. */
+static int keep_list(const char *s, int *regs) {
+    int i = 1, n = 0;
+    if (s[0] != '{') return -1;
+    for (;;) {
+        while (s[i] == ' ' || s[i] == '\t') i++;
+        if (s[i] == '}') break;
+        if (!s[i]) return -1;
+        if (!strncmp(s + i, "lr", 2) && !(s[i + 2] >= 'a' && s[i + 2] <= 'z') &&
+            !(s[i + 2] >= '0' && s[i + 2] <= '9') && s[i + 2] != '_') {
+            regs[n++] = 14; i += 2;
+        } else if (!strncmp(s + i, "pc", 2) && !(s[i + 2] >= 'a' && s[i + 2] <= 'z') &&
+                   !(s[i + 2] >= '0' && s[i + 2] <= '9') && s[i + 2] != '_') {
+            regs[n++] = 15; i += 2;
+        } else if (s[i] == 'r' && s[i + 1] >= '0' && s[i + 1] <= '9') {
+            int v = s[i + 1] - '0';
+            i += 2;
+            if (s[i] >= '0' && s[i] <= '9') { v = v * 10 + (s[i] - '0'); i++; }
+            if (v > 15) return -1;
+            regs[n++] = v;
+        } else {
+            return -1;
+        }
+        if (n > 15) return -1;
+        while (s[i] == ' ' || s[i] == '\t') i++;
+        if (s[i] == ',') { i++; continue; }
+        if (s[i] == '}') break;
+        return -1;
+    }
+    if (s[i] != '}') return -1;
+    i++;
+    if (s[i]) return -1;
+    return n;
+}
+
+/* Replace whole-token occurrences of `rfrom` inside one operand with `rto`. */
+static void keep_swap_reg(char *dst, int cap, const char *src, int from, int to) {
+    int k = 0, i = 0;
+    while (src[i] && k < cap - 6) {
+        if (src[i] == 'r' && src[i + 1] >= '0' && src[i + 1] <= '9' &&
+            !(i > 0 && ((src[i - 1] >= 'a' && src[i - 1] <= 'z') ||
+                        (src[i - 1] >= 'A' && src[i - 1] <= 'Z') ||
+                        (src[i - 1] >= '0' && src[i - 1] <= '9') ||
+                        src[i - 1] == '_'))) {
+            int v = 0, j = i + 1;
+            while (src[j] >= '0' && src[j] <= '9') { v = v * 10 + (src[j] - '0'); j++; }
+            if (!(src[j] >= 'a' && src[j] <= 'z') &&
+                !(src[j] >= 'A' && src[j] <= 'Z') &&
+                !(src[j] >= '0' && src[j] <= '9') && src[j] != '_') {
+                if (v == from) {
+                    k += snprintf(dst + k, (size_t)(cap - k), "r%d", to);
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        dst[k++] = src[i++];
+    }
+    dst[k] = 0;
+}
+
+/* How many times `reg` appears as a whole register token in one parsed
+ * instruction; the first operand that names it is returned through `first_op`. */
+static int keep_count_reg(const cp_ins *ins, int reg, int *first_op) {
+    int q, c = 0;
+    for (q = 0; q < ins->nops; q++) {
+        const char *s = ins->op[q], *base = ins->op[q];
+        while (*s) {
+            if (s[0] == 'r' && s[1] >= '0' && s[1] <= '9' &&
+                !(s > base && ((s[-1] >= 'a' && s[-1] <= 'z') ||
+                               (s[-1] >= 'A' && s[-1] <= 'Z') ||
+                               (s[-1] >= '0' && s[-1] <= '9') || s[-1] == '_'))) {
+                int v = 0;
+                const char *p = s + 1;
+                while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; }
+                if (v == reg && !(p[0] >= 'a' && p[0] <= 'z') &&
+                    !(p[0] >= 'A' && p[0] <= 'Z') &&
+                    !(p[0] >= '0' && p[0] <= '9') && p[0] != '_') {
+                    if (c == 0 && first_op) *first_op = q;
+                    c++;
+                }
+                s = p;
+                continue;
+            }
+            s++;
+        }
+    }
+    return c;
+}
+
+/* Whole-token occurrences of `reg` inside one operand string. */
+static int keep_op_reg(const char *s, int reg) {
+    int c = 0;
+    const char *base = s;
+    while (*s) {
+        if (s[0] == 'r' && s[1] >= '0' && s[1] <= '9' &&
+            !(s > base && ((s[-1] >= 'a' && s[-1] <= 'z') ||
+                           (s[-1] >= 'A' && s[-1] <= 'Z') ||
+                           (s[-1] >= '0' && s[-1] <= '9') || s[-1] == '_'))) {
+            int v = 0;
+            const char *p = s + 1;
+            while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; }
+            if (v == reg && !(p[0] >= 'a' && p[0] <= 'z') &&
+                !(p[0] >= 'A' && p[0] <= 'Z') &&
+                !(p[0] >= '0' && p[0] <= '9') && p[0] != '_')
+                c++;
+            s = p;
+            continue;
+        }
+        s++;
+    }
+    return c;
+}
+
+/* `PUSH|POP {..}` from a mask, ascending -- the order the emitter uses and the
+ * order that keeps the two halves paired. */
+static void keep_emit_list(AsmBuffer *out, const char *mn, unsigned mask) {
+    int r, first = 1;
+    asmbuf_puts(out, "    ");
+    asmbuf_puts(out, mn);
+    asmbuf_puts(out, " {");
+    for (r = 0; r < 16; r++) {
+        char t[8];
+        if (!(mask & lv_bit(r))) continue;
+        if (!first) asmbuf_puts(out, ", ");
+        first = 0;
+        if (r == 13) { asmbuf_puts(out, "sp"); continue; }
+        if (r == 14) { asmbuf_puts(out, "lr"); continue; }
+        if (r == 15) { asmbuf_puts(out, "pc"); continue; }
+        snprintf(t, sizeof t, "r%d", r);
+        asmbuf_puts(out, t);
+    }
+    asmbuf_puts(out, "}\n");
+}
+#endif /* ARKCC_FEATURE_OPT_KEEP */
+
+static int lv_pass(AsmBuffer *b, int from, unsigned retmask, int af_only, int keep_only) {
     static int ls[PP_MAX_LINES], ll[PP_MAX_LINES];
     static cp_ins iv[PP_MAX_LINES];
     static unsigned char kd[PP_MAX_LINES];      /* 0 other, 1 instruction, 2 label */
@@ -2212,8 +2378,8 @@ static int lv_pass(AsmBuffer *b, int from, unsigned retmask, int af_only) {
     /* af_only is the S20 entry point: the address fold runs on the final
      * text, so it must not re-run the live/coalesce rules as well -- that
      * would move the very baseline the fold is measured against. */
-    live_on = g_config.enable_opt_live && !af_only;
-    coal_on = g_config.enable_opt_coalesce && !af_only;
+    live_on = g_config.enable_opt_live && !af_only && !keep_only;
+    coal_on = g_config.enable_opt_coalesce && !af_only && !keep_only;
     nlab = 0;
     for (i = 0; i < n; i++) {
         int L;
@@ -2380,6 +2546,426 @@ static int lv_pass(AsmBuffer *b, int from, unsigned retmask, int af_only) {
             live = (live & ~wr) | rd;
         }
     }
+#if ARKCC_FEATURE_OPT_KEEP
+#define KRET(ln) do { return 0; } while (0)
+    if (keep_only) {
+        static unsigned char kdrop[PP_MAX_LINES];
+        static unsigned char kpop[PP_MAX_LINES];
+        static unsigned char kmark[PP_MAX_LINES];
+        static signed char khold[PP_MAX_LINES];
+        static signed char krepl[PP_MAX_LINES];
+        static signed char kfrom[PP_MAX_LINES];
+        static signed char kto[PP_MAX_LINES];
+        static char keytxt[KEEP_MAX_KEYS][KEEP_KEY_LEN];
+        static unsigned char keyframe[KEEP_MAX_KEYS];
+        static int keyline[KEEP_MAX_KEYS][KEEP_MAX_PER];
+        static int keycnt[KEEP_MAX_KEYS];
+        static int kresv[16];
+        static const int kord[11] = { 4, 5, 7, 8, 9, 10, 11, 0, 1, 2, 3 };
+        static unsigned char kdom[LV_MAX_BLOCKS][(LV_MAX_BLOCKS + 7) / 8];
+        static unsigned char kpred[LV_MAX_BLOCKS][(LV_MAX_BLOCKS + 7) / 8];
+        static unsigned char ktmp[(LV_MAX_BLOCKS + 7) / 8];
+        static unsigned char kdrop2[KEEP_MAX_PER];
+        static int kread[KEEP_MAX_PER][8];
+        static int koi[KEEP_MAX_PER][8];
+        static int knread[KEEP_MAX_PER];
+        int nkey = 0, kk, q, t, npr = 0, fbytes = 0, ipush2 = -1, cons_oi0 = -1;
+        int isub = -1, newfb = 0, spused = 0, noframe = 0;
+        unsigned pushmask = 0, holdmask = 0, newmask = 0;
+        int regs2[16], pad = -1, nexits = 0, changed2 = 0, ok2;
+        int cons[KEEP_MAX_PER];
+        AsmBuffer out;
+
+        for (i = 0; i < n; i++) {
+            kdrop[i] = 0; kpop[i] = 0; kmark[i] = 0;
+            khold[i] = -1; krepl[i] = 0; kfrom[i] = -1; kto[i] = -1;
+        }
+        for (q = 0; q < 16; q++) kresv[q] = -1;
+
+        /* --- the frame save, when the function has one.  A leaf with no
+         * save list at all is still a candidate: a literal kept in r0-r3 with
+         * no call in range needs no save-list room (r0-r3 are caller-saved,
+         * but nothing inside the region can clobber them). --------------- */
+        for (i = 0; i < n; i++) {
+            if (kd[i] != 1) continue;
+            if (!strcmp(iv[i].mn, "PUSH") && iv[i].nops == 1) {
+                int n2 = keep_list(iv[i].op[0], regs2);
+                if (n2 >= 2 && regs2[n2 - 1] == 14) {
+                    npr = n2;
+                    for (j = 0; j < npr; j++) {
+                        if (j && regs2[j] <= regs2[j - 1]) KRET(__LINE__);
+                        pushmask |= lv_bit(regs2[j]);
+                    }
+                    ipush2 = i;
+                } else {
+                    noframe = 1;
+                }
+            } else {
+                noframe = 1;
+            }
+            break;
+        }
+        if (!noframe) for (i = ipush2 + 1; i < n; i++) {
+            if (kd[i] != 1) continue;
+            if (!strcmp(iv[i].mn, "SUB") && iv[i].nops == 3 &&
+                !strcmp(iv[i].op[0], "sp") && !strcmp(iv[i].op[1], "sp")) {
+                const char *p = iv[i].op[2];
+                if (p[0] != '#') KRET(__LINE__);
+                fbytes = 0; p++;
+                while (*p >= '0' && *p <= '9') { fbytes = fbytes * 10 + (*p - '0'); p++; }
+                if (*p) KRET(__LINE__);
+                isub = i;
+                break;
+            }
+            break;                                  /* no frame after all */
+        }
+        if (!noframe) for (i = 0; i < n; i++) {
+            unsigned mm = 0;
+            if (kd[i] != 1) continue;
+            if (strcmp(iv[i].mn, "POP") || iv[i].nops != 1) continue;
+            npr = 0;
+            npr = keep_list(iv[i].op[0], regs2);
+            if (npr < 1) KRET(__LINE__);
+            for (j = 0; j < npr; j++) {
+                if (j && regs2[j] <= regs2[j - 1]) KRET(__LINE__);
+                mm |= lv_bit(regs2[j]);
+            }
+            if (!(mm & lv_bit(15))) continue;               /* value-stack pop */
+            if ((mm & ~lv_bit(15)) != (pushmask & ~lv_bit(14))) KRET(__LINE__);
+            kpop[i] = 1;
+            nexits++;
+        }
+        if (!noframe) {
+            if (nexits == 0) KRET(__LINE__);
+            for (i = 0; i < n; i++) {                       /* prologue mask */
+                if (kd[i] != 1) continue;
+                if (i == ipush2) continue;
+                if (!strcmp(iv[i].mn, "PUSH") || !strcmp(iv[i].mn, "POP")) {
+                    if (!kpop[i]) KRET(__LINE__);                 /* value-stack push/pop */
+                }
+            }
+            npr = 0;
+            for (q = 0; q < 16; q++) if (pushmask & lv_bit(q)) npr++;
+        }
+
+        /* --- collect the keys --------------------------------------------- */
+        for (i = 0; i < n; i++) {
+            int d, isf = 0;
+            const char *k;
+            if (kd[i] != 1 || it[i]) continue;
+            if (strcmp(iv[i].mn, "LDR") || iv[i].nops != 2) continue;
+            if (!cp_reg(iv[i].op[0], &d) || d > 12 || d == 6) continue;
+            if (lv_has_writeback(&iv[i])) continue;
+            k = iv[i].op[1];
+            if (k[0] == '.' && !strncmp(k, ".Llit", 5)) {
+                isf = 0;
+            } else if (k[0] == '[') {
+                const char *p = k + 1;
+                if (!strncmp(p, "r6, #", 5)) p += 5;
+                else if (!strncmp(p, "sp, #", 5)) p += 5;
+                else continue;
+                if (*p < '0' || *p > '9') continue;
+                while (*p >= '0' && *p <= '9') p++;
+                if (strcmp(p, "]")) continue;
+                isf = 1;
+            } else {
+                continue;
+            }
+            for (kk = 0; kk < nkey; kk++)
+                if (!strcmp(keytxt[kk], k)) break;
+            if (kk == nkey) {
+                if (nkey >= KEEP_MAX_KEYS || ark_strlen(k) >= KEEP_KEY_LEN) continue;
+                snprintf(keytxt[kk], KEEP_KEY_LEN, "%s", k);
+                keycnt[kk] = 0;
+                keyframe[kk] = (unsigned char)isf;
+                nkey++;
+            }
+            if (keycnt[kk] < KEEP_MAX_PER)
+                keyline[kk][keycnt[kk]++] = i;
+        }
+
+        /* --- dominators: a later load may only be dropped where the first
+         * load sits on every path that reaches it --------------------- */
+        {
+            int bw2 = (nb + 7) / 8, bi2, bb2, it2, ch2;
+            for (bi2 = 0; bi2 < nb; bi2++)
+                for (bb2 = 0; bb2 < bw2; bb2++) {
+                    kdom[bi2][bb2] = 0xFF;
+                    kpred[bi2][bb2] = 0;
+                }
+            for (bb2 = 1; bb2 < bw2; bb2++) kdom[0][bb2] = 0;
+            kdom[0][0] = 1;
+            for (bi2 = 0; bi2 < nb; bi2++) {
+                int s0 = blk[bi2].succ[0], s1 = blk[bi2].succ[1];
+                if (s0 >= 0) kpred[s0][bi2 >> 3] |= (unsigned char)(1u << (bi2 & 7));
+                if (s1 >= 0) kpred[s1][bi2 >> 3] |= (unsigned char)(1u << (bi2 & 7));
+            }
+            for (it2 = 0; it2 < 128; it2++) {
+                ch2 = 0;
+                for (bi2 = 1; bi2 < nb; bi2++) {
+                    int p2, any = 0;
+                    for (bb2 = 0; bb2 < bw2; bb2++) ktmp[bb2] = 0xFF;
+                    for (p2 = 0; p2 < nb; p2++) {
+                        if (!(kpred[bi2][p2 >> 3] & (1u << (p2 & 7)))) continue;
+                        any = 1;
+                        for (bb2 = 0; bb2 < bw2; bb2++) ktmp[bb2] &= kdom[p2][bb2];
+                    }
+                    if (!any) for (bb2 = 0; bb2 < bw2; bb2++) ktmp[bb2] = 0;
+                    ktmp[bi2 >> 3] |= (unsigned char)(1u << (bi2 & 7));
+                    if (memcmp(ktmp, kdom[bi2], (size_t)bw2)) {
+                        memcpy(kdom[bi2], ktmp, (size_t)bw2);
+                        ch2 = 1;
+                    }
+                }
+                if (!ch2) break;
+            }
+        }
+
+        /* --- plan each key ------------------------------------------------- */
+        for (kk = 0; kk < nkey; kk++) {
+            int m = keycnt[kk], b0, last, d0 = -1, h = -1, anydrop = 0;
+            unsigned liveb = 0;
+            if (m < 2) continue;
+            for (t = 0; t < m; t++) { kdrop2[t] = 0; knread[t] = 0; }
+            b0 = bof[keyline[kk][0]];
+            if (b0 < 0 || !cp_reg(iv[keyline[kk][0]].op[0], &d0)) continue;
+            /* Every load of the key must have its value read only inside its
+             * own block, through operands that name the register exactly once,
+             * and the register must be dead after the last of those reads.  A
+             * value with several readers is fine -- every operand is
+             * retargeted at the kept register and the load is what disappears
+             * -- and every later load must sit where the first one is on all
+             * paths. */
+            for (t = 0; t < m; t++) {
+                int li = keyline[kk][t], d = -1, okc = 1, j2;
+                if (!cp_reg(iv[li].op[0], &d) || d < 0 || d > 12 || d == 6) okc = 0;
+                if (okc && t) {
+                    if (kdrop[li] || khold[li] >= 0) okc = 0;
+                    else if (bof[li] < 0 ||
+                             !(kdom[bof[li]][b0 >> 3] & (1u << (b0 & 7)))) { okc = 0; }
+                }
+                for (j2 = li + 1; okc && j2 < n; j2++) {
+                    int w2 = -1, hasw, destonly, oi = -1, occ = 0, q3;
+                    if (kd[j2] == 2 || bof[j2] != bof[li]) {
+                        okc = 0;
+                       
+                        break;
+                    }
+                    if (kd[j2] != 1) continue;
+                    hasw = cp_writes(&iv[j2], &w2);
+                    destonly = cp_dest_only(&iv[j2]);
+                    for (q3 = 0; q3 < iv[j2].nops; q3++) {
+                        int cnt;
+                        if (q3 == 0 && hasw && w2 == d && destonly) continue;
+                        cnt = keep_op_reg(iv[j2].op[q3], d);
+                        if (!cnt) continue;
+                        if (oi >= 0) { occ = -1; break; }
+                        oi = q3; occ = cnt;
+                    }
+                    if (oi < 0) {
+                        if (hasw && w2 == d) {
+                            /* redefined here: fine when the old value is dead,
+                             * i.e. the live-before set of this line has no d */
+                            unsigned before = (la[j2] & ~(unsigned)lv_bit(d)) |
+                                              (cp_reads(&iv[j2], d) ? (unsigned)lv_bit(d) : 0u);
+                            if (!(before & lv_bit(d)) && knread[t] > 0) break;
+                            okc = 0;
+                           
+                            break;
+                        }
+                        continue;
+                    }
+                    if (it[j2] || lv_branch_kind(iv[j2].mn)) {
+                        okc = 0;
+                       
+                        break;
+                    }
+                    if (krepl[j2] || knread[t] >= 8) {
+                        okc = 0;
+                       
+                        break;
+                    }
+                    kread[t][knread[t]] = j2;
+                    koi[t][knread[t]] = oi;
+                    knread[t]++;
+                    if (hasw && w2 == d) break;                  /* value consumed */
+                    if (!(la[j2] & lv_bit(d))) break;            /* value dead: done */
+                }
+                if (okc && knread[t] == 0) { okc = 0; }
+                if (okc && (la[kread[t][knread[t] - 1]] & lv_bit(d))) { okc = 0; }
+                if (!okc) {
+                    knread[t] = 0;
+                    if (t) continue;                  /* just this load stays */
+                    anydrop = -1; break;
+                }
+                if (t) { kdrop2[t] = 1; anydrop = 1; }
+            }
+            if (anydrop <= 0) { continue; }
+            last = kread[0][knread[0] - 1];
+            for (t = 1; t < m; t++)
+                if (kdrop2[t] && kread[t][knread[t] - 1] > last)
+                    last = kread[t][knread[t] - 1];
+            {
+                unsigned rrw, www;
+                lv_rw(&iv[keyline[kk][0]], &rrw, &www);
+                liveb = (la[keyline[kk][0]] & ~www) | rrw;
+            }
+            for (q = 0; q < 11 && h < 0; q++) {
+                int r2 = kord[q], good = 1, k2;
+                if (r2 == 6) continue;
+                if (noframe && r2 > 3) continue;
+                if (liveb & lv_bit(r2)) continue;
+                if (la[last] & lv_bit(r2)) continue;
+                if (kresv[r2] >= 0 && kresv[r2] > keyline[kk][0]) continue;
+                for (k2 = keyline[kk][0] + 1; k2 <= last && good; k2++) {
+                    unsigned rr3, ww3;
+                    int isdrop = 0;
+                    if (kd[k2] != 1) continue;
+                    for (t = 1; t < m; t++)
+                        if (kdrop2[t] && keyline[kk][t] == k2) isdrop = 1;
+                    if (isdrop) continue;
+                    if (k2 == keyline[kk][0]) continue;
+                    lv_rw(&iv[k2], &rr3, &ww3);
+                    if (ww3 & lv_bit(r2)) { good = 0; break; }
+                    if (r2 <= 3 && lv_branch_kind(iv[k2].mn) == 3) { good = 0; break; }
+                    if (keyframe[kk]) {
+                        if (lv_branch_kind(iv[k2].mn) == 3 ||
+                            lv_branch_kind(iv[k2].mn) == 4) { good = 0; break; }
+                        if (!strncmp(iv[k2].mn, "STR", 3) && iv[k2].nops >= 2 &&
+                            !strcmp(iv[k2].op[1], keytxt[kk])) { good = 0; break; }
+                    }
+                }
+                if (good) h = r2;
+            }
+            if (h < 0) { continue; }
+
+            khold[keyline[kk][0]] = (signed char)h;
+            kfrom[keyline[kk][0]] = (signed char)d0;
+            for (t = 0; t < m; t++) {
+                int ti, d2 = -1;
+                if (t && !kdrop2[t]) continue;
+                if (t) kdrop[keyline[kk][t]] = 1;
+                cp_reg(iv[keyline[kk][t]].op[0], &d2);
+                for (ti = 0; ti < knread[t]; ti++) {
+                    int ri = kread[t][ti], oi = koi[t][ti];
+                    if (oi < 0 || oi >= iv[ri].nops) continue;
+                    krepl[ri] = (signed char)(oi + 1);
+                    kfrom[ri] = (signed char)d2;
+                    kto[ri] = (signed char)h;
+                }
+                if (t) changed2++;
+            }
+            if (!changed2) {
+                khold[keyline[kk][0]] = -1;
+                continue;
+            }
+            kresv[h] = last;
+            holdmask |= lv_bit(h);
+        }
+       
+        if (!changed2) KRET(__LINE__);
+
+        for (i = 0; i < n; i++) {
+            int q4;
+            if (kd[i] != 1) continue;
+            for (q4 = 0; q4 < iv[i].nops; q4++)
+                if (!strncmp(iv[i].op[q4], "[sp,", 4)) spused = 1;
+        }
+
+        /* --- widen the frame save.  Where the body addresses its locals
+         * sp-relative, the save list is widened and `SUB sp, sp, #N` reduced
+         * by the same four bytes per register, so sp lands on exactly the
+         * address the body was written for and no frame pointer appears: the
+         * count drops with nothing to pay.  A function with no frame instead
+         * has to keep the PUSH list itself 8-byte aligned, which a pad
+         * register does for free. ------------------------------------------ */
+        newmask = pushmask | holdmask;
+        if (noframe) {
+            newmask = 0;
+            newfb = 0;
+        } else {
+            int nnew = 0, r2, total;
+            for (r2 = 0; r2 < 16; r2++)
+                if ((newmask & lv_bit(r2)) && !(pushmask & lv_bit(r2))) nnew++;
+            if (spused && fbytes <= 0) KRET(__LINE__);     /* cannot keep sp fixed */
+            if (fbytes > 0) {
+                if (fbytes < 4 * nnew) KRET(__LINE__);      /* locals would collide */
+                newfb = fbytes - 4 * nnew;
+                total = npr + nnew;
+            } else {
+                newfb = 0;
+                if (((npr + nnew) * 4) % 8) {
+                    for (r2 = 4; r2 <= 11; r2++) {
+                        if (r2 == 6) continue;
+                        if (!(newmask & lv_bit(r2))) { pad = r2; break; }
+                    }
+                    if (pad < 0) KRET(__LINE__);
+                    newmask |= lv_bit(pad);
+                }
+                total = npr + nnew + (pad >= 0 ? 1 : 0);
+                if ((total * 4) % 8) KRET(__LINE__);
+            }
+        }
+
+        /* --- emit ---------------------------------------------------------- */
+        asmbuf_init(&out);
+        for (i = 0; i < n; i++) {
+            if (kdrop[i]) continue;
+            if (kd[i] == 1 && i == ipush2) { keep_emit_list(&out, "PUSH", newmask); continue; }
+            if (kd[i] == 1 && i == isub && newfb != fbytes) {
+                asmbuf_puts(&out, "    SUB sp, sp, #");
+                asmbuf_int(&out, newfb);
+                asmbuf_putc(&out, '\n');
+                continue;
+            }
+            if (kd[i] == 1 && fbytes > 0 && newfb != fbytes &&
+                !strcmp(iv[i].mn, "ADD") && iv[i].nops == 3 &&
+                !strcmp(iv[i].op[0], "sp") && !strcmp(iv[i].op[1], "sp") &&
+                iv[i].op[2][0] == '#') {
+                asmbuf_puts(&out, "    ADD sp, sp, #");
+                asmbuf_int(&out, newfb);
+                asmbuf_putc(&out, '\n');
+                continue;
+            }
+            /* the epilogue restores pc, never lr: the mask carries lr only
+             * because it is the same mask the prologue pushes behavior from */
+            if (kd[i] == 1 && kpop[i]) { keep_emit_list(&out, "POP", (newmask & ~lv_bit(14)) | lv_bit(15)); continue; }
+            if (kd[i] == 1 && khold[i] >= 0) {
+                cp_ins chk = iv[i], mod = iv[i];
+                snprintf(mod.op[0], sizeof mod.op[0], "r%d", (int)khold[i]);
+                if (lv_rebuild(nw, sizeof nw, &chk) &&
+                    lv_same(b, ls, ll, &chk, i) &&
+                    lv_rebuild(o2, sizeof o2, &mod)) {
+                    asmbuf_puts(&out, "    ");
+                    asmbuf_puts(&out, o2);
+                    asmbuf_putc(&out, '\n');
+                    continue;
+                }
+            }
+            if (kd[i] == 1 && krepl[i] > 0) {
+                cp_ins chk = iv[i], mod = iv[i];
+                int oi = krepl[i] - 1;
+                char sw[40];
+                if (oi >= 0 && oi < mod.nops) {
+                    keep_swap_reg(sw, sizeof sw, mod.op[oi], kfrom[i], kto[i]);
+                    snprintf(mod.op[oi], sizeof mod.op[oi], "%s", sw);
+                }
+                if (lv_rebuild(nw, sizeof nw, &chk) &&
+                    lv_same(b, ls, ll, &chk, i) &&
+                    lv_rebuild(o2, sizeof o2, &mod)) {
+                    asmbuf_puts(&out, "    ");
+                    asmbuf_puts(&out, o2);
+                    asmbuf_putc(&out, '\n');
+                    continue;
+                }
+            }
+            pp_copy_line(&out, b->buf + ls[i], ll[i]);
+        }
+        pp_splice(b, from, &out);
+        return changed2;
+    }
+#endif /* ARKCC_FEATURE_OPT_KEEP */
+
     /* Rewrite walk. */
     asmbuf_init(&out);
     i = 0;
@@ -2815,9 +3401,20 @@ static void ark_live_function(AsmBuffer *b, int from, unsigned retmask) {
     int round;
     if (!g_config.enable_opt_live && !g_config.enable_opt_coalesce) return;
     for (round = 0; round < 4; round++) {
-        if (lv_pass(b, from, retmask, 0) == 0) break;
+        if (lv_pass(b, from, retmask, 0, 0) == 0) break;
     }
 }
+
+#if ARKCC_FEATURE_OPT_KEEP
+/* S164: the literal / frame-slot retention runs on the final text (after
+ * -fopt-litpool has named the pool symbols and every renaming pass has
+ * settled), so it reuses the same CFG and liveness with the live/coalesce
+ * rules switched off (`keep_only`).  Off unless -fopt-keep is given. */
+static void ark_keep_function(AsmBuffer *b, int from, unsigned retmask) {
+    if (!g_config.enable_opt_keep) return;
+    lv_pass(b, from, retmask, 0, 1);
+}
+#endif
 
 #if ARKCC_FEATURE_OPT_ADDRFOLD
 /* S20, address-chain folding (docs/EXPR_MODEL.md section 30).  A dedicated
@@ -2830,7 +3427,7 @@ static void ark_live_function(AsmBuffer *b, int from, unsigned retmask) {
 static void ark_addrfold_function(AsmBuffer *b, int from, unsigned retmask) {
     int round;
     for (round = 0; round < 4; round++) {
-        if (lv_pass(b, from, retmask, 1) == 0) break;
+        if (lv_pass(b, from, retmask, 1, 0) == 0) break;
     }
 }
 #endif /* ARKCC_FEATURE_OPT_ADDRFOLD */
@@ -27727,6 +28324,17 @@ arm_skip_text_opts:
          * or an `[sp, #n]` operand trips the "any other sp use" guard). */
         if (g_config.enable_opt_stackframe && !fn_user_asm)
             ark_orphanframe_function(&buf, fstart);
+#endif
+#if ARKCC_FEATURE_OPT_KEEP
+        /* S164: a key the function loads more than once (a pool symbol or a
+         * frame slot nothing writes) is kept in a callee-saved register and
+         * every later load of it disappears.  Runs last of every frame pass:
+         * it widens the save list, which only stays free if nothing below
+         * re-derives the frame from it, so the `SUB sp, sp, #N` / `ADD sp,
+         * sp, #N` pair is shortened by the same four bytes per added register
+         * and sp lands on the address the body was written for. */
+        if (g_config.enable_opt_keep && !fn_user_asm)
+            ark_keep_function(&buf, fstart, ark_ret_mask(f->ret_type));
 #endif
 
 arm_skip_frame_opts:

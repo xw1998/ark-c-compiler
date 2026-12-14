@@ -57,6 +57,7 @@ typedef struct {
     int enable_opt_pushpop;        /* -fopt-pushpop: 值栈往返消除（S19-a） */
     int enable_opt_addrfold;       /* -fopt-addrfold: 地址链折叠（S20） */
     int enable_opt_remat;          /* -fopt-remat: 同值重物化消除（S21） */
+    int enable_opt_keep;           /* -fopt-keep: 字面量/帧槽值保留在 callee-saved 寄存器（S164） */
     int enable_opt_deadblk;        /* -fopt-deadblk: 文本层不可达基本块删除（S84） */
     int enable_opt_brclean;        /* -fopt-brclean: 跳转到紧邻下一条的分支删除（S85） */
     int enable_opt_bittest;        /* -fopt-bittest: AND+CMP 合并为 ANDS 位测试（S96） */

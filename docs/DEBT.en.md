@@ -478,6 +478,24 @@ holds at every tier (the best, 1.149x, still falls short), while the `-fopt-rmem
 intermediate is worse. **Conclusion: clears 200, does not beat armcc; not implemented, zero code change**; the
 conflict between the 200 bar and the 5,619 target is left to a later decision, see `docs/IRVREG.en.md` 10.
 
+### S164: literal/base retention actually implemented (`-fopt-keep`) — net **60 instructions (0.86%)**, far below the K=5 bar of 300, **default off, opt-in**
+
+Item 1 of the landing order in `docs/IRVREG.md` §10 is now real code, not a projection: a text-layer pass after
+`ark_orphanframe_function` keeps the **first** load of a pool word `.Llit_n` or a frame slot `[sp,#n]`/`[r6,#n]`
+in a callee-saved register, deletes the later loads of the same key and retargets their readers; the PUSH/POP list
+is widened and `SUB/ADD sp, sp, #n` shrinks by four bytes per register, so the widening costs no instruction.
+Measured on 95 TU / Best15: **6,937 → 6,877 (-60, -0.86%), bytes 276,870 → 275,807**; eleven units change (largest
+`hal_flash_ex` -12, `ll_utils` -10, `gpio` -9), 28 functions change, none grows, the other 84 units are
+byte-identical. Differential execution (4 firing fixtures 54→50/121→118/81→78/69→68, 2 declining fixtures
+byte-identical, 40 random programs with 10 firing) agrees on values and the 512-byte SRAM snapshot. S163's
+501 / 343-at-K=5 is a **gross count with no dominance constraint**; implemented it collapses into "most keys are
+loaded once / values do not live across blocks / later loads are not dominated", with rejections `consumer/dom` 80,
+`livepastblock` 54, `nodom` 49, `blockend` 21, `rewritten` 6, `no holder` 4, `itbranch` 1 and 167 functions that
+had keys but zero gain. **Below the 200 bar → off by default** (`-fopt-keep` opt-in, `ARKCC_FEATURE_OPT_KEEP`
+croppable, refused by name as `C3900U` when compiled out). This round also fixes a serious bug (the epilogue
+emitted `POP {..., lr}` and the function fell into the literal pool) and records a pre-existing miscompile
+(`-fopt-split` + `-fopt-bot2` together clobber a loop variable; S149's area, not fixed). See `docs/KEEP.md`.
+
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |
