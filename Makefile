@@ -52,7 +52,7 @@ $(ARKCC): $(SRC) $(wildcard include/*.h)
 # (stdlib / install / reloc-text / x86-64) execute code and memlint checks the
 # diagnostics the compiler prints; those are what actually say "this works",
 # the rest only say "this still compiles".
-test: test-arm test-c test-x86 test-riscv test-stdlib test-install test-reloc-text test-x86-64 test-memlint test-enumcheck test-cvmember test-pipeline test-unusedresult test-mir test-loop test-modern test-atomic test-ipo test-constglobal test-objir test-partiallink test-deadinline test-strinit test-layout test-complit test-knr test-bitfield test-dblprec test-floatlit test-softfloat test-arm-exec test-buffers test-ppmark test-srcmap test-tailmerge test-tailcall test-divconst test-xblock test-sizeweight test-inline test-vstack test-addr test-strength test-cbz test-branch test-imm test-peep test-cbranch test-copyprop test-cmat test-slotreg test-opalloc test-live test-spill test-ldhoist test-pair test-stackframe test-deadins test-userasm test-movimm test-litpool test-coalesce test-voldmb test-volmem test-constcond test-boolmat test-exit test-bitmask test-ladder test-regbirth test-chainfold test-brclean test-bittest test-boolfold test-addrkeep test-gvn test-gbase test-ubfx test-arghint test-framelea test-widepool test-logbranch test-orphanframe test-deadblk test-movtpair test-pushpop test-objects test-addrfold test-remat test-vregemit test-alloc test-option test-rstack test-subpostinc test-crop test-vemit test-rmemit test-ssaemit test-bot2 test-isel2 test-rmir test-regdef test-fullopt test-linkage test-optcombo test-split test-keep
+test: test-arm test-c test-x86 test-riscv test-stdlib test-install test-reloc-text test-x86-64 test-memlint test-enumcheck test-cvmember test-pipeline test-unusedresult test-mir test-loop test-modern test-atomic test-ipo test-constglobal test-objir test-partiallink test-deadinline test-strinit test-layout test-complit test-knr test-bitfield test-dblprec test-floatlit test-softfloat test-arm-exec test-buffers test-ppmark test-srcmap test-tailmerge test-tailcall test-divconst test-xblock test-sizeweight test-inline test-vstack test-addr test-strength test-cbz test-branch test-imm test-peep test-cbranch test-copyprop test-cmat test-slotreg test-opalloc test-live test-spill test-ldhoist test-pair test-stackframe test-deadins test-userasm test-movimm test-litpool test-coalesce test-voldmb test-volmem test-constcond test-boolmat test-exit test-bitmask test-ladder test-regbirth test-chainfold test-brclean test-bittest test-boolfold test-addrkeep test-gvn test-gbase test-ubfx test-arghint test-framelea test-widepool test-logbranch test-orphanframe test-deadblk test-movtpair test-pushpop test-objects test-addrfold test-remat test-vregemit test-alloc test-option test-rstack test-subpostinc test-crop test-vemit test-rmemit test-ssaemit test-bot2 test-isel2 test-rmir test-regdef test-fullopt test-linkage test-optcombo test-split test-keep test-coal2
 
 test-arm: $(ARKCC)
 	./$(ARKCC) examples/hello.c -target arm -S -o $(NULLDEV)
@@ -1163,6 +1163,16 @@ stm32: arkcc_stm32.elf
 # 95-unit corpus -- see docs/KEEP.md.
 test-keep: $(ARKCC)
 	$(PYTHON) tests/run_keep_tests.py ./$(ARKCC)
+
+# Gate for whole-function copy coalescing (S165): -fopt-coal2 renames the
+# source of a MOV rD,rS to the destination over the region where the rename is
+# provably safe and deletes the copy, either forward (until the next write of
+# the destination) or backward (retarget the single producer of the source).
+# Dead copies, ABI moves, IT blocks, register lists, writeback and BL argument
+# registers are all refused.  Off by default and far below the 200-instruction
+# bar -- -20 on the 95-unit corpus -- see docs/COAL2.md.
+test-coal2: $(ARKCC)
+	$(PYTHON) tests/run_coal2_tests.py ./$(ARKCC)
 
 # `make stm32` cross-compiles the trimmed profile, but it links a bare ELF with
 # no memory layout, so it can only say "it compiles".  This target links the

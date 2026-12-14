@@ -2548,7 +2548,7 @@ static int lv_pass(AsmBuffer *b, int from, unsigned retmask, int af_only, int ke
     }
 #if ARKCC_FEATURE_OPT_KEEP
 #define KRET(ln) do { return 0; } while (0)
-    if (keep_only) {
+    if (keep_only == 1) {
         static unsigned char kdrop[PP_MAX_LINES];
         static unsigned char kpop[PP_MAX_LINES];
         static unsigned char kmark[PP_MAX_LINES];
@@ -2965,6 +2965,187 @@ static int lv_pass(AsmBuffer *b, int from, unsigned retmask, int af_only, int ke
         return changed2;
     }
 #endif /* ARKCC_FEATURE_OPT_KEEP */
+
+#if ARKCC_FEATURE_OPT_COAL2
+    /* ------------------ whole-function copy coalescing (S165) ------------
+     * A `MOV rD, rS` costs one instruction and exists only because two values
+     * sit in two registers although nothing needs them apart.  On the final
+     * text the allocator has already picked both registers; the copy can
+     * still go if the two are interchangeable over the stretch that uses rD:
+     *
+     *   forward   MOV rD, rS ; <reads of rD>                    -> reads use rS
+     *   backward  <producer of rS> ; <reads of rS> ; MOV rD, rS  -> producer
+     *                                                             writes rD
+     *
+     * The stretch is the straight-line run inside one block: it stops at a
+     * label, at a block boundary, at an IT instruction (what follows is
+     * conditional), at a register list or a write-back form (the operand list
+     * does not describe them), at a call that would clobber the surviving
+     * register, and at the first write of either register.
+     *
+     * Why it is sound, forward: rD and rS hold the same value from the copy
+     * on, so a read of either is unaffected by the rename; nothing in the run
+     * writes rS (the run would have stopped) so the renamed reads still see
+     * that value; nothing writes rD either, so the value cannot be lost; and
+     * rD is dead after the run, so no reader is left expecting it.
+     *
+     * Backward is the same argument with the producer retargeted: rD is
+     * untouched in the run and dead where the producer lands (checked against
+     * the block's live-in set), so the move cannot destroy a live value, and
+     * rS must be dead after the copy or the retargeted producer would leave
+     * it undefined.
+     *
+     * Every line that changes is checked against the original text with
+     * `lv_same` first; a line the parser could not reproduce is never
+     * emitted.  Two candidates in one round may share neither a line nor a
+     * register: the liveness read here belongs to the text before this
+     * round's renames, and a shared register would make it stale.
+     */
+    if (keep_only == 2) {
+        static unsigned char cdrop[PP_MAX_LINES];
+        static unsigned char cused[PP_MAX_LINES];
+        static signed char cfrom[PP_MAX_LINES];
+        static signed char cto[PP_MAX_LINES];
+        static char cw[256], co2[256];
+        unsigned usedreg = 0;
+        int nacc = 0, changed2 = 0;
+        AsmBuffer out2;
+
+        for (i = 0; i < n; i++) {
+            cdrop[i] = 0; cused[i] = 0; cfrom[i] = -1; cto[i] = -1;
+        }
+        for (i = 0; i < n; i++) {
+            int d, s, e, b0, lo, hi, oldr = -1, newr = -1, previns = -1;
+            int rd, wr, k, v, ok = 1, last = -1, stop = 0, found = 0;
+            if (kd[i] != 1 || it[i] || lv_has_writeback(&iv[i])) continue;
+            if (strcmp(iv[i].mn, "MOV") || iv[i].nops != 2) continue;
+            if (!cp_reg(iv[i].op[0], &d) || !cp_reg(iv[i].op[1], &s)) continue;
+            if (d == s || d < 0 || d > 12 || s < 0 || s > 12) continue;
+            if (d == 6 || s == 6) continue;          /* frame base */
+            if (usedreg & (lv_bit(d) | lv_bit(s))) continue;
+            if (cused[i]) continue;
+            /* rule 0: nothing reads rD after the copy -- the register
+             * allocator still emits these (the live pass ran before it), and
+             * a dead copy costs an instruction for no value at all. */
+            if (!(la[i] & lv_bit(d))) { cdrop[i] = 1; nacc++; continue; }
+
+            /* forward: rename the reads of rD that follow the copy */
+            e = i + 1;
+            while (e < n) {
+                int br = 0;
+                if (kd[e] == 2) { stop = 1; break; }             /* label */
+                if (kd[e] != 1) { e++; continue; }               /* directive */
+                if (bof[e] != bof[i]) { stop = 1; break; }       /* block end */
+                if (it[e] || lv_has_writeback(&iv[e])) { ok = 0; break; }
+                for (v = 0; v < iv[e].nops; v++)
+                    if (strchr(iv[e].op[v], '{')) br = 1;
+                if (br) { ok = 0; break; }
+                if ((!strcmp(iv[e].mn, "BL") || !strcmp(iv[e].mn, "BLX")) &&
+                    (s <= 3 || s == 12)) { ok = 0; break; }
+                lv_rw(&iv[e], &rd, &wr);
+                if (wr & lv_bit(s)) { stop = 2; break; }
+                if (wr & lv_bit(d)) {
+                    if (rd & lv_bit(d)) ok = 0;
+                    else stop = 3;                               /* rD reborn */
+                    break;
+                }
+                if (rd & lv_bit(d)) last = e;
+                previns = e;
+                e++;
+            }
+            if (ok && last < 0) ok = 0;              /* nothing reads rD */
+            if (ok) {
+                int chk = (stop == 3) ? last : previns;
+                if (chk < 0 || (la[chk] & lv_bit(d))) ok = 0;
+            }
+            if (ok) { lo = i + 1; hi = e - 1; oldr = d; newr = s; }
+
+            /* backward: retarget the producer of rS and carry its reads */
+            if (!ok) {
+                ok = 1; found = 0; b0 = i - 1;
+                while (b0 >= 0) {
+                    int br = 0;
+                    if (kd[b0] == 2) break;
+                    if (kd[b0] != 1) { b0--; continue; }
+                    if (bof[b0] != bof[i]) break;
+                    if (it[b0] || lv_has_writeback(&iv[b0])) { ok = 0; break; }
+                    for (v = 0; v < iv[b0].nops; v++)
+                        if (strchr(iv[b0].op[v], '{')) br = 1;
+                    if (br) { ok = 0; break; }
+                    lv_rw(&iv[b0], &rd, &wr);
+                    if ((rd | wr) & lv_bit(d)) { ok = 0; break; }
+                    if (wr & lv_bit(s)) {
+                        if (rd & lv_bit(s)) ok = 0;
+                        else found = 1;
+                        break;
+                    }
+                    if ((!strcmp(iv[b0].mn, "BL") || !strcmp(iv[b0].mn, "BLX")) &&
+                        (d <= 3 || d == 12)) { ok = 0; break; }
+                    b0--;
+                }
+                if (!found) ok = 0;
+                if (ok && (la[i] & lv_bit(s))) ok = 0;   /* rS still wanted */
+                if (ok && (blk[bof[b0]].in & lv_bit(d))) ok = 0;
+                if (ok) { lo = b0; hi = i - 1; oldr = s; newr = d; }
+            }
+            if (!ok) continue;
+
+            {   /* no line may be shared with a candidate accepted this round */
+                int clash = 0;
+                for (k = lo; k <= hi; k++) if (cused[k]) clash = 1;
+                if (clash) continue;
+            }
+            {   /* every line that changes must round-trip through the parser */
+                int bad = 0;
+                for (k = lo; k <= hi && !bad; k++) {
+                    int ment = 0;
+                    if (kd[k] != 1) continue;
+                    for (v = 0; v < iv[k].nops; v++)
+                        if (cp_mentions(iv[k].op[v], oldr)) ment = 1;
+                    if (ment && !lv_same(b, ls, ll, &iv[k], k)) bad = 1;
+                }
+                if (bad) continue;
+            }
+            cdrop[i] = 1;
+            for (k = lo; k <= hi; k++) {
+                cused[k] = 1;
+                if (kd[k] != 1) continue;
+                for (v = 0; v < iv[k].nops; v++)
+                    if (cp_mentions(iv[k].op[v], oldr)) {
+                        cfrom[k] = (signed char)oldr;
+                        cto[k] = (signed char)newr;
+                        break;
+                    }
+            }
+            usedreg |= lv_bit(d) | lv_bit(s);
+            nacc++;
+        }
+        if (nacc == 0) return 0;
+        asmbuf_init(&out2);
+        for (i = 0; i < n; i++) {
+            if (kd[i] == 1 && cdrop[i]) continue;
+            if (kd[i] == 1 && cfrom[i] >= 0) {
+                int v2, bad2 = 0;
+                for (v2 = 0; v2 < iv[i].nops; v2++) {
+                    if (!cp_mentions(iv[i].op[v2], cfrom[i])) continue;
+                    if (!lv_repl_reg(co2, sizeof co2, iv[i].op[v2],
+                                     cfrom[i], cto[i])) { bad2 = 1; break; }
+                    memcpy(iv[i].op[v2], co2, sizeof iv[i].op[v2]);
+                }
+                if (!bad2 && lv_rebuild(cw, sizeof cw, &iv[i])) {
+                    asmbuf_puts(&out2, "    ");
+                    asmbuf_puts(&out2, cw);
+                    asmbuf_putc(&out2, '\n');
+                    changed2++;
+                    continue;
+                }
+            }
+            pp_copy_line(&out2, b->buf + ls[i], ll[i]);
+        }
+        pp_splice(b, from, &out2);
+        return changed2;
+    }
+#endif /* ARKCC_FEATURE_OPT_COAL2 */
 
     /* Rewrite walk. */
     asmbuf_init(&out);
@@ -3413,6 +3594,25 @@ static void ark_live_function(AsmBuffer *b, int from, unsigned retmask) {
 static void ark_keep_function(AsmBuffer *b, int from, unsigned retmask) {
     if (!g_config.enable_opt_keep) return;
     lv_pass(b, from, retmask, 0, 1);
+}
+#endif
+
+#if ARKCC_FEATURE_OPT_COAL2
+/* S165: whole-function copy coalescing runs on the final text, after the
+ * allocator has named every value and before -fopt-keep (which only widens
+ * the save list), so the two readings stay additive -- the block comment in
+ * lv_pass carries the legality argument.
+ *
+ * More rounds than the other text passes: one round refuses two candidates
+ * that touch the same register (the liveness it read predates the round's own
+ * renames), so a function with many copies needs a round per batch.  The
+ * count is strictly decreasing, so the loop terminates. */
+static void ark_coal2_function(AsmBuffer *b, int from, unsigned retmask) {
+    int round;
+    if (!g_config.enable_opt_coal2) return;
+    for (round = 0; round < 128; round++) {
+        if (lv_pass(b, from, retmask, 0, 2) == 0) break;
+    }
 }
 #endif
 
@@ -28324,6 +28524,15 @@ arm_skip_text_opts:
          * or an `[sp, #n]` operand trips the "any other sp use" guard). */
         if (g_config.enable_opt_stackframe && !fn_user_asm)
             ark_orphanframe_function(&buf, fstart);
+#endif
+#if ARKCC_FEATURE_OPT_COAL2
+        /* S165: whole-function copy coalescing on the final text -- every
+         * value already has its register, so a copy that only exists because
+         * two values were put in two registers can be folded away by renaming
+         * one side of it over the stretch that uses the other.  Runs before
+         * -fopt-keep so the keep pass sees the shorter text. */
+        if (g_config.enable_opt_coal2 && !fn_user_asm)
+            ark_coal2_function(&buf, fstart, ark_ret_mask(f->ret_type));
 #endif
 #if ARKCC_FEATURE_OPT_KEEP
         /* S164: a key the function loads more than once (a pool symbol or a

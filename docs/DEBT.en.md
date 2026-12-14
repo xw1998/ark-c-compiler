@@ -496,6 +496,25 @@ croppable, refused by name as `C3900U` when compiled out). This round also fixes
 emitted `POP {..., lr}` and the function fell into the literal pool) and records a pre-existing miscompile
 (`-fopt-split` + `-fopt-bot2` together clobber a loop variable; S149's area, not fixed). See `docs/KEEP.md`.
 
+### S165: real copy coalescing actually implemented (`-fopt-coal2`) — net **20 instructions (0.29%)**, far below the 200 bar, **default off, opt-in**
+
+Item 2 of the landing order in `docs/IRVREG.md` §10 is now real code: a whole-function text-layer pass
+`ark_coal2_function` (after `ark_orphanframe_function`, before `ark_keep_function`) coalesces in-block
+`MOV rD,rS` in both directions — forward retargets later reads of `rD` to `rS` up to the next write, backward
+retargets the single producer of `rS` to write `rD`; rule 0 deletes dead copies outright; `IT` blocks, register
+lists, writeback, `BL/BLX` argument registers and the r6 frame pointer are all refused; every rewritten line
+round-trips `lv_same` before `lv_repl_reg`+`lv_rebuild` emission and a final `pp_splice`. Measured on 95 TU /
+Best15: **6,937 → 6,917 (-20, -0.29%), bytes 276,870 → 276,572**; four units change (`hal_flash` -12,
+`hal_flash_ex` -4, `dma_ex` -3, `gpio` -1), 20 copies deleted and 19 lines renamed, none grows, the other 91
+units byte-identical; additive with `-fopt-keep` (6,857). Differential execution: 3 firing fixtures
+81→77/61→58/61→59 + 1 declining fixture byte-identical, values, 512-byte SRAM snapshot and sp all agree.
+S163's "47" only checked src death + dest not live-in, not register reuse / hard barriers / same-instruction
+read-modify-write in the rename region, so the real pass collapses to 20; the offline recount (fixing 5 bugs in
+the offline library) gives refusals: 176 ABI moves where nobody reads rD in the block, 80 same-instruction
+read-modify-write of rD, 59 hard barriers, 310 no producer of s in the block; cross-block forward rename
+ceiling 0. **Far below the 200 bar → off by default** (`-fopt-coal2` opt-in, `ARKCC_FEATURE_OPT_COAL2`
+croppable, refused by name as `C3900U` when compiled out). See `docs/COAL2.en.md`.
+
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |

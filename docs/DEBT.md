@@ -395,6 +395,21 @@ SRAM 快照全部一致。S163 的 501/K=5 343 是**不含支配性约束的毛�
 严重 bug：收尾误发 `POP {..., lr}` 使函数落进常量池；并记录一处既有误编译旁证（`-fopt-split` + `-fopt-bot2`
 同开时循环变量被写坏，属 S149，未修）。见 `docs/KEEP.md`。
 
+### S165：真拷贝合并真实现（`-fopt-coal2`）——净省 **20 条（−0.29%）**，远远不到 200 的门槛，**默认关、opt-in**
+
+按 `docs/IRVREG.md` §10 落地顺序第 ② 项真写了代码：文本层整函数 pass（`ark_orphanframe_function` 之后、
+`ark_coal2_function` 位于 `ark_keep_function` 之前），在最终文本上对块内 `MOV rD,rS` 做两个方向的合并
+——forward 把后续读 `rD` 改指 `rS` 至下一个写点，backward 把 `rS` 的唯一产出回改成写 `rD`；另有 rule 0
+直接删死拷贝；`IT` 块、寄存器列表、writeback、`BL/BLX` 的实参寄存器、r6 帧指针一律拒收，每条改写行先过
+`lv_same` 往返校验再 `lv_repl_reg`+`lv_rebuild` 发射并 `pp_splice`。实测 95 TU / Best15：**6,937 → 6,917
+（−20，−0.29%），字节 276,870 → 276,572**；4 个单元变化（`hal_flash` −12、`hal_flash_ex` −4、`dma_ex` −3、
+`gpio` −1），20 条拷贝被删、19 行改名，无增长，其余 91 单元逐字节同；与 `-fopt-keep` 可加（6,857）。差分执行
+3 个触发夹具 81→77/61→58/61→59 + 1 个拒绝夹具逐字节同，值、512 字节 SRAM 快照、sp 全一致。S163 的「47」只
+校验了 src 死亡 + dest 不 live-in，没校验改名区寄存器复用/硬屏障/同指令读改写，真实现塌缩到 20；离线复算
+（顺带修了离线库 5 个 bug）拒绝原因：块内无人再读 rD 的 ABI 搬运 176、改名区 rD 被同指令读改写 80、硬屏障
+59、块内找不到 s 产出 310；跨块前向改名上限 0。**远低于 200 门槛 → 默认关**（`-fopt-coal2` opt-in，
+`ARKCC_FEATURE_OPT_COAL2` 可裁掉，编进 0 时按名拒绝 `C3900U`）。见 `docs/COAL2.md`。
+
 ## 5. 板端欠账（`docs/BOARD_VALIDATION.md` §8，仍然成立）
 
 | 欠账 | 现状 |
