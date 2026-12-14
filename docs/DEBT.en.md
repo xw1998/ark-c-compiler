@@ -407,6 +407,29 @@ both sides, and pruning externals in the compiler is unsound — so it counts fo
 no `--lto`; this dimension is "we have what it cannot do". **Conclusion: cannot clear 200; the `--ipo`
 road is closed; not implemented, no code change** — see `docs/IPOGAIN.md`.
 
+### S161: per-function code generation (strictly removable 50, removable 42, nine-in-one arm −36, cannot clear 200)
+
+The previous five layers measured *what the IR looks like*; this one measures whether the same IR can be
+made shorter. Metric: Best 15 arm, 95 TUs, `-O2`; 6,937 instructions / 16,588 IR ops = **0.418 asm/op**.
+Three lines of evidence: (1) **per-function paired diff** (184 pairs): function-for-function 6,570 vs
+armcc 5,157 = **+1,413**, 102 longer (gross +1,559), 29 shorter (gross −146), 53 equal; two metric
+corrections first — armcc's 5,625 includes **468 `__rev16/__revsh/__rrx` helper instructions** (arkcc emits
+none, so `.text` 5,157 is the like-for-like count), and arkcc keeps **26 functions out of line, 367
+instructions** (all have real `BL` sites; armcc inlined everyone away); the overspend head is
+`HAL_DMAEx_MultiBufferStart_IT` +192 (1175/983), `HAL_DMA_IRQHandler` +161 (332/171),
+`HAL_RCC_OscConfig` +114, `HAL_GPIO_Init` +77, `SystemCoreClockUpdate` +63.
+(2) **strict liveness dead writes**: of the loose 411 (353 writes + 58 loads), **168 are return-value
+placeholders** (`MOV r0,#k` immediately before `POP {…,pc}`), 20 are `MOVEQ/MOVNE` pairs inside `IT`
+blocks, 15 are `MOVW/MOVT` constant pairs and ~60 come from merged blocks at un-split function boundaries /
+local labels → after corrections only **50** remain (12 duplicate stack reloads + 14 literal-pool dead
+loads + 14 dead register writes + **8 MMIO volatile reads that must not be removed**) → removable **42**,
+concentrated in `HAL_DMAEx_MultiBufferStart_IT` 16 and `HAL_DMA_IRQHandler` 15.
+(3) **measured switches**: nine-in-one `bt2` **−36** (`ubfx` −22, `gvn` −13, `bittest` −1; `deadins`,
+`deadpush`, `copyprop`, `live`, `peep`, `bitmask` all **0** because they already sit in the default
+pipeline). The ceiling (42) and the measurement (36) sit close together: this line is out of material, not
+unimplemented; closing the gap needs −1,312 (−18.9%), 26× more. **Conclusion: cannot clear 200; not
+implemented, no code change**; `-fopt-ubfx` stays off by default — see `docs/CODEGEN.en.md`.
+
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |

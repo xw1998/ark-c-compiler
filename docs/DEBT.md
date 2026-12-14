@@ -322,6 +322,24 @@ BASE+Best15、`-O2`）：单 TU 6,937 / `--ipo --no_autoinline` **6,931（−6�
 真固件由链接器同样剔除、编译器剪外部符号不健全 → 不算收益。armcc 5.06 无 `--lto`，这一维度是
 「我们有、它没有」。**结论：不能突破 200，`--ipo` 侧已封闭，不实现、不改代码**，见 `docs/IPOGAIN.md`。
 
+### S161：每函数代码生成侧（严格可删 50/可删 42，九合一开关 −36，不能突破 200）
+
+前五层量的是「IR 长什么样」，本轮量「同一份 IR 还能不能变短」。口径：Best 15 臂、95 TU、`-O2`，
+6,937 条 / 16,588 IR ops = **0.418 asm/op**。三条证据：① **逐函数配对差分**（184 对）：函数对函数
+6,570 vs armcc 5,157 = **+1,413**，102 个更长（毛 +1,559）、29 个更短（毛 −146）、53 个相等；
+先做两处口径修正——armcc 5,625 里有 **468 条 `__rev16/__revsh/__rrx` 助手体**（arkcc 一条不带，
+按 `.text` 5,157 才对等），arkcc 多出 **26 个 out-of-line 函数 367 条**（都有真实 `BL`，armcc 全内联
+不留体）；超额头部 `HAL_DMAEx_MultiBufferStart_IT` +192（1175/983）、`HAL_DMA_IRQHandler` +161
+（332/171）、`HAL_RCC_OscConfig` +114、`HAL_GPIO_Init` +77、`SystemCoreClockUpdate` +63。
+② **严格活跃性死写**：粗口径 411（353 写 + 58 装）中 **168 条是返回值占位**（`MOV r0,#k` 紧跟
+`POP {…,pc}`）、20 条是 `IT` 块内 `MOVEQ/MOVNE` 成对赋值、15 条 `MOVW/MOVT` 常量对、约 60 条是函数
+边界/局部标签未分块的合并块 → 修正后只剩 **50**（12 栈槽重复重装 + 14 字面量池死装 + 14 死寄存器写
++ **8 条 MMIO 易失读不可删**）→ 可删 **42**，集中在 `HAL_DMAEx_MultiBufferStart_IT` 16、
+`HAL_DMA_IRQHandler` 15。③ **已实现开关实测**：九合一 `bt2` **−36**（`ubfx` −22、`gvn` −13、
+`bittest` −1；`deadins/deadpush/copyprop/live/peep/bitmask` 均 **0**，因为已在默认管线内）。
+上限 42 与实测 36 贴得很近，说明这条线不是没实现而是没料；要追平需 −1,312（−18.9%），差 26 倍。
+**结论：不能突破 200，不实现、不改代码**，`-fopt-ubfx` 保持默认关，见 `docs/CODEGEN.md`。
+
 ## 5. 板端欠账（`docs/BOARD_VALIDATION.md` §8，仍然成立）
 
 | 欠账 | 现状 |
