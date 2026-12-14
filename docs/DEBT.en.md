@@ -384,6 +384,29 @@ live across a call, so `CBNZ r0` would do. **Conclusion**: 69 is only 5.3% of th
 200**; not implemented, no code change, only `docs/ABIMAT.md` / `.en.md` and one candidate-table row. Repro
 scripts `D:/AItools/tmp/s159/{armbuild,abi_final,abi4,abi5}.py`.
 
+### S160: cross-function IPO/LTO side (whole program saves at most −6; inlining +30/+188/+35; cannot clear 200)
+
+`--ipo`/`-flto`, cross-TU inlining, `--const-global`, static pruning, `--split_sections`,
+`-c --obj-ir` + `-link --lto` and partial linking `-r` are all delivered features (`docs/IPO_LTO.md`,
+`OBJ_IR.md`, `PARTIAL_LINK.md`); this round only measures how much a whole-program build saves over
+the sum of 95 single TUs. Measurement artifact: a temporary `-DARK_POOL_SIZE=1GB` binary (the default
+256 MB pool aborts with `memory pool exhausted` holding 95 TUs of IR); the repository default is
+untouched. Six arms (same 95 TUs, BASE+Best15, `-O2`): single TU 6,937 / `--ipo --no_autoinline`
+**6,931 (−6)** / `--ipo` **6,967 (+30)** / `--ipo --const-global` 6,967 (byte-identical) /
+`--ipo --size-weight=0` **7,125 (+188)** / `--ipo --size-weight=9` **6,972 (+35)**. **Arithmetic of the
+inlining loss**: a Thumb call is one `BL`, the smallest callee is 3 instructions (`HAL_GetTick`), and the
+98 cross-TU edges point at only 16 callees with 68 of them into `HAL_GetTick` — copying a 3-instruction
+body to 68 sites nets +136; cutting `BL`s 220 → 114/99/138 does not pay for it. The only profitable case
+is a single-site callee's prologue/epilogue, and across the 9 single-site callees that is **24**
+instructions (the theoretical ceiling). **Constant propagation is 0**: the corpus's only file-scope
+`const` objects are the arrays `AHBPrescTable[16]` and `APBPrescTable[8]`, which the criteria reject.
+**Dead functions**: `--ipo` prunes `static` only (by design); inlining freed 16 statics / 95 instructions
+but grew callers by 131; a whole-program reachability scan finds 179 functions / 5,679 instructions (82%)
+unreachable, but both compilers' per-TU text metric includes them, a real firmware link removes them for
+both sides, and pruning externals in the compiler is unsound — so it counts for nothing. armcc 5.06 has
+no `--lto`; this dimension is "we have what it cannot do". **Conclusion: cannot clear 200; the `--ipo`
+road is closed; not implemented, no code change** — see `docs/IPOGAIN.md`.
+
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |

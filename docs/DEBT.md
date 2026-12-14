@@ -305,6 +305,23 @@ MOV r0,r5; MOV r1,r7; MOV r2,r4` 四条源全死；`HAL_DMA_DeInit` 入口 `MOV 
 机制正是 S147 实证的 +3 负收益。**不能突破 200**，不实现、不改代码，只留 `docs/ABIMAT.md` / `.en.md`
 与候选表一行。复现脚本 `D:/AItools/tmp/s159/{armbuild,abi_final,abi4,abi5}.py`。
 
+### S160：跨函数 IPO/LTO 侧（整程序最省 −6，内联 +30/+188/+35，不能突破 200）
+
+`--ipo`/`-flto`、跨 TU 内联、`--const-global`、静态剪枝、`--split_sections`、`-c --obj-ir` +
+`-link --lto`、部分链接 `-r` 都是已完成功能（`docs/IPO_LTO.md`/`OBJ_IR.md`/`PARTIAL_LINK.md`），
+本轮只量「整程序比 95 个单 TU 加起来省多少」。测量件：`-DARK_POOL_SIZE=1GB` 的临时二进制
+（默认 256 MB 池装 95 个 TU 的 IR 会 `memory pool exhausted`），仓库默认值不动。六臂（同 95 TU、
+BASE+Best15、`-O2`）：单 TU 6,937 / `--ipo --no_autoinline` **6,931（−6）** / `--ipo` **6,967（+30）** /
+`--ipo --const-global` 6,967（与上一臂逐字节相同）/ `--ipo --size-weight=0` **7,125（+188）** /
+`--ipo --size-weight=9` **6,972（+35）**。**内联必亏的算术**：Thumb 调用 = 1 条 `BL`、被调方最小 3 条
+（`HAL_GetTick`），98 条跨 TU 边只指向 16 个被调方、其中 68 条是 `HAL_GetTick` → 3 条体复制到 68 点
+净 +136；`BL` 从 220 压到 114/99/138 也换不回来。唯一能赚的是单点被调方的序言/尾声，9 个单点被调方
+合计 **24 条**（理论上限）。**常量传播 0**：语料文件作用域 `const` 只有 `AHBPrescTable[16]`、
+`APBPrescTable[8]` 两个数组，判据全不收。**死函数**：`--ipo` 只剪 `static`（设计），内联腾空 16 个/
+95 条但调用方长了 131；全程序可达性 179 个函数/5,679 条（82%）不可达，但两边 per-TU 文本口径都含它、
+真固件由链接器同样剔除、编译器剪外部符号不健全 → 不算收益。armcc 5.06 无 `--lto`，这一维度是
+「我们有、它没有」。**结论：不能突破 200，`--ipo` 侧已封闭，不实现、不改代码**，见 `docs/IPOGAIN.md`。
+
 ## 5. 板端欠账（`docs/BOARD_VALIDATION.md` §8，仍然成立）
 
 | 欠账 | 现状 |
