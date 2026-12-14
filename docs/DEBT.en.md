@@ -430,6 +430,28 @@ pipeline). The ceiling (42) and the measurement (36) sit close together: this li
 unimplemented; closing the gap needs −1,312 (−18.9%), 26× more. **Conclusion: cannot clear 200; not
 implemented, no code change**; `-fopt-ubfx` stays off by default — see `docs/CODEGEN.en.md`.
 
+### S162: reworking the IR model (0.339 requires replacing the stack IR; 240 gross / 51 safe; cannot clear 200)
+
+The previous seven rounds worked after the IR was frozen; this is the first round that changes the IR
+itself. Going from 0.418 (6,937 / 16,588) to 0.339 (5,625 / 16,588) needs **1,312** saved — 92.9% of
+the per-function paired gap against armcc (186 pairs, 6,570 vs 5,157 = **+1,413**). The class-by-class
+diff accounts for all of it: **address/constant re-materialisation +709 (50.2%)** (`ldrlit` 806/391
++415, `immmov` 595/389 +206, `MOVW/MOVT` 88/0 +88), `pushpop` +220 (machine-stack temporaries 95/2),
+`load`+`spill_load` +183, `logic` +179, `movreg` +117, `store`+`spill_store` +93, with
+`shift`/`addsub`/`branch`/`cmp`/`extend`/`other` netting −111. Shapes: **846 literal loads over only
+388 distinct symbols (2.18 per symbol, armcc 391)**; a single indirect call in `HAL_DMA_IRQHandler`
+degrades to `PUSH {r0} … PUSH {r5}; POP {ip}; ORR ip,ip,#1; POP {r0}; BLX ip` (9 instructions where a
+register IR needs 5); of **450 same-block duplicate field loads only 16 are legal** (339 because the
+destination register does not survive one statement, 95 blocked by a real aliasing store). Oracle
+ceilings sum to **1,636** (1.25× the target, i.e. nearly every item must land at once); strict legality
+leaves **240 gross** (literal dedupe 77 + redundant extend 31 + stack temporaries 95 + slot round trip 17
++ field CSE 16 + `MOV` round trip 4), ≈**190–210** after de-duplicating against S161's strict 50, of
+which only **51** is allocation-free. Variant arms: `-fopt-pushpop` already takes 141→95 (−30) and
+cannot take the remaining 95; `-fopt-gvn` saves 13 but moves no literal reload (77 → 77).
+**Conclusion: cannot clear 200; not implemented, no code change.** Getting 1,312 requires replacing the
+stack IR with a virtual-register/SSA IR plus a global allocator (a rewrite that re-prices the five
+existing channels) — see `docs/IRMODEL.en.md`.
+
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |
