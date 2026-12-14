@@ -452,6 +452,32 @@ cannot take the remaining 95; `-fopt-gvn` saves 13 but moves no literal reload (
 stack IR with a virtual-register/SSA IR plus a global allocator (a rewrite that re-prices the five
 existing channels) — see `docs/IRMODEL.en.md`.
 
+### S163: virtual-register IR (replacing the stack machine with a three-address IR with live ranges and global allocation buys 380–472 — **the first dimension to clear the 200 bar** — but only 1.149x–1.166x armcc, needs the S8b rewrite, not implemented)
+
+The previous eight rounds drove all five text-layer channels to their ceiling; this round measures "replace
+the IR itself with three-address form plus global allocation" for the first time. Control arms first:
+`-fopt-vreg` / `-fopt-vstack` / `-fopt-slotreg` / `-fopt-coalesce` / `-fopt-constcache` are **all ±0** on Best15
+(6,937), the first four byte-identical; `-fopt-regalloc-near` / `-fopt-vreg -fopt-regalloc` **+6**,
+`-fopt-gvn` **−13**, `-fopt-ssaemit` / `-fopt-rmemit` **+489** — the rename route is exhausted, and "change the
+form before adding allocation" produces a worse intermediate (the +489).
+
+The real material is five legalisations: (1) **value retention 501 gross** (literal **458** over 846 loads /
+**388 distinct symbols**, frame 40, field 3 under the strict test; interval-graph colouring by keyed live range
+gives **302 / 343 / 377 / 394** at K=3/5/7/8, at the cost of **17 of 65 functions having no PUSH** and needing a
+new `PUSH/POP` = −34); (2) **copy coalescing 289 → 47 truly removable** (entry 74 + pre-call argument 74 +
+return move-out 64 + return-value prep 30 are all ABI-forced); (3) duplicate immediate materialisation **35**
+(`constcache`'s `CC_MIN_COUNT=5` only eats MOVW/MOVT pairs, so it cannot reach these); (4) single-register
+`PUSH/POP` idle **13 pairs = 26**; (5) `AND #imm` + `CMP #0` → `TST` **4**; block-entry `MOV rD,rS` **0** (no
+join-edge copies — blocks are duplicated).
+
+Four projections: K=3/5/7/8 net **380 / 421 / 455 / 472** → landing at **6,557 / 6,516 / 6,482 / 6,465** =
+**1.166x / 1.158x / 1.152x / 1.149x** armcc, still **932 / 891 / 857 / 840** behind. **This is the first
+dimension to clear the 200 bar**, but the only path to it is S8b (a full stack-machine replacement plus global
+allocation), and `docs/RA_MODEL.md` 4.1a's freeze criterion (a ceiling short of 5,619 → S8b stays shut) still
+holds at every tier (the best, 1.149x, still falls short), while the `-fopt-rmemit` +489 already shows the
+intermediate is worse. **Conclusion: clears 200, does not beat armcc; not implemented, zero code change**; the
+conflict between the 200 bar and the 5,619 target is left to a later decision, see `docs/IRVREG.en.md` 10.
+
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |
