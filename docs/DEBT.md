@@ -410,6 +410,23 @@ SRAM 快照全部一致。S163 的 501/K=5 343 是**不含支配性约束的毛�
 59、块内找不到 s 产出 310；跨块前向改名上限 0。**远低于 200 门槛 → 默认关**（`-fopt-coal2` opt-in，
 `ARKCC_FEATURE_OPT_COAL2` 可裁掉，编进 0 时按名拒绝 `C3900U`）。见 `docs/COAL2.md`。
 
+### S166：重复立即数物化真实现（`-fopt-immreuse`）——净省 **17 条（−0.245%）**，远远不到 200 的门槛，**默认关、opt-in**
+
+按 `docs/IRVREG.md` §10 落地顺序第 ③ 项真写了代码：文本层整函数 CFG must-analysis pass
+（`ark_coal2_function` 之后、`ark_keep_function` 之前），把 `-fopt-remat` 的直线段规则推广到控制流图。
+状态是 rX → 常量 id，非 entry 块 IN 为所有前驱 OUT 的交集，转移时物化设置 id、其它指令按 `lv_rw` 写集合
+kill、`IT` 及其覆盖指令清空全部寄存器；物化位置寄存器已持有同一 id 就删掉整条。只接受纯数字
+`MOV/MOVW rD,#imm` 与 `LDR rD,.Llit*`（`MOV`/`MOVW` 不混用），只删不增不改写；未解析分支目标、`!`、
+post-index、writeback、非 `lr` 的 `BX`、除 `POP` 外写 pc、key 超过 1024 的函数整函数不动；只有 entry
+可达块会被处理。实测 95 TU / Best15：**6,937 → 6,920（−17，−0.245%），字节 276,870 → 276,490**
+（4 MOV + 13 LDR）；9 个单元变化（`hal_flash` −5、`hal_cortex`/`hal_flash_ex`/`hal_pwr`/`ll_utils` 各 −2、
+`gpio`/`main`/`hal`/`system` 各 −1），无增长，其余 86 单元逐字节同；前后序与帧调整逐字节不变。差分执行
+3 个触发夹具 79→78/79→78/71→69 + 1 个拒绝夹具逐字节同，值、512 字节 SRAM 快照、sp 全一致。S163 的「35」
+是忽略 CFG/分支臂的线性扫描估计，且 remat 已在基线贡献 108 条（`-fno-opt-remat` 7,045）；`CC_MIN_COUNT`
+5→2 的 constcache 路线几乎无重复对且 c=2 净 0 指令、MOV 进缓存不省条数，故未启用而改用 CFG 数据流实现。
+**远低于 200 门槛 → 默认关**（`-fopt-immreuse` opt-in，`ARKCC_FEATURE_OPT_IMMREUSE` 可裁掉，编进 0 时按名
+拒绝 `C3900U`）。见 `docs/IMMREUSE.md`。
+
 ## 5. 板端欠账（`docs/BOARD_VALIDATION.md` §8，仍然成立）
 
 | 欠账 | 现状 |

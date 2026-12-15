@@ -96,6 +96,7 @@ void config_init(void) {
     g_config.enable_opt_litpool   = 0;
     g_config.enable_opt_coalesce = 0;
     g_config.enable_opt_coal2    = 0;
+    g_config.enable_opt_immreuse = 0;
     g_config.enable_opt_spill    = 0;
     g_config.enable_opt_ldhoist  = 0;
     g_config.enable_opt_stackframe = 0;
@@ -578,6 +579,8 @@ void config_apply_args(int argc, char **argv) {
                 g_config.enable_opt_coalesce            = enable;
             else if (ark_streq(name, "opt-coal2") || ark_streq(name, "coal2"))
                 g_config.enable_opt_coal2               = enable;
+            else if (ark_streq(name, "opt-immreuse") || ark_streq(name, "immreuse"))
+                g_config.enable_opt_immreuse            = enable;
             else if (ark_streq(name, "opt-spill") || ark_streq(name, "spill"))
                 g_config.enable_opt_spill               = enable;
             else if (ark_streq(name, "opt-ldhoist") || ark_streq(name, "ldhoist"))
@@ -735,6 +738,7 @@ void config_print(void) {
             g_config.enable_opt_litpool);
     ark_log("  opt_coalesce=%d\n", g_config.enable_opt_coalesce);
     ark_log("  opt_coal2=%d\n", g_config.enable_opt_coal2);
+    ark_log("  opt_immreuse=%d\n", g_config.enable_opt_immreuse);
     ark_log("  dce_cfg=%d reloc_data=%d reg_top=%d rt_lazy=%d asm_extra=%d\n",
             g_config.enable_dce_cfg, g_config.enable_reloc_data,
             g_config.enable_reg_top, g_config.enable_rt_lazy,

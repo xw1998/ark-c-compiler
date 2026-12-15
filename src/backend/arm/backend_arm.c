@@ -2358,6 +2358,37 @@ static void keep_emit_list(AsmBuffer *out, const char *mn, unsigned mask) {
 }
 #endif /* ARKCC_FEATURE_OPT_KEEP */
 
+#if ARKCC_FEATURE_OPT_IMMREUSE
+/* S166: the identity of a constant materialisation for the cross-block
+ * value-flow pass (keep_only == 3).  Same identity -fopt-remat uses: a
+ * `MOV|MOVW rD, #imm` or a `LDR rD, .Llit*` pool load, with the mnemonic
+ * part of the key so MOV and MOVW never mix.  Only plain numeric immediates
+ * and literal-pool labels are accepted; anything else declines the site. */
+#define IK_MAX_KEYS 1024
+static int ik_ident(const cp_ins *o, int *rx, char *key, int keysz) {
+    int r;
+    if (o->nops != 2) return 0;
+    if (!cp_reg(o->op[0], &r)) return 0;
+    if (r < 0 || r > 12) return 0;
+    if (!strcmp(o->mn, "MOV") || !strcmp(o->mn, "MOVW")) {
+        char *e;
+        if (o->op[1][0] != '#' || !o->op[1][1]) return 0;
+        (void)strtol(o->op[1] + 1, &e, 0);
+        if (*e) return 0;                 /* symbol or expression: decline */
+        snprintf(key, keysz, "%s %s", o->mn, o->op[1]);
+        *rx = r;
+        return 1;
+    }
+    if (!strcmp(o->mn, "LDR")) {
+        if (strncmp(o->op[1], ".Llit", 5)) return 0;
+        snprintf(key, keysz, "LDR %s", o->op[1]);
+        *rx = r;
+        return 1;
+    }
+    return 0;
+}
+#endif
+
 static int lv_pass(AsmBuffer *b, int from, unsigned retmask, int af_only, int keep_only) {
     static int ls[PP_MAX_LINES], ll[PP_MAX_LINES];
     static cp_ins iv[PP_MAX_LINES];
@@ -3147,6 +3178,185 @@ static int lv_pass(AsmBuffer *b, int from, unsigned retmask, int af_only, int ke
     }
 #endif /* ARKCC_FEATURE_OPT_COAL2 */
 
+#if ARKCC_FEATURE_OPT_IMMREUSE
+    /* ------------------ cross-block constant reuse (S166) ---------------
+     * -fopt-remat (S21) already deletes a repeated materialisation inside a
+     * straight-line run, but it stops at every label a branch names and at
+     * every block boundary.  A label loses its incoming branches only later
+     * (-fopt-deadblk / -fopt-brclean), and a value that survives a branch is
+     * out of remat's reach entirely.  This pass runs the same rule on the
+     * control-flow graph with a must-analysis:
+     *
+     *   state: register rX -> id of the constant it holds
+     *   IN[b] = intersection of OUT[p] over every predecessor p (entry open)
+     *   transfer: materialisation sets rX to its id; any other write kills
+     *             the written registers; an IT and everything under it kills
+     *             every register (the instruction may not execute at all)
+     *
+     * A materialisation whose register already holds the same id where the
+     * line sits writes the value that is already there, so the line is
+     * deleted.  MOV/MOVW #imm write no flags; LDR from a .Llit pool symbol is
+     * the same constant identity remat already trusts.  Nothing is rewritten,
+     * only deleted, and only in blocks reachable from the entry; a function
+     * with an unresolved branch target, a computed pc write, a post-index or
+     * write-back form, or more keys than the table holds is left untouched
+     * rather than guessed at.
+     */
+    if (keep_only == 3) {
+        static signed short bin[LV_MAX_BLOCKS][16];
+        static signed short bout[LV_MAX_BLOCKS][16];
+        static unsigned char reach[LV_MAX_BLOCKS];
+        static unsigned char idel[PP_MAX_LINES];
+        static signed short ikid[PP_MAX_LINES];
+        static signed char ikreg[PP_MAX_LINES];
+        static char ikeys[IK_MAX_KEYS][48];
+        int nkeys = 0, iter, ch, nacc = 0, bb, j;
+        AsmBuffer out3;
+
+        for (i = 0; i < n; i++) { idel[i] = 0; ikid[i] = -1; ikreg[i] = -1; }
+        for (i = 0; i < nb; i++) {
+            if (bsx[i] == 2) return 0;          /* unresolved branch target */
+            for (j = 0; j < 16; j++) {
+                bin[i][j] = (i == 0) ? -1 : -2;
+                bout[i][j] = -2;
+            }
+            reach[i] = 0;
+        }
+        /* Bail out on text this CFG model does not describe honestly. */
+        for (i = 0; i < n; i++) {
+            unsigned rd, wr;
+            int v;
+            if (kd[i] != 1) continue;
+            for (v = 0; v < iv[i].nops; v++) {
+                if (strchr(iv[i].op[v], '!')) return 0;
+                if (iv[i].op[v][0] == '[' && v != iv[i].nops - 1) return 0;
+            }
+            if (lv_has_writeback(&iv[i])) return 0;
+            if (!strcmp(iv[i].mn, "BX")) {
+                /* BX lr is a return; BX rM is a computed jump the CFG cannot
+                 * follow. */
+                if (iv[i].nops != 1 || !cp_reg(iv[i].op[0], &v) || v != 14)
+                    return 0;
+                continue;
+            }
+            lv_rw(&iv[i], &rd, &wr);
+            if ((wr & lv_bit(15)) && strcmp(iv[i].mn, "POP")) return 0;
+            if (!it[i] && !(iv[i].mn[0] == 'I' && iv[i].mn[1] == 'T' &&
+                            (iv[i].mn[2] == 0 || iv[i].mn[2] == 'T' ||
+                             iv[i].mn[2] == 'E'))) {
+                char kb[48];
+                int rx;
+                if (ik_ident(&iv[i], &rx, kb, sizeof kb)) {
+                    int k, found = -1;
+                    for (k = 0; k < nkeys; k++)
+                        if (!strcmp(ikeys[k], kb)) { found = k; break; }
+                    if (found < 0) {
+                        if (nkeys >= IK_MAX_KEYS) return 0;
+                        strcpy(ikeys[nkeys], kb);
+                        found = nkeys++;
+                    }
+                    ikid[i] = (signed short)found;
+                    ikreg[i] = (signed char)rx;
+                }
+            }
+        }
+        /* Must-analysis to a fixed point. */
+        for (iter = 0; iter < 128; iter++) {
+            ch = 0;
+            for (bb = 0; bb < nb; bb++) {
+                signed short nin[16];
+                int r, p, first = 1;
+                if (bb != 0) {
+                    for (r = 0; r < 16; r++) nin[r] = -2;
+                    for (p = 0; p < nb; p++) {
+                        if (blk[p].succ[0] != bb && blk[p].succ[1] != bb) continue;
+                        for (r = 0; r < 16; r++) {
+                            int o = bout[p][r];
+                            if (o == -2) continue;      /* TOP contributes none */
+                            if (nin[r] == -2) nin[r] = (signed short)o;
+                            else if (nin[r] != o) nin[r] = -1;
+                        }
+                        first = 0;
+                    }
+                    if (first) continue;        /* no predecessors: unreachable */
+                    for (r = 0; r < 16; r++)
+                        if (bin[bb][r] != nin[r]) { bin[bb][r] = nin[r]; ch = 1; }
+                }
+                {
+                    signed short st[16];
+                    for (r = 0; r < 16; r++) st[r] = bin[bb][r];
+                    for (j = blk[bb].first; j <= blk[bb].last; j++) {
+                        unsigned rd, wr;
+                        if (kd[j] != 1) continue;
+                        if (it[j] || (iv[j].mn[0] == 'I' && iv[j].mn[1] == 'T' &&
+                                      (iv[j].mn[2] == 0 || iv[j].mn[2] == 'T' ||
+                                       iv[j].mn[2] == 'E'))) {
+                            for (r = 0; r < 16; r++) st[r] = -1;
+                            continue;
+                        }
+                        if (ikid[j] >= 0) {
+                            st[(int)ikreg[j]] = ikid[j];
+                            continue;
+                        }
+                        lv_rw(&iv[j], &rd, &wr);
+                        for (r = 0; r < 16; r++)
+                            if (wr & lv_bit(r)) st[r] = -1;
+                    }
+                    for (r = 0; r < 16; r++)
+                        if (bout[bb][r] != st[r]) { bout[bb][r] = st[r]; ch = 1; }
+                }
+            }
+            if (!ch) break;
+        }
+        /* Reachability from the entry; only reachable blocks are rewritten. */
+        reach[0] = 1;
+        {
+            int qh = 0, qt = 0, q[LV_MAX_BLOCKS];
+            q[qt++] = 0;
+            while (qh < qt) {
+                int s0 = q[qh++], e;
+                for (e = 0; e < 2; e++) {
+                    int tgt = blk[s0].succ[e];
+                    if (tgt >= 0 && !reach[tgt]) { reach[tgt] = 1; q[qt++] = tgt; }
+                }
+            }
+        }
+        for (bb = 0; bb < nb; bb++) {
+            signed short st[16];
+            int r;
+            if (!reach[bb]) continue;
+            for (r = 0; r < 16; r++) st[r] = bin[bb][r];
+            for (j = blk[bb].first; j <= blk[bb].last; j++) {
+                unsigned rd, wr;
+                if (kd[j] != 1) continue;
+                if (it[j] || (iv[j].mn[0] == 'I' && iv[j].mn[1] == 'T' &&
+                              (iv[j].mn[2] == 0 || iv[j].mn[2] == 'T' ||
+                               iv[j].mn[2] == 'E'))) {
+                    for (r = 0; r < 16; r++) st[r] = -1;
+                    continue;
+                }
+                if (ikid[j] >= 0) {
+                    int d = (int)ikreg[j], k = (int)ikid[j];
+                    if (st[d] == k) { idel[j] = 1; nacc++; }
+                    st[d] = (signed short)k;
+                    continue;
+                }
+                lv_rw(&iv[j], &rd, &wr);
+                for (r = 0; r < 16; r++)
+                    if (wr & lv_bit(r)) st[r] = -1;
+            }
+        }
+        if (nacc == 0) return 0;
+        asmbuf_init(&out3);
+        for (i = 0; i < n; i++) {
+            if (kd[i] == 1 && idel[i]) continue;
+            pp_copy_line(&out3, b->buf + ls[i], ll[i]);
+        }
+        pp_splice(b, from, &out3);
+        return nacc;
+    }
+#endif /* ARKCC_FEATURE_OPT_IMMREUSE */
+
     /* Rewrite walk. */
     asmbuf_init(&out);
     i = 0;
@@ -3612,6 +3822,20 @@ static void ark_coal2_function(AsmBuffer *b, int from, unsigned retmask) {
     if (!g_config.enable_opt_coal2) return;
     for (round = 0; round < 128; round++) {
         if (lv_pass(b, from, retmask, 0, 2) == 0) break;
+    }
+}
+#endif
+
+#if ARKCC_FEATURE_OPT_IMMREUSE
+/* S166: cross-block constant reuse -- the same rule -fopt-remat applies in
+ * a straight line, run over the CFG with a must-analysis so a constant that
+ * survives a branch or a label is still known (docs/IMMREUSE.md).  Off
+ * unless -fopt-immreuse is given. */
+static void ark_immreuse_function(AsmBuffer *b, int from, unsigned retmask) {
+    int round;
+    if (!g_config.enable_opt_immreuse) return;
+    for (round = 0; round < 4; round++) {
+        if (lv_pass(b, from, retmask, 0, 3) == 0) break;
     }
 }
 #endif
@@ -28533,6 +28757,13 @@ arm_skip_text_opts:
          * -fopt-keep so the keep pass sees the shorter text. */
         if (g_config.enable_opt_coal2 && !fn_user_asm)
             ark_coal2_function(&buf, fstart, ark_ret_mask(f->ret_type));
+#endif
+#if ARKCC_FEATURE_OPT_IMMREUSE
+        /* S166: a constant already in a register on every path is not
+         * materialised again; runs after the block clean-ups that make the
+         * final CFG and before -fopt-keep, which may widen the save list. */
+        if (g_config.enable_opt_immreuse && !fn_user_asm)
+            ark_immreuse_function(&buf, fstart, ark_ret_mask(f->ret_type));
 #endif
 #if ARKCC_FEATURE_OPT_KEEP
         /* S164: a key the function loads more than once (a pool symbol or a

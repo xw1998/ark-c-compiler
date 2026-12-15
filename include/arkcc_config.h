@@ -643,6 +643,21 @@
 # endif
 #endif
 
+/* ARKCC_FEATURE_OPT_IMMREUSE: -fopt-immreuse, S166 cross-block constant
+ * reuse.  A `MOV|MOVW rD, #imm` or `LDR rD, .Llit*` whose register already
+ * holds the same constant on every path into the instruction is deleted; the
+ * rule is -fopt-remat's straight-line one run over the CFG with a
+ * must-analysis (docs/IMMREUSE.md).  Needs the CFG and liveness the live pass
+ * computes, so it hangs off ARKCC_NEED_LV.  Off by default and the board
+ * profile drops it: it only pays off on a real function body. */
+#ifndef ARKCC_FEATURE_OPT_IMMREUSE
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN
+#   define ARKCC_FEATURE_OPT_IMMREUSE 0  /* 板上裁掉：只在宿主/交叉编译用 */
+# else
+#   define ARKCC_FEATURE_OPT_IMMREUSE 1
+# endif
+#endif
+
 /* ARKCC_FEATURE_OPT_ISEL2: -fopt-isel2, in-place instruction-selection
  * peepholes on the finished text (docs/EXPR_MODEL.md section 54).  Each rule
  * replaces a two- or three-instruction shape with a one-instruction shape and
@@ -1814,7 +1829,8 @@
     ARKCC_FEATURE_OPT_REMAT || ARKCC_FEATURE_OPT_LDHOIST || \
     ARKCC_FEATURE_OPT_STACKFRAME || ARKCC_FEATURE_OPT_DEADINS || \
     ARKCC_FEATURE_OPT_PUSHPOP || ARKCC_FEATURE_OPT_ISEL2 || \
-    ARKCC_FEATURE_OPT_KEEP || ARKCC_FEATURE_OPT_COAL2
+    ARKCC_FEATURE_OPT_KEEP || ARKCC_FEATURE_OPT_COAL2 || \
+    ARKCC_FEATURE_OPT_IMMREUSE
 #  define ARKCC_NEED_LV     1
 #else
 #  define ARKCC_NEED_LV     0

@@ -515,6 +515,28 @@ read-modify-write of rD, 59 hard barriers, 310 no producer of s in the block; cr
 ceiling 0. **Far below the 200 bar → off by default** (`-fopt-coal2` opt-in, `ARKCC_FEATURE_OPT_COAL2`
 croppable, refused by name as `C3900U` when compiled out). See `docs/COAL2.en.md`.
 
+### S166: duplicate immediate materialisation actually implemented (`-fopt-immreuse`) — net **17 instructions (0.245%)**, far below the 200 bar, **default off, opt-in**
+
+Item 3 of the landing order in `docs/IRVREG.md` §10 is now real code: a whole-function text-layer CFG
+must-analysis pass (after `ark_coal2_function`, before `ark_keep_function`) that generalises `-fopt-remat`'s
+straight-line rule to the control-flow graph. State is rX -> constant id; IN of a non-entry block is the
+intersection of every predecessor's OUT; a materialisation sets its id, any other instruction kills written
+registers per `lv_rw`, and an `IT` and everything under it clears every register; a materialisation whose
+register already holds the same id is deleted whole. Only numeric `MOV/MOVW rD,#imm` and `LDR rD,.Llit*` are
+accepted (`MOV`/`MOVW` never mix); delete only, no rewrite/insertion; functions with unresolved branch targets,
+`!`, post-index, writeback, `BX` other than `lr`, pc writes other than `POP`, or more than 1024 keys are left
+untouched; only blocks reachable from entry are rewritten. Measured on 95 TU / Best15: **6,937 → 6,920
+(-17, -0.245%), bytes 276,870 → 276,490** (4 MOV + 13 LDR); nine units change (`hal_flash` -5,
+`hal_cortex`/`hal_flash_ex`/`hal_pwr`/`ll_utils` -2 each, `gpio`/`main`/`hal`/`system` -1 each), none grows,
+the other 86 units byte-identical; prologues/epilogues and frame adjustments byte-identical. Differential
+execution: 3 firing fixtures 79→78/79→78/71→69 + 1 declining fixture byte-identical, values, 512-byte SRAM
+snapshot and sp all agree. S163's "35" was a linear-scan estimate ignoring CFG/branch arms, and remat already
+contributes 108 on the baseline (`-fno-opt-remat` 7,045); the `CC_MIN_COUNT` 5→2 constcache route has almost
+no repeated pairs and nets 0 instructions at c=2, and caching MOV saves no instructions, so it was not enabled
+and the CFG dataflow form was implemented instead. **Far below the 200 bar → off by default**
+(`-fopt-immreuse` opt-in, `ARKCC_FEATURE_OPT_IMMREUSE` croppable, refused by name as `C3900U` when compiled
+out). See `docs/IMMREUSE.en.md`.
+
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |
