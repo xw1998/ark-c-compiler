@@ -47,6 +47,7 @@ typedef struct {
     int enable_opt_coalesce;        /* -fopt-coalesce: 本地拷贝合并（MOV rD,rS 重命名为 rS 并删掉） */
     int enable_opt_coal2;           /* -fopt-coal2: 整函数拷贝合并（MOV rD,rS 在块内改名并删掉，S165） */
     int enable_opt_immreuse;        /* -fopt-immreuse: 跨块常量复用（已持有同一立即数/字面量就不再物化，S166） */
+    int enable_opt_3addr;           /* -fopt-3addr: 函数级三地址值保留与编号（地址/宽常量跨分支提升+GVN，S167） */
     int enable_opt_spill;           /* -fopt-spill: 删跨块的栈往返（各臂 PUSH、汇合点 POP 的同一寄存器） */
     int enable_opt_ldhoist;         /* -fopt-ldhoist: 同一地址的重复装载提升到专用寄存器（S12-1） */
     int enable_opt_stackframe;      /* -fopt-stackframe: 删帧基址 MOV r6,sp/MOV sp,r6，改走 sp（S13） */

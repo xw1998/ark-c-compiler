@@ -299,3 +299,12 @@ revertible):
 4. **Only then three-address**: after the first three land, look at what is left — by this round's
    reading that is the 840–932 behind 1.15x, and it is the one-off "IR shape + global allocation +
    re-measure five channels" job.
+
+**S164–S167 measured follow-up**: items 1–3 landed as `-fopt-keep` (-60), `-fopt-coal2` (-20) and
+`-fopt-immreuse` (-17), all below the 200 bar, default off.  Item 4, S167 `-fopt-3addr`,
+implements function-wide value retention and numbering on the existing value-form three-address
+RMIR (merging/hoisting wide constants and addresses across sibling branches and switch chains +
+pure-computation GVN); it is **not** this section's full S8b rewrite.  Best 15 arm net **-204
+(6,937 → 6,733, 2.94%)**, clearing 200 for the first time, but only **-170 (7,172 → 7,002)** on
+the 12-switch recommended pipeline, below the bar → default off, opt-in.  The S8b 380–472
+account and `RA_MODEL.md` §4.1a's freeze still stand (see `docs/3ADDR.en.md`, `docs/DEBT.en.md` §4).

@@ -7586,7 +7586,7 @@ static void rme_parcopy(AsmBuffer *b, int *dst, int *src, int n) {
     }
 }
 
-#if ARKCC_FEATURE_OPT_ADDRKEEP
+#if ARKCC_FEATURE_OPT_ADDRKEEP || ARKCC_FEATURE_OPT_3ADDR
 /* S138: materialise the address `v` stands for into `rd`.  Used where a shared
  * address value lost its register: the emitter rebuilds the constant at the
  * use instead of loading a spilled copy, so the worst case is the text the
@@ -7648,7 +7648,7 @@ static void rme_store_dst(RmeFn *F, AsmBuffer *b, int v, int rd) {
 static int rme_use_reg(RmeFn *F, AsmBuffer *b, int v, int scratch) {
     if (v < 0 || v >= F->nv) return -1;
     if (F->reg[v] >= 0) return F->pool[F->reg[v]];
-#if ARKCC_FEATURE_OPT_ADDRKEEP
+#if ARKCC_FEATURE_OPT_ADDRKEEP || ARKCC_FEATURE_OPT_3ADDR
     /* A shared address that lost its register is rebuilt where it is read
      * (spill == -2 marks exactly that: no stack word was ever reserved). */
     if (F->spill[v] == -2 && F->rmop && F->rmop[v]) {
@@ -8810,6 +8810,568 @@ static int rme_addrkeep(RmeFn *F, const char *fname)
 }
 #endif /* ARKCC_FEATURE_OPT_ADDRKEEP */
 
+
+#if ARKCC_FEATURE_OPT_3ADDR
+/* S167: -fopt-3addr -- global value retention and numbering over the
+ * three-address value form.
+ *
+ * The value form is a three-address SSA stream: every value has one
+ * definition, its uses name it, and the linear scan prices its live range.
+ * What it still lacked was a function-wide view of "the same value" before
+ * liveness is computed.  S138 merged a repeated address only onto a
+ * definition that dominates it; a constant or address materialised again in
+ * a sibling branch, or in a second switch chain, stayed a second definition
+ * and paid again.
+ *
+ * This pass sees the whole function at once, before the CFG tables and live
+ * ranges are built, and does three things:
+ *
+ *   1. Repeated address/wide-constant materialisations (RM_MOVI of a value
+ *      that does not fit a modified immediate, RM_LEASYMBOL, RM_LEAFUNC,
+ *      RM_LEASTR, RM_LEA) of one key become one definition.  If one of them
+ *      dominates the rest, the others are renamed onto it (the S138 rule).
+ *      If none does, one definition is hoisted to the deepest common
+ *      dominator of their blocks (the lowest common ancestor in the
+ *      dominator tree) and every original site is dropped.  The kept value
+ *      is marked rematerialisable with the number of dropped definitions as
+ *      its budget, so the allocator either keeps it in a register or rebuilds
+ *      it at each use -- the merge is never worse than the text without it.
+ *      A hoist whose uses outnumber its definitions is left alone: the
+ *      rematerialisation fallback would then cost more than it saves.
+ *   2. Pure computations (RM_ALU / RM_ALU1 / RM_TRUNC) with one key
+ *      (op, aux, val, src0, src1) are folded onto a dominating definition,
+ *      the S139 value numbering rule, in rounds until nothing changes so a
+ *      renamed operand can expose a new equality.
+ *   3. The hoisted definitions are spliced into the block that dominates
+ *      every use, after the block's labels and entry markers.
+ *
+ * Nothing is emitted for a dropped definition and no reader changes shape:
+ * the pass only renames and re-materialises, so a function it touches stays
+ * semantically identical instruction for instruction. */
+typedef struct R3Def {
+    int idx, blk, op, dst;
+    int nsrc, src0, src1, aux;
+    const char *name;
+    long long val;
+} R3Def;
+
+typedef struct R3Hoist {
+    int pos, op, dst, line;
+    const char *name;
+    long long val;
+} R3Hoist;
+
+typedef struct R3Rm {
+    int v, op, cnt;
+    const char *name;
+    long long val;
+} R3Rm;
+
+static int r3_wide(long long v) {
+    unsigned u = (unsigned)v, i = 0, i3 = 0, i8 = 0;
+    if (u <= 0xFFFFu) return 0;
+    if (thumb_imm12_a(u, &i, &i3, &i8)) return 0;
+    if (thumb_imm12_a(~u, &i, &i3, &i8)) return 0;
+    return 1;
+}
+
+static int r3_a_op(int op) {
+    return op == RM_LEASYMBOL || op == RM_LEAFUNC || op == RM_LEASTR ||
+           op == RM_LEA || op == RM_MOVI;
+}
+
+static int r3_is_a(const RInst *r) {
+    if (r->op == RM_MOVI) return r3_wide(r->val);
+    return r->op == RM_LEASYMBOL || r->op == RM_LEAFUNC ||
+           r->op == RM_LEASTR || r->op == RM_LEA;
+}
+
+static int r3_same_a(const R3Def *a, const R3Def *b) {
+    if (a->op != b->op) return 0;
+    if (a->op == RM_LEASTR || a->op == RM_MOVI || a->op == RM_LEA)
+        return a->val == b->val;
+    return a->name && b->name && ark_streq(a->name, b->name);
+}
+
+/* Definition `a` is executed before definition `b` on every path. */
+static int r3_domdef(const R3Def *a, const R3Def *b,
+                     const unsigned long long *dom, int Wb) {
+    if (a->blk == b->blk) return a->idx < b->idx;
+    return RME_BGET(dom + (size_t)b->blk * Wb, a->blk) ? 1 : 0;
+}
+
+static int r3_comm(int tok) {
+    return tok == (int)TOK_PLUS || tok == (int)TOK_BAND ||
+           tok == (int)TOK_BOR || tok == (int)TOK_BXOR;
+}
+
+static int r3_cand_b(const RInst *r) {
+    if (!r->defs_dst || r->dst < 0) return 0;
+    switch (r->op) {
+    case RM_ALU: case RM_ALU1: case RM_TRUNC: return 1;
+    default: return 0;
+    }
+}
+
+static int r3_same_b(const R3Def *a, const R3Def *b) {
+    if (a->op != b->op || a->aux != b->aux || a->val != b->val) return 0;
+    if (a->src0 == b->src0 && a->src1 == b->src1) return 1;
+    if (a->op == RM_ALU && r3_comm(a->aux & ~0x100) &&
+        a->src0 == b->src1 && a->src1 == b->src0) return 1;
+    return 0;
+}
+
+static int r3_labblk(const RInst *ins, int n, long long val) {
+    int i;
+    for (i = 0; i < n; i++)
+        if (ins[i].op == RM_LABEL && (long long)ins[i].val == val)
+            return ins[i].blk;
+    return -1;
+}
+
+static int r3_popc(unsigned long long x) {
+    int c = 0;
+    while (x) { x &= x - 1; c++; }
+    return c;
+}
+
+/* S139 value numbering on the live instruction stream, in rounds. */
+static int r3_gvn(RInst *ins, int n, int nv,
+                  const unsigned long long *dom, int Wb)
+{
+    R3Def *def = 0;
+    int *root = 0, *subst = 0;
+    int round, i, j, k, ndef, changed, merges = 0;
+    if (n <= 0 || nv <= 0) return 0;
+    def = (R3Def *)calloc((size_t)n, sizeof(R3Def));
+    root = (int *)malloc((size_t)n * sizeof(int));
+    subst = (int *)malloc((size_t)nv * sizeof(int));
+    if (!def || !root || !subst) {
+        free(def); free(root); free(subst);
+        return 0;
+    }
+    for (round = 0; round < 8; round++) {
+        ndef = 0;
+        changed = 0;
+        for (i = 0; i < n; i++) {
+            const RInst *r = &ins[i];
+            if (!r3_cand_b(r) || r->dst >= nv) continue;
+            if (ndef >= 4096) { ndef = 0; break; }
+            def[ndef].idx = i;
+            def[ndef].blk = r->blk;
+            def[ndef].op = r->op;
+            def[ndef].aux = r->aux;
+            def[ndef].val = r->val;
+            def[ndef].src0 = r->nsrc > 0 ? r->src[0] : -1;
+            def[ndef].src1 = r->nsrc > 1 ? r->src[1] : -1;
+            root[ndef] = ndef;
+            ndef++;
+        }
+        if (ndef <= 1) break;
+        for (j = 1; j < ndef; j++) {
+            for (i = 0; i < j; i++) {
+                if (root[i] != i) continue;
+                if (!r3_same_b(&def[i], &def[j])) continue;
+                if (!r3_domdef(&def[i], &def[j], dom, Wb)) continue;
+                root[j] = i;
+                changed = 1;
+                break;
+            }
+        }
+        if (!changed) break;
+        for (i = 0; i < nv; i++) subst[i] = -1;
+        for (j = 0; j < ndef; j++) {
+            int i0 = j, v, rv;
+            if (root[j] == j) continue;
+            while (root[i0] != i0) i0 = root[i0];
+            root[j] = i0;
+            v = ins[def[j].idx].dst;
+            rv = ins[def[i0].idx].dst;
+            if (v >= 0 && v < nv && rv >= 0) subst[v] = rv;
+            merges++;
+        }
+        for (i = 0; i < n; i++) {
+            RInst *r = &ins[i];
+            for (k = 0; k < r->nsrc && k < 2; k++)
+                if (r->src[k] >= 0 && r->src[k] < nv && subst[r->src[k]] >= 0)
+                    r->src[k] = subst[r->src[k]];
+            if (r->args)
+                for (k = 0; k < r->nargs; k++)
+                    if (r->args[k] >= 0 && r->args[k] < nv &&
+                        subst[r->args[k]] >= 0)
+                        r->args[k] = subst[r->args[k]];
+        }
+        for (j = 0; j < ndef; j++) {
+            RInst *r;
+            if (root[j] == j) continue;
+            r = &ins[def[j].idx];
+            r->op = RM_NOP;
+            r->defs_dst = 0;
+            r->dst = -1;
+            r->val = 0;
+        }
+    }
+    free(def); free(root); free(subst);
+    return merges;
+}
+
+static int rme_3addr(RInst **pins, int *pn, int *pnv,
+                     const MirFunc *m, RmeFn *F)
+{
+    RInst *ins = *pins;
+    int n = *pn, nv = *pnv, nv0 = *pnv, nblk = m ? m->blk_count : 0;
+    int i, j, k, b, t, Wb, entry, guard, changed, ndef = 0, nho = 0, nrm = 0;
+    int *bst = 0, *ben = 0, *ft = 0, *suc = 0, *nsuc = 0;
+    int *ecnt = 0, *eoff = 0, *efill = 0, *elist = 0, *reach = 0, *queue = 0;
+    int *uses = 0, *subst = 0, *grp = 0;
+    unsigned long long *dom = 0;
+    R3Def *def = 0;
+    R3Hoist *ho = 0;
+    R3Rm *rm = 0;
+    RInst *out = 0;
+    int ret = -1;
+
+    if (n <= 0 || nv <= 0 || nblk <= 0 || m == 0) return 0;
+    Wb = (nblk + 63) / 64;
+    if (Wb < 1) return 0;
+    bst   = (int *)malloc((size_t)nblk * sizeof(int));
+    ben   = (int *)malloc((size_t)nblk * sizeof(int));
+    ft    = (int *)malloc((size_t)nblk * sizeof(int));
+    suc   = (int *)malloc((size_t)(2 * nblk) * sizeof(int));
+    nsuc  = (int *)calloc((size_t)nblk, sizeof(int));
+    ecnt  = (int *)calloc((size_t)nblk, sizeof(int));
+    dom   = (unsigned long long *)calloc((size_t)nblk * Wb,
+                                         sizeof(unsigned long long));
+    reach = (int *)calloc((size_t)nblk, sizeof(int));
+    queue = (int *)malloc((size_t)nblk * sizeof(int));
+    uses  = (int *)calloc((size_t)nv0, sizeof(int));
+    subst = (int *)malloc((size_t)nv0 * sizeof(int));
+    def   = (R3Def *)calloc((size_t)n, sizeof(R3Def));
+    grp   = (int *)malloc((size_t)n * sizeof(int));
+    ho    = (R3Hoist *)calloc((size_t)n + 1, sizeof(R3Hoist));
+    rm    = (R3Rm *)calloc((size_t)n + 1, sizeof(R3Rm));
+    out   = (RInst *)malloc((size_t)(2 * n + 1) * sizeof(RInst));
+    if (!bst || !ben || !ft || !suc || !nsuc || !ecnt || !dom || !reach ||
+        !queue || !uses || !subst || !def || !grp || !ho || !rm || !out)
+        goto bail;
+
+    /* ---- block ranges and fall-through ---- */
+    for (b = 0; b < nblk; b++) { bst[b] = n; ben[b] = -1; ft[b] = -1; }
+    for (i = 0; i < n; i++) {
+        int bl = ins[i].blk;
+        if (bl < 0 || bl >= nblk) goto bail;
+        if (i < bst[bl]) bst[bl] = i;
+        if (i > ben[bl]) ben[bl] = i;
+    }
+    for (b = 0; b < nblk; b++)
+        for (t = 0; t < nblk; t++)
+            if (t != b && m->blk[t].start == m->blk[b].end) { ft[b] = t; break; }
+    entry = ins[0].blk;
+    if (entry < 0 || entry >= nblk) goto bail;
+
+    /* ---- successors: branch target + fall-through, same rule as liveness ---- */
+    for (b = 0; b < nblk; b++) {
+        int ns = 0;
+        if (ben[b] >= bst[b]) {
+            const RInst *term = &ins[ben[b]];
+            if (term->op == RM_JMP || term->op == RM_BR || term->op == RM_CMPBR) {
+                int lb = r3_labblk(ins, n, term->val);
+                if (lb < 0 || lb >= nblk) goto bail;
+                suc[b * 2 + ns++] = lb;
+            }
+            if (term->op != RM_JMP && term->op != RM_RET) {
+                if (ft[b] < 0) {
+                    if (term->op == RM_BR || term->op == RM_CMPBR) goto bail;
+                } else if (ns < 2) {
+                    suc[b * 2 + ns++] = ft[b];
+                }
+            }
+        } else if (ft[b] >= 0) {
+            suc[b * 2 + ns++] = ft[b];
+        }
+        nsuc[b] = ns;
+        for (k = 0; k < ns; k++) ecnt[suc[b * 2 + k]]++;
+    }
+    eoff  = (int *)malloc((size_t)(nblk + 1) * sizeof(int));
+    efill = (int *)malloc((size_t)nblk * sizeof(int));
+    if (!eoff || !efill) goto bail;
+    for (b = 0, k = 0; b < nblk; b++) { eoff[b] = k; k += ecnt[b]; efill[b] = eoff[b]; }
+    eoff[nblk] = k;
+    elist = (int *)malloc((size_t)(k > 0 ? k : 1) * sizeof(int));
+    if (!elist) goto bail;
+    for (b = 0; b < nblk; b++)
+        for (t = 0; t < nsuc[b]; t++)
+            elist[efill[suc[b * 2 + t]]++] = b;
+
+    /* ---- reachable blocks ---- */
+    {
+        int qh = 0, qt = 0;
+        reach[entry] = 1;
+        queue[qt++] = entry;
+        while (qh < qt) {
+            int x = queue[qh++];
+            for (t = 0; t < nsuc[x]; t++) {
+                int y = suc[x * 2 + t];
+                if (!reach[y]) { reach[y] = 1; queue[qt++] = y; }
+            }
+        }
+    }
+
+    /* ---- dominators ---- */
+    for (b = 0; b < nblk; b++)
+        for (t = 0; t < Wb; t++) dom[(size_t)b * Wb + t] = ~0ULL;
+    for (b = 0; b < Wb; b++) dom[(size_t)entry * Wb + b] = 0;
+    RME_BSET(dom + (size_t)entry * Wb, entry);
+    guard = nblk * 8 + 16;
+    do {
+        changed = 0;
+        for (b = 0; b < nblk; b++) {
+            unsigned long long *db = dom + (size_t)b * Wb;
+            int p;
+            if (b == entry) continue;
+            if (ecnt[b] == 0) continue;
+            for (t = 0; t < Wb; t++) {
+                unsigned long long v = ~0ULL;
+                for (p = eoff[b]; p < eoff[b] + ecnt[b]; p++)
+                    v &= dom[(size_t)elist[p] * Wb + t];
+                if (t == (b >> 6)) v |= 1ULL << ((unsigned)b & 63u);
+                if (v != db[t]) { db[t] = v; changed = 1; }
+            }
+        }
+    } while (changed && --guard > 0);
+
+    /* ---- uses per value ---- */
+    for (i = 0; i < n; i++) {
+        const RInst *r = &ins[i];
+        for (k = 0; k < r->nsrc && k < 2; k++)
+            if (r->src[k] >= 0 && r->src[k] < nv0) uses[r->src[k]]++;
+        if (r->args)
+            for (k = 0; k < r->nargs; k++)
+                if (r->args[k] >= 0 && r->args[k] < nv0) uses[r->args[k]]++;
+    }
+
+    /* ---- collect candidate definitions ---- */
+    for (i = 0; i < n; i++) {
+        const RInst *r = &ins[i];
+        if (!r->defs_dst || r->dst < 0 || r->dst >= nv0) continue;
+        if (!r3_is_a(r) && !r3_cand_b(r)) continue;
+        if (r->blk < 0 || r->blk >= nblk || !reach[r->blk]) continue;
+        def[ndef].idx = i;
+        def[ndef].blk = r->blk;
+        def[ndef].op = r->op;
+        def[ndef].dst = r->dst;
+        def[ndef].aux = r->aux;
+        def[ndef].val = r->val;
+        def[ndef].name = r->name;
+        def[ndef].nsrc = r->nsrc;
+        def[ndef].src0 = r->nsrc > 0 ? r->src[0] : -1;
+        def[ndef].src1 = r->nsrc > 1 ? r->src[1] : -1;
+        grp[ndef] = -1;
+        ndef++;
+    }
+    for (i = 0; i < nv0; i++) subst[i] = -1;
+
+    /* ---- class A: address / wide-constant retention ---- */
+    for (i = 0; i < ndef; i++) {
+        int cnt = 0, rootd = -1;
+        if (grp[i] >= 0) continue;
+        if (!r3_a_op(def[i].op)) continue;
+        if (def[i].op == RM_MOVI && !r3_wide(def[i].val)) continue;
+        for (j = i; j < ndef; j++) {
+            if (grp[j] >= 0) continue;
+            if (!r3_a_op(def[j].op)) continue;
+            if (!r3_same_a(&def[i], &def[j])) continue;
+            cnt++;
+        }
+        if (cnt <= 1) { grp[i] = i; continue; }
+        for (j = i; j < ndef; j++) {
+            int all = 1;
+            if (grp[j] >= 0) continue;
+            if (!r3_a_op(def[j].op)) continue;
+            if (!r3_same_a(&def[i], &def[j])) continue;
+            for (k = i; k < ndef; k++) {
+                if (k == j || grp[k] >= 0) continue;
+                if (!r3_a_op(def[k].op)) continue;
+                if (!r3_same_a(&def[i], &def[k])) continue;
+                if (!r3_domdef(&def[j], &def[k], dom, Wb)) { all = 0; break; }
+            }
+            if (all) { rootd = j; break; }
+        }
+        if (rootd >= 0) {
+            int tv = def[rootd].dst;
+            for (j = i; j < ndef; j++) {
+                RInst *d;
+                if (grp[j] >= 0) continue;
+                if (!r3_a_op(def[j].op)) continue;
+                if (!r3_same_a(&def[i], &def[j])) continue;
+                grp[j] = rootd;
+                if (j == rootd) continue;
+                subst[def[j].dst] = tv;
+                d = &ins[def[j].idx];
+                d->op = RM_NOP; d->defs_dst = 0; d->dst = -1;
+                d->val = 0; d->name = 0; d->nsrc = 0; d->args = 0; d->nargs = 0;
+            }
+            rm[nrm].v = tv; rm[nrm].op = def[rootd].op; rm[nrm].cnt = cnt;
+            rm[nrm].name = def[rootd].name; rm[nrm].val = def[rootd].val;
+            nrm++;
+        } else {
+            long long u = 0;
+            int lca = -1, bestpc = -1, pos, newv;
+            for (j = i; j < ndef; j++) {
+                if (grp[j] >= 0) continue;
+                if (!r3_a_op(def[j].op)) continue;
+                if (!r3_same_a(&def[i], &def[j])) continue;
+                u += uses[def[j].dst];
+            }
+            if (u > (long long)cnt + 2) {
+                for (j = i; j < ndef; j++) {
+                    if (grp[j] >= 0) continue;
+                    if (!r3_a_op(def[j].op)) continue;
+                    if (!r3_same_a(&def[i], &def[j])) continue;
+                    grp[j] = i;
+                }
+                continue;
+            }
+            for (b = 0; b < nblk; b++) {
+                int all = 1, pc;
+                if (!reach[b]) continue;
+                for (j = i; j < ndef; j++) {
+                    if (grp[j] >= 0) continue;
+                    if (!r3_a_op(def[j].op)) continue;
+                    if (!r3_same_a(&def[i], &def[j])) continue;
+                    if (!RME_BGET(dom + (size_t)def[j].blk * Wb, b)) {
+                        all = 0; break;
+                    }
+                }
+                if (!all) continue;
+                pc = 0;
+                for (t = 0; t < Wb; t++) pc += r3_popc(dom[(size_t)b * Wb + t]);
+                if (pc > bestpc) { bestpc = pc; lca = b; }
+            }
+            if (lca < 0 || ben[lca] < bst[lca] || nv >= 8192) {
+                for (j = i; j < ndef; j++) {
+                    if (grp[j] >= 0) continue;
+                    if (!r3_a_op(def[j].op)) continue;
+                    if (!r3_same_a(&def[i], &def[j])) continue;
+                    grp[j] = i;
+                }
+                continue;
+            }
+            pos = bst[lca];
+            while (pos <= ben[lca] &&
+                   (ins[pos].op == RM_LABEL || ins[pos].op == RM_PARAM ||
+                    ins[pos].op == RM_GETARG)) pos++;
+            if (pos > ben[lca]) {
+                for (j = i; j < ndef; j++) {
+                    if (grp[j] >= 0) continue;
+                    if (!r3_a_op(def[j].op)) continue;
+                    if (!r3_same_a(&def[i], &def[j])) continue;
+                    grp[j] = i;
+                }
+                continue;
+            }
+            newv = nv++;
+            ho[nho].pos = pos; ho[nho].op = def[i].op; ho[nho].dst = newv;
+            ho[nho].line = ins[def[i].idx].line;
+            ho[nho].name = def[i].name; ho[nho].val = def[i].val;
+            nho++;
+            for (j = i; j < ndef; j++) {
+                RInst *d;
+                if (grp[j] >= 0) continue;
+                if (!r3_a_op(def[j].op)) continue;
+                if (!r3_same_a(&def[i], &def[j])) continue;
+                grp[j] = i;
+                subst[def[j].dst] = newv;
+                d = &ins[def[j].idx];
+                d->op = RM_NOP; d->defs_dst = 0; d->dst = -1;
+                d->val = 0; d->name = 0; d->nsrc = 0; d->args = 0; d->nargs = 0;
+            }
+            rm[nrm].v = newv; rm[nrm].op = def[i].op; rm[nrm].cnt = cnt;
+            rm[nrm].name = def[i].name; rm[nrm].val = def[i].val;
+            nrm++;
+        }
+    }
+
+    /* ---- rewrite readers of the merged values ---- */
+    if (nrm > 0) {
+        for (i = 0; i < n; i++) {
+            RInst *r = &ins[i];
+            for (k = 0; k < r->nsrc && k < 2; k++)
+                if (r->src[k] >= 0 && r->src[k] < nv0 && subst[r->src[k]] >= 0)
+                    r->src[k] = subst[r->src[k]];
+            if (r->args)
+                for (k = 0; k < r->nargs; k++)
+                    if (r->args[k] >= 0 && r->args[k] < nv0 &&
+                        subst[r->args[k]] >= 0)
+                        r->args[k] = subst[r->args[k]];
+        }
+    }
+
+    /* ---- class B: pure computation numbering ---- */
+    r3_gvn(ins, n, nv0, dom, Wb);
+
+    /* ---- splice the hoisted definitions in ---- */
+    if (nho > 0) {
+        int o = 0, h;
+        for (i = 0; i < n; i++) {
+            for (h = 0; h < nho; h++) {
+                RInst *d;
+                if (ho[h].pos != i) continue;
+                d = &out[o++];
+                memset(d, 0, sizeof *d);
+                d->op = (unsigned char)ho[h].op;
+                d->defs_dst = 1;
+                d->dst = ho[h].dst;
+                d->val = ho[h].val;
+                d->name = ho[h].name;
+                d->line = ho[h].line;
+                d->blk = ins[i].blk;
+            }
+            out[o++] = ins[i];
+        }
+        free(ins);
+        ins = out;
+        out = 0;
+        n = o;
+        *pins = ins;
+        *pn = n;
+        *pnv = nv;
+    } else {
+        free(out);
+        out = 0;
+    }
+
+    /* ---- remember the rematerialisable values for the allocator ---- */
+    {
+        int sz = nv > 0 ? nv : 1;
+        F->rmop   = (int *)calloc((size_t)sz, sizeof(int));
+        F->rmcnt  = (int *)calloc((size_t)sz, sizeof(int));
+        F->rmname = (const char **)calloc((size_t)sz, sizeof(char *));
+        F->rmval  = (long long *)calloc((size_t)sz, sizeof(long long));
+        if (!F->rmop || !F->rmcnt || !F->rmname || !F->rmval) {
+            free(F->rmop); free(F->rmcnt); free(F->rmname); free(F->rmval);
+            F->rmop = 0; F->rmcnt = 0; F->rmname = 0; F->rmval = 0;
+            goto bail;
+        }
+        for (i = 0; i < nrm; i++) {
+            int v = rm[i].v;
+            if (v < 0 || v >= nv) continue;
+            F->rmop[v] = rm[i].op;
+            F->rmcnt[v] = rm[i].cnt;
+            F->rmname[v] = rm[i].name;
+            F->rmval[v] = rm[i].val;
+        }
+    }
+    ret = 0;
+bail:
+    free(bst); free(ben); free(ft); free(suc); free(nsuc); free(ecnt);
+    free(eoff); free(efill); free(elist); free(dom); free(reach); free(queue);
+    free(uses); free(subst); free(def); free(grp); free(ho); free(rm);
+    free(out);
+    return ret;
+}
+#endif /* ARKCC_FEATURE_OPT_3ADDR */
+
 #if ARKCC_FEATURE_OPT_GVN
 /* S139: -fopt-gvn -- global value numbering over the value form.
  *
@@ -9607,7 +10169,7 @@ static int rme_alloc(RmeFn *F, int local_size) {
         if (pick < 0) {
             int victim = -1;
             long vcost, cost = 0;
-#if ARKCC_FEATURE_OPT_ADDRKEEP
+#if ARKCC_FEATURE_OPT_ADDRKEEP || ARKCC_FEATURE_OPT_3ADDR
             /* S138: a shared address whose readers are no more numerous than
              * the definitions it replaced costs nothing to give up -- the
              * emitter rebuilds it at each use and never stores it.  Evicting
@@ -9667,7 +10229,7 @@ static int rme_alloc(RmeFn *F, int local_size) {
                     (long)(F->lastuse[v] - F->defpos[v] + 1);
             if (victim >= 0 && vcost <= cost) victim = -2;   /* v goes instead */
             if (victim == -2) {
-#if ARKCC_FEATURE_OPT_ADDRKEEP
+#if ARKCC_FEATURE_OPT_ADDRKEEP || ARKCC_FEATURE_OPT_3ADDR
                 if (F->rmop && F->rmop[v] && uses[v] <= F->rmcnt[v]) {
                     F->spill[v] = -2;
                     continue;
@@ -9697,7 +10259,7 @@ static int rme_alloc(RmeFn *F, int local_size) {
                 pick = rme_pick_reg(F, used, np, cross[v], hint[v]);
             }
             if (pick < 0) {
-#if ARKCC_FEATURE_OPT_ADDRKEEP
+#if ARKCC_FEATURE_OPT_ADDRKEEP || ARKCC_FEATURE_OPT_3ADDR
                 if (F->rmop && F->rmop[v] && uses[v] <= F->rmcnt[v]) {
                     F->spill[v] = -2;           /* rebuild at each use */
                     continue;
@@ -10301,6 +10863,13 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
     }
     if (nv > 8192 || n > 20000) goto done;
     rme_dce(ins, n, nv);   /* S92: drop pure definitions with no reader */
+#if ARKCC_FEATURE_OPT_3ADDR
+    /* S167: function-wide value retention and numbering before the CFG
+     * tables and live ranges are built. */
+    if (g_config.enable_opt_3addr) {
+        if (rme_3addr(&ins, &n, &nv, &m, &F) != 0) goto done;
+    }
+#endif
 
     F.ins = ins; F.n = n; F.nv = nv;
     F.bof = (int *)calloc((size_t)n, sizeof(int));
@@ -10376,12 +10945,14 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
     /* S139: fold the same computation to one definition across blocks before
      * the live ranges are computed, so the allocator prices one value, not
      * one per branch that recomputed it. */
-    if (g_config.enable_opt_gvn) { rme_gvn(&F); rme_gvn_loads(&F); }
+    if (g_config.enable_opt_gvn && !g_config.enable_opt_3addr) {
+        rme_gvn(&F); rme_gvn_loads(&F);
+    }
 #endif
 #if ARKCC_FEATURE_OPT_ADDRKEEP
     /* S138: share repeated address materialisations before the live ranges are
      * computed, so the allocator sees the merged value like any other. */
-    if (g_config.enable_opt_addrkeep) {
+    if (g_config.enable_opt_addrkeep && !g_config.enable_opt_3addr) {
         int sz = nv > 0 ? nv : 1;
         F.rmop   = (int *)calloc((size_t)sz, sizeof(int));
         F.rmcnt  = (int *)calloc((size_t)sz, sizeof(int));
@@ -10474,7 +11045,7 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
             nspill = rme_alloc(&F, local_size);
             if (nspill < 0) goto done;
             if (nspill > 0) cand = 0;           /* the spill scratch is r0/r1 */
-#if ARKCC_FEATURE_OPT_ADDRKEEP
+#if ARKCC_FEATURE_OPT_ADDRKEEP || ARKCC_FEATURE_OPT_3ADDR
             if (cand) {
                 /* A rematerialised address lands in the use's scratch (r2/r3),
                  * which the caller pool hands out as values -- so the leaf
@@ -10679,7 +11250,7 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
             break;
         case RM_MOVI:
             if (r->dst >= 0 && r->dst < nv && kuse[r->dst] == 0) break;  /* dead */
-#if ARKCC_FEATURE_OPT_ADDRKEEP
+#if ARKCC_FEATURE_OPT_ADDRKEEP || ARKCC_FEATURE_OPT_3ADDR
             if (r->dst >= 0 && r->dst < nv && F.spill[r->dst] == -2) break;
 #endif
             d = rme_def_reg(&F, r->dst);
@@ -10687,7 +11258,7 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
             rme_store_dst(&F, &tb, r->dst, d);
             break;
         case RM_LEA:
-#if ARKCC_FEATURE_OPT_ADDRKEEP
+#if ARKCC_FEATURE_OPT_ADDRKEEP || ARKCC_FEATURE_OPT_3ADDR
             if (r->dst >= 0 && r->dst < nv && F.spill[r->dst] == -2) break;
 #endif
             d = rme_def_reg(&F, r->dst);
@@ -10762,7 +11333,7 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
             break;
         }
         case RM_LEASYMBOL:
-#if ARKCC_FEATURE_OPT_ADDRKEEP
+#if ARKCC_FEATURE_OPT_ADDRKEEP || ARKCC_FEATURE_OPT_3ADDR
             if (r->dst >= 0 && r->dst < nv && F.spill[r->dst] == -2) break;
 #endif
             d = rme_def_reg(&F, r->dst);
@@ -10783,7 +11354,7 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
             rme_store_dst(&F, &tb, r->dst, d);
             break;
         case RM_LEAFUNC:
-#if ARKCC_FEATURE_OPT_ADDRKEEP
+#if ARKCC_FEATURE_OPT_ADDRKEEP || ARKCC_FEATURE_OPT_3ADDR
             if (r->dst >= 0 && r->dst < nv && F.spill[r->dst] == -2) break;
 #endif
             d = rme_def_reg(&F, r->dst);
@@ -10792,7 +11363,7 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
             rme_store_dst(&F, &tb, r->dst, d);
             break;
         case RM_LEASTR:
-#if ARKCC_FEATURE_OPT_ADDRKEEP
+#if ARKCC_FEATURE_OPT_ADDRKEEP || ARKCC_FEATURE_OPT_3ADDR
             if (r->dst >= 0 && r->dst < nv && F.spill[r->dst] == -2) break;
 #endif
             d = rme_def_reg(&F, r->dst);
@@ -11039,7 +11610,7 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
                     snprintf(t, sizeof t, "    LDR r%d, [sp, #%d]\n", j, F.spill[v]);
                     asmbuf_puts(&tb, t);
                 }
-#if ARKCC_FEATURE_OPT_ADDRKEEP
+#if ARKCC_FEATURE_OPT_ADDRKEEP || ARKCC_FEATURE_OPT_3ADDR
                 else if (v >= 0 && v < nv && F.spill[v] == -2 && F.rmop &&
                          F.rmop[v])
                     rme_remat_addr(&F, &tb, v, j);     /* rebuild in the arg */

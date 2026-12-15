@@ -427,6 +427,27 @@ post-index、writeback、非 `lr` 的 `BX`、除 `POP` 外写 pc、key 超过 10
 **远低于 200 门槛 → 默认关**（`-fopt-immreuse` opt-in，`ARKCC_FEATURE_OPT_IMMREUSE` 可裁掉，编进 0 时按名
 拒绝 `C3900U`）。见 `docs/IMMREUSE.md`。
 
+### S167：函数级三地址值保留与编号（`-fopt-3addr`）——Best 15 臂净省 **204 条（−2.94%）**，**首次越过 200 门槛**；推荐管线口径 −170 未过，**默认关、opt-in**
+
+按 `docs/IRVREG.md` §10 落地顺序第 ④ 项真写了代码：值形态三地址 RMIR 上的函数级值保留与编号
+pass（`ark_rmemit_function` 内 `rme_dce` 之后、CFG 表与活跃区间之前）。**不是 S8b 全量 IR 重写**，
+而是把跨兄弟分支 / 多条 switch 链的重复物化补上：class A 对宽常量（非修改立即数的 `RM_MOVI`）和
+`RM_LEASYMBOL/LEAFUNC/LEASTR/LEA` 做同 key 合并——有支配者则改名到支配者，无支配者则取组员块支配集
+交集，提升到 LCA 块首个非 `LABEL/PARAM/GETARG` 指令前插入新 def 并 NOP 原定义、改读者；`u > cnt+2`
+（uses 超定义数 2 条以上）整组跳过；class B 对 `RM_ALU/ALU1/TRUNC` 做支配者 GVN（`+ & | ^` 可交换，
+最多 8 轮）。合并值写进 `F.rmop/rmcnt`（remat 预算 = 被删组员定义数），12 处 `F.rm*` remat 守卫放宽为
+`ADDRKEEP || 3ADDR`；3addr 开时跳过 `gvn`/`addrkeep`。结构异常/分配失败返回 −1，调用方放弃值形态回退。
+实测 95 TU / **Best 15 臂：6,937 → 6,733（−204，−2.94%），字节 276,870 → 272,804**；14 单元变化
+（`hal_rcc` −72、`hal_rcc_ex` −25、`ll_utils` −17、`hal_flash` −16、`hal_flash_ex` −14、`hal_exti` −13、
+`hal_gpio` −11、`main` −10、`system` −10、`hal_pwr` −7、`gpio`/`hal_cortex`/`hal_pwr_ex` 各 −3、
+`hal_dma` 条数同 1,015 但文本变），无单元增长、其余 81 单元逐字节同；函数集合不变，45 个变短，唯一变长
+`main` 17→18（+1，+2 allowance 有界副作用）。阈值扫描：`u<=cnt` 6,741（−196）、`+1` 6,739（−198）、
+**`+2` 6,733（−204，采用）**、`+4` 同 6,733。**在正式 12 旗标推荐管线（7,172）上只省 170（7,002，−2.37%），
+差 30 条未过 200 门槛** → 按推荐管线口径**默认关**（`-fopt-3addr` opt-in，`ARKCC_FEATURE_OPT_3ADDR`
+可裁掉，编进 0 时按名拒绝 `C3900U`）。差分执行 3 触发夹具 74→71/87→84/76→73 + 1 拒绝夹具逐字节同，
+值、512 字节 SRAM 快照、sp 全一致。S163 的 380–472 仍是 S8b 全量重写账；`HAL_DMAEx_MultiBufferStart_IT`
+的 219 条重复 `.Llit` 因寄存器压力 remat 回退未降。见 `docs/3ADDR.md`。
+
 ## 5. 板端欠账（`docs/BOARD_VALIDATION.md` §8，仍然成立）
 
 | 欠账 | 现状 |

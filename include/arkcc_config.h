@@ -658,6 +658,22 @@
 # endif
 #endif
 
+/* ARKCC_FEATURE_OPT_3ADDR: -fopt-3addr, S167 function-wide value
+ * retention and numbering over the three-address value form.  Runs before
+ * the CFG tables and live ranges: repeated wide-constant / address
+ * materialisations become one definition (renamed onto a dominator, or
+ * hoisted to the common dominator of sibling branches) and pure computations
+ * are value-numbered, with the merged value rematerialisable when the
+ * allocator gives up its register (docs/3ADDR.md).  Off by default and the
+ * board profile drops it. */
+#ifndef ARKCC_FEATURE_OPT_3ADDR
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN
+#   define ARKCC_FEATURE_OPT_3ADDR 0  /* 板上裁掉：只在宿主/交叉编译用 */
+# else
+#   define ARKCC_FEATURE_OPT_3ADDR 1
+# endif
+#endif
+
 /* ARKCC_FEATURE_OPT_ISEL2: -fopt-isel2, in-place instruction-selection
  * peepholes on the finished text (docs/EXPR_MODEL.md section 54).  Each rule
  * replaces a two- or three-instruction shape with a one-instruction shape and

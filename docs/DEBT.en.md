@@ -537,6 +537,36 @@ and the CFG dataflow form was implemented instead. **Far below the 200 bar → o
 (`-fopt-immreuse` opt-in, `ARKCC_FEATURE_OPT_IMMREUSE` croppable, refused by name as `C3900U` when compiled
 out). See `docs/IMMREUSE.en.md`.
 
+### S167: function-wide three-address value retention and numbering (`-fopt-3addr`) — Best 15 arm net **-204 instructions (2.94%)**, **clears the 200 bar for the first time**; only -170 on the recommended pipeline, below the bar, **off by default, opt-in**
+
+Item 4 of the landing order in `docs/IRVREG.md` §10 is now real code: a function-wide
+value-retention and numbering pass on the value-form three-address RMIR (inside
+`ark_rmemit_function`, after `rme_dce`, before the CFG tables and live ranges).  It is **not**
+the full S8b IR rewrite; it fills in repeated materialisations across sibling branches / multiple
+switch chains: class A merges wide constants (non-modified-immediate `RM_MOVI`) and
+`RM_LEASYMBOL/LEAFUNC/LEASTR/LEA` of one key — rename onto a dominator if one exists, otherwise
+intersect member-block dominator sets, hoist one new def before the first non-`LABEL/PARAM/GETARG`
+instruction of the LCA block, NOP the originals and redirect readers; a group with `u > cnt+2`
+(uses exceed definitions by more than 2) is skipped whole; class B does dominating GVN on
+`RM_ALU/ALU1/TRUNC` (`+ & | ^` commutative, at most 8 rounds).  Merged values are recorded in
+`F.rmop/rmcnt` (remat budget = number of dropped member definitions); the 12 `F.rm*` remat guards
+were widened to `ADDRKEEP || 3ADDR`; `gvn`/`addrkeep` yield when 3addr is on.  Structural failure
+or allocation failure returns -1 and the caller abandons the value form.  Measured on 95 TU /
+**Best 15 arm: 6,937 → 6,733 (-204, -2.94%), bytes 276,870 → 272,804**; 14 units change
+(`hal_rcc` -72, `hal_rcc_ex` -25, `ll_utils` -17, `hal_flash` -16, `hal_flash_ex` -14, `hal_exti`
+-13, `hal_gpio` -11, `main` -10, `system` -10, `hal_pwr` -7, `gpio`/`hal_cortex`/`hal_pwr_ex` -3
+each, `hal_dma` same 1,015 count but different text), none grows, the other 81 units
+byte-identical; function set unchanged, 45 shorter, the only longer `main` 17→18 (+1, bounded
++2 allowance side effect).  Threshold sweep: `u<=cnt` 6,741 (-196), `+1` 6,739 (-198), **`+2`
+6,733 (-204, chosen)**, `+4` same 6,733.  **On the formal 12-switch recommended pipeline (7,172)
+it only saves 170 (7,002, -2.37%), 30 short of the 200 bar** → by the recommended-pipeline measure
+**off by default** (`-fopt-3addr` opt-in, `ARKCC_FEATURE_OPT_3ADDR` croppable, refused by name as
+`C3900U` when compiled out).  Differential execution: 3 firing fixtures 74→71/87→84/76→73 + 1
+declining fixture byte-identical, values, 512-byte SRAM snapshot and sp all agree.  S163's
+380–472 remains the S8b full-rewrite account; the 219 repeated `.Llit` loads in
+`HAL_DMAEx_MultiBufferStart_IT` stay because register pressure makes the allocator remat.  See
+`docs/3ADDR.en.md`.
+
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |
