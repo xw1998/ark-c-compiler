@@ -619,6 +619,32 @@ indirect call, IRQ function) + 1 declining fixture byte-identical.  **armcc is s
 beaten**: all 8 switches 6,443 / 5,625 = 1.145x (+818), recommended pipeline 6,971 / 5,625
 = 1.239x.  See `docs/FULLIR.en.md`.
 
+### S170: mem2reg-level locals (`-fopt-mem2reg`) — Best 15 + fullir arm net **-112 instructions (-1.67%)**, below the 200 bar, off by default (opt-in); armcc still not beaten
+
+The S167-S169 value-form IR covers most functions, but non-address-taken `volatile` local
+slots were still refused by `IR_AUX_VOLATILE` in `ark_rmir_slot_ok` and the
+`IR_PUSH_VAR`/`IR_STORE` guards in `rm_plan_step`, and negative slot operands were refused
+whole-function by `rme_eligible`'s `call_argneg`/`store_srcneg`/`idx_srcneg` before
+`rme_slotize` renamed them.  `-fopt-mem2reg` does only two things: when on, relax
+non-address-taken volatile local slots (`COMPLEX`/`SLOT64` still refused; peripheral volatile
+reads `IR_LOAD_IDX` and volatile globals stay in memory; dead writes to local volatile can be
+removed by other passes), and run `rme_slotize` before `rme_eligible` (both the valform and
+else branches switch order).  The w==4 signedness relaxation was tried and reverted
+(`HAL_GPIO_Init`/`DeInit` value shape got worse, `bot2` fell back, +40 overall).
+Measured over 95 TUs / **Best 15 + fullir arm: 6,715 → 6,603 (-112, -1.67%), bytes 269,958
+→ 266,933 (-3,025)**; 10 units change (`hal_gpio` -21, `hal_rcc` -18, `pwr_ex` -18,
+`rcc_ex` -12, `main` -11, `hal_msp` -11, `gpio` -9, `pwr` -8, `flash_ex` -3, `dma` -1), none
+grows, 85 units byte-identical; `-fopt-mem2reg` alone (Best 15) 6,937 → 6,866 (-71);
+12-switch recommended pipeline + fullir 6,971 → 6,895 (-76); stacked with
+`vregir+3addr+keep+coal2+immreuse+fullir` 6,443 → **6,340 (-103)**; rmemit coverage 211/212
+(only `HAL_RCC_GetSysClockFreq` declined for 64-bit), 8 `addr-taken` slots left (local
+structs passed by pointer, needs SROA/copy-in-out).  All arms below the 200 bar → **default
+off (`-fopt-mem2reg` opt-in, `ARKCC_FEATURE_OPT_MEM2REG` croppable, refused by name as
+`C3900U` when compiled out)**, `OFF IS OFF` byte-for-byte.  Differential execution: 4 firing
+fixtures 70→59/83→82/72→68/118→115 + 1 declining byte-identical.  **armcc still not beaten**:
+best stack 6,340 / 5,625 = **1.127x** (715 more), Best 15+fullir+mem2reg 1.174x,
+recommended pipeline 1.226x.  See `docs/MEM2REG.en.md`.
+
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |

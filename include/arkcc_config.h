@@ -1129,6 +1129,20 @@
 # endif
 #endif
 
+/* ARKCC_FEATURE_OPT_MEM2REG: -fopt-mem2reg, S170 mem2reg-level locals.
+ * Lifts the two slot-admission rules that kept a C local in its frame:
+ * a non-address-taken volatile cell, and negative slot operands that
+ * only wait for rme_slotize to rename them (rme_slotize now runs before
+ * rme_eligible under this switch).  Cropped wherever the value-form
+ * emitter is cropped. */
+#ifndef ARKCC_FEATURE_OPT_MEM2REG
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_SSA_EMIT
+#   define ARKCC_FEATURE_OPT_MEM2REG 0
+# else
+#   define ARKCC_FEATURE_OPT_MEM2REG 1
+# endif
+#endif
+
 /* ARKCC_FEATURE_IPO: --ipo / -flto, whole-program compilation (src/ipo.c).
  *
  * One front end run per input file inside one process, all units' IR

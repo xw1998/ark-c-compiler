@@ -5381,7 +5381,8 @@ static int rm_plan_step(const IrInst *I, int idx, int ncode, int *stk, int *d,
          * already holds needs no memory read at all.  S88 admits a cell of
          * any one-byte width here; `sok` already carries that decision. */
         if (nsl > 0 && si >= 0 && si < nsl && (I->aux & 0xFF) <= 4 &&
-            !(I->aux & (IR_AUX_VOLATILE | IR_AUX_COMPLEX)) &&
+            !(I->aux & IR_AUX_COMPLEX) &&
+            (!(I->aux & IR_AUX_VOLATILE) || g_config.enable_opt_mem2reg) &&
             sok != 0 && sok[si] && slot[si] > 0) {
             stk[(*d)++] = slot[si];
             break;
@@ -5417,7 +5418,8 @@ static int rm_plan_step(const IrInst *I, int idx, int ncode, int *stk, int *d,
             }
             if (si >= 0 && si < nsl) {
                 if (sw <= 4 && sok != 0 && sok[si] &&
-                    !(I->aux & (IR_AUX_VOLATILE | IR_AUX_COMPLEX)))
+                    !(I->aux & IR_AUX_COMPLEX) &&
+                    (!(I->aux & IR_AUX_VOLATILE) || g_config.enable_opt_mem2reg))
                     /* only a temporary can name the cell's value; a store of
                      * something that is itself a slot read leaves the cell
                      * with no map-able value, and the emit pass agrees */
@@ -5600,7 +5602,12 @@ static unsigned char *ark_rmir_slot_ok(const IrFunc *f, int ns,
             continue;
         }
         if (w != 1 && w != 2 && w != 4) { sok[s] = 1; if (!why[s]) why[s] = 2; }
-        if (I->aux & (IR_AUX_VOLATILE | IR_AUX_COMPLEX | IR_AUX_SLOT64)) {
+        /* S170 (-fopt-mem2reg): a volatile cell whose address is never
+         * taken lives in a register like any other local.  No pointer,
+         * no call and no asm can name it, so its accesses are not the
+         * observable object the address-taken case would be. */
+        if (I->aux & (IR_AUX_COMPLEX | IR_AUX_SLOT64) ||
+            ((I->aux & IR_AUX_VOLATILE) && !g_config.enable_opt_mem2reg)) {
             sok[s] = 1;
             if (!why[s]) why[s] = (I->aux & IR_AUX_VOLATILE) ? 4 : 5;
         }
@@ -11495,13 +11502,31 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
 #if ARKCC_FEATURE_OPT_BOOLFOLD
         if (g_config.enable_opt_boolfold) rme_boolfold(&m, ins, n);
 #endif
-        if (!rme_eligible(f, ins, n)) {
-            if (sse_dbg_on()) fprintf(stderr, "ssa-refuse %s: shape/%s\n", f->name, s_rme_why);
-            goto done;
-        }
-        if (rme_slotize(ins, n, &nv, local_size) != 0) {
-            if (sse_dbg_on()) fprintf(stderr, "ssa-refuse %s: slotize\n", f->name);
-            goto done;
+        /* S170 (-fopt-mem2reg): rename slot operands before the shape
+         * check.  A negative operand is a slot snapshot that slotize is
+         * about to turn into a private vreg; checking for it first
+         * refused whole functions (call_argneg / idx_srcneg) whose
+         * only negative operands were such snapshots.  A negative
+         * operand that slotize cannot rename still fails the shape
+         * check (run after it) with the same reason. */
+        if (g_config.enable_opt_mem2reg) {
+            if (rme_slotize(ins, n, &nv, local_size) != 0) {
+                if (sse_dbg_on()) fprintf(stderr, "ssa-refuse %s: slotize\n", f->name);
+                goto done;
+            }
+            if (!rme_eligible(f, ins, n)) {
+                if (sse_dbg_on()) fprintf(stderr, "ssa-refuse %s: shape/%s\n", f->name, s_rme_why);
+                goto done;
+            }
+        } else {
+            if (!rme_eligible(f, ins, n)) {
+                if (sse_dbg_on()) fprintf(stderr, "ssa-refuse %s: shape/%s\n", f->name, s_rme_why);
+                goto done;
+            }
+            if (rme_slotize(ins, n, &nv, local_size) != 0) {
+                if (sse_dbg_on()) fprintf(stderr, "ssa-refuse %s: slotize\n", f->name);
+                goto done;
+            }
         }
         if (sse_opt(ins, n, nv, &g_sse_saved) != 0) goto done;
         g_sse_nfun++;
@@ -11509,8 +11534,13 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
     } else
 #endif
     {
-        if (!rme_eligible(f, ins, n)) goto done;
-        if (rme_slotize(ins, n, &nv, local_size) != 0) goto done;
+        if (g_config.enable_opt_mem2reg) {
+            if (rme_slotize(ins, n, &nv, local_size) != 0) goto done;
+            if (!rme_eligible(f, ins, n)) goto done;
+        } else {
+            if (!rme_eligible(f, ins, n)) goto done;
+            if (rme_slotize(ins, n, &nv, local_size) != 0) goto done;
+        }
     }
     if (nv > 8192 || n > 20000) goto done;
     rme_dce(ins, n, nv);   /* S92: drop pure definitions with no reader */

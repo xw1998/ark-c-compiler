@@ -489,6 +489,27 @@ SHR，不支持其它 64 位运算/返回值、float/double、w8 store、w>8。
 全 8 开关 6,443 / 5,625 = 1.145×（还多 818 条），推荐管线 6,971 / 5,625 = 1.239×。
 见 `docs/FULLIR.md`。
 
+### S170：mem2reg 级局部变量（`-fopt-mem2reg`）——Best 15 + fullir 臂净省 **112 条（−1.67%）**，低于 200 门槛、默认关（opt-in）；仍未追上 armcc
+
+S167–S169 的值形态 IR 已覆盖绝大多数函数，但非取址 `volatile` 局部槽仍被 `ark_rmir_slot_ok` 的
+`IR_AUX_VOLATILE` 与 `rm_plan_step` 的 `IR_PUSH_VAR`/`IR_STORE` 守卫拒绝，负槽号操作数也会在
+`rme_slotize` 改名之前被 `rme_eligible` 的 `call_argneg`/`store_srcneg`/`idx_srcneg` 整函数拒绝。
+本轮 `-fopt-mem2reg` 只做两件事：开关打开时放宽非取址 volatile 局部槽（`COMPLEX`/`SLOT64` 仍拒；
+外设 volatile 读 `IR_LOAD_IDX` 与 volatile 全局仍留内存；局部 volatile 死写可被其它 pass 删），
+并把 `rme_slotize` 提前到 `rme_eligible` 之前（valform 与 else 两分支按开关调整顺序）。
+w==4 符号性放宽已试并回滚（HAL_GPIO_Init/DeInit 值形态变差、bot2 回退，整体 +40 条）。
+实测 95 TU / **Best 15 + fullir 臂：6,715 → 6,603（−112，−1.67%），字节 269,958 → 266,933
+（−3,025 字节）**；10 单元变化（`hal_gpio` −21、`hal_rcc` −18、`pwr_ex` −18、`rcc_ex` −12、
+`main` −11、`hal_msp` −11、`gpio` −9、`pwr` −8、`flash_ex` −3、`dma` −1），无增长，其余 85 单元
+逐字节同；单独 `-fopt-mem2reg`（Best 15）6,937 → 6,866（−71）；12 旗标推荐管线 + fullir
+6,971 → 6,895（−76）；与 `vregir+3addr+keep+coal2+immreuse+fullir` 叠加 6,443 → **6,340（−103）**；
+rmemit 覆盖 211/212（仅 `HAL_RCC_GetSysClockFreq` 因 64 位被拒），`addr-taken` 槽剩 8 个
+（局部 struct 传指针，需 SROA/copy-in-out）。所有口径收益低于 200 门槛 → **默认关（`-fopt-mem2reg`
+opt-in，`ARKCC_FEATURE_OPT_MEM2REG` 可裁，编进 0 时按名拒绝 `C3900U`）**，`OFF IS OFF` 逐字节成立。
+差分执行 4 触发夹具 70→59/83→82/72→68/118→115 + 1 拒绝夹具逐字节同。**仍未超过 armcc**：
+最佳组合 6,340 / 5,625 = **1.127×**（还多 715 条），Best 15+fullir+mem2reg 1.174×，推荐管线 1.226×。
+见 `docs/MEM2REG.md`。
+
 ## 5. 板端欠账（`docs/BOARD_VALIDATION.md` §8，仍然成立）
 
 | 欠账 | 现状 |

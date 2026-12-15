@@ -100,6 +100,7 @@ void config_init(void) {
     g_config.enable_opt_3addr    = 0;
     g_config.enable_opt_vregir   = 0;
     g_config.enable_opt_fullir   = 0;
+    g_config.enable_opt_mem2reg  = 0;
     g_config.enable_opt_spill    = 0;
     g_config.enable_opt_ldhoist  = 0;
     g_config.enable_opt_stackframe = 0;
@@ -590,6 +591,8 @@ void config_apply_args(int argc, char **argv) {
                 g_config.enable_opt_vregir              = enable;
             else if (ark_streq(name, "opt-fullir") || ark_streq(name, "fullir"))
                 g_config.enable_opt_fullir              = enable;
+            else if (ark_streq(name, "opt-mem2reg") || ark_streq(name, "mem2reg"))
+                g_config.enable_opt_mem2reg             = enable;
             else if (ark_streq(name, "opt-spill") || ark_streq(name, "spill"))
                 g_config.enable_opt_spill               = enable;
             else if (ark_streq(name, "opt-ldhoist") || ark_streq(name, "ldhoist"))
@@ -751,6 +754,7 @@ void config_print(void) {
     ark_log("  opt_3addr=%d\n", g_config.enable_opt_3addr);
     ark_log("  opt_vregir=%d\n", g_config.enable_opt_vregir);
     ark_log("  opt_fullir=%d\n", g_config.enable_opt_fullir);
+    ark_log("  opt_mem2reg=%d\n", g_config.enable_opt_mem2reg);
     ark_log("  dce_cfg=%d reloc_data=%d reg_top=%d rt_lazy=%d asm_extra=%d\n",
             g_config.enable_dce_cfg, g_config.enable_reloc_data,
             g_config.enable_reg_top, g_config.enable_rt_lazy,
