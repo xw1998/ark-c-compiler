@@ -308,3 +308,16 @@ pure-computation GVN); it is **not** this section's full S8b rewrite.  Best 15 a
 (6,937 → 6,733, 2.94%)**, clearing 200 for the first time, but only **-170 (7,172 → 7,002)** on
 the 12-switch recommended pipeline, below the bar → default off, opt-in.  The S8b 380–472
 account and `RA_MODEL.md` §4.1a's freeze still stand (see `docs/3ADDR.en.md`, `docs/DEBT.en.md` §4).
+
+**S168 measured follow-up**: item 5 (the S8b virtual-register form of the value-form IR rewrite)
+landed as `-fopt-vregir`, a superset of S167: the class A use gate is opened for vregir (-8 when
+the gate is removed on 3addr alone); new `r3_gvn_hoist` hoists identical pure computations without
+a dominance relation from sibling blocks to the LCA (only -1 more on real code); S139
+`rme_gvn`/`rme_gvn_loads` are wired back in (load CSE **0 hits**); narrow-constant merging was
+negative and reverted.  Best 15 arm **6,937 → 6,724 (-213, 3.07%)**, **-9** over `-fopt-3addr`;
+stacked with 3addr+keep+coal2+immreuse **6,677 (-260)**; 12-switch recommended pipeline
+7,172 → 7,000 (-172, only -2 over 3addr), far below the 200 bar → **off by default, opt-in**.
+All 7 switches 6,677 / 5,625 = **1.187x armcc**, still **+1,052**.  The S8b 380–472 account has
+been redeemed item by item by S164–S168 as 301 (keep 60 + coal2 20 + immreuse 17 + 3addr 204)
+plus the vregir increment of 9–11, still short of armcc (see `docs/VREGIR.en.md`,
+`docs/DEBT.en.md` §4).

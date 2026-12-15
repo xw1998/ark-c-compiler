@@ -567,6 +567,29 @@ declining fixture byte-identical, values, 512-byte SRAM snapshot and sp all agre
 `HAL_DMAEx_MultiBufferStart_IT` stay because register pressure makes the allocator remat.  See
 `docs/3ADDR.en.md`.
 
+### S168: S8b virtual-register form of the value-form IR rewrite (`-fopt-vregir`) — Best 15 arm net **-213 instructions (-3.07%)**, **-9 more** than 3addr; recommended-pipeline increment only -2, **off by default, opt-in**, still short of armcc
+
+Item 5 of the landing order in `docs/IRVREG.md` §10: a virtual-register pass over the value-form
+three-address RMIR, a superset of S167 `-fopt-3addr`.  Inside `rme_3addr` the `vreg` flag branches:
+the class A use gate is opened for vregir (`!vreg && u > cnt+2` only skips in 3addr mode; removing
+the gate on 3addr alone gave 6,733 → 6,725, -8); new `r3_gvn_hoist` groups by (op, aux, val,
+src0, src1) and hoists identical pure computations with no dominance relation (`RM_ALU` excluding
+`DIV/MOD`, `RM_ALU1`, `RM_TRUNC`) to the deepest common dominator when operands are available at
+the insertion point, writing a fresh vreg and rewriting readers; S139 `rme_gvn`/`rme_gvn_loads`
+run when `vregir || (gvn && !3addr)` (**load CSE has 0 hits on the corpus**, recorded honestly);
+`addrkeep` yields.  **Narrow-constant merging was a negative result and was reverted** (6,937 →
+7,253/7,244/7,190).  Measured on 95 TU / **Best 15 arm: 6,937 → 6,724 (-213, -3.07%), bytes
+276,870 → 272,621**; 14 units change (`hal_rcc` 867 and `hal_flash` 497 change further by -5/-4
+vs 3addr, the other 12 same as 3addr), none grows, 81 units byte-identical; increment over
+`-fopt-3addr` (6,733) is **-9**; stacked with `3addr+keep+coal2+immreuse` 6,688 → **6,677**,
+increment **-11**.  **12-switch recommended pipeline 7,172 → 7,000 (-172), only -2 over 3addr's
+7,002, far below the 200 bar** → **off by default** (`-fopt-vregir` opt-in,
+`ARKCC_FEATURE_OPT_VREGIR` croppable, refused by name as `C3900U` when compiled out).
+Differential execution: 4 firing fixtures 74→71/87→84/76→73/71→70 (`pure_hoist` proves
+`r3_gvn_hoist`) + 1 declining fixture byte-identical.  `OFF IS OFF` holds byte-for-byte.
+**armcc is still not beaten**: all 7 switches 6,677 / 5,625 = 1.187x (+1,052), recommended
+pipeline 7,000 / 5,625 = 1.244x.  See `docs/VREGIR.en.md`.
+
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |

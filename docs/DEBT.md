@@ -448,6 +448,24 @@ pass（`ark_rmemit_function` 内 `rme_dce` 之后、CFG 表与活跃区间之前
 值、512 字节 SRAM 快照、sp 全一致。S163 的 380–472 仍是 S8b 全量重写账；`HAL_DMAEx_MultiBufferStart_IT`
 的 219 条重复 `.Llit` 因寄存器压力 remat 回退未降。见 `docs/3ADDR.md`。
 
+### S168：S8b 虚拟寄存器版值形态 IR 重写（`-fopt-vregir`）——Best 15 臂净省 **213 条（−3.07%）**，比 3addr 再 **−9**；推荐管线增量仅 −2，**默认关、opt-in**，仍未追上 armcc
+
+按 `docs/IRVREG.md` §10 落地顺序第 ⑤ 项实现：值形态三地址 RMIR 上的虚拟寄存器版 pass，是 S167
+`-fopt-3addr` 的超集。在 `rme_3addr` 内以 `vreg` 标志分叉：class A 的使用数门槛对 vregir 取消
+（`!vreg && u > cnt+2` 才跳过，单独在 3addr 上去门槛测 6,733 → 6,725，−8）；新增 `r3_gvn_hoist`，
+按 (op, aux, val, src0, src1) 分组，无支配关系的同 key 纯计算（`RM_ALU` 非 `DIV/MOD`、`RM_ALU1`、
+`RM_TRUNC`）在操作数于 LCA 插入点已可用时提升到所有组员块最深的共同支配者并新建 vreg 改写读者；
+S139 `rme_gvn`/`rme_gvn_loads` 在 `vregir || (gvn && !3addr)` 时调用（**装载 CSE 全语料 0 命中**，
+如实记录）；`addrkeep` 让位。实验过的**窄常量合并为负收益已撤销**（6,937 → 7,253/7,244/7,190）。
+实测 95 TU / **Best 15 臂：6,937 → 6,724（−213，−3.07%），字节 276,870 → 272,621**；14 单元变化
+（`hal_rcc` 867、`hal_flash` 497 相对 3addr 再 −5/−4，其余 12 单元与 3addr 相同），无增长，81 单元
+逐字节同；相对 `-fopt-3addr`（6,733）增量 **−9**；与 `3addr+keep+coal2+immreuse` 叠加 6,688 → **6,677**，
+增量 **−11**。**12 旗标推荐管线 7,172 → 7,000（−172），相对 3addr 的 7,002 只再 −2，远未过 200 门槛**
+→ **默认关**（`-fopt-vregir` opt-in，`ARKCC_FEATURE_OPT_VREGIR` 可裁，编进 0 时按名拒绝 `C3900U`）。
+差分执行 4 触发夹具 74→71/87→84/76→73/71→70（`pure_hoist` 验证 `r3_gvn_hoist`）+ 1 拒绝夹具逐字节同。
+`OFF IS OFF` 逐字节成立。**仍未超过 armcc**：全 7 开关 6,677 / 5,625 = 1.187×（还多 1,052 条），
+推荐管线 7,000 / 5,625 = 1.244×。见 `docs/VREGIR.md`。
+
 ## 5. 板端欠账（`docs/BOARD_VALIDATION.md` §8，仍然成立）
 
 | 欠账 | 现状 |

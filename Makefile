@@ -52,7 +52,7 @@ $(ARKCC): $(SRC) $(wildcard include/*.h)
 # (stdlib / install / reloc-text / x86-64) execute code and memlint checks the
 # diagnostics the compiler prints; those are what actually say "this works",
 # the rest only say "this still compiles".
-test: test-arm test-c test-x86 test-riscv test-stdlib test-install test-reloc-text test-x86-64 test-memlint test-enumcheck test-cvmember test-pipeline test-unusedresult test-mir test-loop test-modern test-atomic test-ipo test-constglobal test-objir test-partiallink test-deadinline test-strinit test-layout test-complit test-knr test-bitfield test-dblprec test-floatlit test-softfloat test-arm-exec test-buffers test-ppmark test-srcmap test-tailmerge test-tailcall test-divconst test-xblock test-sizeweight test-inline test-vstack test-addr test-strength test-cbz test-branch test-imm test-peep test-cbranch test-copyprop test-cmat test-slotreg test-opalloc test-live test-spill test-ldhoist test-pair test-stackframe test-deadins test-userasm test-movimm test-litpool test-coalesce test-voldmb test-volmem test-constcond test-boolmat test-exit test-bitmask test-ladder test-regbirth test-chainfold test-brclean test-bittest test-boolfold test-addrkeep test-gvn test-gbase test-ubfx test-arghint test-framelea test-widepool test-logbranch test-orphanframe test-deadblk test-movtpair test-pushpop test-objects test-addrfold test-remat test-vregemit test-alloc test-option test-rstack test-subpostinc test-crop test-vemit test-rmemit test-ssaemit test-bot2 test-isel2 test-rmir test-regdef test-fullopt test-linkage test-optcombo test-split test-keep test-coal2 test-immreuse test-3addr
+test: test-arm test-c test-x86 test-riscv test-stdlib test-install test-reloc-text test-x86-64 test-memlint test-enumcheck test-cvmember test-pipeline test-unusedresult test-mir test-loop test-modern test-atomic test-ipo test-constglobal test-objir test-partiallink test-deadinline test-strinit test-layout test-complit test-knr test-bitfield test-dblprec test-floatlit test-softfloat test-arm-exec test-buffers test-ppmark test-srcmap test-tailmerge test-tailcall test-divconst test-xblock test-sizeweight test-inline test-vstack test-addr test-strength test-cbz test-branch test-imm test-peep test-cbranch test-copyprop test-cmat test-slotreg test-opalloc test-live test-spill test-ldhoist test-pair test-stackframe test-deadins test-userasm test-movimm test-litpool test-coalesce test-voldmb test-volmem test-constcond test-boolmat test-exit test-bitmask test-ladder test-regbirth test-chainfold test-brclean test-bittest test-boolfold test-addrkeep test-gvn test-gbase test-ubfx test-arghint test-framelea test-widepool test-logbranch test-orphanframe test-deadblk test-movtpair test-pushpop test-objects test-addrfold test-remat test-vregemit test-alloc test-option test-rstack test-subpostinc test-crop test-vemit test-rmemit test-ssaemit test-bot2 test-isel2 test-rmir test-regdef test-fullopt test-linkage test-optcombo test-split test-keep test-coal2 test-immreuse test-3addr test-vregir
 
 test-arm: $(ARKCC)
 	./$(ARKCC) examples/hello.c -target arm -S -o $(NULLDEV)
@@ -1188,6 +1188,13 @@ test-immreuse: $(ARKCC)
 # see docs/3ADDR.md.
 test-3addr: $(ARKCC)
 	$(PYTHON) tests/run_3addr_tests.py ./$(ARKCC)
+
+# S168: -fopt-vregir -- virtual-register form of the value-form IR rewrite:
+# S167 retention with the use gate opened, cross-branch hoisting of identical
+# pure computations to their deepest common dominator, plus S139 GVN/load CSE.
+# Off by default; see docs/VREGIR.md.
+test-vregir: $(ARKCC)
+	$(PYTHON) tests/run_vregir_tests.py ./$(ARKCC)
 
 # `make stm32` cross-compiles the trimmed profile, but it links a bare ELF with
 # no memory layout, so it can only say "it compiles".  This target links the

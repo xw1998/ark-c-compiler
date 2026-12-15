@@ -8856,7 +8856,7 @@ typedef struct R3Def {
 } R3Def;
 
 typedef struct R3Hoist {
-    int pos, op, dst, line;
+    int pos, op, dst, line, aux, nsrc, src0, src1;
     const char *name;
     long long val;
 } R3Hoist;
@@ -8880,10 +8880,18 @@ static int r3_a_op(int op) {
            op == RM_LEA || op == RM_MOVI;
 }
 
-static int r3_is_a(const RInst *r) {
+static int r3_is_a(const RInst *r, int vreg) {
+    (void)vreg;
     if (r->op == RM_MOVI) return r3_wide(r->val);
     return r->op == RM_LEASYMBOL || r->op == RM_LEAFUNC ||
            r->op == RM_LEASTR || r->op == RM_LEA;
+}
+
+static int r3_a_ok(const R3Def *d, int vreg) {
+    (void)vreg;
+    if (!r3_a_op(d->op)) return 0;
+    if (d->op == RM_MOVI && !r3_wide(d->val)) return 0;
+    return 1;
 }
 
 static int r3_same_a(const R3Def *a, const R3Def *b) {
@@ -9015,11 +9023,188 @@ static int r3_gvn(RInst *ins, int n, int nv,
     return merges;
 }
 
+/* S168: pure computation code motion for the virtual-register form.  The
+ * S139/S167 numbering folds a duplicate only onto a dominating definition.
+ * A computation that appears in two sibling arms has no dominating one and
+ * paid twice.  Here the whole group is hoisted to the deepest common
+ * dominator of its blocks when every operand is already available there.
+ * Only pure, non-trapping operations are moved (no DIV/MOD, no memory), so
+ * executing the definition on the paths that did not compute it before is
+ * unobservable. */
+static int r3_hoist_safe(const RInst *r) {
+    int tok;
+    if (!r->defs_dst || r->dst < 0) return 0;
+    if (r->op == RM_ALU) {
+        tok = r->aux & ~0x100;
+        if (tok == (int)TOK_DIV || tok == (int)TOK_MOD) return 0;
+        return 1;
+    }
+    return r->op == RM_ALU1 || r->op == RM_TRUNC;
+}
+
+static void r3_gvn_hoist(RInst *ins, int n, int nv, int *pnv,
+                         const unsigned long long *dom, int Wb, int nblk,
+                         const int *bst, const int *ben, const int *reach,
+                         R3Hoist *ho, int *pnho)
+{
+    R3Def *def = 0;
+    int *defblk = 0, *defidx = 0, *subst = 0, *grp = 0;
+    int i, j, k, b, ndef = 0, nv0 = nv;
+    def = (R3Def *)calloc((size_t)n, sizeof(R3Def));
+    defblk = (int *)malloc((size_t)(nv0 > 0 ? nv0 : 1) * sizeof(int));
+    defidx = (int *)malloc((size_t)(nv0 > 0 ? nv0 : 1) * sizeof(int));
+    subst = (int *)malloc((size_t)(nv0 > 0 ? nv0 : 1) * sizeof(int));
+    grp = (int *)malloc((size_t)n * sizeof(int));
+    if (!def || !defblk || !defidx || !subst || !grp) goto done;
+    for (i = 0; i < nv0; i++) { defblk[i] = -1; defidx[i] = -1; subst[i] = -1; }
+    for (i = 0; i < n; i++) {
+        const RInst *r = &ins[i];
+        if (r->defs_dst && r->dst >= 0 && r->dst < nv0) {
+            defblk[r->dst] = r->blk;
+            defidx[r->dst] = i;
+        }
+    }
+    for (i = 0; i < n; i++) {
+        const RInst *r = &ins[i];
+        if (!r3_hoist_safe(r) || r->dst >= nv0) continue;
+        if (r->blk < 0 || r->blk >= nblk || !reach[r->blk]) continue;
+        if (ndef >= 4096) break;
+        def[ndef].idx = i;
+        def[ndef].blk = r->blk;
+        def[ndef].op = r->op;
+        def[ndef].dst = r->dst;
+        def[ndef].aux = r->aux;
+        def[ndef].val = r->val;
+        def[ndef].name = r->name;
+        def[ndef].nsrc = r->nsrc;
+        def[ndef].src0 = r->nsrc > 0 ? r->src[0] : -1;
+        def[ndef].src1 = r->nsrc > 1 ? r->src[1] : -1;
+        grp[ndef] = -1;
+        ndef++;
+    }
+    for (i = 0; i < ndef; i++) {
+        int cnt = 0, anydom = 0;
+        int lca = -1, bestpc = -1, pos, newv;
+        if (grp[i] >= 0) continue;
+        for (j = i; j < ndef; j++) {
+            if (grp[j] >= 0) continue;
+            if (!r3_same_b(&def[i], &def[j])) continue;
+            cnt++;
+        }
+        if (cnt <= 1) { grp[i] = i; continue; }
+        for (j = i; j < ndef; j++) {
+            if (grp[j] >= 0) continue;
+            if (!r3_same_b(&def[i], &def[j])) continue;
+            if (def[j].idx != def[i].idx) {
+                if (r3_domdef(&def[i], &def[j], dom, Wb) ||
+                    r3_domdef(&def[j], &def[i], dom, Wb)) anydom = 1;
+            }
+        }
+        if (anydom) {
+            for (j = i; j < ndef; j++) {
+                if (grp[j] >= 0) continue;
+                if (!r3_same_b(&def[i], &def[j])) continue;
+                grp[j] = i;
+            }
+            continue;
+        }
+        for (b = 0; b < nblk; b++) {
+            int all = 1, pc;
+            if (!reach[b]) continue;
+            for (j = i; j < ndef; j++) {
+                if (grp[j] >= 0) continue;
+                if (!r3_same_b(&def[i], &def[j])) continue;
+                if (!RME_BGET(dom + (size_t)def[j].blk * Wb, b)) { all = 0; break; }
+            }
+            if (!all) continue;
+            pc = 0;
+            for (k = 0; k < Wb; k++) pc += r3_popc(dom[(size_t)b * Wb + k]);
+            if (pc > bestpc) { bestpc = pc; lca = b; }
+        }
+        if (lca < 0 || ben[lca] < bst[lca] || *pnv >= 8192) {
+            for (j = i; j < ndef; j++) {
+                if (grp[j] >= 0) continue;
+                if (!r3_same_b(&def[i], &def[j])) continue;
+                grp[j] = i;
+            }
+            continue;
+        }
+        pos = bst[lca];
+        while (pos <= ben[lca] &&
+               (ins[pos].op == RM_LABEL || ins[pos].op == RM_PARAM ||
+                ins[pos].op == RM_GETARG || ins[pos].op == RM_PHI)) pos++;
+        if (pos > ben[lca]) {
+            for (j = i; j < ndef; j++) {
+                if (grp[j] >= 0) continue;
+                if (!r3_same_b(&def[i], &def[j])) continue;
+                grp[j] = i;
+            }
+            continue;
+        }
+        /* every operand must already be defined on every path into lca */
+        {
+            int ok = 1, s;
+            for (s = 0; s < def[i].nsrc && s < 2 && ok; s++) {
+                int v = s == 0 ? def[i].src0 : def[i].src1;
+                int db, di;
+                if (v < 0 || v >= nv0) { ok = 0; break; }
+                db = defblk[v]; di = defidx[v];
+                if (di < 0 || db < 0) { ok = 0; break; }
+                if (db == lca) { if (di >= pos) ok = 0; }
+                else if (!RME_BGET(dom + (size_t)lca * Wb, db)) ok = 0;
+            }
+            if (!ok) {
+                for (j = i; j < ndef; j++) {
+                    if (grp[j] >= 0) continue;
+                    if (!r3_same_b(&def[i], &def[j])) continue;
+                    grp[j] = i;
+                }
+                continue;
+            }
+        }
+        newv = (*pnv)++;
+        ho[*pnho].pos = pos;
+        ho[*pnho].op = def[i].op;
+        ho[*pnho].dst = newv;
+        ho[*pnho].line = ins[def[i].idx].line;
+        ho[*pnho].aux = def[i].aux;
+        ho[*pnho].nsrc = def[i].nsrc;
+        ho[*pnho].src0 = def[i].src0;
+        ho[*pnho].src1 = def[i].src1;
+        ho[*pnho].name = def[i].name;
+        ho[*pnho].val = def[i].val;
+        (*pnho)++;
+        for (j = i; j < ndef; j++) {
+            RInst *d;
+            if (grp[j] >= 0) continue;
+            if (!r3_same_b(&def[i], &def[j])) continue;
+            grp[j] = i;
+            subst[def[j].dst] = newv;
+            d = &ins[def[j].idx];
+            d->op = RM_NOP; d->defs_dst = 0; d->dst = -1;
+            d->val = 0; d->name = 0; d->nsrc = 0; d->args = 0; d->nargs = 0;
+        }
+    }
+    for (i = 0; i < n; i++) {
+        RInst *r = &ins[i];
+        for (k = 0; k < r->nsrc && k < 2; k++)
+            if (r->src[k] >= 0 && r->src[k] < nv0 && subst[r->src[k]] >= 0)
+                r->src[k] = subst[r->src[k]];
+        if (r->args)
+            for (k = 0; k < r->nargs; k++)
+                if (r->args[k] >= 0 && r->args[k] < nv0 && subst[r->args[k]] >= 0)
+                    r->args[k] = subst[r->args[k]];
+    }
+done:
+    free(def); free(defblk); free(defidx); free(subst); free(grp);
+}
+
 static int rme_3addr(RInst **pins, int *pn, int *pnv,
                      const MirFunc *m, RmeFn *F)
 {
     RInst *ins = *pins;
     int n = *pn, nv = *pnv, nv0 = *pnv, nblk = m ? m->blk_count : 0;
+    int vreg = g_config.enable_opt_vregir;
     int i, j, k, b, t, Wb, entry, guard, changed, ndef = 0, nho = 0, nrm = 0;
     int *bst = 0, *ben = 0, *ft = 0, *suc = 0, *nsuc = 0;
     int *ecnt = 0, *eoff = 0, *efill = 0, *elist = 0, *reach = 0, *queue = 0;
@@ -9048,7 +9233,7 @@ static int rme_3addr(RInst **pins, int *pn, int *pnv,
     subst = (int *)malloc((size_t)nv0 * sizeof(int));
     def   = (R3Def *)calloc((size_t)n, sizeof(R3Def));
     grp   = (int *)malloc((size_t)n * sizeof(int));
-    ho    = (R3Hoist *)calloc((size_t)n + 1, sizeof(R3Hoist));
+    ho    = (R3Hoist *)calloc((size_t)(2 * n) + 2, sizeof(R3Hoist));
     rm    = (R3Rm *)calloc((size_t)n + 1, sizeof(R3Rm));
     out   = (RInst *)malloc((size_t)(2 * n + 1) * sizeof(RInst));
     if (!bst || !ben || !ft || !suc || !nsuc || !ecnt || !dom || !reach ||
@@ -9154,7 +9339,7 @@ static int rme_3addr(RInst **pins, int *pn, int *pnv,
     for (i = 0; i < n; i++) {
         const RInst *r = &ins[i];
         if (!r->defs_dst || r->dst < 0 || r->dst >= nv0) continue;
-        if (!r3_is_a(r) && !r3_cand_b(r)) continue;
+        if (!r3_is_a(r, vreg) && !r3_cand_b(r)) continue;
         if (r->blk < 0 || r->blk >= nblk || !reach[r->blk]) continue;
         def[ndef].idx = i;
         def[ndef].blk = r->blk;
@@ -9175,11 +9360,10 @@ static int rme_3addr(RInst **pins, int *pn, int *pnv,
     for (i = 0; i < ndef; i++) {
         int cnt = 0, rootd = -1;
         if (grp[i] >= 0) continue;
-        if (!r3_a_op(def[i].op)) continue;
-        if (def[i].op == RM_MOVI && !r3_wide(def[i].val)) continue;
+        if (!r3_a_ok(&def[i], vreg)) continue;
         for (j = i; j < ndef; j++) {
             if (grp[j] >= 0) continue;
-            if (!r3_a_op(def[j].op)) continue;
+            if (!r3_a_ok(&def[j], vreg)) continue;
             if (!r3_same_a(&def[i], &def[j])) continue;
             cnt++;
         }
@@ -9187,11 +9371,11 @@ static int rme_3addr(RInst **pins, int *pn, int *pnv,
         for (j = i; j < ndef; j++) {
             int all = 1;
             if (grp[j] >= 0) continue;
-            if (!r3_a_op(def[j].op)) continue;
+            if (!r3_a_ok(&def[j], vreg)) continue;
             if (!r3_same_a(&def[i], &def[j])) continue;
             for (k = i; k < ndef; k++) {
                 if (k == j || grp[k] >= 0) continue;
-                if (!r3_a_op(def[k].op)) continue;
+                if (!r3_a_ok(&def[k], vreg)) continue;
                 if (!r3_same_a(&def[i], &def[k])) continue;
                 if (!r3_domdef(&def[j], &def[k], dom, Wb)) { all = 0; break; }
             }
@@ -9202,7 +9386,7 @@ static int rme_3addr(RInst **pins, int *pn, int *pnv,
             for (j = i; j < ndef; j++) {
                 RInst *d;
                 if (grp[j] >= 0) continue;
-                if (!r3_a_op(def[j].op)) continue;
+                if (!r3_a_ok(&def[j], vreg)) continue;
                 if (!r3_same_a(&def[i], &def[j])) continue;
                 grp[j] = rootd;
                 if (j == rootd) continue;
@@ -9219,14 +9403,14 @@ static int rme_3addr(RInst **pins, int *pn, int *pnv,
             int lca = -1, bestpc = -1, pos, newv;
             for (j = i; j < ndef; j++) {
                 if (grp[j] >= 0) continue;
-                if (!r3_a_op(def[j].op)) continue;
+                if (!r3_a_ok(&def[j], vreg)) continue;
                 if (!r3_same_a(&def[i], &def[j])) continue;
                 u += uses[def[j].dst];
             }
-            if (u > (long long)cnt + 2) {
+            if (!vreg && u > (long long)cnt + 2) {
                 for (j = i; j < ndef; j++) {
                     if (grp[j] >= 0) continue;
-                    if (!r3_a_op(def[j].op)) continue;
+                    if (!r3_a_ok(&def[j], vreg)) continue;
                     if (!r3_same_a(&def[i], &def[j])) continue;
                     grp[j] = i;
                 }
@@ -9237,7 +9421,7 @@ static int rme_3addr(RInst **pins, int *pn, int *pnv,
                 if (!reach[b]) continue;
                 for (j = i; j < ndef; j++) {
                     if (grp[j] >= 0) continue;
-                    if (!r3_a_op(def[j].op)) continue;
+                    if (!r3_a_ok(&def[j], vreg)) continue;
                     if (!r3_same_a(&def[i], &def[j])) continue;
                     if (!RME_BGET(dom + (size_t)def[j].blk * Wb, b)) {
                         all = 0; break;
@@ -9251,7 +9435,7 @@ static int rme_3addr(RInst **pins, int *pn, int *pnv,
             if (lca < 0 || ben[lca] < bst[lca] || nv >= 8192) {
                 for (j = i; j < ndef; j++) {
                     if (grp[j] >= 0) continue;
-                    if (!r3_a_op(def[j].op)) continue;
+                    if (!r3_a_ok(&def[j], vreg)) continue;
                     if (!r3_same_a(&def[i], &def[j])) continue;
                     grp[j] = i;
                 }
@@ -9264,7 +9448,7 @@ static int rme_3addr(RInst **pins, int *pn, int *pnv,
             if (pos > ben[lca]) {
                 for (j = i; j < ndef; j++) {
                     if (grp[j] >= 0) continue;
-                    if (!r3_a_op(def[j].op)) continue;
+                    if (!r3_a_ok(&def[j], vreg)) continue;
                     if (!r3_same_a(&def[i], &def[j])) continue;
                     grp[j] = i;
                 }
@@ -9278,7 +9462,7 @@ static int rme_3addr(RInst **pins, int *pn, int *pnv,
             for (j = i; j < ndef; j++) {
                 RInst *d;
                 if (grp[j] >= 0) continue;
-                if (!r3_a_op(def[j].op)) continue;
+                if (!r3_a_ok(&def[j], vreg)) continue;
                 if (!r3_same_a(&def[i], &def[j])) continue;
                 grp[j] = i;
                 subst[def[j].dst] = newv;
@@ -9309,6 +9493,8 @@ static int rme_3addr(RInst **pins, int *pn, int *pnv,
 
     /* ---- class B: pure computation numbering ---- */
     r3_gvn(ins, n, nv0, dom, Wb);
+    if (vreg)
+        r3_gvn_hoist(ins, n, nv0, &nv, dom, Wb, nblk, bst, ben, reach, ho, &nho);
 
     /* ---- splice the hoisted definitions in ---- */
     if (nho > 0) {
@@ -9322,6 +9508,10 @@ static int rme_3addr(RInst **pins, int *pn, int *pnv,
                 d->op = (unsigned char)ho[h].op;
                 d->defs_dst = 1;
                 d->dst = ho[h].dst;
+                d->aux = ho[h].aux;
+                d->nsrc = ho[h].nsrc;
+                d->src[0] = ho[h].src0;
+                d->src[1] = ho[h].src1;
                 d->val = ho[h].val;
                 d->name = ho[h].name;
                 d->line = ho[h].line;
@@ -9515,7 +9705,7 @@ static int rme_gvn(RmeFn *F) {
     RmeGv *def = 0;
     int *root = 0, *subst = 0;
 
-    if (!g_config.enable_opt_gvn) return 0;
+    if (!g_config.enable_opt_gvn && !g_config.enable_opt_vregir) return 0;
     if (n <= 0 || nv <= 0 || nblk <= 0) return 0;
     dom = rme_gv_doms(F, &Wb);
     if (!dom) return 0;
@@ -10866,7 +11056,7 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
 #if ARKCC_FEATURE_OPT_3ADDR
     /* S167: function-wide value retention and numbering before the CFG
      * tables and live ranges are built. */
-    if (g_config.enable_opt_3addr) {
+    if (g_config.enable_opt_3addr || g_config.enable_opt_vregir) {
         if (rme_3addr(&ins, &n, &nv, &m, &F) != 0) goto done;
     }
 #endif
@@ -10945,14 +11135,16 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
     /* S139: fold the same computation to one definition across blocks before
      * the live ranges are computed, so the allocator prices one value, not
      * one per branch that recomputed it. */
-    if (g_config.enable_opt_gvn && !g_config.enable_opt_3addr) {
+    if (g_config.enable_opt_vregir ||
+        (g_config.enable_opt_gvn && !g_config.enable_opt_3addr)) {
         rme_gvn(&F); rme_gvn_loads(&F);
     }
 #endif
 #if ARKCC_FEATURE_OPT_ADDRKEEP
     /* S138: share repeated address materialisations before the live ranges are
      * computed, so the allocator sees the merged value like any other. */
-    if (g_config.enable_opt_addrkeep && !g_config.enable_opt_3addr) {
+    if (g_config.enable_opt_addrkeep && !g_config.enable_opt_3addr &&
+        !g_config.enable_opt_vregir) {
         int sz = nv > 0 ? nv : 1;
         F.rmop   = (int *)calloc((size_t)sz, sizeof(int));
         F.rmcnt  = (int *)calloc((size_t)sz, sizeof(int));

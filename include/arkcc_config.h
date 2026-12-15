@@ -1098,6 +1098,21 @@
 # endif
 #endif
 
+/* ARKCC_FEATURE_OPT_VREGIR: -fopt-vregir, S168 virtual-register form of
+ * the value-form IR rewrite.  It builds on S167 (rme_3addr) and S139
+ * (rme_gvn) and adds cross-branch hoisting of identical pure computations
+ * to their deepest common dominator plus load CSE in the virtual-register
+ * layer.  S167's retention gates are relaxed for this switch.  Cropped
+ * wherever S167, GVN or SSA emit is cropped. */
+#ifndef ARKCC_FEATURE_OPT_VREGIR
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN || \
+     !ARKCC_FEATURE_OPT_3ADDR || !ARKCC_FEATURE_OPT_GVN || !ARKCC_FEATURE_SSA_EMIT
+#   define ARKCC_FEATURE_OPT_VREGIR 0
+# else
+#   define ARKCC_FEATURE_OPT_VREGIR 1
+# endif
+#endif
+
 /* ARKCC_FEATURE_IPO: --ipo / -flto, whole-program compilation (src/ipo.c).
  *
  * One front end run per input file inside one process, all units' IR

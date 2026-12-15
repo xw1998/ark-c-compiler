@@ -98,6 +98,7 @@ void config_init(void) {
     g_config.enable_opt_coal2    = 0;
     g_config.enable_opt_immreuse = 0;
     g_config.enable_opt_3addr    = 0;
+    g_config.enable_opt_vregir   = 0;
     g_config.enable_opt_spill    = 0;
     g_config.enable_opt_ldhoist  = 0;
     g_config.enable_opt_stackframe = 0;
@@ -584,6 +585,8 @@ void config_apply_args(int argc, char **argv) {
                 g_config.enable_opt_immreuse            = enable;
             else if (ark_streq(name, "opt-3addr") || ark_streq(name, "3addr"))
                 g_config.enable_opt_3addr               = enable;
+            else if (ark_streq(name, "opt-vregir") || ark_streq(name, "vregir"))
+                g_config.enable_opt_vregir              = enable;
             else if (ark_streq(name, "opt-spill") || ark_streq(name, "spill"))
                 g_config.enable_opt_spill               = enable;
             else if (ark_streq(name, "opt-ldhoist") || ark_streq(name, "ldhoist"))
@@ -743,6 +746,7 @@ void config_print(void) {
     ark_log("  opt_coal2=%d\n", g_config.enable_opt_coal2);
     ark_log("  opt_immreuse=%d\n", g_config.enable_opt_immreuse);
     ark_log("  opt_3addr=%d\n", g_config.enable_opt_3addr);
+    ark_log("  opt_vregir=%d\n", g_config.enable_opt_vregir);
     ark_log("  dce_cfg=%d reloc_data=%d reg_top=%d rt_lazy=%d asm_extra=%d\n",
             g_config.enable_dce_cfg, g_config.enable_reloc_data,
             g_config.enable_reg_top, g_config.enable_rt_lazy,
