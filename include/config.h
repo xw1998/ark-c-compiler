@@ -49,6 +49,7 @@ typedef struct {
     int enable_opt_immreuse;        /* -fopt-immreuse: 跨块常量复用（已持有同一立即数/字面量就不再物化，S166） */
     int enable_opt_3addr;           /* -fopt-3addr: 函数级三地址值保留与编号（地址/宽常量跨分支提升+GVN，S167） */
     int enable_opt_vregir;          /* -fopt-vregir: 虚拟寄存器版值形态 IR 重写（3addr + 跨分支纯计算提升 + GVN/装载 CSE，S168） */
+    int enable_opt_fullir;          /* -fopt-fullir: 全量值形态 IR 重写（IRQ 函数 + 间接调用 BLX r12，S169） */
     int enable_opt_spill;           /* -fopt-spill: 删跨块的栈往返（各臂 PUSH、汇合点 POP 的同一寄存器） */
     int enable_opt_ldhoist;         /* -fopt-ldhoist: 同一地址的重复装载提升到专用寄存器（S12-1） */
     int enable_opt_stackframe;      /* -fopt-stackframe: 删帧基址 MOV r6,sp/MOV sp,r6，改走 sp（S13） */

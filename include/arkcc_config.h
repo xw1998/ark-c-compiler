@@ -1113,6 +1113,22 @@
 # endif
 #endif
 
+/* ARKCC_FEATURE_OPT_FULLIR: -fopt-fullir, S169 full-coverage value-form IR
+ * rewrite.  It lifts the two admission gates that kept whole functions on the
+ * stack machine: interrupt handlers (is_irq) and indirect calls (the callee
+ * arrives as args[0], is parked in r12, the Thumb bit is or'd in and the call
+ * is BLX r12; an indirect *void* call still leaves one word on the IR stack
+ * because irgen emits an IR_POP after it, matching the stack machine).  The
+ * rewrite still runs through the same global linear-scan allocator
+ * (rme_alloc).  Cropped wherever the value-form emitter is cropped. */
+#ifndef ARKCC_FEATURE_OPT_FULLIR
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_SSA_EMIT
+#   define ARKCC_FEATURE_OPT_FULLIR 0
+# else
+#   define ARKCC_FEATURE_OPT_FULLIR 1
+# endif
+#endif
+
 /* ARKCC_FEATURE_IPO: --ipo / -flto, whole-program compilation (src/ipo.c).
  *
  * One front end run per input file inside one process, all units' IR

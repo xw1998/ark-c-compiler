@@ -464,7 +464,30 @@ S139 `rme_gvn`/`rme_gvn_loads` 在 `vregir || (gvn && !3addr)` 时调用（**装
 → **默认关**（`-fopt-vregir` opt-in，`ARKCC_FEATURE_OPT_VREGIR` 可裁，编进 0 时按名拒绝 `C3900U`）。
 差分执行 4 触发夹具 74→71/87→84/76→73/71→70（`pure_hoist` 验证 `r3_gvn_hoist`）+ 1 拒绝夹具逐字节同。
 `OFF IS OFF` 逐字节成立。**仍未超过 armcc**：全 7 开关 6,677 / 5,625 = 1.187×（还多 1,052 条），
-推荐管线 7,000 / 5,625 = 1.244×。见 `docs/VREGIR.md`。
+推荐管线 7,000 / 5,625 = 1.244×。
+
+### S169：S8b 值形态 IR 全量覆盖（`-fopt-fullir`）——Best 15 臂净省 **222 条（−3.20%）**，**首次以 222 条过 200 门槛**；推荐管线 7,172 → 6,971（−201）；仍未追上 armcc
+
+S168 的值形态三地址 RMIR 仍把三类函数整函数拒回栈机（IRQ、间接调用、64 位）。本轮 `-fopt-fullir`
+在同一 RMIR + 全局线性扫描分配器（`rme_alloc`）链路上全部放行：`is_irq` 函数按 `EXC_RETURN`
+路径放行；间接调用把 callee 作 `args[0]`（停 r12、Thumb 位置 1、`BLX r12`，void 间接调用保留
+一字占位）；64 位值用**两个 32 位 vreg 对（lo,hi）**表示——`IR_GETARG` width 8 用 `aapcs_assign`
+重算 AAPCS 寄存器配对（偶数对齐；aux 低 8 位是 word-slot key 不是 arg_idx）+ 两条 `RM_PARAM`，
+`IR_PUSH_VAR`/`IR_STORE` w8 压/清一对槽（STORE 整对拒绝），`IR_CALL` 按 argmask 以 `rm_call_words`
+/`rm_call_home` 数 2/1 字并给 home 表，`IR_64BINARY` 常量 `SHR` 由 `rm_const_eval` 求移位量后
+分解为 32 位 `LSR/SHL/ORR/ASR` 序列（`k=32` 特化）；容量乘数门控 8×。**64 位边界**：只支持常量
+SHR，不支持其它 64 位运算/返回值、float/double、w8 store、w>8。
+实测 95 TU / **Best 15 臂：6,937 → 6,715（−222，−3.20%），字节 276,870 → 269,958**；9 单元变化
+（`hal_flash` −94、`dma` −83、`hal_gpio` −13、`exti` −9、`stm32f4xx_it` −8、`cortex`/`pwr`/`rcc`
+各 −5、`main` 条数同 88 文本变），无增长，86 单元逐字节同；flash 三函数 64 位收益
+`HAL_FLASH_Program` 66→53、`HAL_FLASH_Program_IT` 51→39、`FLASH_Program_DoubleWord` 44→17；
+与 `vregir+3addr+keep+coal2+immreuse` 叠加 6,677 → **6,443（−234）**；**12 旗标推荐管线
+7,172 → 6,971（−201，过 200 门槛）**，再叠 `-fopt-vregir` 7,000 → 6,781（−219）；开关默认关
+（`-fopt-fullir` opt-in，`ARKCC_FEATURE_OPT_FULLIR` 可裁，编进 0 时按名拒绝 `C3900U`），
+`OFF IS OFF` 逐字节成立。差分执行 5 触发夹具 285→269/219→200/87→82/87→85/59→58（64 位右移、
+64 位传参、间接调用、void 间接调用、IRQ 函数）+ 1 拒绝夹具逐字节同。**仍未超过 armcc**：
+全 8 开关 6,443 / 5,625 = 1.145×（还多 818 条），推荐管线 6,971 / 5,625 = 1.239×。
+见 `docs/FULLIR.md`。
 
 ## 5. 板端欠账（`docs/BOARD_VALIDATION.md` §8，仍然成立）
 

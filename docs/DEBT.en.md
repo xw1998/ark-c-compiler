@@ -588,7 +588,36 @@ increment **-11**.  **12-switch recommended pipeline 7,172 → 7,000 (-172), onl
 Differential execution: 4 firing fixtures 74→71/87→84/76→73/71→70 (`pure_hoist` proves
 `r3_gvn_hoist`) + 1 declining fixture byte-identical.  `OFF IS OFF` holds byte-for-byte.
 **armcc is still not beaten**: all 7 switches 6,677 / 5,625 = 1.187x (+1,052), recommended
-pipeline 7,000 / 5,625 = 1.244x.  See `docs/VREGIR.en.md`.
+pipeline 7,000 / 5,625 = 1.244x.
+
+### S169: full-coverage value-form IR rewrite (`-fopt-fullir`) — Best 15 arm net **-222 instructions (-3.20%)**, **first Best 15 result to clear the 200 bar with 222**; recommended pipeline 7,172 → 6,971 (-201); still short of armcc
+
+S168's value-form three-address RMIR still refused three function classes whole (IRQ,
+indirect calls, 64-bit).  `-fopt-fullir` admits all of them on the same RMIR + global
+linear-scan allocator (`rme_alloc`) pipeline: `is_irq` functions via their `EXC_RETURN`
+path; indirect calls carry the callee as `args[0]` (parked in r12, Thumb bit set,
+`BLX r12`; void indirect calls keep a one-word placeholder); 64-bit values become **pairs
+of 32-bit vregs (lo, hi)** — `IR_GETARG` width 8 recomputes the AAPCS pairing with
+`aapcs_assign` (even alignment; aux low 8 bits are a word-slot key, not arg_idx) + two
+`RM_PARAM`; `IR_PUSH_VAR`/`IR_STORE` w8 push/clear a word pair (STORE refuses the pair);
+`IR_CALL` counts 2/1 words from the argmask via `rm_call_words`/`rm_call_home`; `IR_64BINARY`
+constant `SHR` evaluates the shift amount with `rm_const_eval` and decomposes into 32-bit
+`LSR/SHL/ORR/ASR` sequences (`k=32` special-cased); capacity multiplier gated 8x.
+**64-bit boundaries**: constant SHR only; no other 64-bit ops/returns, no float/double, no
+w8 store, no w>8.
+Measured on 95 TU / **Best 15 arm: 6,937 → 6,715 (-222, -3.20%), bytes 276,870 → 269,958**;
+9 units change (`hal_flash` -94, `dma` -83, `hal_gpio` -13, `exti` -9, `stm32f4xx_it` -8,
+`cortex`/`pwr`/`rcc` -5 each, `main` same count 88 with text change), none grows, 86 units
+byte-identical; flash 64-bit functions `HAL_FLASH_Program` 66→53, `HAL_FLASH_Program_IT`
+51→39, `FLASH_Program_DoubleWord` 44→17; stacked with `vregir+3addr+keep+coal2+immreuse`
+6,677 → **6,443 (-234)**; **12-switch recommended pipeline 7,172 → 6,971 (-201, clears the
+200 bar)**, plus `-fopt-vregir` 7,000 → 6,781 (-219); switch default off (`-fopt-fullir`
+opt-in, `ARKCC_FEATURE_OPT_FULLIR` croppable, refused by name as `C3900U` when compiled out),
+`OFF IS OFF` holds byte-for-byte.  Differential execution: 5 firing fixtures
+285→269/219→200/87→82/87→85/59→58 (64-bit shift, 64-bit argument, indirect call, void
+indirect call, IRQ function) + 1 declining fixture byte-identical.  **armcc is still not
+beaten**: all 8 switches 6,443 / 5,625 = 1.145x (+818), recommended pipeline 6,971 / 5,625
+= 1.239x.  See `docs/FULLIR.en.md`.
 
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 

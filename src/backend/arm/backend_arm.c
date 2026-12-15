@@ -5143,6 +5143,155 @@ static int rm_put(RInst *ins, int *n, int max, int op, int defs_dst, int dst,
     return 0;
 }
 
+/* S169 (-fopt-fullir): 64-bit values are carried as pairs of 32-bit vregs
+ * (low, high).  These helpers decode the ABI and the constant shift counts
+ * the value-form IR needs. */
+static int aapcs_assign(const int *sizes, const int *aligns, int n,
+                        int ncrn_start, int *reg, int *soff);
+
+/* Number of argument words a call pushes, from IR_CALL's argmask.  Returns
+ * -1 when the call has a float/double argument or an argbytes side table. */
+static int rm_call_words(const IrInst *I, int nreal) {
+    int k, nw = 0;
+    if (I->aux2 != 0) return -1;
+    if (nreal < 0 || nreal > 16) return -1;
+    for (k = 0; k < nreal; k++) {
+        unsigned m = (unsigned)I->aux;
+        if (m & (1u << (2 * k))) return -1;
+        nw += ((m >> (2 * k + 1)) & 1u) ? 2 : 1;
+    }
+    return nw;
+}
+
+/* Home core register of each word of a call's real arguments (r0-r3 only;
+ * stack-passing calls are refused).  Returns 0 when the call does not fit
+ * the four argument registers. */
+static int rm_call_home(int argmask, int nwords, int *home) {
+    unsigned m = (unsigned)argmask;
+    int w = 0, ncrn = 0, k;
+    if (nwords < 0 || nwords > 4) return 0;
+    for (k = 0; ; k++) {
+        int two;
+        if (w >= nwords) break;
+        if (k >= 16) return 0;
+        if (m & (1u << (2 * k))) return 0;
+        two = (int)((m >> (2 * k + 1)) & 1u);
+        if (two) {
+            if (w + 1 >= nwords) return 0;
+            if (ncrn < 4 && (ncrn & 1)) ncrn++;
+            if (ncrn > 2) return 0;
+            home[w] = ncrn;
+            home[w + 1] = ncrn + 1;
+            ncrn += 2;
+            w += 2;
+        } else {
+            if (ncrn >= 4) return 0;
+            home[w] = ncrn++;
+            w++;
+        }
+    }
+    return 1;
+}
+
+static int rm_ashr32(int a, unsigned c) {
+    if (c == 0) return a;
+    if (c >= 32) return a < 0 ? -1 : 0;
+    if (a >= 0) return (int)((unsigned)a >> c);
+    return (int)(~((~(unsigned)a) >> c));
+}
+
+/* Evaluate one RMIR value to a 32-bit constant, when it is built only from
+ * constants, arithmetic and pure unary ops. */
+static int rm_const_eval(const RInst *ins, int n, int v, int *out, int depth) {
+    int i;
+    if (v < 0 || depth > 12) return 0;
+    for (i = n - 1; i >= 0; i--) {
+        const RInst *r = &ins[i];
+        if (!r->defs_dst || r->dst != v) continue;
+        if (r->op == RM_MOVI) { *out = (int)r->val; return 1; }
+        if (r->op == RM_ALU1) {
+            int a;
+            if (!rm_const_eval(ins, n, r->src[0], &a, depth + 1)) return 0;
+            switch (r->aux & ~0x100) {
+            case (int)TOK_MINUS: *out = (int)(-(unsigned)a); return 1;
+            case (int)TOK_BNOT:  *out = (int)(~(unsigned)a); return 1;
+            case (int)TOK_NOT:   *out = (a == 0) ? 1 : 0; return 1;
+            default: return 0;
+            }
+        }
+        if (r->op == RM_ALU) {
+            int a, c, op;
+            unsigned ua, uc;
+            unsigned uns;
+            if (!rm_const_eval(ins, n, r->src[0], &a, depth + 1)) return 0;
+            if (!rm_const_eval(ins, n, r->src[1], &c, depth + 1)) return 0;
+            op = r->aux & ~0x100;
+            uns = (unsigned)r->aux & 0x100u;
+            ua = (unsigned)a; uc = (unsigned)c;
+            switch (op) {
+            case (int)TOK_PLUS:  *out = (int)(ua + uc); return 1;
+            case (int)TOK_MINUS: *out = (int)(ua - uc); return 1;
+            case (int)TOK_MUL:   *out = (int)(ua * uc); return 1;
+            case (int)TOK_BAND:  *out = (int)(ua & uc); return 1;
+            case (int)TOK_BOR:   *out = (int)(ua | uc); return 1;
+            case (int)TOK_BXOR:  *out = (int)(ua ^ uc); return 1;
+            case (int)TOK_SHL:   if (uc < 32) { *out = (int)(ua << uc); return 1; } return 0;
+            case (int)TOK_SHR:
+                if (uc < 32) {
+                    *out = uns ? (int)(ua >> uc) : rm_ashr32(a, uc);
+                    return 1;
+                }
+                return 0;
+            case (int)TOK_EQ: *out = (ua == uc); return 1;
+            case (int)TOK_NE: *out = (ua != uc); return 1;
+            case (int)TOK_LT: *out = uns ? (ua < uc) : (a < c); return 1;
+            case (int)TOK_GT: *out = uns ? (ua > uc) : (a > c); return 1;
+            case (int)TOK_LE: *out = uns ? (ua <= uc) : (a <= c); return 1;
+            case (int)TOK_GE: *out = uns ? (ua >= uc) : (a >= c); return 1;
+            default: return 0;
+            }
+        }
+        return 0;
+    }
+    return 0;
+}
+
+/* The AAPCS register / stack offset of a 64-bit GETARG's two words, recomputed
+ * from the parameter types exactly like the stack machine's aapcs_map. */
+static int rm_getarg_aren(const IrFunc *f, int arg_idx,
+                          int *reg_lo, int *reg_hi, int *soff_lo, int *soff_hi) {
+    int psz[64], pal[64], map[64], soff[64];
+    int pj, n, is_sret = 0;
+    Type *rt = f->ret_type;
+    if (rt && (rt->kind == TYPE_STRUCT || rt->kind == TYPE_UNION) &&
+        type_size(rt) > 8) is_sret = 1;
+    n = f->param_count < 64 ? f->param_count : 64;
+    for (pj = 0; pj < 64; pj++) { psz[pj] = 4; pal[pj] = 4; map[pj] = -1; soff[pj] = -1; }
+    for (pj = 0; pj < n; pj++) {
+        Type *pt = (f->param_types && pj < f->param_count) ? f->param_types[pj] : 0;
+        int sz = pt ? type_size(pt) : 4;
+        int al = pt ? type_align(pt) : 4;
+        if (sz <= 0) sz = 4;
+        if (pt && (pt->kind == TYPE_STRUCT || pt->kind == TYPE_UNION) && sz > 8) {
+            sz = 4; al = 4;
+        }
+        if (pt && ARK_IS_CX(pt) && sz > 8) { sz = 4; al = 4; }
+        psz[pj] = sz;
+        pal[pj] = al;
+    }
+    aapcs_assign(psz, pal, n, is_sret ? 1 : 0, map, soff);
+    if (arg_idx < 0 || arg_idx >= 64) {
+        *reg_lo = *reg_hi = -1;
+        *soff_lo = *soff_hi = -1;
+        return -1;
+    }
+    *reg_lo = map[arg_idx];
+    *soff_lo = soff[arg_idx];
+    if (arg_idx + 1 < 64) { *reg_hi = map[arg_idx + 1]; *soff_hi = soff[arg_idx + 1]; }
+    else { *reg_hi = -1; *soff_hi = -1; }
+    return 0;
+}
+
 /* S57: the join plan.
  *
  * alpha-1 refuses a block whose value stack disagrees with the stack its first
@@ -5200,7 +5349,7 @@ static void rm_plan_free(RmPhiPlan *p) {
  * `-1 - slot` (equal whenever the slot is, which is what keeps a slot re-read
  * phi-free).  Returns -1 for an instruction family the translation refuses
  * anyway; the emit pass then reports the real reason. */
-static int rm_plan_step(const IrInst *I, int idx, int *stk, int *d,
+static int rm_plan_step(const IrInst *I, int idx, int ncode, int *stk, int *d,
                         int *slot, int nsl, const unsigned char *sok) {
     int a;
     switch (I->op) {
@@ -5215,6 +5364,18 @@ static int rm_plan_step(const IrInst *I, int idx, int *stk, int *d,
         break;
     case IR_PUSH_VAR: {
         int si = (int)(I->val >> 2);
+        if (g_config.enable_opt_fullir && (I->aux & 0xFF) == 8) {
+            if (*d + 2 > RMIR_MAX_STK) return -1;
+            if (nsl > 0 && si >= 0 && si + 1 < nsl && sok != 0 &&
+                sok[si] && sok[si + 1] && slot[si] > 0 && slot[si + 1] > 0) {
+                stk[(*d)++] = slot[si];
+                stk[(*d)++] = slot[si + 1];
+                break;
+            }
+            stk[(*d)++] = -1 - si;
+            stk[(*d)++] = -1 - (si + 1);
+            break;
+        }
         if (*d >= RMIR_MAX_STK) return -1;
         /* the value form: a promoted, non-volatile cell the block map
          * already holds needs no memory read at all.  S88 admits a cell of
@@ -5247,6 +5408,13 @@ static int rm_plan_step(const IrInst *I, int idx, int *stk, int *d,
             int si = (int)(I->val >> 2);
             int sw = I->aux & ~IR_AUX_VOLATILE;
             if (sw == 0) sw = 4;
+            if (g_config.enable_opt_fullir && sw == 8) {
+                if (*d < 2) return -1;
+                if (si >= 0 && si < nsl) slot[si] = 0;
+                if (si >= 0 && si + 1 < nsl) slot[si + 1] = 0;
+                *d -= 2;
+                break;
+            }
             if (si >= 0 && si < nsl) {
                 if (sw <= 4 && sok != 0 && sok[si] &&
                     !(I->aux & (IR_AUX_VOLATILE | IR_AUX_COMPLEX)))
@@ -5285,23 +5453,57 @@ static int rm_plan_step(const IrInst *I, int idx, int *stk, int *d,
         break;
     case IR_CALL: {
         int n = (int)(I->val & 0x1FFFFFFF);
+        int ind = (g_config.enable_opt_fullir && I->name != 0 &&
+                   I->name[0] == '?');
+        if (g_config.enable_opt_fullir) {
+            int nreal = ind ? n - 1 : n;
+            int cw = rm_call_words(I, nreal);
+            if (cw < 0) return -1;
+            n = cw + (ind ? 1 : 0);
+        }
         if (*d < n) return -1;
         *d -= n;
-        if (!((I->val >> 33) & 1)) {
+        /* S169: an indirect call always leaves a word on the IR stack, even a
+         * void one -- see ark_rmir_build's IR_CALL for why. */
+        if (!((I->val >> 33) & 1) || ind) {
             if (*d >= RMIR_MAX_STK) return -1;
             stk[(*d)++] = idx + 1;
         }
         break;
     }
-    case IR_GETARG:
-        if ((I->aux >> 8) >= 8) return -1;
+    case IR_GETARG: {
+        int aw = (int)((I->aux >> 8) & 0xFFFFFF);
+        if (g_config.enable_opt_fullir && aw == 8) {
+            int si = (int)(I->val >> 2);
+            if (*d + 2 > RMIR_MAX_STK) return -1;
+            if (nsl > 0 && I->val >= 0 && si >= 0 && si + 1 < nsl &&
+                sok != 0 && sok[si] && sok[si + 1]) {
+                slot[si] = idx + 1;
+                slot[si + 1] = idx + 1 + ncode;
+            }
+            stk[(*d)++] = idx + 1;
+            stk[(*d)++] = idx + 1 + ncode;
+            break;
+        }
+        if (aw >= 8) return -1;
         if (*d >= RMIR_MAX_STK) return -1;
-        if (nsl > 0 && ((I->aux >> 8) & 0xFFFFFF) == 4) {
+        if (nsl > 0 && aw == 4) {
             int si = (int)(I->val >> 2);
             if (I->val >= 0 && si >= 0 && si < nsl && sok != 0 && sok[si])
                 slot[si] = idx + 1;
         }
         stk[(*d)++] = idx + 1;
+        break;
+    }
+    case IR_CDECL64:
+        if (!g_config.enable_opt_fullir) return -1;
+        break;
+    case IR_64BINARY:
+        if (!g_config.enable_opt_fullir) return -1;
+        if (*d < 4) return -1;
+        *d -= 2;
+        stk[*d - 2] = idx + 1;
+        stk[*d - 1] = idx + 1 + ncode;
         break;
     case IR_RETURN:
         *d = 0;
@@ -5368,6 +5570,35 @@ static unsigned char *ark_rmir_slot_ok(const IrFunc *f, int ns,
          * "unknown"; a word is exactly what they are.  Registered before
          * the change in docs/EXPR_MODEL.md S80. */
         if (w == 0) w = 4;
+        if (w == 8 && g_config.enable_opt_fullir) {
+            int c, badaux;
+            if (I->op == IR_STORE) {
+                sok[s] = 1; if (!why[s]) why[s] = 2;
+                if (s + 1 < ns) { sok[s + 1] = 1; if (!why[s + 1]) why[s + 1] = 2; }
+                continue;
+            }
+            badaux = (I->op == IR_GETARG) ? (I->aux & (IR_AUX_VOLATILE | IR_AUX_SLOT64))
+                   : (I->aux & (IR_AUX_VOLATILE | IR_AUX_COMPLEX | IR_AUX_SLOT64));
+            if (s + 1 >= ns || badaux) {
+                sok[s] = 1;
+                if (!why[s]) why[s] = (badaux & IR_AUX_VOLATILE) ? 4 :
+                                      ((badaux & (IR_AUX_COMPLEX | IR_AUX_SLOT64)) ? 5 : 2);
+                if (s + 1 < ns) { sok[s + 1] = 1; if (!why[s + 1]) why[s + 1] = why[s]; }
+                continue;
+            }
+            for (c = s; c <= s + 1; c++) {
+                if (seenw[c] && sw[c] != 4) { sok[c] = 1; if (!why[c]) why[c] = 3; }
+                seenw[c] = 1; sw[c] = 4;
+                if (I->op == IR_PUSH_VAR) {
+                    int u = (I->aux & 0x100) ? 1 : 0;
+                    if (seenuns[c] && suns[c] != (unsigned char)u) {
+                        sok[c] = 1; if (!why[c]) why[c] = 6;
+                    }
+                    seenuns[c] = 1; suns[c] = (unsigned char)u;
+                }
+            }
+            continue;
+        }
         if (w != 1 && w != 2 && w != 4) { sok[s] = 1; if (!why[s]) why[s] = 2; }
         if (I->aux & (IR_AUX_VOLATILE | IR_AUX_COMPLEX | IR_AUX_SLOT64)) {
             sok[s] = 1;
@@ -5457,8 +5688,8 @@ static int ark_rmir_plan(const IrFunc *f, const MirFunc *m, RmPhiPlan *p,
                 memcpy(slot, p->sent + (size_t)blk * p->ns,
                        (size_t)p->ns * sizeof(int));
             for (k = B->start; k < B->end && rc == 0; k++)
-                if (rm_plan_step(&f->code[k], k, stk, &d, slot, p->ns,
-                                 p->sok) != 0) {
+                if (rm_plan_step(&f->code[k], k, (int)f->code_count, stk, &d, slot,
+                                 p->ns, p->sok) != 0) {
                     const char *jd3 = getenv("ARKCC_RMIR_JOINDBG");
                     if (jd3 && *jd3 && *jd3 != '0')
                         fprintf(stderr, "rmir-planstep %s: blk=%d op=%s\n",
@@ -5890,7 +6121,28 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
                     int w = I->aux & 0xFF;
                     int slot, si;
                     if (I->aux & IR_AUX_COMPLEX) { rc = RM_R_FLOAT; break; }
-                    if (w >= 8) { rc = RM_R_64; break; }
+                    if (w >= 8) {
+                        if (!g_config.enable_opt_fullir || w != 8) { rc = RM_R_64; break; }
+                        si = (int)(I->val >> 2);
+                        if (d + 2 > RMIR_MAX_STK) { rc = RM_R_STACK; break; }
+                        if (val && si >= 0 && si + 1 < nsv && plan->sok[si] &&
+                            plan->sok[si + 1] && cur[si] >= 0 && cur[si + 1] >= 0) {
+                            stk[d++] = cur[si];
+                            stk[d++] = cur[si + 1];
+                            g_val_read++;
+                            break;
+                        }
+                        slot = -1 - si;
+                        if (rm_put(ins, &n, max, RM_LOAD, 1, slot, 0, 0,
+                                   I->val, 0, (I->aux & ~0xFF) | 4,
+                                   I->line, b) != 0) { rc = RM_R_ROOM; break; }
+                        if (rm_put(ins, &n, max, RM_LOAD, 1, slot - 1, 0, 0,
+                                   I->val + 4, 0, (I->aux & ~0xFF) | 4,
+                                   I->line, b) != 0) { rc = RM_R_ROOM; break; }
+                        stk[d++] = slot;
+                        stk[d++] = slot - 1;
+                        break;
+                    }
                     slot = -1 - (int)(I->val >> 2);
                     si = (int)(I->val >> 2);
                     if (val && si >= 0 && si < nsv && plan->sok[si] &&
@@ -6169,8 +6421,42 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
                                I->val, 0, I->aux, I->line, b) != 0) rc = RM_R_ROOM;
                     break;
 
-                case IR_GETARG:
-                    if ((I->aux >> 8) >= 8) { rc = RM_R_64; break; }
+                case IR_GETARG: {
+                    int aw = (int)((I->aux >> 8) & 0xFFFFFF);
+                    if (aw >= 8) {
+                        int arg_idx, rlo, rhi, slo, shi, flo, fhi, si, alo, ahi;
+                        if (!g_config.enable_opt_fullir || aw != 8) { rc = RM_R_64; break; }
+                        arg_idx = (int)(I->aux & 0xFF);
+                        rm_getarg_aren(f, arg_idx, &rlo, &rhi, &slo, &shi);
+                        if ((rlo < 0 && slo < 0) || (rhi < 0 && shi < 0)) { rc = RM_R_64; break; }
+                        alo = (rlo >= 0) ? rlo : (4 + slo / 4);
+                        ahi = (rhi >= 0) ? rhi : (4 + shi / 4);
+                        flo = nv++;
+                        fhi = nv++;
+                        if (rm_put(ins, &n, max, val ? RM_PARAM : RM_GETARG, 1,
+                                   flo, 0, 0, I->val, 0,
+                                   (4 << 8) | (alo & 0xFF), I->line, b) != 0) {
+                            rc = RM_R_ROOM; break;
+                        }
+                        if (rm_put(ins, &n, max, val ? RM_PARAM : RM_GETARG, 1,
+                                   fhi, 0, 0, I->val + 4, 0,
+                                   (4 << 8) | (ahi & 0xFF), I->line, b) != 0) {
+                            rc = RM_R_ROOM; break;
+                        }
+                        if (val) g_val_param += 2;
+                        si = (int)(I->val >> 2);
+                        if ((ssa || val) && cur != 0 &&
+                            I->val >= 0 && si >= 0 && si + 1 < ns &&
+                            (!val || (si + 1 < nsv && plan->sok[si] &&
+                                      plan->sok[si + 1]))) {
+                            cur[si] = flo;
+                            cur[si + 1] = fhi;
+                        }
+                        if (d + 2 > RMIR_MAX_STK) { rc = RM_R_STACK; break; }
+                        stk[d++] = flo;
+                        stk[d++] = fhi;
+                        break;
+                    }
                     fresh = nv++;
                     if (rm_put(ins, &n, max, val ? RM_PARAM : RM_GETARG, 1,
                                fresh, 0, 0, I->val, 0, I->aux, I->line,
@@ -6183,24 +6469,22 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
                      * other width is two words or a pointer to a struct and
                      * is refused above or left to memory. */
                     if ((ssa || val) && cur != 0 &&
-                        (((I->aux >> 8) & 0xFFFFFF) == 4 ||
-                         (val && (int)((I->aux >> 8) & 0xFFFFFF) <= 4))) {
+                        (aw == 4 || (val && aw <= 4))) {
                         int si = (int)(I->val >> 2);
                         if (I->val >= 0 && si >= 0 && si < ns &&
                             (!val || (si < nsv && plan->sok[si])))
-                            /* S88: the incoming register already holds the
-                             * cell's value in the shape a load of it would
-                             * produce (AAPCS extends a narrow argument), so a
-                             * narrow parameter starts life as this value too
-                             * and needs no narrowing instruction of its own. */
                             cur[si] = fresh;
                     }
                     if (d >= RMIR_MAX_STK) { rc = RM_R_STACK; break; }
                     stk[d++] = fresh;
                     break;
+                }
 
                 case IR_CALL: {
                     int na = (int)(I->val & 0x1FFFFFFF);
+                    int ind = (g_config.enable_opt_fullir && I->name != 0 &&
+                               I->name[0] == '?');
+                    int total = na;
                     int *av;
                     if (ssa && cur != 0 && anyaddr && !val) {
                         int z;    /* the callee may write any slot whose
@@ -6214,18 +6498,51 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
                     if ((I->val >> 32) & 1) { rc = RM_R_64; break; }
                     if ((I->val >> 34) & 3) { rc = RM_R_FLOAT; break; }
                     if ((I->val >> 36) & 1) { rc = RM_R_OP; break; }
-                    if (na < 0 || d < na) { rc = RM_R_STACK; break; }
-                    av = (int *)mem_pool_alloc((na > 0 ? na : 1) * (int)sizeof(int));
+                    if (g_config.enable_opt_fullir) {
+                        int nreal = ind ? na - 1 : na;
+                        int cw = rm_call_words(I, nreal);
+                        if (cw < 0 || nreal < 0) { rc = RM_R_64; break; }
+                        total = cw + (ind ? 1 : 0);
+                    }
+                    if (total < 0 || d < total) { rc = RM_R_STACK; break; }
+                    av = (int *)mem_pool_alloc((total > 0 ? total : 1) * (int)sizeof(int));
                     if (av == 0) { rc = RM_R_ROOM; break; }
-                    for (a = 0; a < na; a++) av[a] = stk[d - 1 - a];
-                    d -= na;
+                    if (g_config.enable_opt_fullir) {
+                        int pos = 0, tbase = d - 1 - ind, pre = 0, kk;
+                        int nreal = ind ? na - 1 : na;
+                        if (ind) av[pos++] = stk[d - 1];
+                        for (kk = 0; kk < nreal; kk++) {
+                            int w2 = ((unsigned)I->aux >> (2 * kk + 1)) & 1 ? 2 : 1;
+                            if (w2 == 2) {
+                                av[pos++] = stk[tbase - (pre + 1)];
+                                av[pos++] = stk[tbase - pre];
+                                pre += 2;
+                            } else {
+                                av[pos++] = stk[tbase - pre];
+                                pre += 1;
+                            }
+                        }
+                    } else {
+                        for (a = 0; a < na; a++) av[a] = stk[d - 1 - a];
+                    }
+                    d -= total;
                     if (rm_put(ins, &n, max, RM_CALL, 0, -1, 0, 0,
-                               I->val, I->name, 0, I->line, b) != 0) {
+                               I->val, I->name,
+                               g_config.enable_opt_fullir ? I->aux : 0,
+                               I->line, b) != 0) {
                         rc = RM_R_ROOM; break;
                     }
                     ins[n - 1].args = av;
-                    ins[n - 1].nargs = na;
-                    if (!((I->val >> 33) & 1)) {      /* not void */
+                    ins[n - 1].nargs = total;
+                    /* S169: an indirect call always leaves a word on the IR
+                     * stack, even a void one -- irgen emits an IR_POP after
+                     * it because the stack-machine emitter pushes r0 without
+                     * looking at the return type (it has no name table for the
+                     * callee).  The value form has to agree on the height or
+                     * the pop underflows.  The pushed value is dead, so the
+                     * allocator gives it no register and the emitter writes
+                     * nothing for it. */
+                    if (!((I->val >> 33) & 1) || ind) {      /* not void (see above) */
                         fresh = nv++;
                         ins[n - 1].defs_dst = 1;
                         ins[n - 1].dst = fresh;
@@ -6241,13 +6558,100 @@ static int ark_rmir_build(const IrFunc *f, const MirFunc *m, RInst *ins,
                     d = 0;
                     break;
 
+                case IR_CDECL64:
+                    if (!g_config.enable_opt_fullir) { rc = RM_R_64; break; }
+                    break;
+                case IR_64BINARY: {
+                    int is_uns = (I->aux & 0x100) != 0;
+                    int op = I->aux & ~0x100;
+                    int ksh = 0, bh = 0, alo, ahi, rlo, rhi;
+                    if (!g_config.enable_opt_fullir || op != (int)TOK_SHR || d < 4) {
+                        rc = RM_R_64; break;
+                    }
+                    if (!rm_const_eval(ins, n, stk[d - 2], &ksh, 0) ||
+                        !rm_const_eval(ins, n, stk[d - 1], &bh, 0) ||
+                        bh != 0 || ksh < 0 || ksh > 63) {
+                        rc = RM_R_64; break;
+                    }
+                    alo = stk[d - 4];
+                    ahi = stk[d - 3];
+                    rlo = alo; rhi = ahi;
+                    if (ksh == 0) {
+                        /* no instructions */
+                    } else if (ksh == 32) {
+                        int c31;
+                        rlo = ahi;
+                        if (is_uns) {
+                            rhi = nv++;
+                            if (rm_put(ins, &n, max, RM_MOVI, 1, rhi, 0, 0,
+                                       0, 0, 0, I->line, b) != 0) { rc = RM_R_ROOM; break; }
+                        } else {
+                            c31 = nv++;
+                            if (rm_put(ins, &n, max, RM_MOVI, 1, c31, 0, 0,
+                                       31, 0, 0, I->line, b) != 0) { rc = RM_R_ROOM; break; }
+                            rhi = nv++;
+                            if (rm_put(ins, &n, max, RM_ALU, 1, rhi, ahi, c31,
+                                       0, 0, (int)TOK_SHR, I->line, b) != 0) { rc = RM_R_ROOM; break; }
+                        }
+                    } else if (ksh < 32) {
+                        int c1, t1, c2, t2, lo, c3, hi;
+                        c1 = nv++;
+                        if (rm_put(ins, &n, max, RM_MOVI, 1, c1, 0, 0,
+                                   ksh, 0, 0, I->line, b) != 0) { rc = RM_R_ROOM; break; }
+                        t1 = nv++;
+                        if (rm_put(ins, &n, max, RM_ALU, 1, t1, alo, c1,
+                                   0, 0, (int)TOK_SHR | 0x100, I->line, b) != 0) { rc = RM_R_ROOM; break; }
+                        c2 = nv++;
+                        if (rm_put(ins, &n, max, RM_MOVI, 1, c2, 0, 0,
+                                   32 - ksh, 0, 0, I->line, b) != 0) { rc = RM_R_ROOM; break; }
+                        t2 = nv++;
+                        if (rm_put(ins, &n, max, RM_ALU, 1, t2, ahi, c2,
+                                   0, 0, (int)TOK_SHL, I->line, b) != 0) { rc = RM_R_ROOM; break; }
+                        lo = nv++;
+                        if (rm_put(ins, &n, max, RM_ALU, 1, lo, t1, t2,
+                                   0, 0, (int)TOK_BOR, I->line, b) != 0) { rc = RM_R_ROOM; break; }
+                        c3 = nv++;
+                        if (rm_put(ins, &n, max, RM_MOVI, 1, c3, 0, 0,
+                                   ksh, 0, 0, I->line, b) != 0) { rc = RM_R_ROOM; break; }
+                        hi = nv++;
+                        if (rm_put(ins, &n, max, RM_ALU, 1, hi, ahi, c3,
+                                   0, 0, (int)TOK_SHR | (is_uns ? 0x100 : 0),
+                                   I->line, b) != 0) { rc = RM_R_ROOM; break; }
+                        rlo = lo; rhi = hi;
+                    } else {
+                        int sk = ksh - 32, ck;
+                        ck = nv++;
+                        if (rm_put(ins, &n, max, RM_MOVI, 1, ck, 0, 0,
+                                   sk, 0, 0, I->line, b) != 0) { rc = RM_R_ROOM; break; }
+                        rlo = nv++;
+                        if (rm_put(ins, &n, max, RM_ALU, 1, rlo, ahi, ck,
+                                   0, 0, (int)TOK_SHR | (is_uns ? 0x100 : 0),
+                                   I->line, b) != 0) { rc = RM_R_ROOM; break; }
+                        if (is_uns) {
+                            rhi = nv++;
+                            if (rm_put(ins, &n, max, RM_MOVI, 1, rhi, 0, 0,
+                                       0, 0, 0, I->line, b) != 0) { rc = RM_R_ROOM; break; }
+                        } else {
+                            int c31 = nv++;
+                            if (rm_put(ins, &n, max, RM_MOVI, 1, c31, 0, 0,
+                                       31, 0, 0, I->line, b) != 0) { rc = RM_R_ROOM; break; }
+                            rhi = nv++;
+                            if (rm_put(ins, &n, max, RM_ALU, 1, rhi, ahi, c31,
+                                       0, 0, (int)TOK_SHR, I->line, b) != 0) { rc = RM_R_ROOM; break; }
+                        }
+                    }
+                    stk[d - 4] = rlo;
+                    stk[d - 3] = rhi;
+                    d -= 2;
+                    break;
+                }
                 /* Refused families, each for the reason the stage-A census
                  * already gives: the value is not one machine word. */
                 case IR_PUSH_FLOAT: case IR_FADD: case IR_FSUB: case IR_FMUL:
                 case IR_FDIV: case IR_FCMP: case IR_F2I: case IR_I2F: case IR_F2F:
                     rc = RM_R_FLOAT; break;
-                case IR_64BINARY: case IR_64PUSH: case IR_64CMP: case IR_64F2I:
-                case IR_64I2F: case IR_SEXT: case IR_ZEXT: case IR_CDECL64:
+                case IR_64PUSH: case IR_64CMP: case IR_64F2I:
+                case IR_64I2F: case IR_SEXT: case IR_ZEXT:
                     rc = RM_R_64; break;
                 case IR_ASM:   rc = RM_R_ASM;    break;
                 case IR_MEMCPY: rc = RM_R_MEMCPY; break;
@@ -7032,7 +7436,7 @@ static void ark_rmir_census(IrFunc *f) {
     if (want_phi && ark_rmir_plan(f, &m, &plan, ark_rmir_val()) == 0)
         have_plan = 1;
     cap = (int)f->code_count + 8 + (have_plan ? plan.nstores : 0);
-    if (ark_rmir_val()) cap = (int)f->code_count * 2 + 16 +
+    if (ark_rmir_val()) cap = (int)f->code_count * (g_config.enable_opt_fullir ? 8 : 2) + 16 +
                               (have_plan ? plan.nstores : 0);
     ins = (RInst *)calloc((size_t)cap, sizeof(RInst));
     if (ins == 0) { g_rm_ref[RM_R_ROOM]++; rm_plan_free(&plan); return; }
@@ -7553,7 +7957,7 @@ static void rme_epilogue(const RmeFn *F, AsmBuffer *b, int mask) {
  * swap that two sequential MOVs get wrong.  Emit every move whose target is
  * no remaining source; when only a cycle is left, break it through the leaf
  * temp register (r12, which the pool never holds). */
-static void rme_parcopy(AsmBuffer *b, int *dst, int *src, int n) {
+static void rme_parcopy_t(AsmBuffer *b, int *dst, int *src, int n, int tmp) {
     int done[8], i, left = n;
     if (n > 8) return;
     for (i = 0; i < n; i++) done[i] = 0;
@@ -7577,13 +7981,21 @@ static void rme_parcopy(AsmBuffer *b, int *dst, int *src, int n) {
             {
                 char t[32];
                 int j;
-                snprintf(t, sizeof t, "    MOV r12, r%d\n", src[i]);
+                snprintf(t, sizeof t, "    MOV r%d, r%d\n", tmp, src[i]);
                 asmbuf_puts(b, t);
                 for (j = 0; j < n; j++)
-                    if (!done[j] && src[j] == src[i]) src[j] = 12;
+                    if (!done[j] && src[j] == src[i]) src[j] = tmp;
             }
         }
     }
+}
+
+/* The ordinary form: the pool never holds r12, so a cycle can always be
+ * broken through it.  An indirect call parks its callee there, and that use
+ * passes lr (already saved in the prologue of every non-leaf function)
+ * instead -- see RM_CALL. */
+static void rme_parcopy(AsmBuffer *b, int *dst, int *src, int n) {
+    rme_parcopy_t(b, dst, src, n, 12);
 }
 
 #if ARKCC_FEATURE_OPT_ADDRKEEP || ARKCC_FEATURE_OPT_3ADDR
@@ -8066,7 +8478,14 @@ static const char *s_rme_why = "";
 static int rme_no(const char *w) { s_rme_why = w; return 0; }
 static int rme_eligible(const IrFunc *f, const RInst *ins, int n) {
     int i, j;
-    if (f->is_variadic || f->is_naked || f->is_irq || f->is_asm_func) return rme_no("variadic/naked/irq/asm");
+    /* S169 (-fopt-fullir): interrupt handlers are admitted too.  Every
+     * return from an M-profile handler goes through the EXC_RETURN value in
+     * lr, and both epilogues (BX lr for a leaf, POP {..., pc} otherwise)
+     * branch exactly that path; the prologue's save/restore of lr is
+     * harmless.  Without the switch they stay on the stack machine. */
+    if (f->is_variadic || f->is_naked ||
+        (f->is_irq && !g_config.enable_opt_fullir) ||
+        f->is_asm_func) return rme_no("variadic/naked/irq/asm");
     if (f->alias_target || f->global_reg >= 0 || f->smc_num > 0) return rme_no("alias/greg/smc");
     if (f->is_value_in_regs) return rme_no("value_in_regs");
     if (f->ret_type && (f->ret_type->kind == TYPE_STRUCT ||
@@ -8090,6 +8509,9 @@ static int rme_eligible(const IrFunc *f, const RInst *ins, int n) {
         case TYPE_CHAR: case TYPE_SHORT: case TYPE_INT: case TYPE_LONG:
         case TYPE_ENUM: case TYPE_PTR:
             break;
+        case TYPE_LLONG:
+            if (g_config.enable_opt_fullir) break;
+            return rme_no("paramtype_kind");
         default:
             return rme_no("paramtype_kind");                 /* float, 64-bit, aggregate: not modelled */
         }
@@ -8110,8 +8532,21 @@ static int rme_eligible(const IrFunc *f, const RInst *ins, int n) {
         if ((r->op == RM_LABEL || r->op == RM_JMP) && r->name != 0)
             return rme_no("user_label");                 /* user labels are not numbered */
         if (r->op == RM_CALL) {
-            if (r->name == 0 || r->name[0] == '?') return rme_no("call_indirect");   /* indirect */
-            if (r->nargs > 4) return rme_no("call_nargs");
+            /* S169 (-fopt-fullir): an indirect call carries its callee as
+             * args[0] and its real arguments from args[1] on, so it fits one
+             * more vreg than the direct form.  Off by default; with the
+             * switch off the function falls back to the stack machine, which
+             * has always emitted BLX for these. */
+            int ind = (r->name != 0 && r->name[0] == '?');
+            int base = ind ? 1 : 0;
+            if (r->name == 0) return rme_no("call_noname");
+            if (ind && !g_config.enable_opt_fullir) return rme_no("call_indirect");
+            if (g_config.enable_opt_fullir) {
+                int home[8];
+                if (r->nargs < base || r->nargs > 8) return rme_no("call_nargs");
+                if (!rm_call_home(r->aux, r->nargs - base, home))
+                    return rme_no("call_regs");
+            } else if (r->nargs > (ind ? 5 : 4)) return rme_no("call_nargs");
             for (j = 0; j < r->nargs; j++)
                 if (r->args == 0 || r->args[j] < 0) return rme_no("call_argneg");
         }
@@ -8265,7 +8700,6 @@ static int sse_tok(int aux) { return aux & ~0x100; }
  * at this level either. */
 static int sse_const_alu(int tok, int uns, long long x, long long y, long long *out) {
     unsigned ux = (unsigned)x, uy = (unsigned)y;
-    (void)uns;
     switch (tok) {
     case TOK_PLUS:  *out = (long long)(int)(ux + uy); return 1;
     case TOK_MINUS: *out = (long long)(int)(ux - uy); return 1;
@@ -8274,7 +8708,15 @@ static int sse_const_alu(int tok, int uns, long long x, long long y, long long *
     case TOK_BOR:   *out = (long long)(int)(ux | uy); return 1;
     case TOK_BXOR:  *out = (long long)(int)(ux ^ uy); return 1;
     case TOK_SHL:   if (uy < 32) { *out = (long long)(int)(ux << uy); return 1; } return 0;
-    case TOK_SHR:   if (uy < 32) { *out = (long long)(int)(ux >> uy); return 1; } return 0;
+    case TOK_SHR:
+        if (uy < 32) {
+            if (!uns && g_config.enable_opt_fullir)
+                *out = (long long)rm_ashr32((int)ux, (unsigned)uy);
+            else
+                *out = (long long)(int)(ux >> uy);
+            return 1;
+        }
+        return 0;
     default:        return 0;
     }
 }
@@ -10299,10 +10741,29 @@ static int rme_alloc(RmeFn *F, int local_size) {
             int aren = (int)(r->aux & 0xFF);
             if (aren >= 0 && aren < 4 && hint[r->dst] < 0) hint[r->dst] = aren;
         } else if (r->op == RM_CALL && r->args) {
-            for (j = 0; j < r->nargs && j < 4; j++) {
+            /* S169: an indirect call keeps its callee in args[0], which goes
+             * to r12 (not a pool register) -- the real argument j lives in
+             * args[1 + j] and belongs in r{j}.  With -fopt-fullir a 64-bit
+             * argument's words land in an even register pair, from the call's
+             * argmask (rm_call_home). */
+            int ind = (r->name != 0 && r->name[0] == '?');
+            int base = ind ? 1 : 0;
+            int home[8], usehome = 0, kk;
+            if (g_config.enable_opt_fullir) {
+                for (kk = 0; kk < 8; kk++) home[kk] = kk;
+                if (r->nargs >= base &&
+                    rm_call_home(r->aux, r->nargs - base, home))
+                    usehome = 1;
+            }
+            for (j = 0; j < r->nargs && j < (ind ? 5 : 4); j++) {
                 int v = r->args[j];
+                int h = ind ? j - 1 : j;
+                if (usehome) {
+                    if (j < base) continue;
+                    h = home[j - base];
+                } else if (h < 0) continue;
                 if (v >= 0 && v < nv && F->lastuse[v] == (int)i &&
-                    hint[v] < 0) hint[v] = j;
+                    hint[v] < 0) hint[v] = h;
             }
         }
     }
@@ -10982,7 +11443,7 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
      * promoted narrow cell, so an IR instruction can name three RMIR ones
      * (MOVI + TRUNC + ...).  Room for it, or the translation reports
      * RM_R_ROOM and the function falls back to the stack machine. */
-    cap = (int)f->code_count * 3 + 16 + plan.nstores;
+    cap = (int)f->code_count * (g_config.enable_opt_fullir ? 8 : 3) + 16 + plan.nstores;
     ins = (RInst *)calloc((size_t)cap, sizeof(RInst));
     if (ins == 0) { s_rme_why="ins"; goto done; }
     /* S79: -fopt-bot2 compares against the same value form -fopt-ssaemit
@@ -11786,33 +12247,90 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
             /* S113: the pool may hand out r0-r3, so an argument's home can be
              * a register another argument is being moved into.  The moves are
              * therefore a parallel copy; the spilled and constant arguments,
-             * which do not read a register, follow it. */
-            int ad[4], as_[4], an = 0;
-            for (j = 0; j < r->nargs; j++) {
-                int v = r->args[j];
-                if (v >= 0 && v < nv && F.reg[v] >= 0) {
-                    ad[an] = j; as_[an] = F.pool[F.reg[v]]; an++;
+             * which do not read a register, follow it.
+             *
+             * S169: an indirect call keeps its callee in args[0], the real
+             * arguments start at args[1], and the callee goes to r12 before
+             * the BLX.  It is parked there first when its home is an argument
+             * register the copy below may overwrite; in that one case the
+             * parallel copy breaks its cycle through lr instead of r12
+             * (rme_parcopy_t), because r12 now holds the callee.  lr is free:
+             * every non-leaf function saves it in the prologue, and BLX
+             * overwrites it anyway. */
+            int ind = (r->name != 0 && r->name[0] == '?');
+            int base = ind ? 1 : 0;
+            int nreal = r->nargs - base;
+            int parked = 0;
+            int ad[5], as_[5], an = 0;
+            int home[8], hk;
+            for (hk = 0; hk < 8; hk++) home[hk] = hk;
+            if (nreal < 0) nreal = 0;
+            if (g_config.enable_opt_fullir) {
+                int tmp[8];
+                if (rm_call_home(r->aux, nreal, tmp))
+                    for (hk = 0; hk < 8; hk++) home[hk] = tmp[hk];
+            }
+            if (ind) {
+                int cv = r->args[0];
+                if (cv >= 0 && cv < nv && F.reg[cv] >= 0 &&
+                    F.pool[F.reg[cv]] < 4) {
+                    snprintf(t, sizeof t, "    MOV r12, r%d\n",
+                             F.pool[F.reg[cv]]);
+                    asmbuf_puts(&tb, t);
+                    parked = 1;
                 }
             }
-            if (an > 0) rme_parcopy(&tb, ad, as_, an);
-            for (j = 0; j < r->nargs; j++) {
-                int v = r->args[j];
+            for (j = 0; j < nreal; j++) {
+                int v = r->args[base + j];
+                if (v >= 0 && v < nv && F.reg[v] >= 0) {
+                    ad[an] = home[j]; as_[an] = F.pool[F.reg[v]]; an++;
+                }
+            }
+            if (an > 0) {
+                if (parked) rme_parcopy_t(&tb, ad, as_, an, 14);
+                else        rme_parcopy(&tb, ad, as_, an);
+            }
+            for (j = 0; j < nreal; j++) {
+                int v = r->args[base + j];
                 if (v >= 0 && v < nv && F.reg[v] >= 0) continue;
                 if (v >= 0 && v < nv && F.spill[v] >= 0) {
-                    snprintf(t, sizeof t, "    LDR r%d, [sp, #%d]\n", j, F.spill[v]);
+                    snprintf(t, sizeof t, "    LDR r%d, [sp, #%d]\n",
+                             home[j], F.spill[v]);
                     asmbuf_puts(&tb, t);
                 }
 #if ARKCC_FEATURE_OPT_ADDRKEEP || ARKCC_FEATURE_OPT_3ADDR
                 else if (v >= 0 && v < nv && F.spill[v] == -2 && F.rmop &&
                          F.rmop[v])
-                    rme_remat_addr(&F, &tb, v, j);     /* rebuild in the arg */
+                    rme_remat_addr(&F, &tb, v, home[j]);     /* rebuild in the arg */
 #endif
                 else {
-                    snprintf(t, sizeof t, "    MOV r%d, #0\n", j);
+                    snprintf(t, sizeof t, "    MOV r%d, #0\n", home[j]);
                     asmbuf_puts(&tb, t);
                 }
             }
-            if (!rme_inline_builtin(&tb, r->name)) {
+            if (ind) {
+                int cv = r->args[0];
+                if (!parked) {
+                    if (cv >= 0 && cv < nv && F.reg[cv] >= 0) {
+                        snprintf(t, sizeof t, "    MOV r12, r%d\n",
+                                 F.pool[F.reg[cv]]);
+                        asmbuf_puts(&tb, t);
+                    } else if (cv >= 0 && cv < nv && F.spill[cv] >= 0) {
+                        snprintf(t, sizeof t, "    LDR r12, [sp, #%d]\n",
+                                 F.spill[cv]);
+                        asmbuf_puts(&tb, t);
+                    } else if (rme_foldable_const(kid, kuse, kisconst, kval,
+                                                  nv, cv, &c)) {
+                        rme_mov_imm(&tb, 12, c);
+                    } else {
+                        asmbuf_puts(&tb, "    MOV r12, #0\n");
+                    }
+                }
+                /* the pointer's Thumb bit, exactly as the stack machine
+                 * sets it before its own BLX */
+                asmbuf_puts(&tb, "    ORR r12, r12, #1\n");
+                asmbuf_puts(&tb, "    BLX r12\n");
+            } else if (!rme_inline_builtin(&tb, r->name)) {
                 snprintf(t, sizeof t, "    BL %s\n", r->name);
                 asmbuf_puts(&tb, t);
             }

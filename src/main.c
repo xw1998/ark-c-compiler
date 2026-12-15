@@ -704,6 +704,14 @@ int main(int argc, char **argv) {
             return 1;
         }
 #endif
+#if !ARKCC_FEATURE_OPT_FULLIR
+        else if (strcmp(a, "-fopt-fullir") == 0) {
+            fprintf(stderr,
+                    "Fatal error: C3900U: -fopt-fullir is not compiled into "
+                    "this build (rebuild with -DARKCC_FEATURE_OPT_FULLIR=1)\n");
+            return 1;
+        }
+#endif
 #if !ARKCC_FEATURE_OPT_WIDEPOOL
         else if (strcmp(a, "-fopt-widepool") == 0) {
             fprintf(stderr,
