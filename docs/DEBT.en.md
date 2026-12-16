@@ -754,6 +754,33 @@ byte-for-byte; full corpus recheck 6,156 byte-identical to S173 baseline). Total
 ceiling <=~26 (~5% of the gap): 6,156 → ~6,130 still 1.090x, **armcc still not beaten** (best
 combo 6,156 / 5,625 = 1.094x, 531 more, +9.4%). See `docs/STRUCTLINE.en.md`.
 
+### S175: value-form allocator, addressing modes and ABI materialisation — criteria frozen first, then ceilings; each channel < 200, optimistic union 303 still 228 short; not implemented, no source change; armcc still not beaten
+
+On the S173 best combo baseline of 6,156, criteria were frozen first (>200 to enter the pipeline,
+OFF IS OFF, no growth, differential execution, croppable `C3900U`, honest reporting) and each
+channel re-measured.  Allocator: only **1 value** spills in the whole value form (1 function,
+`HAL_RCC_OscConfig`; 0 at S156), and the remaining stack account `HAL_RCC_GetSysClockFreq` was
+closed by S174; `PUSH/POP` is not spill (ark 120/191 vs arm 66/88; 15 `lr`-less leaf frames);
+of 283 `MOV reg,reg`, the coalescable upper bound is **155** (dest r0–r3 70 / callee-saved 85;
+by context 70/84/1) while armcc `mov_reg` differs by only +69 → **155 < 200, not implemented**.
+Addressing modes: strict ceilings address fold **8** + in-block load CSE **11** + same-function
+`.Llit` reloads **35** + shifted index **4** + single-use immediate fold **21** = **79**
+(`MOV rD,rB→[rD]` 7 mostly entry arg copies, an ABI account) → **79 < 200, not implemented**.
+ABI materialisation (184 common functions, ark 5,673 vs arm 5,026): reclaimable **63** (arm 29,
+net +34: `arg_reg_src_dead` 32/22, `prologue_param_notlive` 12/5, `ret_mov_keepable` 13/0,
+`ret_mov_dead` 3/2, `ret_str_sp` 2/0, `ret_spill_reload` 1/0); call-site marshalling suffix
+**270 vs 157** (+113, 1.49 vs 1.03 insns/call, 4.4% vs 3.0% of text, bulk belongs to the S158
+chain); epilogue-merge ceiling **87 (29 functions) vs 23 (21 functions)**, net +64 (largest
+`HAL_RCC_OscConfig` 17, `HAL_DMAEx_MultiBufferStart_IT` 16) → largest arm 63+87 = **150 < 200**,
+and S147 measured +3 for the same mechanism → **not implemented**.  Optimistic union
+155+79+87 = **303** (no overlap deduction); 6,156−303 = **5,853**, still 228 more than armcc
+5,625 (1.041×); historical realisation of the same mechanisms is far lower (coal2 47→−20,
+immreuse 35→−17, keep −60, poolreload −64, gvn const-norm +19; S163 full IR rewrite ceiling
+380–472 landed 6,465–6,557, still 1.149×–1.166×).  All three lines are closed, **no source
+change** (temporary `nspill` probe reverted whole-file and rebuilt cleanly), full `make test`
+not run (no source change).  **armcc still not beaten**: 6,156 / 5,625 = 1.094× (531 more,
++9.4%).  See `docs/ALLOCABI.en.md`.
+
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |
