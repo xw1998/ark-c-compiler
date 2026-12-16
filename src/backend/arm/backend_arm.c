@@ -1502,7 +1502,8 @@ static int cp_parse(const char *t, cp_ins *o) {
      * registers (`{r4, ..., r12, lr}`), longer than the original 39-byte
      * operand window.  Only widen when the switch is on: with it off the
      * parse (and every byte of output) stays exactly what it was. */
-    { int oplim = (g_config.enable_opt_basekeep && g_bk_longlist) ? 95 : 39;
+    { int oplim = ((g_config.enable_opt_basekeep || g_config.enable_opt_poolreload) &&
+                   g_bk_longlist) ? 95 : 39;
     while (t[i] && o->nops < 4) {
         k = 0; depth = 0;
         while (t[i] && !(depth == 0 && t[i] == ',')) {
@@ -1710,6 +1711,15 @@ static void ark_copyprop_function(AsmBuffer *b, int from) {
 #define LV_WINDOW 4
 #define LV_MAX_BLOCKS 1024
 #define LV_MAX_LABELS 256
+#if ARKCC_FEATURE_OPT_POOLRELOAD
+/* S172: big switch functions overflow the 256-label table (HAL_DMAEx_Multi
+ * BufferStart_IT has 660 labels), which would leave branch targets unresolved
+ * and the dominator tree wrong.  Only the pool pass asks for the larger one,
+ * and bails when even that overflows, so every other pass is byte-unchanged. */
+#define LV_LAB_CAP 1024
+#else
+#define LV_LAB_CAP LV_MAX_LABELS
+#endif
 
 typedef struct {
     unsigned use, def, in, out;
@@ -2208,7 +2218,7 @@ static int lv_same(AsmBuffer *b, const int *ls, const int *ll,
     return !strcmp(r, t);
 }
 
-#if ARKCC_FEATURE_OPT_KEEP
+#if ARKCC_FEATURE_OPT_KEEP || ARKCC_FEATURE_OPT_POOLRELOAD
 /* ------------------ literal / frame-slot value retention (S164) ----------
  * A key -- a `.Llit_*` pool symbol or a `[r6, #off]` frame slot nothing in
  * the region writes -- that a function loads more than once is loaded ONCE
@@ -2372,7 +2382,7 @@ static void keep_emit_list(AsmBuffer *out, const char *mn, unsigned mask) {
     }
     asmbuf_puts(out, "}\n");
 }
-#endif /* ARKCC_FEATURE_OPT_KEEP */
+#endif /* ARKCC_FEATURE_OPT_KEEP || ARKCC_FEATURE_OPT_POOLRELOAD */
 
 #if ARKCC_FEATURE_OPT_IMMREUSE
 /* S166: the identity of a constant materialisation for the cross-block
@@ -2414,12 +2424,13 @@ static int lv_pass(AsmBuffer *b, int from, unsigned retmask, int af_only, int ke
     static int bof[PP_MAX_LINES];
     static unsigned char bsx[LV_MAX_BLOCKS];   /* 1 = returns here, 2 = branch target lost */
     static LvBlock blk[LV_MAX_BLOCKS];
-    static char lab[LV_MAX_LABELS][40];
-    static int labline[LV_MAX_LABELS];
+    static char lab[LV_LAB_CAP][40];
+    static int labline[LV_LAB_CAP];
     static char t[256], nw[256], o2[256], o3[256];
     AsmBuffer out;
     int n, i, j, nb, nlab, changed = 0, prev_end, seen_label, iter;
     int live_on, coal_on;
+    int labcap, labovf = 0;
     n = pp_split_lines(b, from, ls, ll, PP_MAX_LINES);
     if (n < 0) return 0;
     /* af_only is the S20 entry point: the address fold runs on the final
@@ -2428,6 +2439,10 @@ static int lv_pass(AsmBuffer *b, int from, unsigned retmask, int af_only, int ke
     live_on = g_config.enable_opt_live && !af_only && !keep_only;
     coal_on = g_config.enable_opt_coalesce && !af_only && !keep_only;
     nlab = 0;
+    labcap = LV_MAX_LABELS;
+#if ARKCC_FEATURE_OPT_POOLRELOAD
+    if (keep_only == 4) labcap = LV_LAB_CAP;
+#endif
     for (i = 0; i < n; i++) {
         int L;
         kd[i] = 0; it[i] = 0; la[i] = 0; bof[i] = -1;
@@ -2436,12 +2451,14 @@ static int lv_pass(AsmBuffer *b, int from, unsigned retmask, int af_only, int ke
         if (!t[0] || t[0] == ';' || t[0] == '@') continue;
         L = ark_strlen(t);
         if (L > 0 && t[L - 1] == ':') {
-            if (nlab < LV_MAX_LABELS) {
+            if (nlab < labcap) {
                 int k = 0;
                 while (k < L - 1 && k < 39) { lab[nlab][k] = t[k]; k++; }
                 lab[nlab][k] = 0;
                 labline[nlab] = i;
                 nlab++;
+            } else {
+                labovf = 1;
             }
             kd[i] = 2;
             continue;
@@ -2449,6 +2466,9 @@ static int lv_pass(AsmBuffer *b, int from, unsigned retmask, int af_only, int ke
         if (t[0] == '.') continue;              /* directive */
         if (cp_parse(t, &iv[i])) kd[i] = 1;
     }
+#if ARKCC_FEATURE_OPT_POOLRELOAD
+    if (keep_only == 4 && labovf) return 0;
+#endif
     /* Instructions under an IT: conditional, so never a rewrite candidate. */
     for (i = 0; i < n; i++) {
         if (kd[i] != 1) continue;
@@ -3012,6 +3032,600 @@ static int lv_pass(AsmBuffer *b, int from, unsigned retmask, int af_only, int ke
         return changed2;
     }
 #endif /* ARKCC_FEATURE_OPT_KEEP */
+
+#if ARKCC_FEATURE_OPT_POOLRELOAD
+    /* ------------------ literal-pool value retention (S172) ---------------
+     * Every `LDR rD, .Llit_*` in a stack-machine function is a fresh load of
+     * a 32-bit constant from the literal pool.  A constant the function
+     * loads several times is loaded ONCE into an otherwise untouched
+     * register, and each load whose value dies inside its own block is
+     * deleted; every read of the deleted load's destination is retargeted
+     * to the holder at the operand.
+     *
+     * Grouping is by the `.word` VALUE, not by the pool symbol: the emitter
+     * gives every switch arm its own `.Llit_*` symbol, and the same address
+     * appears under a dozen names.  A label only counts when the next
+     * non-empty line is `.word <plain number>`; a symbol or expression is
+     * not read.
+     *
+     * What makes it trustworthy:
+     *   - the holder is a register that appears NOWHERE in the function body
+     *     (operands or implicit read/write sets), so no rename can collide;
+     *   - the holder is chosen from the callee-saved set (pushed, or added
+     *     to the save list with the stack frame shortened by the same four
+     *     bytes per register, never overlapping an `[sp, #off]` local);
+     *     a caller-saved holder is allowed only when the function returns
+     *     nothing in it and no instruction reachable from the insertion
+     *     point writes it;
+     *   - the inserted load sits at the LCA of the sites' blocks on the
+     *     dominator tree, so it runs on every path to every site;
+     *   - a site's value may be read only in its own block, through one
+     *     operand occurrence each, never under IT or a branch, never through
+     *     a read-modify-write of the destination, and the destination must be
+     *     dead at the end of the block (or overwritten);
+     *   - the pool label must be forward of the insertion point and within
+     *     the PC-relative literal reach;
+     *   - every changed line is rebuilt from its parse and compared with the
+     *     original text (`lv_same`) first; a function with an unresolved
+     *     branch, computed jump, write-back form or a conditional write of a
+     *     candidate destination is left byte-identical.
+     */
+    if (keep_only == 4) {
+        static unsigned char pdrop[PP_MAX_LINES];
+        static unsigned char ppop[PP_MAX_LINES];
+        static unsigned char prwn[PP_MAX_LINES];
+        static signed char prwf[PP_MAX_LINES][4];
+        static signed char prwt[PP_MAX_LINES][4];
+        static signed char prwo[PP_MAX_LINES][4];
+        static unsigned char preach[LV_MAX_BLOCKS];
+        static unsigned char pvis[LV_MAX_BLOCKS];
+        static unsigned char pdom[LV_MAX_BLOCKS][(LV_MAX_BLOCKS + 7) / 8];
+        static unsigned char ppred[LV_MAX_BLOCKS][(LV_MAX_BLOCKS + 7) / 8];
+        static unsigned char ptmp[(LV_MAX_BLOCKS + 7) / 8];
+        static unsigned char pinter[(LV_MAX_BLOCKS + 7) / 8];
+        static int pstk[LV_MAX_BLOCKS];
+        #define PR_MAX_SITES  1024
+        #define PR_MAX_GROUPS 256
+        #define PR_MAX_PER    128
+        #define PR_MAX_INS    16
+        #define PR_REACH_BY   3900
+        static unsigned char pplv[LV_LAB_CAP];
+        static unsigned plv[LV_LAB_CAP];
+        static int gsite[PR_MAX_GROUPS][PR_MAX_PER];
+        static unsigned gval[PR_MAX_GROUPS];
+        static int gcnt[PR_MAX_GROUPS];
+        static int gok[PR_MAX_GROUPS];
+        static int slines[PR_MAX_SITES];
+        static signed char sdest[PR_MAX_SITES];
+        static short slab[PR_MAX_SITES];
+        static unsigned char sok[PR_MAX_SITES];
+        static unsigned char snr[PR_MAX_SITES];
+        static int srl[PR_MAX_SITES][8];
+        static signed char sro[PR_MAX_SITES][8];
+        static int ins_line[PR_MAX_INS];
+        static int ins_reg[PR_MAX_INS];
+        static int ins_lab[PR_MAX_INS];
+        static int porder[PR_MAX_GROUPS];
+        static int preg[16];
+        static const int pord[12] = { 4, 5, 7, 8, 9, 10, 11, 12, 0, 1, 2, 3 };
+        int nsites = 0, ngrp = 0, nins = 0;
+        int ipush = -1, isub = -1, fbytes = 0, noframe = 0, nexits = 0;
+        int pushmask2 = 0, calmask = 0, holdmask2 = 0, npr2 = 0, max_end = 0;
+        int max_extra = 0, changed2 = 0, newmask2 = 0, newfb2 = 0, cur_extra = 0;
+        int q2, q3, r2, s2, t2, u2, v2, w2, x2, y2, z2;
+        unsigned usedmask = 0, itwmask = 0;
+        char ptx[256], ptx2[256], psw[64];
+        AsmBuffer pout;
+
+        for (i = 0; i < n; i++) { pdrop[i] = 0; ppop[i] = 0; prwn[i] = 0; }
+        for (z2 = 0; z2 < LV_LAB_CAP; z2++) { pplv[z2] = 0; plv[z2] = 0; }
+
+        /* --- text the CFG model cannot follow honestly: leave alone ----- */
+        for (i = 0; i < n; i++) {
+            unsigned rd, wr;
+            if (kd[i] != 1) continue;
+            for (q2 = 0; q2 < iv[i].nops; q2++)
+                if (strchr(iv[i].op[q2], '!')) return 0;
+            if (!strcmp(iv[i].mn, "BX")) {
+                if (iv[i].nops != 1 || !cp_reg(iv[i].op[0], &v2) || v2 != 14)
+                    return 0;
+            }
+            lv_rw(&iv[i], &rd, &wr);
+            if ((wr & lv_bit(15)) && strcmp(iv[i].mn, "POP")) return 0;
+            if (it[i]) itwmask |= wr;
+        }
+        for (i = 0; i < nb; i++) if (bsx[i] == 2) return 0;
+
+        /* --- frame save (same reading as -fopt-keep) -------------------- */
+        for (i = 0; i < n; i++) {
+            int n2;
+            if (kd[i] != 1) continue;
+            if (!strcmp(iv[i].mn, "PUSH") && iv[i].nops == 1) {
+                n2 = keep_list(iv[i].op[0], preg);
+                if (n2 >= 2 && preg[n2 - 1] == 14) {
+                    ipush = i; npr2 = n2;
+                    for (t2 = 0; t2 < npr2; t2++) {
+                        if (t2 && preg[t2] <= preg[t2 - 1]) return 0;
+                        pushmask2 |= (int)lv_bit(preg[t2]);
+                    }
+                } else {
+                    noframe = 1;
+                }
+            } else {
+                noframe = 1;
+            }
+            break;
+        }
+        if (!noframe) {
+            for (i = ipush + 1; i < n; i++) {
+                if (kd[i] != 1) continue;
+                if (!strcmp(iv[i].mn, "SUB") && iv[i].nops == 3 &&
+                    !strcmp(iv[i].op[0], "sp") && !strcmp(iv[i].op[1], "sp") &&
+                    iv[i].op[2][0] == '#') {
+                    const char *p2 = iv[i].op[2] + 1;
+                    fbytes = 0;
+                    while (*p2 >= '0' && *p2 <= '9') { fbytes = fbytes * 10 + (*p2 - '0'); p2++; }
+                    if (*p2) return 0;
+                    isub = i;
+                }
+                break;
+            }
+            for (i = 0; i < n; i++) {
+                unsigned mm = 0;
+                int n2;
+                if (kd[i] != 1) continue;
+                if (strcmp(iv[i].mn, "POP") || iv[i].nops != 1) continue;
+                n2 = keep_list(iv[i].op[0], preg);
+                if (n2 < 1) return 0;
+                for (t2 = 0; t2 < n2; t2++) {
+                    if (t2 && preg[t2] <= preg[t2 - 1]) return 0;
+                    mm |= lv_bit(preg[t2]);
+                }
+                if (!(mm & lv_bit(15))) continue;            /* value-stack pop */
+                if ((mm & ~lv_bit(15)) != ((unsigned)pushmask2 & ~lv_bit(14)))
+                    return 0;
+                ppop[i] = 1;
+                nexits++;
+            }
+            if (nexits == 0) return 0;
+        }
+
+        /* --- registers the body mentions anywhere ----------------------- */
+        for (i = 0; i < n; i++) {
+            unsigned rd, wr;
+            int q3;
+            if (kd[i] != 1) continue;
+            if (i == ipush || ppop[i]) continue;      /* save-list itself */
+            for (q3 = 0; q3 < iv[i].nops; q3++)
+                usedmask |= lv_regs(iv[i].op[q3]);
+            lv_rw(&iv[i], &rd, &wr);
+            usedmask |= rd | wr;
+        }
+
+        /* --- `[sp, #off]` local slots: the widened save must not overlap */
+        if (!noframe && fbytes > 0) {
+            for (i = 0; i < n; i++) {
+                int q3;
+                if (kd[i] != 1) continue;
+                for (q3 = 0; q3 < iv[i].nops; q3++) {
+                    const char *p2 = iv[i].op[q3];
+                    if (p2[0] != '[') continue;
+                    if (!strcmp(p2, "[sp]")) {
+                        if (4 > max_end) max_end = 4;
+                        continue;
+                    }
+                    if (strncmp(p2 + 1, "sp, #", 5)) continue;
+                    {
+                        const char *q4 = p2 + 6;
+                        int v3 = 0;
+                        if (*q4 < '0' || *q4 > '9') continue;
+                        while (*q4 >= '0' && *q4 <= '9') { v3 = v3 * 10 + (*q4 - '0'); q4++; }
+                        if (strcmp(q4, "]")) continue;
+                        if (v3 < fbytes && v3 + 4 > max_end) max_end = v3 + 4;
+                    }
+                }
+            }
+            max_extra = (fbytes - max_end) / 4;
+            if (max_extra < 0) max_extra = 0;
+        }
+
+        /* --- pool labels whose next line is `.word <number>` ------------ */
+        for (i = 0; i < nlab; i++) {
+            if (strncmp(lab[i], ".Llit", 5)) continue;
+            for (j = labline[i] + 1; j < n; j++) {
+                if (pp_trim(b->buf + ls[j], ll[j], ptx, sizeof ptx) < 0) break;
+                if (!ptx[0] || ptx[0] == ';' || ptx[0] == '@') continue;
+                break;
+            }
+            if (j >= n || strncmp(ptx, ".word", 5)) continue;
+            {
+                const char *p2 = ptx + 5;
+                char *endp;
+                int okv = 1;
+                while (*p2 == ' ' || *p2 == '\t') p2++;
+                if (!*p2) continue;
+                if (p2[0] == '0' && (p2[1] == 'x' || p2[1] == 'X')) {
+                    p2 += 2;
+                    if (!*p2) okv = 0;
+                    while (*p2 && okv) {
+                        if (!((*p2 >= '0' && *p2 <= '9') ||
+                              (*p2 >= 'a' && *p2 <= 'f') ||
+                              (*p2 >= 'A' && *p2 <= 'F'))) okv = 0;
+                        p2++;
+                    }
+                } else {
+                    if (!(*p2 >= '0' && *p2 <= '9')) okv = 0;
+                    while (*p2 && okv) {
+                        if (!(*p2 >= '0' && *p2 <= '9')) okv = 0;
+                        p2++;
+                    }
+                }
+                if (!okv) continue;
+                plv[i] = (unsigned)strtoul(ptx + 5, &endp, 0);
+                if (*endp && *endp != ' ' && *endp != '\t' && *endp != '\r' && *endp != '\n')
+                    continue;
+                pplv[i] = 1;
+            }
+        }
+
+        /* --- sites, grouped by the loaded value ------------------------- */
+        for (i = 0; i < n; i++) {
+            int d, li2, g2, n2;
+            if (kd[i] != 1 || it[i]) continue;
+            if (strcmp(iv[i].mn, "LDR") || iv[i].nops != 2) continue;
+            if (!cp_reg(iv[i].op[0], &d) || d < 0 || d > 12 || d == 6) continue;
+            if (lv_has_writeback(&iv[i])) continue;
+            if (strncmp(iv[i].op[1], ".Llit", 5)) continue;
+            for (li2 = 0; li2 < nlab; li2++)
+                if (!strcmp(lab[li2], iv[i].op[1])) break;
+            if (li2 >= nlab || !pplv[li2]) continue;
+            for (g2 = 0; g2 < ngrp; g2++)
+                if (gval[g2] == plv[li2]) break;
+            if (g2 == ngrp) {
+                if (ngrp >= PR_MAX_GROUPS) continue;
+                gval[ngrp] = plv[li2]; gcnt[ngrp] = 0; gok[ngrp] = 0; ngrp++;
+            }
+            n2 = gcnt[g2];
+            if (nsites >= PR_MAX_SITES || n2 >= PR_MAX_PER) continue;
+            slines[nsites] = i; sdest[nsites] = (signed char)d;
+            slab[nsites] = (short)li2; sok[nsites] = 0; snr[nsites] = 0;
+            gsite[g2][n2++] = nsites;
+            gcnt[g2] = n2;
+            nsites++;
+        }
+
+        /* --- reachable blocks ------------------------------------------- */
+        for (i = 0; i < nb; i++) preach[i] = 0;
+        {
+            int sp3 = 0;
+            preach[0] = 1; pstk[sp3++] = 0;
+            while (sp3 > 0) {
+                int b3 = pstk[--sp3];
+                for (q2 = 0; q2 < 2; q2++) {
+                    int s3 = blk[b3].succ[q2];
+                    if (s3 >= 0 && !preach[s3]) { preach[s3] = 1; pstk[sp3++] = s3; }
+                }
+            }
+        }
+
+        /* --- per-site legality ------------------------------------------ */
+        for (i = 0; i < nsites; i++) {
+            int li = slines[i], d = sdest[i], bl = bof[li];
+            int ok2 = 1, nr = 0, done = 0;
+            if (bl < 0 || !preach[bl] || (itwmask & lv_bit(d))) { sok[i] = 0; continue; }
+            for (j = li + 1; ok2 && !done; j++) {
+                unsigned rd, wr;
+                int q3, occ = 0, oi = -1, bk, rdd, wd, skip0, c2;
+                if (j > blk[bl].last || j >= n) {
+                    if (la[blk[bl].last] & lv_bit(d)) ok2 = 0;
+                    done = 1; break;
+                }
+                if (kd[j] != 1) continue;
+                bk = lv_branch_kind(iv[j].mn);
+                lv_rw(&iv[j], &rd, &wr);
+                rdd = (rd & lv_bit(d)) != 0;
+                wd = (wr & lv_bit(d)) != 0;
+                skip0 = (wd && cp_dest_only(&iv[j]) && iv[j].nops > 0 &&
+                         cp_reg(iv[j].op[0], &q3) && q3 == d);
+                for (q3 = 0; q3 < iv[j].nops; q3++) {
+                    if (q3 == 0 && skip0) continue;
+                    c2 = keep_op_reg(iv[j].op[q3], d);
+                    if (!c2) continue;
+                    occ += c2;
+                    if (oi < 0) oi = q3;
+                }
+                if (it[j]) {
+                    if (rdd || wd || occ) { ok2 = 0; break; }
+                    if (!(la[j] & lv_bit(d))) done = 1;
+                    continue;
+                }
+                if (rdd) {
+                    if (bk) { ok2 = 0; break; }
+                    if (occ != 1 || oi < 0) { ok2 = 0; break; }
+                    if (oi == 0 && wd) { ok2 = 0; break; }
+                    if (nr >= 8) { ok2 = 0; break; }
+                    srl[i][nr] = j; sro[i][nr] = (signed char)oi; nr++;
+                } else if (occ) {
+                    ok2 = 0; break;
+                }
+                if (wd) { done = 1; break; }
+                if (!(la[j] & lv_bit(d))) done = 1;
+            }
+            if (!done) ok2 = 0;
+            if (nr == 0) ok2 = 0;
+            sok[i] = (unsigned char)ok2;
+            snr[i] = (unsigned char)nr;
+        }
+
+        /* --- dominators ------------------------------------------------ */
+        {
+            int bw2 = (nb + 7) / 8, bi2, bb2, it2, ch2;
+            for (bi2 = 0; bi2 < nb; bi2++)
+                for (bb2 = 0; bb2 < bw2; bb2++) {
+                    pdom[bi2][bb2] = 0xFF;
+                    ppred[bi2][bb2] = 0;
+                }
+            for (bb2 = 1; bb2 < bw2; bb2++) pdom[0][bb2] = 0;
+            pdom[0][0] = 1;
+            for (bi2 = 0; bi2 < nb; bi2++) {
+                int s0 = blk[bi2].succ[0], s1 = blk[bi2].succ[1];
+                if (s0 >= 0) ppred[s0][bi2 >> 3] |= (unsigned char)(1u << (bi2 & 7));
+                if (s1 >= 0) ppred[s1][bi2 >> 3] |= (unsigned char)(1u << (bi2 & 7));
+            }
+            for (it2 = 0; it2 < 128; it2++) {
+                ch2 = 0;
+                for (bi2 = 1; bi2 < nb; bi2++) {
+                    int p3, any = 0;
+                    for (bb2 = 0; bb2 < bw2; bb2++) ptmp[bb2] = 0xFF;
+                    for (p3 = 0; p3 < nb; p3++) {
+                        if (!(ppred[bi2][p3 >> 3] & (1u << (p3 & 7)))) continue;
+                        any = 1;
+                        for (bb2 = 0; bb2 < bw2; bb2++) ptmp[bb2] &= pdom[p3][bb2];
+                    }
+                    if (!any) for (bb2 = 0; bb2 < bw2; bb2++) ptmp[bb2] = 0;
+                    ptmp[bi2 >> 3] |= (unsigned char)(1u << (bi2 & 7));
+                    if (memcmp(ptmp, pdom[bi2], (size_t)bw2)) {
+                        memcpy(pdom[bi2], ptmp, (size_t)bw2);
+                        ch2 = 1;
+                    }
+                }
+                if (!ch2) break;
+            }
+        }
+
+        /* --- order groups by how many loads they would drop ------------- */
+        for (i = 0; i < ngrp; i++) {
+            gok[i] = 0;
+            for (t2 = 0; t2 < gcnt[i]; t2++)
+                if (sok[gsite[i][t2]]) gok[i]++;
+            porder[i] = i;
+        }
+        for (q2 = 1; q2 < ngrp; q2++) {
+            int v3 = porder[q2], k3 = q2;
+            while (k3 > 0 && gok[porder[k3 - 1]] < gok[v3]) {
+                porder[k3] = porder[k3 - 1]; k3--;
+            }
+            porder[k3] = v3;
+        }
+
+        /* --- allocate holders and plan the rewrites --------------------- */
+        for (y2 = 0; y2 < ngrp; y2++) {
+            int g2 = porder[y2];
+            if (gok[g2] < 2) continue;
+            for (;;) {
+                int oks[PR_MAX_PER];
+                int nok = 0, lca = -1, bestpop = -1, insl = -1, labpick = -1;
+                int bw2 = (nb + 7) / 8, k2, h = -1, conflict = 0;
+                for (t2 = 0; t2 < gcnt[g2]; t2++) {
+                    int sid = gsite[g2][t2];
+                    if (!sok[sid]) continue;
+                    oks[nok++] = sid;
+                }
+                if (nok < 2) break;
+                memcpy(pinter, pdom[bof[slines[oks[0]]]], (size_t)bw2);
+                for (k2 = 1; k2 < nok; k2++) {
+                    int bb3 = bof[slines[oks[k2]]];
+                    int bb4;
+                    for (bb4 = 0; bb4 < bw2; bb4++) pinter[bb4] &= pdom[bb3][bb4];
+                }
+                for (q2 = 0; q2 < nb; q2++) {
+                    int pop = 0, bb4;
+                    if (!preach[q2]) continue;
+                    if (!(pinter[q2 >> 3] & (1u << (q2 & 7)))) continue;
+                    for (bb4 = 0; bb4 < bw2; bb4++) {
+                        unsigned char x = pdom[q2][bb4];
+                        while (x) { pop += (x & 1); x >>= 1; }
+                    }
+                    if (pop > bestpop) { bestpop = pop; lca = q2; }
+                }
+                if (lca < 0) break;
+                for (k2 = 0; k2 < nok; k2++) {
+                    int ln = slines[oks[k2]];
+                    if (bof[ln] == lca && (insl < 0 || ln < insl)) insl = ln;
+                }
+                if (insl < 0) insl = blk[lca].last;
+                if (insl < 0 || insl >= n || kd[insl] != 1 || it[insl]) break;
+                {
+                    int bestd = 0x7fffffff;
+                    for (k2 = 0; k2 < nok; k2++) {
+                        int li2 = slab[oks[k2]], lline = labline[li2];
+                        int cnt = 0, q3, dline;
+                        if (lline <= insl) continue;
+                        for (q3 = insl; q3 < lline; q3++) if (kd[q3] == 1) cnt++;
+                        dline = (cnt + 1) * 4 + 8 + 4 * (nins + 1);
+                        if (dline <= PR_REACH_BY && dline < bestd) {
+                            bestd = dline; labpick = li2;
+                        }
+                    }
+                }
+                if (labpick < 0) break;
+
+                for (q2 = 0; q2 < 12 && h < 0; q2++) {
+                    int r3 = pord[q2], pushed2;
+                    if (r3 == 6) continue;
+                    if (usedmask & lv_bit(r3)) continue;
+                    if (holdmask2 & lv_bit(r3)) continue;
+                    pushed2 = ((unsigned)pushmask2 & lv_bit(r3)) != 0;
+                    if (q2 < 7) {                       /* callee-saved */
+                        if (noframe && !pushed2) continue;
+                        if (!pushed2) {
+                            if (noframe) continue;
+                            if (fbytes > 0) {
+                                if (cur_extra >= max_extra) continue;
+                            } else {
+                                if (((npr2 + cur_extra) & 1) == 0) continue;
+                            }
+                        }
+                        h = r3;
+                    } else {                            /* caller-saved */
+                        if (r3 <= 3 && (retmask & lv_bit(r3))) continue;
+                        if (la[insl] & lv_bit(r3)) continue;
+                        {
+                            int sp3 = 0, bhead = bof[insl], bad = 0;
+                            for (q3 = 0; q3 < nb; q3++) pvis[q3] = 0;
+                            pvis[bhead] = 1; pstk[sp3++] = bhead;
+                            while (sp3 > 0 && !bad) {
+                                int b3 = pstk[--sp3], j3, jend;
+                                j3 = (b3 == bhead) ? insl : blk[b3].first;
+                                jend = blk[b3].last;
+                                for (; j3 <= jend; j3++) {
+                                    unsigned rd3, wr3;
+                                    if (j3 < 0 || j3 >= n || kd[j3] != 1) continue;
+                                    if (ppop[j3]) continue;
+                                    lv_rw(&iv[j3], &rd3, &wr3);
+                                    if (wr3 & lv_bit(r3)) { bad = 1; break; }
+                                }
+                                if (bad) break;
+                                for (q3 = 0; q3 < 2; q3++) {
+                                    int s3 = blk[b3].succ[q3];
+                                    if (s3 >= 0 && !pvis[s3]) {
+                                        pvis[s3] = 1; pstk[sp3++] = s3;
+                                    }
+                                }
+                            }
+                            if (bad) continue;
+                        }
+                        h = r3;
+                    }
+                }
+                if (h < 0) break;
+
+                for (k2 = 0; k2 < nok && !conflict; k2++) {
+                    int sid = oks[k2], r3;
+                    for (r3 = 0; r3 < snr[sid]; r3++) {
+                        int ln = srl[sid][r3];
+                        if (ln < 0 || ln >= n || prwn[ln] >= 4 ||
+                            sro[sid][r3] >= iv[ln].nops) { conflict = 1; break; }
+                    }
+                }
+                if (conflict) break;
+
+                ins_line[nins] = insl; ins_reg[nins] = h; ins_lab[nins] = labpick;
+                nins++;
+                holdmask2 |= (int)lv_bit(h);
+                if (h >= 4 && h <= 11 && h != 6) {
+                    calmask |= (int)lv_bit(h);
+                    if (!(pushmask2 & (int)lv_bit(h))) cur_extra++;
+                }
+                for (k2 = 0; k2 < nok; k2++) {
+                    int sid = oks[k2], r3;
+                    pdrop[slines[sid]] = 1;
+                    changed2++;
+                    for (r3 = 0; r3 < snr[sid]; r3++) {
+                        int ln = srl[sid][r3];
+                        int q4 = prwn[ln]++;
+                        prwf[ln][q4] = sdest[sid];
+                        prwt[ln][q4] = (signed char)h;
+                        prwo[ln][q4] = sro[sid][r3];
+                    }
+                }
+                break;
+            }
+        }
+        if (!changed2) return 0;
+
+        /* --- frame widening, same arithmetic as -fopt-keep -------------- */
+        if (noframe) {
+            newmask2 = 0;
+            newfb2 = 0;
+        } else {
+            int nnew = 0;
+            newmask2 = pushmask2 | calmask;
+            for (r2 = 4; r2 <= 11; r2++)
+                if ((newmask2 & (int)lv_bit(r2)) &&
+                    !(pushmask2 & (int)lv_bit(r2)) && r2 != 6) nnew++;
+            if (fbytes > 0) {
+                newfb2 = fbytes - 4 * nnew;
+                if (newfb2 < max_end || newfb2 < 0) return 0;
+            } else {
+                newfb2 = 0;
+                if (((npr2 + nnew) * 4) % 8) return 0;
+            }
+        }
+
+        /* --- emit -------------------------------------------------------- */
+        asmbuf_init(&pout);
+        for (i = 0; i < n; i++) {
+            for (q2 = 0; q2 < nins; q2++) {
+                char rn[8];
+                if (ins_line[q2] != i) continue;
+                asmbuf_puts(&pout, "    LDR ");
+                snprintf(rn, sizeof rn, "r%d", ins_reg[q2]);
+                asmbuf_puts(&pout, rn);
+                asmbuf_puts(&pout, ", ");
+                asmbuf_puts(&pout, lab[ins_lab[q2]]);
+                asmbuf_putc(&pout, '\n');
+            }
+            if (pdrop[i]) continue;
+            if (kd[i] == 1 && i == ipush && newmask2 != pushmask2) {
+                keep_emit_list(&pout, "PUSH", (unsigned)newmask2);
+                continue;
+            }
+            if (kd[i] == 1 && i == isub && fbytes > 0 && newfb2 != fbytes) {
+                asmbuf_puts(&pout, "    SUB sp, sp, #");
+                asmbuf_int(&pout, newfb2);
+                asmbuf_putc(&pout, '\n');
+                continue;
+            }
+            if (kd[i] == 1 && fbytes > 0 && newfb2 != fbytes &&
+                !strcmp(iv[i].mn, "ADD") && iv[i].nops == 3 &&
+                !strcmp(iv[i].op[0], "sp") && !strcmp(iv[i].op[1], "sp") &&
+                iv[i].op[2][0] == '#') {
+                asmbuf_puts(&pout, "    ADD sp, sp, #");
+                asmbuf_int(&pout, newfb2);
+                asmbuf_putc(&pout, '\n');
+                continue;
+            }
+            if (kd[i] == 1 && ppop[i] && newmask2 != pushmask2) {
+                keep_emit_list(&pout, "POP", ((unsigned)newmask2 & ~lv_bit(14)) | lv_bit(15));
+                continue;
+            }
+            if (kd[i] == 1 && prwn[i] > 0) {
+                cp_ins chk = iv[i], mod = iv[i];
+                int good = 1, k3;
+                if (!lv_same(b, ls, ll, &chk, i)) good = 0;
+                for (k3 = 0; good && k3 < prwn[i]; k3++) {
+                    int oi = prwo[i][k3];
+                    if (oi < 0 || oi >= mod.nops) { good = 0; break; }
+                    keep_swap_reg(psw, sizeof psw, mod.op[oi],
+                                  prwf[i][k3], prwt[i][k3]);
+                    snprintf(mod.op[oi], sizeof mod.op[oi], "%s", psw);
+                }
+                if (good && lv_rebuild(ptx2, sizeof ptx2, &mod)) {
+                    asmbuf_puts(&pout, "    ");
+                    asmbuf_puts(&pout, ptx2);
+                    asmbuf_putc(&pout, '\n');
+                    continue;
+                }
+                return 0;
+            }
+            pp_copy_line(&pout, b->buf + ls[i], ll[i]);
+        }
+        pp_splice(b, from, &pout);
+        g_bk_longlist = 1;
+        return changed2;
+    }
+#endif /* ARKCC_FEATURE_OPT_POOLRELOAD */
 
 #if ARKCC_FEATURE_OPT_COAL2
     /* ------------------ whole-function copy coalescing (S165) ------------
@@ -3820,6 +4434,20 @@ static void ark_live_function(AsmBuffer *b, int from, unsigned retmask) {
 static void ark_keep_function(AsmBuffer *b, int from, unsigned retmask) {
     if (!g_config.enable_opt_keep) return;
     lv_pass(b, from, retmask, 0, 1);
+}
+#endif
+#if ARKCC_FEATURE_OPT_POOLRELOAD
+/* S172: literal-pool value retention on the final text -- the same pool
+ * constant loaded through different `.Llit_*` symbols is loaded once into a
+ * free register and the later loads disappear (docs/POOLRELOAD.md).  Runs
+ * before -fopt-keep so the keep pass sees the shorter text and its save-list
+ * widening starts from the register set this pass leaves behind. */
+static void ark_poolreload_function(AsmBuffer *b, int from, unsigned retmask) {
+    int round;
+    if (!g_config.enable_opt_poolreload) return;
+    for (round = 0; round < 16; round++) {
+        if (lv_pass(b, from, retmask, 0, 4) == 0) break;
+    }
 }
 #endif
 
@@ -30331,6 +30959,13 @@ arm_skip_text_opts:
          * final CFG and before -fopt-keep, which may widen the save list. */
         if (g_config.enable_opt_immreuse && !fn_user_asm)
             ark_immreuse_function(&buf, fstart, ark_ret_mask(f->ret_type));
+#endif
+#if ARKCC_FEATURE_OPT_POOLRELOAD
+        /* S172: the same pool value loaded through different `.Llit_*`
+         * symbols is kept in one register (loaded once at the dominator
+         * LCA of its sites); runs before -fopt-keep. */
+        if (g_config.enable_opt_poolreload && !fn_user_asm)
+            ark_poolreload_function(&buf, fstart, ark_ret_mask(f->ret_type));
 #endif
 #if ARKCC_FEATURE_OPT_KEEP
         /* S164: a key the function loads more than once (a pool symbol or a

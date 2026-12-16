@@ -1156,6 +1156,20 @@
 # endif
 #endif
 
+/* ARKCC_FEATURE_OPT_POOLRELOAD: -fopt-poolreload, S172 literal-pool
+ * value residency.  Loads of the same pool constant (grouped by the
+ * `.word` value, not the symbol name) are reloaded into one callee-saved
+ * holder instead of being re-loaded from the pool on every use; the text
+ * pass shares the CFG/liveness helpers (-fopt-keep family) and is cropped
+ * wherever the value-form emitter is cropped. */
+#ifndef ARKCC_FEATURE_OPT_POOLRELOAD
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_SSA_EMIT
+#   define ARKCC_FEATURE_OPT_POOLRELOAD 0
+# else
+#   define ARKCC_FEATURE_OPT_POOLRELOAD 1
+# endif
+#endif
+
 /* ARKCC_FEATURE_IPO: --ipo / -flto, whole-program compilation (src/ipo.c).
  *
  * One front end run per input file inside one process, all units' IR
@@ -1904,7 +1918,8 @@
     ARKCC_FEATURE_OPT_STACKFRAME || ARKCC_FEATURE_OPT_DEADINS || \
     ARKCC_FEATURE_OPT_PUSHPOP || ARKCC_FEATURE_OPT_ISEL2 || \
     ARKCC_FEATURE_OPT_KEEP || ARKCC_FEATURE_OPT_COAL2 || \
-    ARKCC_FEATURE_OPT_IMMREUSE
+    ARKCC_FEATURE_OPT_IMMREUSE || \
+    ARKCC_FEATURE_OPT_POOLRELOAD
 #  define ARKCC_NEED_LV     1
 #else
 #  define ARKCC_NEED_LV     0

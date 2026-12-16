@@ -531,6 +531,30 @@ opt-in，`ARKCC_FEATURE_OPT_BASEKEEP` 可裁，编进 0 时按名拒绝 `C3900U`
 成立。**仍未超过 armcc**：最佳组合 6,340 / 5,625 = **1.127×**（还多 715 条），Best 15 + fullir +
 mem2reg + basekeep 1.154×，推荐管线 1.266×。见 `docs/BASEKEEP.md`。
 
+### S172：常量池同值装载常驻（`-fopt-poolreload`）——Best 15 臂净省 **126 条（−1.82%）**，Best 15 + fullir + mem2reg 臂 −112，最佳组合 −64；低于 200 门槛、默认关（opt-in）；仍未追上 armcc
+
+同一 `.word` 数值的池常量会在函数内多个访问点各装一次，不同访问点常挂不同 `.Llit_*` 符号。
+本轮 `-fopt-poolreload` 是文本层整函数 pass（`lv_pass(..., keep_only == 4)`，包装
+`ark_poolreload_function` 最多 16 轮），在 keep/帧跳过之前调用：按 `.word` **数值**把
+`LDR rD, .Llit_*` 站点归组，做可达块 BFS、逐行合法性扫描与支配迭代（128 轮），取站点
+支配集交集里最深的 LCA 块，插入点取块内最早合法站点行；`labpick` 选标签行在插入点之后且
+标签预算内的新 `.Llit`；holder 顺序 `pord={4,5,7,8,9,10,11,12,0,1,2,3}`、`usedmask` 严格
+排除 body 中所有显式/隐式寄存器；未保存 callee-saved holder 须 `fbytes>0 && cur_extra<
+max_extra`（`max_extra=(fbytes-max_end)/4`），`fbytes==0` 须满足 `((npr2+cur_extra)&1)==0`；
+改写为 LCA 处装一次 `LDR rH, <lab>`、删站点装载、`prwn/prwf/prwt/prwo` 改读者，帧收尾
+`newmask2=pushmask2|calmask`、`newfb2=fbytes-4*nnew>=max_end`，否则 `((npr2+nnew)*4)%8==0`，
+`SUB/ADD sp` 同步缩小；`lv_same`+`keep_swap_reg`+`lv_rebuild` 失败整函数回退。顺带修
+`slab` 标签索引 `signed char`→`short`（660 标签溢出）并 `LV_LAB_CAP=1024`/`cp_parse` 95 仅在
+本 pass 命中的 `g_bk_longlist` 下放宽。
+实测 95 TU：Best 15 臂 **6,937 → 6,811（−126，−1.82%）**、字节 **276,870 → 274,165**；
+Best 15+fullir+mem2reg **6,603 → 6,491（−112，−1.70%）**、字节 **266,933 → 264,506**；
+12 旗标推荐管线 **7,172 → 7,053（−119）**；最佳组合（stack）**6,340 → 6,276（−64）**、
+字节 **261,705 → 260,284**；变化单元 11/12/12/2，增长单元 0；差分执行触发夹具 123→120
+（返回值、512 字节 SRAM、sp 一致）+ 单次使用夹具逐字节同。收益 126 < 200 门槛 → **默认关
+（`-fopt-poolreload` opt-in，`ARKCC_FEATURE_OPT_POOLRELOAD` 可裁，编进 0 时按名拒绝
+`C3900U`）**，`OFF IS OFF` 逐字节成立。**仍未超过 armcc**：最佳组合 6,276 / 5,625 =
+**1.116×**（还多 651 条），推荐管线 1.254×。见 `docs/POOLRELOAD.md`。
+
 ## 5. 板端欠账（`docs/BOARD_VALIDATION.md` §8，仍然成立）
 
 | 欠账 | 现状 |

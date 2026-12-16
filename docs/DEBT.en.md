@@ -672,6 +672,36 @@ recommended / 0 on stack, none grows; differential execution 2 firing fixtures 1
 (715 more), Best 15 + fullir + mem2reg + basekeep 1.154x, recommended pipeline 1.266x.  See
 `docs/BASEKEEP.en.md`.
 
+### S172: literal-pool same-value reload residency (`-fopt-poolreload`) — Best 15 arm net **-126 instructions (-1.82%)**, Best 15 + fullir + mem2reg arm -112, best stack -64; below the 200 bar, off by default (opt-in); armcc still not beaten
+
+The same `.word` value in the literal pool is loaded once per access site inside a function, and
+different sites often use different `.Llit_*` symbols.  `-fopt-poolreload` is a text-layer
+whole-function pass (`lv_pass(..., keep_only == 4)`, wrapper `ark_poolreload_function` up to 16
+rounds) running before keep/frame skipping: `LDR rD, .Llit_*` sites are grouped by the loaded
+`.word` **value**, with reachable-block BFS, line-level legality scan and dominance iteration
+(128 rounds); the LCA is the deepest block in the intersection of the sites' dominator sets and
+the insertion line is the earliest legal site line in that block; `labpick` picks a new `.Llit`
+whose label line is after the insertion point within the label budget; holder order
+`pord={4,5,7,8,9,10,11,12,0,1,2,3}` with a strict `usedmask` excluding every explicitly or
+implicitly used register in the body; an unsaved callee-saved holder needs `fbytes>0 &&
+cur_extra<max_extra` (`max_extra=(fbytes-max_end)/4`), and `fbytes==0` needs
+`((npr2+cur_extra)&1)==0`; the rewrite inserts one `LDR rH, <lab>` at the LCA, drops the site
+loads and rewrites readers via `prwn/prwf/prwt/prwo`, closes the frame with
+`newmask2=pushmask2|calmask` and `newfb2=fbytes-4*nnew>=max_end`, else `((npr2+nnew)*4)%8==0`,
+shrinking `SUB/ADD sp` correspondingly; any `lv_same`+`keep_swap_reg`+`lv_rebuild` failure
+declines the function.  Also fixes the `slab` label index `signed char`→`short` (660-label
+overflow) and widens `LV_LAB_CAP=1024`/`cp_parse` 95 only under `g_bk_longlist` for matched
+functions.
+Measured over 95 TU: Best 15 arm **6,937 → 6,811 (-126, -1.82%)**, bytes **276,870 →
+274,165**; Best 15+fullir+mem2reg **6,603 → 6,491 (-112, -1.70%)**, bytes **266,933 →
+264,506**; 12-switch recommended pipeline **7,172 → 7,053 (-119)**; best stack **6,340 → 6,276
+(-64)**, bytes **261,705 → 260,284**; changed units 11/12/12/2, growing units 0; differential
+execution firing fixture 123→120 (same return value, 512-byte SRAM, sp) + one-use fixture
+byte-identical.  Gain 126 < 200 bar → **default off (`-fopt-poolreload` opt-in,
+`ARKCC_FEATURE_OPT_POOLRELOAD` croppable, refused by name as `C3900U` when compiled out)**,
+`OFF IS OFF` byte-for-byte.  **armcc still not beaten**: best stack 6,276 / 5,625 = **1.116x**
+(651 more), recommended pipeline 1.254x.  See `docs/POOLRELOAD.en.md`.
+
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |

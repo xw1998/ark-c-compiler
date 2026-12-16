@@ -52,6 +52,7 @@ typedef struct {
     int enable_opt_fullir;          /* -fopt-fullir: 全量值形态 IR 重写（IRQ 函数 + 间接调用 BLX r12，S169） */
     int enable_opt_mem2reg;         /* -fopt-mem2reg: mem2reg 级局部变量（非取址 volatile 槽 + 负槽号入参，S170） */
     int enable_opt_basekeep;        /* -fopt-basekeep: 跨调用全局基址/宽常量常驻被调用者保存寄存器（S171） */
+    int enable_opt_poolreload;      /* -fopt-poolreload: 常量池同值装载常驻被调用者保存寄存器（S172） */
     int enable_opt_spill;           /* -fopt-spill: 删跨块的栈往返（各臂 PUSH、汇合点 POP 的同一寄存器） */
     int enable_opt_ldhoist;         /* -fopt-ldhoist: 同一地址的重复装载提升到专用寄存器（S12-1） */
     int enable_opt_stackframe;      /* -fopt-stackframe: 删帧基址 MOV r6,sp/MOV sp,r6，改走 sp（S13） */
