@@ -827,6 +827,28 @@ callee-saved save/spill cost and includes unclassified volatile load CSE, cleari
 implemented, no `-fopt-ra-model`, no source change**; full `make test` not run (no source change).
 armcc still not beaten: 6,156 / 5,625 = 1.094× (531 more, +9.4%). See `docs/S8BEVAL.en.md`.
 
+### S178: source-level/IR-level expression evaluation model or codegen-model replacement — criteria frozen first, then net ceiling; extreme gross union 564 -> 5,592 only 33 fewer under zero-cost assumptions, liveness view 5,611 with 14 spare, same-block liveness 5,696 still 71 short; stays closed, no source change; armcc still not beaten
+
+On the S173 best combo baseline 6,156, following the previous recommendation, this round pre-registers
+the "source-level/IR-level expression evaluation model or codegen-model replacement" avenue and carries
+the frozen criteria (reaching armcc 5,625 needs net saving >=531; historical 5,619 bar >=537; any single
+channel <200 does not enter the recommended pipeline). The current IR is still stack-machine form (95 TU,
+212 functions / 16,588 ops; `PUSH_INT` 4,946, `BINARY` 2,615, `LABEL` 1,719; value-form coverage 211/212,
+only `HAL_RCC_GetSysClockFreq` rejected for 64-bit); per-class gaps vs armcc: `logic` +210, `immmov` +201,
+`pushpop` +157, `load` +118, `immconst` +94, `movreg` +90. New S178 buckets deduped per instruction: IT
+boolean materialisation folding **51** (14 sites, overlap S177 3, new 48), constant reuse text ceiling
+**119** (26 functions / 59 values, new 103), free physical register backed **110** (new 96, 9 with no free
+register; point liveness 109, same-block liveness only 17), `MOVW+MOVT->LDR` literal **15** (all in
+`__arkcc_init_globals`, byte-neutral and needs 1020B reach), `SHIFT+AND->UBFX` **3**, in-block global
+load/ALU CSE new 0. Union: S177 strict 381 + net new 162 = 543, plus epilogue scalar 21 = **564** ->
+6,156-564 = **5,592** (only 33 instructions / 0.59% fewer than armcc, an illegal gross that ignores
+cross-block liveness, register cost, literal bytes, and keeps S177's loose assumptions); with point
+liveness 545 -> **5,611** (14 spare); same-block liveness 460 -> **5,696** (71 short); S177 strict + IT
+only 450 -> 5,706 (81 short). Largest single bucket 119 < 200; gross clears 531 by only 33, so any real
+cost drops below the bar. **S178 stays closed -> not started, not implemented, no new switch, no source
+change**; full `make test` not run (no source change). armcc still not beaten: 6,156 / 5,625 = 1.094x
+(531 more, +9.4%). See `docs/S178EVAL.en.md`.
+
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |
