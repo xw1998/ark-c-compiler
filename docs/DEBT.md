@@ -723,6 +723,23 @@ w6 6,158/18,222、w7 6,169/18,270、w8 6,177/18,278、w9 6,184/18,302；最大�
 （未改用户 WIP 的 oracle；`run_brclean_tests.py` 比较前追加等价的 CBZ 清理镜像规则）。
 见 `docs/S180CBZ.md`。
 
+### S181：TU 级字面量池共享（`-fopt-poolshare`）——95 TU 代码字节 18,206 → 17,256 B（−950 B，−5.22%），指令仍 6,155 条，仍为 armcc 13,920 B 的 1.2397×（未超过）
+
+S181 在 95 TU 的 11 个旗标变体去一测量后锁定字面量池重复：旧池 388 词仅 190 个
+`(值, marker 类型, marker 符号)` 身份。实现为 `src/backend/arm/backend_arm.c` 的 TU 级文本 pass
+`ark_poolshare_text()`（`codegen_arm()` 末尾、`return buf.buf;` 前，仅 `enable_opt_poolshare`）：
+识别 `.align 4` + marker + `.Llit_*` + `.word` 旧池块与 `LDR rX, .Llit_*` 引用，按
+`(值, marker 类型, marker 名字)` 去重身份，把可达站点改写为文末共享池 `.Llit_ps_<k>`，用保守上界
+（指令 4 B、`.align n` 上界 n、`LDR =sym` 8 B）做 4090 B 可达性固定点，超距站点保留原整块；
+`.section`/`.data`/`.bss`/未知指示符等一律放弃并保持原文。新增
+`ARKCC_FEATURE_OPT_POOLSHARE`（STM32/无 litpool 裁剪为 0）、`-fopt-poolshare` /
+`-fno-opt-poolshare`、裁剪构建 `C3900U`、`test-poolshare`。16 线程重测 95 TU（COMBO）：
+OFF 18,206 B / 6,155 条 / 257,397 文本字节，ON 17,256 B / 6,155 条 / 247,934（−9,463），
+17 单元文本变化、15 单元代码下降、0 单元增长、0 指令变化、函数集合不变；最大的 `dma_ex`
+3,156→2,964（−192）。`tests/run_poolshare_tests.py` 21 项全过（OFF IS OFF、pin、形态、夹具执行、
+距离保留块、裁剪构建）。默认关闭 opt-in；17,256 / 13,920 = **1.2397×**（+3,336 B），
+指令 6,155 / 5,625 = 1.0942×，**仍未超过 armcc**。见 `docs/S181POOLSHARE.md`。
+
 ## 5. 板端欠账（`docs/BOARD_VALIDATION.md` §8，仍然成立）
 
 | 欠账 | 现状 |

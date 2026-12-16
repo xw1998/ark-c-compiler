@@ -18904,6 +18904,512 @@ static void ark_litpool_function(AsmBuffer *b, int from) {
     b->len = from + out.len;
 }
 #endif /* ARKCC_FEATURE_OPT_LITPOOL */
+#if ARKCC_FEATURE_OPT_POOLSHARE
+/* ------------------ TU-wide literal pool sharing (-fopt-poolshare) -------
+ *
+ * -fopt-litpool leaves one constant pool per function/group, placed right
+ * after the terminator that closes the group.  The same 32-bit constants --
+ * peripheral base addresses, masks, biases -- occur in many functions of one
+ * translation unit, and each function pays its own copy.  This pass runs on
+ * the finished TU text, collects every litpool word of the unit, keeps one
+ * word per (value, linker marker, marker symbol), points every `LDR rX,
+ * .Llit_*` site at the shared pool and appends that pool once at the end of
+ * the text.
+ *
+ * Only the text is touched.  The original pool blocks sit on a path control
+ * has already left (litpool's rule), so deleting them changes no control
+ * flow; the shared pool is appended after the last line of the TU, which is
+ * in .text and unreachable because every function ends in a terminator.
+ *
+ * Safety rules (any failure leaves the buffer byte-for-byte unchanged):
+ *   - text containing .section/.data/.bss (other than the leading .text), an
+ *     unknown directive or a stray .Llit_ symbol is left alone;
+ *   - each site is placed only when a conservative upper bound on the
+ *     PC-relative distance (4 bytes per instruction, n for each .align n) is
+ *     within the LDR literal reach of 4,095 bytes.  A site that fails keeps
+ *     its original pool block (the whole block stays), and the reach test is
+ *     repeated until no further site moves; a TU where nothing moves is
+ *     returned unchanged;
+ *   - the pool word identity is (value, marker kind, marker symbol), so two
+ *     `.arkdatasymw NAME` words are never merged across names even though
+ *     both are baked as zero.
+ * ------------------------------------------------------------------------- */
+#define PS_MAX_SYM 64
+#define PS_REACH   4090
+
+typedef struct {
+    int off;
+    int len;
+} PsLine;
+
+typedef struct {
+    int line;
+    int block;
+    unsigned val;
+    int kind;
+    char sym[PS_MAX_SYM];
+    char name[PS_MAX_SYM];
+    int id;
+} PsEntry;
+
+typedef struct {
+    int line;
+    int entry;
+    int id;
+    int eligible;
+    char reg[8];
+} PsSite;
+
+typedef struct {
+    unsigned val;
+    int kind;
+    char name[PS_MAX_SYM];
+} PsIdent;
+
+typedef struct {
+    int start;
+    int end;
+    int keep;
+} PsBlock;
+
+static int ps_trim(const char *ln, int len, char *dst, int cap) {
+    int i = 0, o = 0;
+    while (i < len && (ln[i] == ' ' || ln[i] == '\t')) i++;
+    while (i < len) {
+        if (ln[i] == '\r') { i++; continue; }
+        if (o + 1 >= cap) return -1;
+        dst[o++] = ln[i++];
+    }
+    while (o > 0 && (dst[o - 1] == ' ' || dst[o - 1] == '\t')) o--;
+    dst[o] = 0;
+    return o;
+}
+
+/* Keyword at the start of t, followed by end-of-string or whitespace. */
+static int ps_kw(const char *t, const char *kw) {
+    size_t n = strlen(kw);
+    if (strncmp(t, kw, n) != 0) return 0;
+    return t[n] == 0 || t[n] == ' ' || t[n] == '\t';
+}
+
+/* Parse ".word 0x........" with a single hex word. */
+static int ps_parse_word(const char *t, unsigned *val) {
+    const char *p;
+    unsigned v = 0;
+    int nd = 0;
+    if (!ps_kw(t, ".word")) return 0;
+    p = t + 5;
+    while (*p == ' ' || *p == '\t') p++;
+    if (p[0] != '0' || (p[1] != 'x' && p[1] != 'X')) return 0;
+    p += 2;
+    while (*p) {
+        int d;
+        if (*p >= '0' && *p <= '9') d = *p - '0';
+        else if (*p >= 'a' && *p <= 'f') d = *p - 'a' + 10;
+        else if (*p >= 'A' && *p <= 'F') d = *p - 'A' + 10;
+        else break;
+        if (nd >= 8) return 0;
+        v = (v << 4) | (unsigned)d;
+        nd++;
+        p++;
+    }
+    while (*p == ' ' || *p == '\t') p++;
+    if (nd == 0 || *p) return 0;
+    *val = v;
+    return 1;
+}
+
+/* ".Llit_<...>:" -- a pool label. */
+static int ps_parse_litlabel(const char *t, char *sym, int cap) {
+    size_t n = strlen(t);
+    if (n < 7 || t[n - 1] != ':') return 0;
+    if (strncmp(t, ".Llit_", 6) != 0) return 0;
+    n--;
+    if ((int)n >= cap) return 0;
+    memcpy(sym, t, n);
+    sym[n] = 0;
+    return 1;
+}
+
+/* Marker immediately above a pool word, if any. */
+static void ps_parse_marker(const char *t, int *kind, char *name, int cap) {
+    *kind = 0;
+    name[0] = 0;
+    if (strcmp(t, ".arkdataw") == 0) { *kind = 6; return; }
+    if (strncmp(t, ".arkdatasymw", 12) == 0 && (t[12] == ' ' || t[12] == '\t')) {
+        const char *p = t + 12;
+        int n = 0;
+        while (*p == ' ' || *p == '\t') p++;
+        while (*p && *p != ' ' && *p != '\t' && n + 1 < cap) name[n++] = *p++;
+        name[n] = 0;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == 0 && n > 0) *kind = 15;
+    }
+}
+
+/* Returns 1 for "LDR rX, .Llit_*", 0 for not an LDR, -1 for a malformed LDR. */
+static int ps_parse_ldr(const char *t, char *reg, int rcap, char *sym, int scap) {
+    const char *p = t, *q;
+    int n;
+    if (strncmp(p, "LDR", 3) != 0) return 0;
+    if (p[3] != ' ' && p[3] != '\t') return 0;
+    p += 3;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != 'r' && *p != 'R') return -1;
+    q = p++;
+    if (*p < '0' || *p > '9') return -1;
+    while (*p >= '0' && *p <= '9') p++;
+    n = (int)(p - q);
+    if (n >= rcap) return -1;
+    memcpy(reg, q, (size_t)n);
+    reg[n] = 0;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != ',') return -1;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
+    q = p;
+    while (*p && *p != ' ' && *p != '\t') p++;
+    n = (int)(p - q);
+    if (n <= 0 || n >= scap) return -1;
+    memcpy(sym, q, (size_t)n);
+    sym[n] = 0;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p) return -1;
+    if (strncmp(sym, ".Llit_", 6) != 0) return 0;
+    return 1;
+}
+
+/* Conservative upper/lower byte size of one trimmed line in the text. */
+static int ps_bounds(const char *t, int *ub, int *lb) {
+    int n, commas = 0;
+    const char *p;
+    if (!t[0] || t[0] == '@' || t[0] == ';') { *ub = *lb = 0; return 1; }
+    n = (int)strlen(t);
+    if (t[n - 1] == ':') { *ub = *lb = 0; return 1; }
+    if (t[0] == '.') {
+        if (ps_kw(t, ".word") || ps_kw(t, ".long")) {
+            for (p = t; *p; p++) if (*p == ',') commas++;
+            *ub = *lb = 4 * (commas + 1);
+            return 1;
+        }
+        if (ps_kw(t, ".short") || ps_kw(t, ".hword")) {
+            for (p = t; *p; p++) if (*p == ',') commas++;
+            *ub = *lb = 2 * (commas + 1);
+            return 1;
+        }
+        if (ps_kw(t, ".byte")) {
+            for (p = t; *p; p++) if (*p == ',') commas++;
+            *ub = *lb = commas + 1;
+            return 1;
+        }
+        if (ps_kw(t, ".align") || ps_kw(t, ".balign")) {
+            int a = 0;
+            p = t;
+            while (*p && *p != ' ' && *p != '\t') p++;
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p < '0' || *p > '9') return 0;
+            while (*p >= '0' && *p <= '9') { a = a * 10 + (*p - '0'); p++; }
+            if (a <= 0 || a > 64) return 0;
+            *ub = a;
+            *lb = 0;
+            return 1;
+        }
+        if (strncmp(t, ".cfi_", 5) == 0 || ps_kw(t, ".type") ||
+            ps_kw(t, ".size") || ps_kw(t, ".global") || ps_kw(t, ".weak") ||
+            ps_kw(t, ".local") || ps_kw(t, ".thumb_func") ||
+            ps_kw(t, ".thumb") || ps_kw(t, ".syntax") || ps_kw(t, ".file") ||
+            ps_kw(t, ".ident") || ps_kw(t, ".loc") || strcmp(t, ".text") == 0 ||
+            strncmp(t, ".ark", 4) == 0) {
+            *ub = *lb = 0;
+            return 1;
+        }
+        return 0;
+    }
+    *ub = 4;
+    *lb = 2;
+    if (strncmp(t, "LDR", 3) == 0 && (t[3] == ' ' || t[3] == '\t')) {
+        p = strchr(t, ',');
+        if (p) {
+            p++;
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p == '=') { *ub = *lb = 8; }  /* LDR rX, =sym -> MOVW+MOVT */
+        }
+    }
+    return 1;
+}
+
+static void ark_poolshare_text(AsmBuffer *b) {
+    PsLine *lines = 0;
+    int nlines = 0, capl = 0;
+    int *line_block = 0, *site_of_line = 0, *line_lb = 0;
+    PsEntry *entries = 0;
+    int nentries = 0, cape = 0;
+    PsSite *sites = 0;
+    int nsites = 0, caps = 0;
+    PsIdent *idents = 0;
+    int nidents = 0, capi = 0;
+    PsBlock *blocks = 0;
+    int nblocks = 0, capb = 0, curblock = -1;
+    int *id_used = 0, *id_compact = 0, *compact_ident = 0;
+    int i, pos, n, j, iter, changed, nused;
+    char t[256], t2[256], sym[PS_MAX_SYM], reg[8], mname[PS_MAX_SYM];
+    unsigned val;
+    int kind, ub, lb;
+    AsmBuffer out;
+
+    /* ---- 1. line table ---- */
+    pos = 0;
+    while (pos < b->len) {
+        int len = 0;
+        while (pos + len < b->len && b->buf[pos + len] != '\n') len++;
+        if (nlines >= capl) {
+            int nc = capl ? capl * 2 : 256;
+            PsLine *nl = (PsLine *)realloc(lines, (size_t)nc * sizeof(PsLine));
+            if (!nl) goto done;
+            lines = nl; capl = nc;
+        }
+        lines[nlines].off = pos;
+        lines[nlines].len = len;
+        nlines++;
+        pos += len;
+        if (pos < b->len && b->buf[pos] == '\n') pos++;
+    }
+    if (nlines == 0) goto done;
+
+    line_block = (int *)malloc((size_t)nlines * sizeof(int));
+    site_of_line = (int *)malloc((size_t)nlines * sizeof(int));
+    line_lb = (int *)malloc((size_t)nlines * sizeof(int));
+    if (!line_block || !site_of_line || !line_lb) goto done;
+    for (i = 0; i < nlines; i++) {
+        line_block[i] = -1;
+        site_of_line[i] = -1;
+        line_lb[i] = 0;
+    }
+
+    /* ---- 2. pre-scan: reject unsupported layout, stray shared prefix ---- */
+    for (i = 0; i < nlines; i++) {
+        if (ps_trim(b->buf + lines[i].off, lines[i].len, t, (int)sizeof t) < 0)
+            goto done;
+        if (strstr(t, ".Llit_ps_")) goto done;
+        if (ps_kw(t, ".section") || strcmp(t, ".data") == 0 ||
+            strcmp(t, ".bss") == 0 || strcmp(t, ".rodata") == 0)
+            goto done;
+    }
+
+    /* ---- 3. collect litpool definitions ---- */
+    for (i = 0; i < nlines; i++) {
+        int start, k, dup = 0;
+        n = ps_trim(b->buf + lines[i].off, lines[i].len, t, (int)sizeof t);
+        if (n < 0) goto done;
+        if (strncmp(t, ".Llit_", 6) != 0) continue;
+        if (!ps_parse_litlabel(t, sym, (int)sizeof sym)) goto done;
+        if (i + 1 >= nlines) goto done;
+        if (ps_trim(b->buf + lines[i + 1].off, lines[i + 1].len, t2, (int)sizeof t2) < 0)
+            goto done;
+        if (!ps_parse_word(t2, &val)) goto done;
+        start = i;
+        kind = 0;
+        mname[0] = 0;
+        if (i > 0 && line_block[i - 1] < 0) {
+            if (ps_trim(b->buf + lines[i - 1].off, lines[i - 1].len, t2, (int)sizeof t2) < 0)
+                goto done;
+            ps_parse_marker(t2, &kind, mname, (int)sizeof mname);
+            if (kind) start = i - 1;
+        }
+        if (start > 0 && line_block[start - 1] < 0 &&
+            ps_trim(b->buf + lines[start - 1].off, lines[start - 1].len, t2, (int)sizeof t2) >= 0 &&
+            strcmp(t2, ".align 4") == 0) {
+            start--;
+            if (nblocks >= capb) {
+                int nc = capb ? capb * 2 : 16;
+                PsBlock *nb = (PsBlock *)realloc(blocks, (size_t)nc * sizeof(PsBlock));
+                if (!nb) goto done;
+                blocks = nb; capb = nc;
+            }
+            blocks[nblocks].start = start;
+            blocks[nblocks].end = i + 1;
+            blocks[nblocks].keep = 0;
+            curblock = nblocks++;
+        } else if (curblock < 0) {
+            goto done;  /* a pool word with no .align 4 opening its block */
+        } else {
+            blocks[curblock].end = i + 1;
+        }
+        for (k = start; k <= i + 1; k++) line_block[k] = curblock;
+        for (j = 0; j < nentries; j++)
+            if (strcmp(entries[j].sym, sym) == 0) { dup = 1; break; }
+        if (dup) goto done;
+        if (nentries >= cape) {
+            int nc = cape ? cape * 2 : 64;
+            PsEntry *ne = (PsEntry *)realloc(entries, (size_t)nc * sizeof(PsEntry));
+            if (!ne) goto done;
+            entries = ne; cape = nc;
+        }
+        memset(&entries[nentries], 0, sizeof(PsEntry));
+        entries[nentries].line = i;
+        entries[nentries].block = curblock;
+        entries[nentries].val = val;
+        entries[nentries].kind = kind;
+        strcpy(entries[nentries].sym, sym);
+        strcpy(entries[nentries].name, mname);
+        entries[nentries].id = -1;
+        nentries++;
+        i++;  /* skip the .word line */
+    }
+    if (nentries == 0) goto done;
+
+    /* ---- 4. collect references ---- */
+    for (i = 0; i < nlines; i++) {
+        int r, found = 0;
+        if (line_block[i] >= 0) continue;
+        ps_trim(b->buf + lines[i].off, lines[i].len, t, (int)sizeof t);
+        if (!strstr(t, ".Llit_")) continue;
+        r = ps_parse_ldr(t, reg, (int)sizeof reg, sym, (int)sizeof sym);
+        if (r != 1) goto done;
+        for (j = 0; j < nentries; j++)
+            if (strcmp(entries[j].sym, sym) == 0) { found = 1; break; }
+        if (!found) goto done;
+        if (nsites >= caps) {
+            int nc = caps ? caps * 2 : 64;
+            PsSite *ns = (PsSite *)realloc(sites, (size_t)nc * sizeof(PsSite));
+            if (!ns) goto done;
+            sites = ns; caps = nc;
+        }
+        memset(&sites[nsites], 0, sizeof(PsSite));
+        sites[nsites].line = i;
+        sites[nsites].entry = j;
+        sites[nsites].id = -1;
+        sites[nsites].eligible = 1;
+        strcpy(sites[nsites].reg, reg);
+        site_of_line[i] = nsites;
+        nsites++;
+    }
+    if (nsites == 0) goto done;
+
+    /* ---- 5. identity table: (value, marker kind, marker symbol) ---- */
+    for (i = 0; i < nsites; i++) {
+        int id = -1;
+        for (j = 0; j < nidents; j++)
+            if (idents[j].val == entries[sites[i].entry].val &&
+                idents[j].kind == entries[sites[i].entry].kind &&
+                strcmp(idents[j].name, entries[sites[i].entry].name) == 0) { id = j; break; }
+        if (id < 0) {
+            if (nidents >= capi) {
+                int nc = capi ? capi * 2 : 32;
+                PsIdent *ni = (PsIdent *)realloc(idents, (size_t)nc * sizeof(PsIdent));
+                if (!ni) goto done;
+                idents = ni; capi = nc;
+            }
+            memset(&idents[nidents], 0, sizeof(PsIdent));
+            idents[nidents].val = entries[sites[i].entry].val;
+            idents[nidents].kind = entries[sites[i].entry].kind;
+            strcpy(idents[nidents].name, entries[sites[i].entry].name);
+            id = nidents++;
+        }
+        sites[i].id = id;
+    }
+
+    id_used = (int *)calloc((size_t)nidents, sizeof(int));
+    id_compact = (int *)malloc((size_t)nidents * sizeof(int));
+    compact_ident = (int *)malloc((size_t)nidents * sizeof(int));
+    if (!id_used || !id_compact || !compact_ident) goto done;
+
+    /* ---- 6. reach test to a fixed point ---- */
+    for (iter = 0; iter <= nsites + nblocks + 1; iter++) {
+        int ub_end = 0, pos_lb = 0;
+        changed = 0;
+        for (j = 0; j < nidents; j++) { id_used[j] = 0; id_compact[j] = -1; }
+        nused = 0;
+        for (j = 0; j < nsites; j++)
+            if (sites[j].eligible) id_used[sites[j].id] = 1;
+        for (j = 0; j < nidents; j++)
+            if (id_used[j]) { id_compact[j] = nused; compact_ident[nused] = j; nused++; }
+        for (i = 0; i < nlines; i++) {
+            int blk = line_block[i];
+            if (blk >= 0 && !blocks[blk].keep) continue; /* dropped line */
+            ps_trim(b->buf + lines[i].off, lines[i].len, t, (int)sizeof t);
+            if (!ps_bounds(t, &ub, &lb)) goto done;
+            line_lb[i] = pos_lb;   /* lower bound of this line's address */
+            pos_lb += lb;
+            ub_end += ub;
+        }
+        for (j = 0; j < nsites; j++) {
+            int wordub;
+            if (!sites[j].eligible) continue;
+            if (nused == 0) goto done;
+            wordub = ub_end + 4 + 4 * id_compact[sites[j].id];
+            if (wordub - line_lb[sites[j].line] > PS_REACH) {
+                int blk = entries[sites[j].entry].block;
+                sites[j].eligible = 0;
+                if (blk >= 0 && !blocks[blk].keep) { blocks[blk].keep = 1; changed = 1; }
+            }
+        }
+        if (!changed) break;
+    }
+
+    /* ---- 7. rebuild the text with the shared pool at the end ---- */
+    nused = 0;
+    for (j = 0; j < nidents; j++) { id_used[j] = 0; id_compact[j] = -1; }
+    for (j = 0; j < nsites; j++)
+        if (sites[j].eligible) id_used[sites[j].id] = 1;
+    for (j = 0; j < nidents; j++)
+        if (id_used[j]) { id_compact[j] = nused; compact_ident[nused] = j; nused++; }
+    if (nused == 0) goto done;   /* nothing moves: leave the text alone */
+
+    asmbuf_init(&out);
+    for (i = 0; i < nlines; i++) {
+        int blk = line_block[i];
+        if (blk >= 0 && !blocks[blk].keep) continue;
+        if (site_of_line[i] >= 0 && sites[site_of_line[i]].eligible) {
+            int k = id_compact[sites[site_of_line[i]].id];
+            asmbuf_puts(&out, "    LDR ");
+            asmbuf_puts(&out, sites[site_of_line[i]].reg);
+            asmbuf_puts(&out, ", .Llit_ps_");
+            asmbuf_int(&out, k);
+            asmbuf_putc(&out, '\n');
+        } else {
+            for (n = 0; n < lines[i].len; n++)
+                asmbuf_putc(&out, b->buf[lines[i].off + n]);
+            asmbuf_putc(&out, '\n');
+        }
+    }
+    if (out.len > 0 && out.buf[out.len - 1] != '\n') asmbuf_putc(&out, '\n');
+    asmbuf_puts(&out, "    .align 4\n");
+    for (j = 0; j < nused; j++) {
+        PsIdent *id = &idents[compact_ident[j]];
+        static const char hx[] = "0123456789abcdef";
+        unsigned v = id->val;
+        char hs[9];
+        int q;
+        if (id->kind == 6) asmbuf_puts(&out, "    .arkdataw\n");
+        else if (id->kind == 15) {
+            asmbuf_puts(&out, "    .arkdatasymw ");
+            asmbuf_puts(&out, id->name);
+            asmbuf_putc(&out, '\n');
+        }
+        asmbuf_puts(&out, ".Llit_ps_");
+        asmbuf_int(&out, j);
+        asmbuf_puts(&out, ":\n    .word 0x");
+        for (q = 7; q >= 0; q--) { hs[q] = hx[v & 0xFu]; v >>= 4; }
+        hs[8] = 0;
+        asmbuf_puts(&out, hs);
+        asmbuf_putc(&out, '\n');
+    }
+    if (out.len != b->len || memcmp(out.buf, b->buf, (size_t)out.len) != 0) {
+        asmbuf_reserve(b, out.len + 1);
+        if (out.len + 1 <= b->cap) {
+            memcpy(b->buf, out.buf, (size_t)out.len);
+            b->buf[out.len] = 0;
+            b->len = out.len;
+        }
+    }
+done:
+    free(lines); free(line_block); free(site_of_line);
+    free(line_lb); free(entries); free(sites);
+    free(idents); free(blocks); free(id_used); free(id_compact);
+    free(compact_ident);
+}
+#endif /* ARKCC_FEATURE_OPT_POOLSHARE */
 #if ARKCC_FEATURE_OPT_SLOTREG
 /* ------------------ redundant frame access removal (-fopt-slotreg) ------
  * docs/SLOT_REGISTERS.md (section 3, amended 2026-11-23) pre-registered this
@@ -32205,6 +32711,9 @@ arm_skip_frame_opts:
         if (e && e[0] && e[0] != '0')
             fprintf(stderr, "rstack: depth2=%ld pairs_saved=%ld\n", g_rs_depth2, g_rs_saved);
     }
+#if ARKCC_FEATURE_OPT_POOLSHARE
+    if (g_config.enable_opt_poolshare && buf.len > 0) ark_poolshare_text(&buf);
+#endif
     return buf.buf;
 }
 

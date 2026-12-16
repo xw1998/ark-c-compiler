@@ -54,6 +54,7 @@ typedef struct {
     int enable_opt_basekeep;        /* -fopt-basekeep: 跨调用全局基址/宽常量常驻被调用者保存寄存器（S171） */
     int enable_opt_poolreload;      /* -fopt-poolreload: 常量池同值装载常驻被调用者保存寄存器（S172） */
     int enable_opt_cmpbase;         /* -fopt-cmpbase: 比较链常量基址减法（LDR .Llit + CMP + Bcc → SUB 差 + CMP #imm，S173） */
+    int enable_opt_poolshare;       /* -fopt-poolshare: TU 级字面量池共享/去重（S181） */
     int enable_opt_spill;           /* -fopt-spill: 删跨块的栈往返（各臂 PUSH、汇合点 POP 的同一寄存器） */
     int enable_opt_ldhoist;         /* -fopt-ldhoist: 同一地址的重复装载提升到专用寄存器（S12-1） */
     int enable_opt_stackframe;      /* -fopt-stackframe: 删帧基址 MOV r6,sp/MOV sp,r6，改走 sp（S13） */

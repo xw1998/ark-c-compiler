@@ -875,6 +875,27 @@ All 95 COMBO objects + `aeabi.o` + `aeabi_divmod.o` link (`--reloc-data --reloc-
 Deleting 1 CBZ shifted the fixed pins/per-unit tables/SHA of 23 test scripts (no user WIP oracle
 touched; `run_brclean_tests.py` mirrors the CBZ prune before comparing). See `docs/S180CBZ.en.md`.
 
+### S181: TU-wide literal pool sharing (`-fopt-poolshare`) — 95-TU code bytes 18,206 -> 17,256 B (-950 B, -5.22%), instructions still 6,155, still 1.2397x armcc's 13,920 B (not beaten)
+
+After a drop-one-flag measurement of 11 variants on the 95-TU corpus, S181 targeted duplicated
+literal-pool words: 388 old pool words are only 190 `(value, marker kind, marker name)`
+identities. Implemented as the TU-level text pass `ark_poolshare_text()` in
+`src/backend/arm/backend_arm.c` (end of `codegen_arm()`, before `return buf.buf;`, only with
+`enable_opt_poolshare`): recognizes `.align 4` + marker + `.Llit_*` + `.word` old pool blocks
+and `LDR rX, .Llit_*` references, deduplicates by `(value, marker kind, marker name)`, redirects
+reachable sites to the tail shared pool `.Llit_ps_<k>`, runs a 4090 B reachability fixed point
+with a conservative bound (4 B/insn, n for `.align n`, 8 B for `LDR =sym`), keeps the whole old
+block for out-of-reach sites; `.section`/`.data`/`.bss`/unknown directives abort and leave the
+text untouched. Adds `ARKCC_FEATURE_OPT_POOLSHARE` (0 on STM32 or without litpool),
+`-fopt-poolshare` / `-fno-opt-poolshare`, cropped-build `C3900U`, `test-poolshare`. Re-measured
+95 TUs with 16 threads (COMBO): OFF 18,206 B / 6,155 insns / 257,397 text bytes, ON 17,256 B /
+6,155 insns / 247,934 (-9,463); 17 units change text, 15 lose code bytes, 0 grow, 0 change
+instruction count, function sets unchanged; `dma_ex` 3,156->2,964 (-192) is the largest.
+`tests/run_poolshare_tests.py` passes all 21 checks (OFF IS OFF, pins, shape, fixture execution,
+reach blocks kept, cropped build). Off by default (opt-in); 17,256 / 13,920 = **1.2397x**
+(+3,336 B), instructions 6,155 / 5,625 = 1.0942x — **armcc still not beaten**. See
+`docs/S181POOLSHARE.en.md`.
+
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |

@@ -1183,6 +1183,19 @@
 # endif
 #endif
 
+/* ARKCC_FEATURE_OPT_POOLSHARE: -fopt-poolshare, S181 TU-wide literal pool
+ * sharing.  One pass over the finished TU text merges every function's
+ * literal pool into one shared pool at the end of the unit, one word per
+ * (value, linker marker, marker symbol), and redirects every LDR .Llit_*
+ * site whose conservative reach bound fits the 4,095-byte literal window.
+ * Cropped wherever -fopt-litpool is cropped (STM32 profile). */
+#ifndef ARKCC_FEATURE_OPT_POOLSHARE
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_OPT_LITPOOL
+#   define ARKCC_FEATURE_OPT_POOLSHARE 0
+# else
+#   define ARKCC_FEATURE_OPT_POOLSHARE 1
+# endif
+#endif
 /* ARKCC_FEATURE_IPO: --ipo / -flto, whole-program compilation (src/ipo.c).
  *
  * One front end run per input file inside one process, all units' IR
