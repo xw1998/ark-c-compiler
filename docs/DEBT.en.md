@@ -732,6 +732,28 @@ as `C3900U` when compiled out)**, `OFF IS OFF` byte-for-byte.  **armcc still not
 best stack 6,167 / 5,625 = **1.096x** (542 more, +9.6%), Best 15 + fullir + mem2reg 1.143x,
 recommended pipeline 1.244x.  See `docs/CMPBASE.en.md`.
 
+### S174: structural-line pre-registration and ceiling measurement — last 64-bit stack-machine function + hot value-form load-CSE prototype; <=26 insns < 200 bar; not implemented, source reverted; armcc still not beaten
+
+Premise corrected first: S155's 8 stack-machine functions were absorbed by S169 `-fopt-fullir` +
+S170 `-fopt-mem2reg`; 95 TU `ARKCC_RMEMIT_STATS=1` census is **taken 211 / left 1**, only
+`HAL_RCC_GetSysClockFreq` (`why=64-bit`, 79 insns); no `MOV r6, sp` frame remains; both
+`HAL_DMA_IRQHandler` (240 vs armcc 171, +69) and `HAL_RCC_OscConfig` (414 vs 336, +78) are
+`rmemit taken`. Frozen criteria unchanged: >200 corpus net to enter the pipeline, OFF IS OFF
+byte-for-byte, no growing units, differential execution, croppable `C3900U`, honest reporting.
+Option A (64-bit MUL/DIV value form, paired vregs + `__aeabi_lmul`/`__aeabi_uldivmod` ABI) affects
+one function only, itemised ceiling <=23 (4 dead initial stores + 15 `sp` frame/slot ops + ~8
+helper shuffles; conservative 15–23) < 200, and S152 mixed 64-bit made this function 84→109 →
+**not implemented**. Option B prototype (temporary `rme_gvn`/`rme_gvn_loads`: `RM_MOVI` constants
+compared by value, volatile reads do not kill non-volatile loads, post-GVN `rme_dce`, reusing
+`-fopt-gvn`): best combo corpus **6,156 → 6,153 (-3)**, `HAL_DMA_IRQHandler` **240 → 237 (-3)**
+(the 8 callback double loads fold but SSA destruction adds `MOV r12,r0`/`MOV r1,#17`, netting
+out), `HAL_RCC_OscConfig` **414 → 421 (+7, worse)** (cross-block live ranges raise register
+pressure); const-norm-only arm 6,175 (+19; `hal_exti` +15, `hal_rcc` +9, `hal_dma` +6). −3 < 200
+with growing units → **not integrated, prototype fully reverted** (no new switch, `OFF IS OFF`
+byte-for-byte; full corpus recheck 6,156 byte-identical to S173 baseline). Total structural-line
+ceiling <=~26 (~5% of the gap): 6,156 → ~6,130 still 1.090x, **armcc still not beaten** (best
+combo 6,156 / 5,625 = 1.094x, 531 more, +9.4%). See `docs/STRUCTLINE.en.md`.
+
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |

@@ -581,6 +581,26 @@ Best 15+fullir+mem2reg **6,603 → 6,430（−173，−2.62%）**、字节 **266
 **1.096×**（还多 542 条，+9.6%），Best 15 + fullir + mem2reg 1.143×，推荐管线 1.244×。
 见 `docs/CMPBASE.md`。
 
+### S174：结构线预注册与上限实测——最后 1 个 64 位栈机函数 + 值形态热点装载 CSE 原型；≤26 条 < 200 门槛；不实现、源码还原；仍未追上 armcc
+
+先纠前提：S155 的 8 个栈机函数已被 S169 `-fopt-fullir` + S170 `-fopt-mem2reg` 吸收，当前
+95 TU `ARKCC_RMEMIT_STATS=1` 普查 **taken 211 / left 1**，仅 `HAL_RCC_GetSysClockFreq`
+（`why=64-bit`，79 条）；全语料无 `MOV r6, sp` 栈机帧；`HAL_DMA_IRQHandler`（240，armcc
+171，+69）与 `HAL_RCC_OscConfig`（414，armcc 336，+78）均已 `rmemit taken` 值形态。冻结判据
+沿用：全语料净省 >200 才进推荐管线、OFF IS OFF 逐字节、无单元增长、差分执行、可裁剪
+`C3900U`、如实报未超 armcc。方案 A（64 位 MUL/DIV 值形态，双 vreg 对 + `__aeabi_lmul` /
+`__aeabi_uldivmod` ABI）只影响该单函数，逐条可省上限 ≤23（死初始化 4 + `sp` 帧/槽 15 +
+helper 搬移 ~8，保守 15–23）< 200，且 S152 混合 64 位实测该函数 84→109，**不实现**。
+方案 B 原型（临时改 `rme_gvn`/`rme_gvn_loads`：`RM_MOVI` 常量按值比较、易失读不杀非易失
+装载、GVN 后 `rme_dce`，复用 `-fopt-gvn`）：最佳组合全语料 **6,156 → 6,153（−3）**，
+`HAL_DMA_IRQHandler` **240 → 237（−3）**（8 个回调双重装载折叠后 SSA 析构多出 `MOV r12,r0`/`MOV r1,#17`，
+净抵消），`HAL_RCC_OscConfig` **414 → 421（+7 反而增）**（跨块拉长活跃区间抬寄存器压力），
+仅常量归一臂 6,175（+19，`hal_exti` +15、`hal_rcc` +9、`hal_dma` +6）。−3 < 200 且含增长
+单元 → **不纳入管线，原型全部还原**（无新开关、`OFF IS OFF` 逐字节；全语料复核 6,156 与
+S173 基线逐字节一致）。结构线可兑现合计 ≤ ~26 条（约缺口的 5%）：6,156 → ~6,130 仍
+1.090×，**仍未超过 armcc**（最佳组合 6,156 / 5,625 = 1.094×，差 531 条，+9.4%）。见
+`docs/STRUCTLINE.md`。
+
 ## 5. 板端欠账（`docs/BOARD_VALIDATION.md` §8，仍然成立）
 
 | 欠账 | 现状 |
