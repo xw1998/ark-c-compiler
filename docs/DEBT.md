@@ -678,6 +678,29 @@ IT 布尔物化折叠 **51**（14 站点，与 S177 重叠 3、新 48）、常�
 源码无改动**；未跑全量 `make test`（无源码改动）。仍未超过 armcc：6,156 / 5,625 = 1.094×（差 531，
 +9.4%）。见 `docs/S178EVAL.md`。
 
+### S179：字节口径审计、`--size-weight` 扫描与链接后镜像大小——先冻结判据再测量；真实代码字节（ARKOBJ2 `code_len`）与指令两向都未追上 armcc；0..9 无档过 200B 门槛，默认仍 5；DMA `-c` 暴露 CBZ 不可编码缺陷；源码无改动
+
+在 S173 最佳组合 6,156 上按预注册（`docs/S179SIZE.md`）测量：95 TU 不写 `--size-weight` 与写 `=5`
+的 `.s` 逐字节相同（并等于 S173 基线），基线指令复核 6,156；`.s` 文本实测 257,427 B（历史 257,636 B
+差 209 B，仅参考列，不判定）。真实代码字节用 `-c` 的 ARKOBJ2 `code_len`：`stm32f4xx_hal_dma.c` 在
+`COMBO` 下 `-S` 成功（923 条）但 `-c` 失败（CBZ 目标为下一条指令不可编码 + size/emit 差 4 字节：
+2234 vs 2230），只去掉 `-fopt-brclean` 可绕开，故主口径仅得其余 94 TU。armcc 95 个 ELF 对象
+`SHF_EXECINSTR` 合计 13,920 B（与 `docs/COMPARISON.md` 一致），同 94 TU 为 12,202 B（DMA 1,718 B）。
+arkc w=5 94 TU 代码字节 **15,976 B** vs armcc 同 94 TU 12,202 B = **1.309×**（多 3,774 B）；
+94 TU 也仍大于 armcc 全 95 TU 13,920 B（多 2,056 B），指令 6,156 > 5,625 → **字节与指令两向均未追上
+armcc**。`--size-weight` 0..9 全扫（94 TU）：w0 指令 5,199 / 代码字节 15,880（相对 w5 −96 B / −34 条）、
+w1 15,916（−60）、w2 15,936（−40）、w3 15,908（−68）、w4 15,900（−76，无单元增长）、w5 15,976、
+w6 15,992（+16）、w7 16,040（+64）、w8 16,048（+72）、w9 16,072（+96）；最大净省仅 **−96 B < 200 B**
+且除 w4/w5 外均有单单元字节增长（w0/w1 `flash_ex` +4/+12 B，w2/w3 +8 B 且 +1 条；w6–w9 `ll_utils`/
+`hal_cortex`/`flash_ex` 增长）→ **0 档采纳、默认仍为 5、不改默认值**。链接：95 个 `COMBO` 对象因 DMA
+`-c` 失败不可得；94 对象 `-link --vector-table --reloc-text` 先报 16 处全局引用需 `--reloc-data`，
+加后缺 `__aeabi_lmul`/`__aeabi_uldivmod`，补 `aeabi.o` 仍缺 `__aeabi_uldivmod`，再补 `aeabi_divmod.o`
+才可链接；退路口径最大闭包（94 COMBO + DMA 去 `-fopt-brclean` + `aeabi.o` + `aeabi_divmod.o`，
+`--reloc-data --reloc-text --vector-table`）= **29,780 B**，加不加 `--vector-table` 同大小（语料无
+`Reset_Handler`，向量表未触发），`--split_sections` 对象链接同为 **29,780 B**（链接器无 section 级死代码
+剔除，按判据不实现只报告）。本轮只读测量、无源码改动、未跑全量 `make test`；新发现 DMA `-c` 缺陷留待
+单独修复。仍未超过 armcc。
+
 ## 5. 板端欠账（`docs/BOARD_VALIDATION.md` §8，仍然成立）
 
 | 欠账 | 现状 |
