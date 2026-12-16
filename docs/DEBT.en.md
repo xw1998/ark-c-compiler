@@ -781,6 +781,31 @@ change** (temporary `nspill` probe reverted whole-file and rebuilt cleanly), ful
 not run (no source change).  **armcc still not beaten**: 6,156 / 5,625 = 1.094× (531 more,
 +9.4%).  See `docs/ALLOCABI.en.md`.
 
+### S176: whole materialisation/allocation model — criteria frozen first, then combined ceiling; union ≤305, gross 372, kitchen sink 440 all short of armcc (still 226/159/91 more); not started, no source change; armcc still not beaten
+
+On the S173 best combo baseline 6,156, criteria were frozen first (to reach armcc the static ceiling
+must prove >=531; plus OFF IS OFF, no growth, differential execution, croppable `C3900U`, honest
+report).  Using CFG + backward liveness per instruction, the whole model (value-form IR +
+global allocation/coalescing + value retention + addressing/immediate selection + ABI/epilogue +
+cleanup) was summed after bucket de-duplication: dead pure writes **3** (`HAL_DMA_PollForTransfer`
+`MOV r6,r11` x2, `HAL_DMAEx_MultiBufferStart_IT` `MOV r0,r5` x1); single-register empty `PUSH/POP`
+**5 pairs / 10 insns** (all in `HAL_DMAEx_MultiBufferStart_IT`); coalescable `MOV reg,reg` **191** of
+283 (strict local criterion; only 11 if requiring no same-register conflict), contexts entry 26 /
+call arg 20 / return 15 / to callee-saved 74 / other 56; value retention gross **44** (`.Llit` reloads
+35 + in-block loads 9; K=4/6/8 net 38/42/42, `newpush_cost=0`); addressing/immediate **40** (address
+fold 8 + shifted index 4 + `MOV rD,rB→mem` 7 (5 overlap 191) + single-use `MOV#imm` 21); ABI
+reclaimable 63 almost all inside 191, only 3 non-`MOV`; epilogue merge has 87 gross duplicated copies
+but the shared tail needs a `B`, so net saving is only **21** (`HAL_RCC_OscConfig` 17,
+`HAL_DMAEx_MultiBufferStart_IT` 3, `HAL_FLASHEx_Erase` 1) (S175's 87 is corrected to net 21).
+Union (deduped) **300/302/305**: 6,156−305 = **5,851**, still **226** more (1.040×); gross channel
+sum without dedup 191+63+44+40+3+10+21 = **372** → 5,784 still **159** more; kitchen sink also
+counting all 87 `[sp]` accesses and 53 SP frame adjusts = **440** → 5,716 still **91** more (1.016×);
+even treating the 116 uncounted `MOV#imm` as foldable only reaches 556 → 5,600, and that assumes
+multi-use/memory-use immediates are free, which is illegal.  The first measurement script missed
+`idx += 1` and was fixed (old 21 dead / 135 coalescable void).  **Cannot reach armcc → not started,
+not implemented, no source change**; full `make test` not run (no source change).  armcc still not
+beaten: 6,156 / 5,625 = 1.094× (531 more, +9.4%).  See `docs/WHOLEMODEL.en.md`.
+
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |
