@@ -1143,6 +1143,19 @@
 # endif
 #endif
 
+/* ARKCC_FEATURE_OPT_BASEKEEP: -fopt-basekeep, S171 cross-call global base
+ * and wide-constant residency.  Generalises S141 -fopt-gbase into the value
+ * form: constants of one key are kept in a free callee-saved pool register
+ * and materialised once in the prologue, so they survive the calls the
+ * function makes.  Cropped wherever the value-form emitter is cropped. */
+#ifndef ARKCC_FEATURE_OPT_BASEKEEP
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_SSA_EMIT
+#   define ARKCC_FEATURE_OPT_BASEKEEP 0
+# else
+#   define ARKCC_FEATURE_OPT_BASEKEEP 1
+# endif
+#endif
+
 /* ARKCC_FEATURE_IPO: --ipo / -flto, whole-program compilation (src/ipo.c).
  *
  * One front end run per input file inside one process, all units' IR

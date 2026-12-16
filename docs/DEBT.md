@@ -510,6 +510,27 @@ opt-in，`ARKCC_FEATURE_OPT_MEM2REG` 可裁，编进 0 时按名拒绝 `C3900U`�
 最佳组合 6,340 / 5,625 = **1.127×**（还多 715 条），Best 15+fullir+mem2reg 1.174×，推荐管线 1.226×。
 见 `docs/MEM2REG.md`。
 
+### S171：跨调用全局基址常驻（`-fopt-basekeep`）——Best 15 + fullir + mem2reg 臂净省 **112 条（−1.70%）**，Best 15 臂 −90；低于 200 门槛、默认关（opt-in）；仍未追上 armcc
+
+值形态 IR 里同一宽常量 / 全局地址 / 函数地址 / 字符串地址会在每个调用或每个基本块各物化一次。
+本轮 `-fopt-basekeep` 在 `ark_rmemit_function`（gbase 决策后、emission 前）对非叶且含 `RM_CALL`
+的函数按 key 分组单定义候选（宽 `RM_MOVI`、`RM_LEASYMBOL`、`RM_LEAFUNC`、`RM_LEASTR`），按
+`oldsum > mat + add` 取正增益组，只分配 `rme_used_mask` 与 `g_gb_slot` 都空闲的 r4–r11 池寄存器
+（不驱逐任何已有值），把定义改为 NOP 并在 prologue 的 PUSH 之后物化一次；成本模型把调用实参/
+返回值这些受限使用的每点 `MOV` 计入 `add`，消除 main.c 的 +1 假增益。实现过程中发现既有
+`cp_ins` 的 `op[4][40]` 会截断 10 寄存器 PUSH/POP 列表（47 字符，丢 `pc` 导致 `HAL_RCC_OscConfig`
+被 live pass 删掉早退 `MOV r0,#1`），本轮扩为 `op[4][96]`，但 `cp_parse` 只在
+`enable_opt_basekeep && g_bk_longlist` 时放宽到 95，关开关与未命中函数解析逐字节不变（潜在误编译
+未全局修复，已如实记录）。
+实测 95 TU / Best 15 臂 **6,937 → 6,847（−90，−1.30%）**、字节 **276,870 → 275,590（−1,280）**；
+Best 15 + fullir + mem2reg **6,603 → 6,491（−112，−1.70%）**、字节 **266,933 → 265,241（−1,692）**；
+12 旗标推荐管线 **7,172 → 7,119（−53）**；最佳组合 6,340 → 6,340（0，逐字节一致）；变化单元
+Best 15 11 个 / fullir+mem2reg 12 个 / 推荐管线 10 个 / stack 0 个，增长单元 0；差分执行 2 触发
+夹具 175→162、187→166 + 1 单次使用夹具逐字节同。收益 112 < 200 门槛 → **默认关（`-fopt-basekeep`
+opt-in，`ARKCC_FEATURE_OPT_BASEKEEP` 可裁，编进 0 时按名拒绝 `C3900U`）**，`OFF IS OFF` 逐字节
+成立。**仍未超过 armcc**：最佳组合 6,340 / 5,625 = **1.127×**（还多 715 条），Best 15 + fullir +
+mem2reg + basekeep 1.154×，推荐管线 1.266×。见 `docs/BASEKEEP.md`。
+
 ## 5. 板端欠账（`docs/BOARD_VALIDATION.md` §8，仍然成立）
 
 | 欠账 | 现状 |

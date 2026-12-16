@@ -645,6 +645,33 @@ fixtures 70→59/83→82/72→68/118→115 + 1 declining byte-identical.  **armc
 best stack 6,340 / 5,625 = **1.127x** (715 more), Best 15+fullir+mem2reg 1.174x,
 recommended pipeline 1.226x.  See `docs/MEM2REG.en.md`.
 
+### S171: cross-call global-base residency (`-fopt-basekeep`) — Best 15 + fullir + mem2reg arm net **-112 instructions (-1.70%)**, Best 15 arm -90; below the 200 bar, off by default (opt-in); armcc still not beaten
+
+In the value-form IR the same wide constant / global address / function address / string
+address is materialised once per call or per basic block.  `-fopt-basekeep` runs in
+`ark_rmemit_function` (after the gbase decision, before emission) on non-leaf functions with an
+`RM_CALL`: single-definition candidates (wide `RM_MOVI`, `RM_LEASYMBOL`, `RM_LEAFUNC`,
+`RM_LEASTR`) are grouped by key, positive-gain groups (`oldsum > mat + add`) take free r4-r11 pool
+registers unused in both `rme_used_mask` and `g_gb_slot` (no existing value evicted), their
+defining instructions become NOPs and the constant is materialised once in the prologue after
+the PUSH.  The cost model charges the per-use `MOV` for call arguments and return values into
+`add`, removing the earlier +1 fake gain on main.c.  While implementing it we found the
+pre-existing `cp_ins` `op[4][40]` truncated 10-register PUSH/POP lists (47 characters, losing
+`pc`, so the live pass deleted an early-exit `MOV r0,#1` in `HAL_RCC_OscConfig`); the buffer is
+now `op[4][96]`, but `cp_parse` only widens to 95 when `enable_opt_basekeep && g_bk_longlist`,
+keeping switch-off and non-matching functions byte-identical (the latent miscompile is not fixed
+globally and is recorded as such).
+Measured over 95 TUs / Best 15 arm **6,937 → 6,847 (-90, -1.30%)**, bytes **276,870 → 275,590
+(-1,280)**; Best 15 + fullir + mem2reg **6,603 → 6,491 (-112, -1.70%)**, bytes **266,933 →
+265,241 (-1,692)**; 12-switch recommended pipeline **7,172 → 7,119 (-53)**; best stack 6,340 →
+6,340 (0, byte-identical); changed units 11 on Best 15 / 12 on fullir+mem2reg / 10 on
+recommended / 0 on stack, none grows; differential execution 2 firing fixtures 175→162, 187→166
++ 1 single-use byte-identical.  Gain 112 < 200 bar → **default off (`-fopt-basekeep` opt-in,
+`ARKCC_FEATURE_OPT_BASEKEEP` croppable, refused by name as `C3900U` when compiled out)**,
+`OFF IS OFF` byte-for-byte.  **armcc still not beaten**: best stack 6,340 / 5,625 = **1.127x**
+(715 more), Best 15 + fullir + mem2reg + basekeep 1.154x, recommended pipeline 1.266x.  See
+`docs/BASEKEEP.en.md`.
+
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |

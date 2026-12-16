@@ -1400,10 +1400,20 @@ static void ark_peep_function(AsmBuffer *b, int from) {
  * Neither rule needs liveness analysis: A only removes writes that are
  * provably overwritten, B only forwards a value into its single consumer.
  */
+/* S171: set for the duration of one function's text passes when
+ * -fopt-basekeep actually took a register; only then may cp_parse keep a
+ * ten-register PUSH/POP save list whole (see cp_parse). */
+static int g_bk_longlist = 0;
+
 typedef struct {
     char mn[16];
     int nops;
-    char op[4][40];
+    /* S171: a PUSH/POP list of ten registers (`{r4, ..., r12, pc}`) is 47
+     * characters; the old 40-byte operand buffer truncated it and lost
+     * `pc`, so lv_ends_block() stopped recognising the return.  With
+     * -fopt-basekeep the save list grows and the live pass deleted
+     * `MOV r0, #1` in front of the epilogue.  Keep room for all 16. */
+    char op[4][96];
 } cp_ins;
 
 /* "rN" and nothing else -> register number. */
@@ -1488,6 +1498,11 @@ static int cp_parse(const char *t, cp_ins *o) {
     if (!n || t[i] != ' ') return 0;
     i++;
     o->nops = 0;
+    /* S171: with -fopt-basekeep the callee-saved save list can reach ten
+     * registers (`{r4, ..., r12, lr}`), longer than the original 39-byte
+     * operand window.  Only widen when the switch is on: with it off the
+     * parse (and every byte of output) stays exactly what it was. */
+    { int oplim = (g_config.enable_opt_basekeep && g_bk_longlist) ? 95 : 39;
     while (t[i] && o->nops < 4) {
         k = 0; depth = 0;
         while (t[i] && !(depth == 0 && t[i] == ',')) {
@@ -1500,13 +1515,14 @@ static int cp_parse(const char *t, cp_ins *o) {
              * of the return value in front of the epilogue. */
             if (t[i] == '[' || t[i] == '{') depth++;
             else if (t[i] == ']' || t[i] == '}') depth--;
-            if (k < 39) o->op[o->nops][k++] = t[i];
+            if (k < oplim) o->op[o->nops][k++] = t[i];
             i++;
         }
         o->op[o->nops][k] = 0;
         cp_trim_range(o->op[o->nops]);
         o->nops++;
         if (t[i] == ',') { i++; while (t[i] == ' ') i++; }
+    }
     }
     return 1;
 }
@@ -11427,6 +11443,228 @@ done:
 }
 #endif /* ARKCC_FEATURE_OPT_BOOLFOLD */
 
+#if ARKCC_FEATURE_OPT_BASEKEEP
+/* S171 (-fopt-basekeep): cross-call global-base / wide-constant residency.
+ *
+ * S141's -fopt-gbase keeps one data-window base in a free pool register and
+ * folds accesses onto it.  This is the value-form generalisation: in a
+ * non-leaf function, every wide constant (or global / function / string
+ * address) materialised more than once -- regardless of whether the value
+ * form built one shared vreg or a fresh MOVI per site -- is grouped by its
+ * key, and the group with the largest payback takes a free callee-saved pool
+ * register.  The group's defining instructions are turned into NOPs and the
+ * constant is materialised once in the prologue, after the push, so it
+ * survives every call the function makes.  The group only uses a register
+ * the allocator left completely free (`rme_used_mask` and the gbase slot),
+ * so nothing else is evicted and the prologue/epilogue save list grows by
+ * one callee-saved register at most. */
+typedef struct RmeBkItem {
+    int op;
+    const char *name;
+    long long val;
+    int slot;                  /* index into F.pool */
+} RmeBkItem;
+
+static RmeBkItem g_bk_items[16];
+static int g_bk_n = 0;
+
+static int rme_bk_imm_wide(int imm) {
+    unsigned u = (unsigned)imm, i = 0, i3 = 0, i8 = 0;
+    if (imm >= 0 && imm <= 255) return 0;
+    if (u <= 0xFFFFu) return 0;
+    if (thumb_imm12_a(u, &i, &i3, &i8)) return 0;
+    if (thumb_imm12_a(~u, &i, &i3, &i8)) return 0;
+    return 1;
+}
+
+/* The instruction count one materialisation costs at this site.  With the
+ * literal-pool pass on, a wide pair is one LDR, as is the marked address. */
+static int rme_bk_mat(const RInst *d) {
+    switch (d->op) {
+    case RM_MOVI:
+        return rme_bk_imm_wide((int)d->val)
+             ? (g_config.enable_opt_litpool ? 1 : 2) : 1;
+    case RM_LEASYMBOL:
+        return g_config.enable_opt_litpool ? 1 : 2;
+    case RM_LEAFUNC:
+    case RM_LEASTR:
+        return 1;
+    default:
+        return 1;
+    }
+}
+
+static int rme_bk_same(int op, const char *na, long long va,
+                       int op2, const char *nb, long long vb) {
+    if (op != op2) return 0;
+    if (op == RM_LEASYMBOL || op == RM_LEAFUNC) {
+        if (!na || !nb) return na == nb;
+        return strcmp(na, nb) == 0;
+    }
+    return va == vb;
+}
+
+static void rme_bk_emit(AsmBuffer *b, int rd, int op, const char *name,
+                        long long val) {
+    char t[96];
+    switch (op) {
+    case RM_MOVI:
+        rme_mov_imm(b, rd, (int)val);
+        break;
+    case RM_LEASYMBOL:
+        emit_gvar_addr32(b, rd, name);
+        break;
+    case RM_LEAFUNC:
+        snprintf(t, sizeof t, "    LDR r%d, =%s\n", rd, name);
+        asmbuf_puts(b, t);
+        break;
+    case RM_LEASTR:
+        snprintf(t, sizeof t, "    LDR r%d, =.L_str_%d\n", rd, (int)val);
+        asmbuf_puts(b, t);
+        break;
+    default:
+        break;
+    }
+}
+
+typedef struct RmeBkGrp {
+    int op;
+    const char *name;
+    long long val;
+    int mat;
+    int oldsum;
+    int add;      /* extra per-use MOVs after residency */
+    int slot;
+} RmeBkGrp;
+
+static void rme_basekeep_pass(RmeFn *F, RInst *ins, int n, int nv,
+                              const int *skip, int gb_slot) {
+    int *def = 0, *multi = 0, *uc = 0, *cc = 0, *gid = 0, *ord = 0;
+    RmeBkGrp *grp = 0;
+    int ng = 0, i, v, j, has_call = 0, used;
+
+    g_bk_n = 0;
+    g_bk_longlist = 0;
+    if (F->leaf || nv <= 0 || n <= 0) return;
+    for (i = 0; i < n; i++)
+        if (ins[i].op == RM_CALL) { has_call = 1; break; }
+    if (!has_call) return;
+
+    def = (int *)malloc((size_t)nv * sizeof(int));
+    multi = (int *)calloc((size_t)nv, sizeof(int));
+    uc = (int *)calloc((size_t)nv, sizeof(int));
+    cc = (int *)calloc((size_t)nv, sizeof(int));
+    gid = (int *)malloc((size_t)nv * sizeof(int));
+    ord = (int *)malloc((size_t)nv * sizeof(int));
+    grp = (RmeBkGrp *)malloc((size_t)nv * sizeof(RmeBkGrp));
+    if (!def || !multi || !uc || !cc || !gid || !ord || !grp) goto out;
+    for (v = 0; v < nv; v++) { def[v] = -1; gid[v] = -1; }
+    for (i = 0; i < n; i++) {
+        const RInst *r = &ins[i];
+        if (r->op == RM_NOP) continue;
+        if (r->defs_dst && r->dst >= 0 && r->dst < nv) {
+            if (def[r->dst] < 0) def[r->dst] = i;
+            else multi[r->dst] = 1;
+        }
+        if (skip[i]) continue;
+        for (j = 0; j < r->nsrc && j < 2; j++)
+            if (r->src[j] >= 0 && r->src[j] < nv) uc[r->src[j]]++;
+        if (r->args)
+            for (j = 0; j < r->nargs; j++)
+                if (r->args[j] >= 0 && r->args[j] < nv) {
+                    uc[r->args[j]]++;
+                    cc[r->args[j]]++;      /* needs r0-r3: one MOV */
+                }
+        if (r->op == RM_RET && r->nsrc > 0 &&
+            r->src[0] >= 0 && r->src[0] < nv) cc[r->src[0]]++;
+    }
+    for (v = 0; v < nv; v++) {
+        int d = def[v], op, mat, old, g;
+        const RInst *r;
+        if (d < 0 || multi[v] || skip[d]) continue;
+        if (F->defpos[v] < 0 || F->lastuse[v] < 0) continue;
+        r = &ins[d];
+        op = r->op;
+        if (op != RM_MOVI && op != RM_LEASYMBOL &&
+            op != RM_LEAFUNC && op != RM_LEASTR) continue;
+        if (op == RM_MOVI && !rme_bk_imm_wide((int)r->val)) continue;
+        mat = rme_bk_mat(r);
+        if (F->reg[v] >= 0) old = mat;
+        else if (F->spill[v] == -2) {
+            if (!F->rmop || !F->rmop[v]) continue;
+            old = uc[v] * mat;
+        } else if (F->spill[v] >= 0)
+            old = mat + 1 + uc[v];
+        else continue;
+        for (g = 0; g < ng; g++)
+            if (rme_bk_same(op, r->name, r->val,
+                            grp[g].op, grp[g].name, grp[g].val)) break;
+        if (g == ng) {
+            if (ng >= nv) continue;
+            grp[g].op = op;
+            grp[g].name = r->name;
+            grp[g].val = r->val;
+            grp[g].mat = mat;
+            grp[g].oldsum = 0;
+            grp[g].add = 0;
+            grp[g].slot = -1;
+            ng++;
+        }
+        grp[g].oldsum += old;
+        /* A rematerialised or spilled value used where a specific register
+         * is required (a call argument, the return value) still costs one
+         * MOV from the resident register, exactly what the direct LDR cost
+         * before -- count it so such a group is not picked for a fake gain
+         * (main.c grew by one instruction before this). */
+        grp[g].add += cc[v];
+        gid[v] = g;
+    }
+    for (i = 0; i < ng; i++) ord[i] = i;
+    for (i = 1; i < ng; i++) {           /* insertion sort by gain, descending */
+        int x = ord[i], k = i - 1;
+        int gx = grp[x].oldsum - grp[x].mat - grp[x].add;
+        while (k >= 0 && grp[ord[k]].oldsum - grp[ord[k]].mat - grp[ord[k]].add < gx) {
+            ord[k + 1] = ord[k];
+            k--;
+        }
+        ord[k + 1] = x;
+    }
+    used = rme_used_mask(F);
+    if (gb_slot >= 0) used |= 1 << gb_slot;
+    for (i = 0; i < ng; i++) {
+        int g = ord[i], slot = -1;
+        if (grp[g].oldsum <= grp[g].mat + grp[g].add) break;
+        for (j = 0; j < F->np; j++)
+            if (F->pool[j] > 3 && !(used & (1 << j))) { slot = j; break; }
+        if (slot < 0) break;
+        used |= 1 << slot;
+        grp[g].slot = slot;
+        if (g_bk_n < (int)(sizeof g_bk_items / sizeof g_bk_items[0])) {
+            g_bk_items[g_bk_n].op = grp[g].op;
+            g_bk_items[g_bk_n].name = grp[g].name;
+            g_bk_items[g_bk_n].val = grp[g].val;
+            g_bk_items[g_bk_n].slot = slot;
+            g_bk_n++;
+        }
+    }
+    if (g_bk_n > 0) g_bk_longlist = 1;
+    for (v = 0; v < nv; v++) {
+        int g = gid[v], d;
+        if (g < 0 || grp[g].slot < 0) continue;
+        d = def[v];
+        F->reg[v] = grp[g].slot;
+        F->spill[v] = -1;
+        ins[d].op = RM_NOP;
+        ins[d].defs_dst = 0;
+        ins[d].nsrc = 0;
+        ins[d].args = 0;
+        ins[d].nargs = 0;
+    }
+out:
+    free(def); free(multi); free(uc); free(cc); free(gid); free(ord); free(grp);
+}
+#endif /* ARKCC_FEATURE_OPT_BASEKEEP */
+
 /* Emit one function in register-machine form into `b`.  Returns 1 when the
  * function was taken, 0 when it was left to the stack machine (nothing is
  * written in that case). */
@@ -11782,6 +12020,9 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
     g_gb_reg = -1;
     g_gb_slot = -1;
     g_gb_base = 0;
+#if ARKCC_FEATURE_OPT_BASEKEEP
+    g_bk_n = 0;
+#endif
 #if ARKCC_FEATURE_OPT_GBASE
     if (g_config.enable_opt_gbase && !F.leaf) {
         unsigned lo = 0xFFFFFFFFu, a = 0;
@@ -11819,6 +12060,11 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
     }
 #endif
 
+#if ARKCC_FEATURE_OPT_BASEKEEP
+    if (g_config.enable_opt_basekeep)
+        rme_basekeep_pass(&F, ins, n, nv, skip, g_gb_slot);
+#endif
+
     /* ----------------------------- emission ----------------------------- */
     asmbuf_init(&tb);
     asmbuf_puts(&tb, f->name);
@@ -11830,6 +12076,15 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
          * -fopt-litpool the pair collapses into a single LDR. */
         emit_mov_addr32(&tb, g_gb_reg, g_gb_base, addr_in_own_data(g_gb_base));
     }
+#if ARKCC_FEATURE_OPT_BASEKEEP
+    {
+        int bk;
+        for (bk = 0; bk < g_bk_n; bk++)
+            rme_bk_emit(&tb, F.pool[g_bk_items[bk].slot],
+                        g_bk_items[bk].op, g_bk_items[bk].name,
+                        g_bk_items[bk].val);
+    }
+#endif
     /* home the incoming argument registers before anything reads them */
     {
     int mv_d[8], mv_s[8], nmv = 0;
@@ -26921,6 +27176,7 @@ static char *codegen_arm(IrProgram *prog) {
         if (ark_rmir_wanted()) ark_rmir_census(f);
 #endif
         fstart = buf.len;
+        g_bk_longlist = 0;
         g_rm_text = 0;
 #if ARKCC_FEATURE_RM_EMIT
         /* 0.9.3 alpha-5: the register-machine emitter.  A function is
