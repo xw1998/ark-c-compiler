@@ -1170,6 +1170,19 @@
 # endif
 #endif
 
+/* ARKCC_FEATURE_OPT_CMPBASE: -fopt-cmpbase, S173 compare-chain constant
+ * base subtraction.  `LDR rD, .Llit_v; CMP rX, rD; Bcc` chains sharing a
+ * source and destination are rewritten to a single `SUB rD, rX, rBase`
+ * (with rBase loaded once from the pool) plus `CMP rD, #(v - base)`.
+ * Cropped wherever the value-form emitter is cropped. */
+#ifndef ARKCC_FEATURE_OPT_CMPBASE
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_SSA_EMIT
+#   define ARKCC_FEATURE_OPT_CMPBASE 0
+# else
+#   define ARKCC_FEATURE_OPT_CMPBASE 1
+# endif
+#endif
+
 /* ARKCC_FEATURE_IPO: --ipo / -flto, whole-program compilation (src/ipo.c).
  *
  * One front end run per input file inside one process, all units' IR
@@ -1919,7 +1932,7 @@
     ARKCC_FEATURE_OPT_PUSHPOP || ARKCC_FEATURE_OPT_ISEL2 || \
     ARKCC_FEATURE_OPT_KEEP || ARKCC_FEATURE_OPT_COAL2 || \
     ARKCC_FEATURE_OPT_IMMREUSE || \
-    ARKCC_FEATURE_OPT_POOLRELOAD
+    ARKCC_FEATURE_OPT_POOLRELOAD || ARKCC_FEATURE_OPT_CMPBASE
 #  define ARKCC_NEED_LV     1
 #else
 #  define ARKCC_NEED_LV     0

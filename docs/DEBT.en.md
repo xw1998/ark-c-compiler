@@ -702,6 +702,36 @@ byte-identical.  Gain 126 < 200 bar → **default off (`-fopt-poolreload` opt-in
 `OFF IS OFF` byte-for-byte.  **armcc still not beaten**: best stack 6,276 / 5,625 = **1.116x**
 (651 more), recommended pipeline 1.254x.  See `docs/POOLRELOAD.en.md`.
 
+### S173: compare-chain constant-base subtraction (`-fopt-cmpbase`) — Best 15 arm net **-173 instructions (-2.49%)**, all four arms -173, best stack 6,167 (1.096x armcc); below the 200 bar, off by default (opt-in); armcc still not beaten
+
+A compare chain `LDR rD, .Llit_v; CMP rX, rD; BEQ/BNE` reloads the same 32-bit constant into
+the same temporary register at every site.  `-fopt-cmpbase` is a text-layer whole-function
+pass (`lv_pass(..., keep_only == 5)`, wrapper `ark_cmpbase_function` up to 4 rounds, run before
+`ark_poolreload_function`): it picks a callee-saved register that the function `PUSH` list
+already saves but the body never references as holder (`{9,6,10,11,4,5,7,8} ∩ pushmask ∩
+~usedmask`, at most 4), inserts `LDR rH, <lab>` after the prologue PUSH to keep base `B`
+resident, merges address-adjacent `LDR/CMP/BEQ|BNE` sites with the same source, destination
+and same truth target into segments (every site's `v−B` must be an 8-bit rotated immediate;
+greedy base selection by uncovered `Σ(len−1)`, accepted only when `gain>=2`), rewrites the
+first site of each segment `LDR` to `SUB rD, rX, rH`, drops later site loads, and turns every
+site `CMP` into `CMP rD, #(v−B)`; only `BEQ`/`BNE` are rewritten (Z flag equivalence mod
+2^32), and PUSH/POP, frame and `sp` are untouched.  Pool values are parsed from `.word
+<number>` after `.Llit*` labels, references are counted with token boundaries, lines are
+verified with `lv_same`, and any failure declines the whole function.
+Measured over 95 TU: Best 15 **6,937 → 6,764 (-173, -2.49%)**, bytes **276,870 → 272,801**;
+Best 15+fullir+mem2reg **6,603 → 6,430 (-173, -2.62%)**, bytes **266,933 → 262,864**;
+12-switch recommended pipeline **7,172 → 6,999 (-173)**; best stack **6,340 → 6,167 (-173)**,
+bytes **261,705 → 257,636**; all four arms change only `stm32f4xx_hal_dma_ex.c` (1/95), zero
+growing units, the other 94 units byte-identical; rewrite shape invariants: pool LDR 291→58,
+3-register SUB 0→60, immediate CMP 5→240, register CMP 260→25, with PUSH/POP/sp/labels/
+branches/`.word` unchanged; differential execution firing fixture 94→91 (fullmem/stack 89→86,
+same return value 20, 512-byte SRAM snapshot, sp) + two-site fixture byte-identical; combined
+with `-fopt-poolreload` the unit drops another 4 (1,063→1,059).  Gain 173 < 200 bar →
+**default off (`-fopt-cmpbase` opt-in, `ARKCC_FEATURE_OPT_CMPBASE` croppable, refused by name
+as `C3900U` when compiled out)**, `OFF IS OFF` byte-for-byte.  **armcc still not beaten**:
+best stack 6,167 / 5,625 = **1.096x** (542 more, +9.6%), Best 15 + fullir + mem2reg 1.143x,
+recommended pipeline 1.244x.  See `docs/CMPBASE.en.md`.
+
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |

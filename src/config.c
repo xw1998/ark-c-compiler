@@ -103,6 +103,7 @@ void config_init(void) {
     g_config.enable_opt_mem2reg  = 0;
     g_config.enable_opt_basekeep = 0;
     g_config.enable_opt_poolreload = 0;
+    g_config.enable_opt_cmpbase = 0;
     g_config.enable_opt_spill    = 0;
     g_config.enable_opt_ldhoist  = 0;
     g_config.enable_opt_stackframe = 0;
@@ -599,6 +600,8 @@ void config_apply_args(int argc, char **argv) {
                 g_config.enable_opt_basekeep            = enable;
             else if (ark_streq(name, "opt-poolreload") || ark_streq(name, "poolreload"))
                 g_config.enable_opt_poolreload          = enable;
+            else if (ark_streq(name, "opt-cmpbase") || ark_streq(name, "cmpbase"))
+                g_config.enable_opt_cmpbase             = enable;
             else if (ark_streq(name, "opt-spill") || ark_streq(name, "spill"))
                 g_config.enable_opt_spill               = enable;
             else if (ark_streq(name, "opt-ldhoist") || ark_streq(name, "ldhoist"))
@@ -763,6 +766,7 @@ void config_print(void) {
     ark_log("  opt_mem2reg=%d\n", g_config.enable_opt_mem2reg);
     ark_log("  opt_basekeep=%d\n", g_config.enable_opt_basekeep);
     ark_log("  opt_poolreload=%d\n", g_config.enable_opt_poolreload);
+    ark_log("  opt_cmpbase=%d\n", g_config.enable_opt_cmpbase);
     ark_log("  dce_cfg=%d reloc_data=%d reg_top=%d rt_lazy=%d asm_extra=%d\n",
             g_config.enable_dce_cfg, g_config.enable_reloc_data,
             g_config.enable_reg_top, g_config.enable_rt_lazy,

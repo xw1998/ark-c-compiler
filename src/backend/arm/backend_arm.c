@@ -1711,7 +1711,7 @@ static void ark_copyprop_function(AsmBuffer *b, int from) {
 #define LV_WINDOW 4
 #define LV_MAX_BLOCKS 1024
 #define LV_MAX_LABELS 256
-#if ARKCC_FEATURE_OPT_POOLRELOAD
+#if ARKCC_FEATURE_OPT_POOLRELOAD || ARKCC_FEATURE_OPT_CMPBASE
 /* S172: big switch functions overflow the 256-label table (HAL_DMAEx_Multi
  * BufferStart_IT has 660 labels), which would leave branch targets unresolved
  * and the dominator tree wrong.  Only the pool pass asks for the larger one,
@@ -2218,7 +2218,7 @@ static int lv_same(AsmBuffer *b, const int *ls, const int *ll,
     return !strcmp(r, t);
 }
 
-#if ARKCC_FEATURE_OPT_KEEP || ARKCC_FEATURE_OPT_POOLRELOAD
+#if ARKCC_FEATURE_OPT_KEEP || ARKCC_FEATURE_OPT_POOLRELOAD || ARKCC_FEATURE_OPT_CMPBASE
 /* ------------------ literal / frame-slot value retention (S164) ----------
  * A key -- a `.Llit_*` pool symbol or a `[r6, #off]` frame slot nothing in
  * the region writes -- that a function loads more than once is loaded ONCE
@@ -2382,7 +2382,7 @@ static void keep_emit_list(AsmBuffer *out, const char *mn, unsigned mask) {
     }
     asmbuf_puts(out, "}\n");
 }
-#endif /* ARKCC_FEATURE_OPT_KEEP || ARKCC_FEATURE_OPT_POOLRELOAD */
+#endif /* ARKCC_FEATURE_OPT_KEEP || ARKCC_FEATURE_OPT_POOLRELOAD || ARKCC_FEATURE_OPT_CMPBASE */
 
 #if ARKCC_FEATURE_OPT_IMMREUSE
 /* S166: the identity of a constant materialisation for the cross-block
@@ -2415,6 +2415,21 @@ static int ik_ident(const cp_ins *o, int *rx, char *key, int keysz) {
 }
 #endif
 
+#if ARKCC_FEATURE_OPT_CMPBASE
+/* 1 when `v` is an ARM modified immediate (8 bits rotated right by an even
+ * amount); CMP rD, #v can encode it.  Same set as ThumbExpandImm. */
+static int cb_modimm_ok(unsigned v) {
+    int r;
+    if (v <= 0xffu) return 1;
+    for (r = 1; r < 16; r++) {
+        int k = 2 * r;
+        unsigned rot = (v >> k) | (v << (32 - k));
+        if (rot <= 0xffu) return 1;
+    }
+    return 0;
+}
+#endif
+
 static int lv_pass(AsmBuffer *b, int from, unsigned retmask, int af_only, int keep_only) {
     static int ls[PP_MAX_LINES], ll[PP_MAX_LINES];
     static cp_ins iv[PP_MAX_LINES];
@@ -2440,8 +2455,8 @@ static int lv_pass(AsmBuffer *b, int from, unsigned retmask, int af_only, int ke
     coal_on = g_config.enable_opt_coalesce && !af_only && !keep_only;
     nlab = 0;
     labcap = LV_MAX_LABELS;
-#if ARKCC_FEATURE_OPT_POOLRELOAD
-    if (keep_only == 4) labcap = LV_LAB_CAP;
+#if ARKCC_FEATURE_OPT_POOLRELOAD || ARKCC_FEATURE_OPT_CMPBASE
+    if (keep_only == 4 || keep_only == 5) labcap = LV_LAB_CAP;
 #endif
     for (i = 0; i < n; i++) {
         int L;
@@ -2466,8 +2481,8 @@ static int lv_pass(AsmBuffer *b, int from, unsigned retmask, int af_only, int ke
         if (t[0] == '.') continue;              /* directive */
         if (cp_parse(t, &iv[i])) kd[i] = 1;
     }
-#if ARKCC_FEATURE_OPT_POOLRELOAD
-    if (keep_only == 4 && labovf) return 0;
+#if ARKCC_FEATURE_OPT_POOLRELOAD || ARKCC_FEATURE_OPT_CMPBASE
+    if ((keep_only == 4 || keep_only == 5) && labovf) return 0;
 #endif
     /* Instructions under an IT: conditional, so never a rewrite candidate. */
     for (i = 0; i < n; i++) {
@@ -3032,6 +3047,411 @@ static int lv_pass(AsmBuffer *b, int from, unsigned retmask, int af_only, int ke
         return changed2;
     }
 #endif /* ARKCC_FEATURE_OPT_KEEP */
+
+#if ARKCC_FEATURE_OPT_CMPBASE
+    /* ------------------ compare-chain constant base (S173) ---------------
+     * A switch ladder compares one register against a series of literal-pool
+     * constants:
+     *
+     *     LDR rD, .Llit_v1        LDR rD, .Llit_v2
+     *     CMP rX, rD        ->    CMP rD, #(v1 - B)      (first: SUB rD, rX, rH)
+     *     BEQ/BNE ...
+     *
+     * With one base value B held in a free callee-saved register rH, every
+     * constant difference `(v - B) mod 2^32` is a modified immediate and the
+     * equality test is preserved exactly (modular subtraction):
+     *   (rX - B) == (v - B)   iff   rX == v.
+     * Only BEQ/BNE (zero-flag tests) are rewritten; ordered conditions (BLS,
+     * ...) are never safe under wrap and are left untouched.
+     *
+     * What makes it trustworthy:
+     *   - a run is a sequence of adjacent 3-instruction sites (LDR, CMP,
+     *     Bcc) sharing rX and rD, separated only by unreferenced labels and
+     *     directives; every site's rD is dead after its CMP;
+     *   - holders are registers already in the function's PUSH/POP save list
+     *     and mentioned nowhere else in the body, so the frame and every POP
+     *     stay byte-identical and a callee can never clobber them;
+     *   - the base load is placed right after the prologue PUSH and its pool
+     *     label must be forward and within the PC-relative literal reach;
+     *   - each rewritten CMP immediate is checked to be a modified immediate;
+     *   - every modified line is first parsed back and compared with the
+     *     original text (`lv_same`); any doubt leaves the function intact.
+     */
+    if (keep_only == 5) {
+        #define CB_MAX_SITES 1024
+        #define CB_MAX_SEGS  1024
+        #define CB_MAX_VALS  64
+        #define CB_MAX_HOLD  4
+        #define CB_REACH_BY  3900
+        static unsigned char cbdel[PP_MAX_LINES];
+        static signed char cbsub_d[PP_MAX_LINES], cbsub_x[PP_MAX_LINES], cbsub_h[PP_MAX_LINES];
+        static signed char cbcmp_d[PP_MAX_LINES];
+        static unsigned cbcmp_imm[PP_MAX_LINES];
+        static unsigned char cblitok[LV_LAB_CAP];
+        static unsigned cblitv[LV_LAB_CAP];
+        static int cbref[LV_LAB_CAP];
+        static short cblabat[PP_MAX_LINES];
+        static unsigned char cbpop[PP_MAX_LINES];
+        static int cbs_ldr[CB_MAX_SITES], cbs_cmp[CB_MAX_SITES], cbs_bcc[CB_MAX_SITES];
+        static signed char cbs_dest[CB_MAX_SITES], cbs_src[CB_MAX_SITES];
+        static unsigned cbs_val[CB_MAX_SITES];
+        static int cbseg_first[CB_MAX_SEGS], cbseg_n[CB_MAX_SEGS];
+        static signed char cbseg_dest[CB_MAX_SEGS], cbseg_src[CB_MAX_SEGS];
+        static unsigned char cbseg_ok[CB_MAX_SEGS][CB_MAX_VALS];
+        static unsigned char cbseg_asg[CB_MAX_SEGS];
+        static unsigned char cbseg_hold[CB_MAX_SEGS];
+        static unsigned cbval[CB_MAX_VALS];
+        static int cbvallab[CB_MAX_VALS];
+        static unsigned char cbvalused[CB_MAX_VALS];
+        static int cbhold_reg[CB_MAX_HOLD], cbhold_lab[CB_MAX_HOLD];
+        static unsigned cbhold_base[CB_MAX_HOLD];
+        static const int cbord[8] = { 9, 6, 10, 11, 4, 5, 7, 8 };
+        int ipush = -1, npr = 0, pushmask = 0, nexits = 0;
+        int nsites = 0, nseg = 0, nval = 0, navail = 0, nused = 0, changed2 = 0;
+        int i2, j2, k2, l2, m2, q2, t2, u2, v2;
+        unsigned usedmask = 0;
+        int preg2[16];
+        char tx[256];
+        AsmBuffer cout;
+
+        for (i2 = 0; i2 < n; i2++) {
+            cbdel[i2] = 0;
+            cbsub_d[i2] = -1; cbsub_x[i2] = -1; cbsub_h[i2] = -1;
+            cbcmp_d[i2] = -1; cbcmp_imm[i2] = 0;
+            cbpop[i2] = 0;
+            cblabat[i2] = -1;
+        }
+        for (i2 = 0; i2 < LV_LAB_CAP; i2++) {
+            cblitok[i2] = 0; cblitv[i2] = 0; cbref[i2] = 0;
+        }
+        for (i2 = 0; i2 < nlab; i2++) cblabat[labline[i2]] = (short)i2;
+        for (i2 = 0; i2 < n; i2++) {
+            if (kd[i2] != 2) continue;
+            if (pp_trim(b->buf + ls[i2], ll[i2], tx, sizeof tx) < 0) return 0;
+            if (ark_strlen(tx) - 1 > 39) return 0;
+        }
+
+        /* --- same CFG legality prefix as -fopt-poolreload ---------------- */
+        for (i2 = 0; i2 < n; i2++) {
+            unsigned rd, wr;
+            if (kd[i2] != 1) continue;
+            for (q2 = 0; q2 < iv[i2].nops; q2++)
+                if (strchr(iv[i2].op[q2], '!')) return 0;
+            if (!strcmp(iv[i2].mn, "BX")) {
+                if (iv[i2].nops != 1 || !cp_reg(iv[i2].op[0], &v2) || v2 != 14)
+                    return 0;
+            }
+            lv_rw(&iv[i2], &rd, &wr);
+            if ((wr & lv_bit(15)) && strcmp(iv[i2].mn, "POP")) return 0;
+        }
+        for (i2 = 0; i2 < nb; i2++) if (bsx[i2] == 2) return 0;
+
+        /* --- frame: first instruction must be PUSH {..., lr} ------------- */
+        for (i2 = 0; i2 < n; i2++) {
+            if (kd[i2] == 1) break;
+        }
+        if (i2 >= n) return 0;
+        ipush = i2;
+        if (strcmp(iv[ipush].mn, "PUSH") || iv[ipush].nops != 1) return 0;
+        npr = keep_list(iv[ipush].op[0], preg2);
+        if (npr < 2 || preg2[npr - 1] != 14) return 0;
+        for (t2 = 0; t2 < npr; t2++) {
+            if (t2 && preg2[t2] <= preg2[t2 - 1]) return 0;
+            pushmask |= (int)lv_bit(preg2[t2]);
+        }
+        for (i2 = 0; i2 < n; i2++) {
+            unsigned mm = 0;
+            int n2;
+            if (kd[i2] != 1) continue;
+            if (strcmp(iv[i2].mn, "POP") || iv[i2].nops != 1) continue;
+            n2 = keep_list(iv[i2].op[0], preg2);
+            if (n2 < 1) return 0;
+            for (t2 = 0; t2 < n2; t2++) {
+                if (t2 && preg2[t2] <= preg2[t2 - 1]) return 0;
+                mm |= (unsigned)lv_bit(preg2[t2]);
+            }
+            if (!(mm & lv_bit(15))) continue;
+            if ((mm & ~lv_bit(15)) != ((unsigned)pushmask & ~lv_bit(14)))
+                return 0;
+            cbpop[i2] = 1;
+            nexits++;
+        }
+        if (nexits == 0) return 0;
+
+        /* --- registers the body mentions, and free saved holders -------- */
+        for (i2 = 0; i2 < n; i2++) {
+            unsigned rd, wr;
+            if (kd[i2] != 1) continue;
+            if (i2 == ipush || cbpop[i2]) continue;
+            for (q2 = 0; q2 < iv[i2].nops; q2++) usedmask |= lv_regs(iv[i2].op[q2]);
+            lv_rw(&iv[i2], &rd, &wr);
+            usedmask |= rd | wr;
+        }
+        for (q2 = 0; q2 < 8; q2++) {
+            int r3 = cbord[q2];
+            if (!(pushmask & (int)lv_bit(r3))) continue;
+            if (usedmask & lv_bit(r3)) continue;
+            if (navail >= CB_MAX_HOLD) break;
+            cbhold_reg[navail] = r3;
+            cbhold_lab[navail] = -1;
+            navail++;
+        }
+        if (navail == 0) return 0;
+
+        /* --- pool labels whose next line is `.word <number>` ------------- */
+        for (i2 = 0; i2 < nlab; i2++) {
+            if (strncmp(lab[i2], ".Llit", 5)) continue;
+            for (j2 = labline[i2] + 1; j2 < n; j2++) {
+                if (pp_trim(b->buf + ls[j2], ll[j2], tx, sizeof tx) < 0) break;
+                if (!tx[0] || tx[0] == ';' || tx[0] == '@') continue;
+                break;
+            }
+            if (j2 >= n || strncmp(tx, ".word", 5)) continue;
+            {
+                const char *p2 = tx + 5;
+                char *endp;
+                int okv = 1;
+                while (*p2 == ' ' || *p2 == '\t') p2++;
+                if (!*p2) continue;
+                if (p2[0] == '0' && (p2[1] == 'x' || p2[1] == 'X')) {
+                    p2 += 2;
+                    if (!*p2) okv = 0;
+                    while (*p2 && okv) {
+                        if (!((*p2 >= '0' && *p2 <= '9') ||
+                              (*p2 >= 'a' && *p2 <= 'f') ||
+                              (*p2 >= 'A' && *p2 <= 'F'))) okv = 0;
+                        p2++;
+                    }
+                } else {
+                    if (!(*p2 >= '0' && *p2 <= '9')) okv = 0;
+                    while (*p2 && okv) {
+                        if (!(*p2 >= '0' && *p2 <= '9')) okv = 0;
+                        p2++;
+                    }
+                }
+                if (!okv) continue;
+                cblitv[i2] = (unsigned)strtoul(tx + 5, &endp, 0);
+                if (*endp && *endp != ' ' && *endp != '\t' &&
+                    *endp != '\r' && *endp != '\n') continue;
+                cblitok[i2] = 1;
+            }
+        }
+
+        /* --- how many times each label is referenced --------------------- */
+        for (l2 = 0; l2 < nlab; l2++) {
+            int len = (int)strlen(lab[l2]);
+            if (len == 0) continue;
+            for (i2 = 0; i2 < n; i2++) {
+                const char *p3;
+                if (i2 == labline[l2]) continue;
+                if (pp_trim(b->buf + ls[i2], ll[i2], tx, sizeof tx) < 0) continue;
+                if (!tx[0] || tx[0] == ';' || tx[0] == '@') continue;
+                p3 = tx;
+                while ((p3 = strstr(p3, lab[l2])) != 0) {
+                    char bc = (p3 > tx) ? p3[-1] : 0;
+                    char ac = p3[len];
+                    int bok = !((bc >= 'a' && bc <= 'z') || (bc >= 'A' && bc <= 'Z') ||
+                                (bc >= '0' && bc <= '9') || bc == '_' || bc == '.');
+                    int aok = !((ac >= 'a' && ac <= 'z') || (ac >= 'A' && ac <= 'Z') ||
+                                (ac >= '0' && ac <= '9') || ac == '_' || ac == '.');
+                    if (bok && aok) { cbref[l2]++; break; }
+                    p3++;
+                }
+            }
+        }
+
+        /* --- identify LDR/CMP/BEQ|BNE sites ------------------------------ */
+        for (i2 = ipush + 1; i2 < n; i2++) {
+            int d, sr, j3, k3, li3;
+            if (kd[i2] != 1 || it[i2]) continue;
+            if (strcmp(iv[i2].mn, "LDR") || iv[i2].nops != 2) continue;
+            if (!cp_reg(iv[i2].op[0], &d) || d < 0 || d > 12) continue;
+            if (lv_has_writeback(&iv[i2])) continue;
+            if (strncmp(iv[i2].op[1], ".Llit", 5)) continue;
+            for (li3 = 0; li3 < nlab; li3++)
+                if (!strcmp(lab[li3], iv[i2].op[1])) break;
+            if (li3 >= nlab || !cblitok[li3]) continue;
+            for (j3 = i2 + 1; j3 < n; j3++) {
+                if (kd[j3] == 1 || kd[j3] == 2) break;
+            }
+            if (j3 >= n || kd[j3] != 1 || it[j3]) continue;
+            if (strcmp(iv[j3].mn, "CMP") || iv[j3].nops != 2) continue;
+            if (!cp_reg(iv[j3].op[0], &sr) || sr < 0 || sr > 12) continue;
+            {
+                int d2;
+                if (!cp_reg(iv[j3].op[1], &d2) || d2 != d) continue;
+            }
+            if (sr == d) continue;
+            for (k3 = j3 + 1; k3 < n; k3++) {
+                if (kd[k3] == 1 || kd[k3] == 2) break;
+            }
+            if (k3 >= n || kd[k3] != 1 || it[k3]) continue;
+            if (strcmp(iv[k3].mn, "BEQ") && strcmp(iv[k3].mn, "BNE")) continue;
+            if (iv[k3].nops != 1) continue;
+            if (la[j3] & lv_bit(d)) continue;
+            if (!lv_same(b, ls, ll, &iv[i2], i2)) continue;
+            if (!lv_same(b, ls, ll, &iv[j3], j3)) continue;
+            if (!lv_same(b, ls, ll, &iv[k3], k3)) continue;
+            if (nsites >= CB_MAX_SITES) break;
+            cbs_ldr[nsites] = i2; cbs_cmp[nsites] = j3; cbs_bcc[nsites] = k3;
+            cbs_dest[nsites] = (signed char)d;
+            cbs_src[nsites] = (signed char)sr;
+            cbs_val[nsites] = cblitv[li3];
+            nsites++;
+            i2 = k3;
+        }
+        if (nsites < 2) return 0;
+
+        /* --- merge into runs of adjacent sites with the same src/dest ---- */
+        for (t2 = 0; t2 < nsites; ) {
+            int s0 = t2, last = t2, n3 = 1;
+            while (last + 1 < nsites) {
+                int nx = last + 1, prevb = cbs_bcc[last], nextl = cbs_ldr[nx];
+                int q3, okadj = 1;
+                if (nextl <= prevb) break;
+                if (cbs_dest[nx] != cbs_dest[s0] || cbs_src[nx] != cbs_src[s0]) break;
+                for (q3 = prevb + 1; q3 < nextl; q3++) {
+                    if (kd[q3] == 1) { okadj = 0; break; }
+                    if (kd[q3] == 2 && cblabat[q3] >= 0 &&
+                        cbref[cblabat[q3]] > 0) { okadj = 0; break; }
+                }
+                if (!okadj) break;
+                last = nx;
+                n3++;
+            }
+            if (nseg < CB_MAX_SEGS) {
+                cbseg_first[nseg] = s0; cbseg_n[nseg] = n3;
+                cbseg_dest[nseg] = cbs_dest[s0]; cbseg_src[nseg] = cbs_src[s0];
+                cbseg_asg[nseg] = 0; cbseg_hold[nseg] = 0;
+                nseg++;
+            }
+            t2 += n3;
+        }
+
+        /* --- candidate bases: pool values with a forward reachable label - */
+        for (t2 = 0; t2 < nlab; t2++) {
+            int cnt, q3, dline, f2;
+            if (!cblitok[t2]) continue;
+            if (labline[t2] <= ipush) continue;
+            cnt = 0;
+            for (q3 = ipush + 1; q3 < labline[t2]; q3++)
+                if (kd[q3] == 1) cnt++;
+            dline = (cnt + 2) * 4 + 8 + 4 * (CB_MAX_HOLD + 1);
+            if (dline > CB_REACH_BY) continue;
+            for (f2 = 0; f2 < nval; f2++)
+                if (cbval[f2] == cblitv[t2]) break;
+            if (f2 == nval) {
+                if (nval >= CB_MAX_VALS) continue;
+                cbval[nval] = cblitv[t2];
+                cbvallab[nval] = t2;
+                cbvalused[nval] = 0;
+                nval++;
+            } else if (labline[t2] < labline[cbvallab[f2]]) {
+                cbvallab[f2] = t2;
+            }
+        }
+        if (nval == 0) return 0;
+
+        /* --- which base covers which run (all differences encodable) ----- */
+        for (t2 = 0; t2 < nseg; t2++) {
+            for (m2 = 0; m2 < nval; m2++) {
+                int okb = 1;
+                for (k2 = 0; k2 < cbseg_n[t2]; k2++) {
+                    unsigned diff = cbs_val[cbseg_first[t2] + k2] - cbval[m2];
+                    if (!cb_modimm_ok(diff)) { okb = 0; break; }
+                }
+                cbseg_ok[t2][m2] = (unsigned char)okb;
+            }
+        }
+
+        /* --- greedy base choice by saved instructions (run len - 1) ------ */
+        for (;;) {
+            int bestv = -1, bestgain = 0;
+            if (nused >= navail) break;
+            for (m2 = 0; m2 < nval; m2++) {
+                int gain = 0;
+                if (cbvalused[m2]) continue;
+                for (t2 = 0; t2 < nseg; t2++) {
+                    if (cbseg_n[t2] < 2 || cbseg_asg[t2]) continue;
+                    if (cbseg_ok[t2][m2]) gain += cbseg_n[t2] - 1;
+                }
+                if (gain > bestgain) { bestgain = gain; bestv = m2; }
+            }
+            if (bestv < 0 || bestgain < 2) break;
+            cbvalused[bestv] = 1;
+            cbhold_lab[nused] = cbvallab[bestv];
+            cbhold_base[nused] = cbval[bestv];
+            for (t2 = 0; t2 < nseg; t2++) {
+                if (cbseg_n[t2] < 2 || cbseg_asg[t2]) continue;
+                if (!cbseg_ok[t2][bestv]) continue;
+                cbseg_asg[t2] = 1;
+                cbseg_hold[t2] = (unsigned char)nused;
+            }
+            nused++;
+        }
+        if (nused == 0) return 0;
+
+        /* --- plan rewrite lines ------------------------------------------ */
+        for (t2 = 0; t2 < nseg; t2++) {
+            int s0, h, k3;
+            if (!cbseg_asg[t2]) continue;
+            h = cbhold_reg[cbseg_hold[t2]];
+            s0 = cbseg_first[t2];
+            cbsub_d[cbs_ldr[s0]] = cbs_dest[s0];
+            cbsub_x[cbs_ldr[s0]] = cbs_src[s0];
+            cbsub_h[cbs_ldr[s0]] = (signed char)h;
+            changed2++;
+            for (k3 = 0; k3 < cbseg_n[t2]; k3++) {
+                int sid = s0 + k3;
+                unsigned imm = cbs_val[sid] - cbhold_base[cbseg_hold[t2]];
+                if (k3 > 0) {
+                    cbdel[cbs_ldr[sid]] = 1;
+                    changed2++;
+                }
+                cbcmp_d[cbs_cmp[sid]] = cbs_dest[sid];
+                cbcmp_imm[cbs_cmp[sid]] = imm;
+            }
+        }
+        if (!changed2) return 0;
+
+        /* --- emit -------------------------------------------------------- */
+        asmbuf_init(&cout);
+        for (i2 = 0; i2 < n; i2++) {
+            if (i2 == ipush) {
+                pp_copy_line(&cout, b->buf + ls[i2], ll[i2]);
+                for (k2 = 0; k2 < nused; k2++) {
+                    char rn[8];
+                    asmbuf_puts(&cout, "    LDR ");
+                    snprintf(rn, sizeof rn, "r%d", cbhold_reg[k2]);
+                    asmbuf_puts(&cout, rn);
+                    asmbuf_puts(&cout, ", ");
+                    asmbuf_puts(&cout, lab[cbhold_lab[k2]]);
+                    asmbuf_putc(&cout, '\n');
+                }
+                continue;
+            }
+            if (cbdel[i2]) continue;
+            if (cbsub_h[i2] >= 0) {
+                char ln[64];
+                snprintf(ln, sizeof ln, "    SUB r%d, r%d, r%d\n",
+                         (int)cbsub_d[i2], (int)cbsub_x[i2], (int)cbsub_h[i2]);
+                asmbuf_puts(&cout, ln);
+                continue;
+            }
+            if (cbcmp_d[i2] >= 0) {
+                char ln[64];
+                snprintf(ln, sizeof ln, "    CMP r%d, #%u\n",
+                         (int)cbcmp_d[i2], cbcmp_imm[i2]);
+                asmbuf_puts(&cout, ln);
+                continue;
+            }
+            pp_copy_line(&cout, b->buf + ls[i2], ll[i2]);
+        }
+        pp_splice(b, from, &cout);
+        g_bk_longlist = 1;
+        return changed2;
+    }
+#endif /* ARKCC_FEATURE_OPT_CMPBASE */
 
 #if ARKCC_FEATURE_OPT_POOLRELOAD
     /* ------------------ literal-pool value retention (S172) ---------------
@@ -4436,6 +4856,19 @@ static void ark_keep_function(AsmBuffer *b, int from, unsigned retmask) {
     lv_pass(b, from, retmask, 0, 1);
 }
 #endif
+#if ARKCC_FEATURE_OPT_CMPBASE
+/* S173: compare-chain constant base subtraction on the final text
+ * (docs/CMPBASE.md).  Runs before -fopt-poolreload so it can still use the
+ * untouched saved registers as holders. */
+static void ark_cmpbase_function(AsmBuffer *b, int from, unsigned retmask) {
+    int round;
+    if (!g_config.enable_opt_cmpbase) return;
+    for (round = 0; round < 4; round++) {
+        if (lv_pass(b, from, retmask, 0, 5) == 0) break;
+    }
+}
+#endif
+
 #if ARKCC_FEATURE_OPT_POOLRELOAD
 /* S172: literal-pool value retention on the final text -- the same pool
  * constant loaded through different `.Llit_*` symbols is loaded once into a
@@ -30959,6 +31392,12 @@ arm_skip_text_opts:
          * final CFG and before -fopt-keep, which may widen the save list. */
         if (g_config.enable_opt_immreuse && !fn_user_asm)
             ark_immreuse_function(&buf, fstart, ark_ret_mask(f->ret_type));
+#endif
+#if ARKCC_FEATURE_OPT_CMPBASE
+        /* S173: compare chains against pool constants share one base
+         * register and compare differences as immediates. */
+        if (g_config.enable_opt_cmpbase && !fn_user_asm)
+            ark_cmpbase_function(&buf, fstart, ark_ret_mask(f->ret_type));
 #endif
 #if ARKCC_FEATURE_OPT_POOLRELOAD
         /* S172: the same pool value loaded through different `.Llit_*`

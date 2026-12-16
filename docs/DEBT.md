@@ -555,6 +555,32 @@ Best 15+fullir+mem2reg **6,603 → 6,491（−112，−1.70%）**、字节 **266
 `C3900U`）**，`OFF IS OFF` 逐字节成立。**仍未超过 armcc**：最佳组合 6,276 / 5,625 =
 **1.116×**（还多 651 条），推荐管线 1.254×。见 `docs/POOLRELOAD.md`。
 
+### S173：比较链常量基址减法（`-fopt-cmpbase`）——Best 15 臂净省 **173 条（−2.49%）**，全四口径均 −173，最佳组合 6,167（1.096× armcc）；低于 200 门槛、默认关（opt-in）；仍未追上 armcc
+
+比较链 `LDR rD, .Llit_v; CMP rX, rD; BEQ/BNE` 会在每个站点重新把同一个 32 位常量装进
+临时寄存器。本轮 `-fopt-cmpbase` 是文本层整函数 pass（`lv_pass(..., keep_only == 5)`，
+包装 `ark_cmpbase_function` 最多 4 轮，`ark_poolreload_function` 之前调用）：取函数
+`PUSH` 列表里已保存但 body 从未引用的 callee-saved 寄存器作 holder（集合
+`{9,6,10,11,4,5,7,8} ∩ pushmask ∩ ~usedmask`，最多 4 个），prologue 的 PUSH 后插入
+`LDR rH, <lab>` 常驻基址 `B`；把地址相邻、同源同目的同真值目标的 `LDR/CMP/BEQ|BNE`
+站点合并成段（段内每站 `v−B` 须为 8-bit 旋转立即数，按未覆盖段 `Σ(len−1)` 贪心选基址，
+`gain>=2` 才采纳）；每段首站 `LDR` 改为 `SUB rD, rX, rH`、后续站删 `LDR`、各站 `CMP`
+改为 `CMP rD, #(v−B)`，只改写 `BEQ`/`BNE`（模 2^32 Z 标志等价），PUSH/POP、栈帧与 `sp`
+一字不改。池值由 `.Llit` 标签后的 `.word <数值>` 表解析，引用计数按 token 边界统计，
+`lv_same` 逐行校验，失败整函数回退。
+实测 95 TU：Best 15 臂 **6,937 → 6,764（−173，−2.49%）**、字节 **276,870 → 272,801**；
+Best 15+fullir+mem2reg **6,603 → 6,430（−173，−2.62%）**、字节 **266,933 → 262,864**；
+12 旗标推荐管线 **7,172 → 6,999（−173）**；最佳组合（stack）**6,340 → 6,167（−173）**、
+字节 **261,705 → 257,636**；四臂均只有 `stm32f4xx_hal_dma_ex.c` 变化（1/95）、增长单元 0、
+其余 94 单元逐字节同；改写形态不变量：池 LDR 291→58、三寄存器 SUB 0→60、立即数 CMP
+5→240、寄存器 CMP 260→25，PUSH/POP/sp/标签/分支/`.word` 不变；差分执行触发夹具 94→91
+（fullmem/stack 89→86，返回值 20、512 字节 SRAM 快照、sp 一致）+ 两站点夹具逐字节同；
+与 `-fopt-poolreload` 组合时该单元再降 4 条（1,063→1,059）。收益 173 < 200 门槛 →
+**默认关（`-fopt-cmpbase` opt-in，`ARKCC_FEATURE_OPT_CMPBASE` 可裁，编进 0 时按名拒绝
+`C3900U`）**，`OFF IS OFF` 逐字节成立。**仍未超过 armcc**：最佳组合 6,167 / 5,625 =
+**1.096×**（还多 542 条，+9.6%），Best 15 + fullir + mem2reg 1.143×，推荐管线 1.244×。
+见 `docs/CMPBASE.md`。
+
 ## 5. 板端欠账（`docs/BOARD_VALIDATION.md` §8，仍然成立）
 
 | 欠账 | 现状 |
