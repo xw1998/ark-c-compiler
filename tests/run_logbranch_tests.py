@@ -104,10 +104,10 @@ ONARM = OFFARM + [FLAG]
 # on that build; the shift is not a change in what this pass does.
 # S140: -fopt-strength (in BASE) now emits LSL for `x * 2^k`, so both arms
 # lose four instructions/bytes in stm32f4xx_hal_exti.c; the 184 saving stands.
-WANT_OFF_INSNS = 7468
-WANT_OFF_BYTES = 293664
-WANT_ON_INSNS = 7284
-WANT_ON_BYTES = 288729
+WANT_OFF_INSNS = 7467
+WANT_OFF_BYTES = 293634
+WANT_ON_INSNS = 7283
+WANT_ON_BYTES = 288699
 WANT_SAVED = 184
 WANT_ITE_OFF = 40
 WANT_ITE_ON = 10
@@ -116,7 +116,7 @@ WANT_SHRUNK_FUNCS = 12
 # Units the lowering touches: instructions off -> on.  A unit that changes
 # without being listed here, or a listed unit that stops changing, fails.
 WANT_TU = {
-    'stm32f4xx_hal_dma.c': (1107, 1083),
+    'stm32f4xx_hal_dma.c': (1106, 1082),
     'stm32f4xx_hal_dma_ex.c': (1254, 1245),
     'stm32f4xx_hal_exti.c': (288, 274),
     'stm32f4xx_hal_flash.c': (532, 526),

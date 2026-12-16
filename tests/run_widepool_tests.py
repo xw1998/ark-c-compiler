@@ -65,14 +65,14 @@ BOTH = PIPELINE + [FLAG]
 WITHHINT = PIPELINE + [HINT]
 ALL = PIPELINE + [HINT, FLAG]
 
-PIN_OFF = (7172, 285395)     # PIPELINE
-PIN_ON = (7169, 284053)      # PIPELINE + FLAG: -3 instructions / -1342 bytes
-PIN_BOTH = (7106, 282626)    # PIPELINE + HINT + FLAG: -35 against 7,141
+PIN_OFF = (7171, 285365)     # PIPELINE
+PIN_ON = (7168, 284023)      # PIPELINE + FLAG: -3 instructions / -1342 bytes
+PIN_BOTH = (7105, 282596)    # PIPELINE + HINT + FLAG: -35 against 7,141
 CHANGED = {                  # unit: (off, on) instruction counts, alone
     'main.c':                   (92, 93),     # grows: one more MOV
     'stm32f4xx_hal.c':          (223, 222),
     'stm32f4xx_hal_cortex.c':   (409, 408),
-    'stm32f4xx_hal_dma.c':      (1082, 1080),
+    'stm32f4xx_hal_dma.c':      (1081, 1079),
     'stm32f4xx_hal_dma_ex.c':   (1245, 1245),
     'stm32f4xx_hal_exti.c':     (274, 274),
     'stm32f4xx_hal_flash.c':    (524, 524),
@@ -89,7 +89,7 @@ CHANGED_BOTH = {             # with the hint on both arms
     'main.c':                   (89, 88),
     'stm32f4xx_hal.c':          (222, 221),
     'stm32f4xx_hal_cortex.c':   (400, 394),
-    'stm32f4xx_hal_dma.c':      (1078, 1068),
+    'stm32f4xx_hal_dma.c':      (1077, 1067),
     'stm32f4xx_hal_dma_ex.c':   (1244, 1240),
     'stm32f4xx_hal_exti.c':     (272, 272),
     'stm32f4xx_hal_flash.c':    (524, 524),

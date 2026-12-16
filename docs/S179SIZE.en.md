@@ -1,6 +1,6 @@
 # S179: byte-metric audit, `--size-weight` sweep and linked-image size
 
-**Status**: criteria frozen and measurement complete; no source changes this round (read-only measurement and docs only).
+**Status**: criteria frozen and measurement complete; no source changes this round (read-only measurement and docs only). **(S180 has fixed the unencodable-DMA-CBZ defect and re-measured all 95 TUs; the historical 94-TU numbers and frozen criteria here are unchanged — see `docs/S180CBZ.en.md` for the follow-up conclusion.)**
 
 ## 0. Frozen criteria (written before measurement, unchanged afterwards)
 

@@ -83,10 +83,10 @@ NOBOTH = ['-fno-opt-logbranch', '-fno-opt-isel2']
 # S140: -fopt-strength emits LSL for `x * 2^k`, so all four totals move by
 # exactly -4 instructions / -121 bytes; the pair still saves 253 and the
 # joint saving stays -346.
-WANT_OFF = (7518, 294424)
-WANT_LOGB = (7337, 289537)
-WANT_ISEL = (7449, 293450)
-WANT_BOTH = (7172, 286155)
+WANT_OFF = (7517, 294394)
+WANT_LOGB = (7336, 289507)
+WANT_ISEL = (7448, 293420)
+WANT_BOTH = (7171, 286125)
 
 # Every TU the pair changes, and by how much.  Nothing else may move.
 WANT_TU = {

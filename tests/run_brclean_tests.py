@@ -57,13 +57,13 @@ NOFLAG = ['-fno-opt-brclean']
 # on that build; the shift is not a change in what this pass does.
 WANT_OFF_INSNS = 9792
 WANT_OFF_BYTES = 368676
-WANT_ON_INSNS = 9600
-WANT_ON_BYTES = 362504
-WANT_DEL = 192
+WANT_ON_INSNS = 9599
+WANT_ON_BYTES = 362474
+WANT_DEL = 193
 
 # The 14 translation units the pass touches: insns off -> on.
 WANT_TU = {
-    'stm32f4xx_hal_dma.c': (1390, 1346),
+    'stm32f4xx_hal_dma.c': (1390, 1345),
     'stm32f4xx_ll_utils.c': (556, 523),
     'stm32f4xx_hal_rcc.c': (1576, 1555),
     'stm32f4xx_hal_flash.c': (618, 599),
@@ -161,6 +161,72 @@ def per_function_insns(text):
             count += 1
     return out
 
+def prune_unreachable_cbz(text):
+    """Mirror ark_cbz_prune_function: a CBZ/CBNZ whose target label is the
+    first executable thing after it cannot be encoded and is deleted.
+
+    brclean can remove the `B .Lx` that used to sit between a CBZ and two
+    adjacent labels (the cbz pass emits `CBZ .L1 / B .L2 / .L1: / .L2:`), so
+    the final text cleanup deletes the CBZ after the branch is gone.  This is
+    the same adjacency rule br_oracle uses for B/Bcc, applied to CBZ/CBNZ."""
+    lines = text.split('\n')
+    dead = set()
+    for b, e in br_oracle._regions(lines):
+        labels = set()
+        for i in range(b, e):
+            s = lines[i].strip()
+            if s and s.endswith(':') and s[0] not in ';@':
+                labels.add(s[:-1])
+        itleft = 0
+        for i in range(b, e):
+            s = lines[i].strip()
+            if not s or s[0] in ';@':
+                continue
+            if s.startswith('.'):
+                continue
+            if s.endswith(':'):
+                continue
+            m = br_oracle.INSN.match(s)
+            if not m:
+                continue
+            mn, rest = m.group(1), m.group(2).strip()
+            c = br_oracle._it_count(mn)
+            if c >= 0:
+                itleft = c
+                continue
+            if itleft > 0:
+                itleft -= 1
+                continue
+            if mn not in ('CBZ', 'CBNZ'):
+                continue
+            ops = [x.strip() for x in rest.split(',')] if rest else []
+            if len(ops) != 2 or not ops[1].startswith('.'):
+                continue
+            tgt = ops[1]
+            if tgt not in labels:
+                continue
+            hit = False
+            for j in range(i + 1, e):
+                t = lines[j].strip()
+                if not t or t[0] in ';@':
+                    continue
+                if t.endswith(':'):
+                    if t[:-1] == tgt:
+                        hit = True
+                        break
+                    continue
+                if t.startswith('.'):
+                    if (t.startswith(br_oracle.MARK)
+                            or any(t.startswith(d) for d in br_oracle.THRU)):
+                        continue
+                    break
+                break
+            if hit:
+                dead.add(i)
+    if not dead:
+        return lines, 0
+    return [ln for i, ln in enumerate(lines) if i not in dead], len(dead)
+
 def main():
     arkcc = sys.argv[1] if len(sys.argv) > 1 else (
         './arkcc.exe' if os.name == 'nt' else './arkcc')
@@ -203,7 +269,8 @@ def main():
         deleted = 0
         for k in sorted(off):
             want, n = br_oracle.apply(off[k])
-            deleted += n
+            want, n2 = prune_unreachable_cbz('\n'.join(want))
+            deleted += n + n2
             if '\n'.join(want) != on[k]:
                 drift.append(k)
         check(not drift, 'br_oracle reproduces the switch-on text of all %d '
@@ -291,10 +358,11 @@ def main():
                 check(False, 'the live-branch fixture compiles', (e1 or e2)[:120])
             else:
                 want, n = br_oracle.apply(a)
+                want, n2 = prune_unreachable_cbz('\n'.join(want))
                 check('\n'.join(want) == b,
                       'on the second fixture too, the only lines that move are '
                       'the ones the oracle names',
-                      '%d line(s) moved' % n)
+                      '%d line(s) moved' % (n + n2))
                 img, ie = H.build_image(arkcc, work, lv, FLAG, 'lv_on_img')
                 img0, ie0 = H.build_image(arkcc, work, lv, [], 'lv_off_img')
                 if ie or ie0:

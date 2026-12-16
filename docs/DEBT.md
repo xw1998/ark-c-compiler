@@ -701,6 +701,28 @@ w6 15,992（+16）、w7 16,040（+64）、w8 16,048（+72）、w9 16,072（+96�
 剔除，按判据不实现只报告）。本轮只读测量、无源码改动、未跑全量 `make test`；新发现 DMA `-c` 缺陷留待
 单独修复。仍未超过 armcc。
 
+### S180：修复 `stm32f4xx_hal_dma.c` COMBO `-c` 的 CBZ 不可编码缺陷并重测 95 TU 字节口径——DMA 可在 COMBO 下 `-c`（2,230 B / 922 条）；95 TU w5 代码字节 18,206 B vs armcc 13,920 B（1.3078×）、指令 6,155 vs 5,625（1.0942×），仍未追上 armcc；w0–w9 无档过 200 B 门槛，默认仍 5；全量链接镜像 29,680 B
+
+缺陷根因：`-fopt-cbz` 融合 `CMP #0 + BEQ/BNE` 时要求区间 `ninstr >= 1`，后续 `-fopt-brclean`
+等文本 pass 删空区间后，CBZ 目标变为下一条指令（Thumb T1 偏移 −2 不可编码），`-S` 成功而
+`-c` 失败。修复：`src/backend/arm/backend_arm.c` 新增最终文本清理 pass
+`ark_cbz_prune_function()`（仅 `ARKCC_FEATURE_OPT_CBZ && enable_opt_cbz && !fn_user_asm`，
+在 `-fopt-keep` 之后跑；同一保守标签/指令扫描，删除目标为 fall-through 下一执行位置的
+CBZ/CBNZ，IT 块跳过，汇编器对手写 CBZ 的拒绝不变），并把大守卫与 `#endif` 加上
+`ARKCC_FEATURE_OPT_CBZ` 保持裁剪构建可用。`tests/run_cbz_tests.py` 新增 `cbzreg` 夹具回归。
+修复后 DMA `-c` 成功（2,230 B / 922 条，原 923 条；4 字节 size/emit 差随错误跳过 CBZ 与
+`.align` 级联消失，未改汇编器）。16 核并行重测 95 TU × `--size-weight=0..9`（950 次
+`-S`/`-c`，0 错，约 58 s）：w0 6,121/18,110、w1 6,133/18,146、w2 6,147/18,166、
+w3 6,139/18,138、w4 6,138/18,130（无增长，−76 B）、w5 6,155/**18,206**、
+w6 6,158/18,222、w7 6,169/18,270、w8 6,177/18,278、w9 6,184/18,302；最大净省 −96 B < 200 B
+且除 w4/w5 外均有单单元增长 → 不采纳、默认仍 5。对照 armcc 95 对象 `SHF_EXECINSTR`
+13,920 B：**18,206 / 13,920 = 1.3078×（+4,286 B）**，指令 **6,155 / 5,625 = 1.0942×（+530）**，
+**两向均未追上 armcc**。95 个 COMBO 对象 + `aeabi.o` + `aeabi_divmod.o` 全量链接
+（`--reloc-data --reloc-text`）镜像 **29,680 B**（S179 退路口径 29,780 B），加不加
+`--vector-table` 同 29,680 B。删除 1 条 CBZ 使 23 个测试脚本的固定 pin/逐单元表/SHA 更新
+（未改用户 WIP 的 oracle；`run_brclean_tests.py` 比较前追加等价的 CBZ 清理镜像规则）。
+见 `docs/S180CBZ.md`。
+
 ## 5. 板端欠账（`docs/BOARD_VALIDATION.md` §8，仍然成立）
 
 | 欠账 | 现状 |

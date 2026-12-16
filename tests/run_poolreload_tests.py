@@ -77,10 +77,10 @@ STACK = BEST + ['-fopt-vregir', '-fopt-3addr', '-fopt-keep', '-fopt-coal2',
 
 # (off instructions, off bytes), (on instructions, on bytes)
 ARMS = {
-    'best':     (BEST,     (6937, 276870), (6811, 274165)),
-    'rec12':    (REC12,    (7172, 285395), (7053, 282766)),
-    'fullmem':  (FULLMEM,  (6603, 266933), (6491, 264506)),
-    'stack':    (STACK,    (6340, 261705), (6276, 260284)),
+    'best':     (BEST,     (6936, 276840), (6810, 274135)),
+    'rec12':    (REC12,    (7171, 285365), (7052, 282736)),
+    'fullmem':  (FULLMEM,  (6602, 266903), (6490, 264476)),
+    'stack':    (STACK,    (6339, 261675), (6275, 260254)),
 }
 
 # unit: (off, on) instruction counts.  No unit grows.
@@ -347,16 +347,16 @@ def main():
             check(all(base[k] == onf[k] for k in other),
                   'the other %s units are byte-identical' % name,
                   '%d units' % len(other))
-        check(ARMS['best'][2][0] == 6811 and
+        check(ARMS['best'][2][0] == 6810 and
               ARMS['best'][1][0] - ARMS['best'][2][0] == 126 and
               ARMS['fullmem'][1][0] - ARMS['fullmem'][2][0] == 112 and
               ARMS['rec12'][1][0] - ARMS['rec12'][2][0] == 119 and
               ARMS['stack'][1][0] - ARMS['stack'][2][0] == 64,
               'every drop is below the 200 bar (opt-in)',
               'best -126, fullmem -112, rec12 -119, stack -64')
-        check(ARMS['stack'][2][0] - 5625 == 651,
-              'best stack stays 651 instructions over armcc (1.116x)',
-              '6,276 vs 5,625')
+        check(ARMS['stack'][2][0] - 5625 == 650,
+              'best stack stays 650 instructions over armcc (1.116x)',
+              '6,275 vs 5,625')
 
         # --- 3. the function set is unchanged ------------------------------
         lost = []

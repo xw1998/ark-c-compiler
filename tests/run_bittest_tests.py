@@ -76,10 +76,10 @@ BEST = ['-fopt-bot2', '-fopt-chainfold', '-fopt-pushpop', '-fopt-addrfold',
 # MOVW/MOVT pair becomes one LDR from a pool word), and the marker line
 # is no longer in the instruction stream.  The pins below are re-measured
 # on that build; the shift is not a change in what this pass does.
-WANT_OFF_INSNS = 7518
-WANT_OFF_BYTES = 294424
-WANT_ON_INSNS = 7468
-WANT_ON_BYTES = 293664
+WANT_OFF_INSNS = 7517
+WANT_OFF_BYTES = 294394
+WANT_ON_INSNS = 7467
+WANT_ON_BYTES = 293634
 
 # S134: six `AND / CMP #0 / BEQ` sites now read CBZ before this pass sees
 # them (the `.arkdata` line that used to sit between the branch and its
@@ -89,7 +89,7 @@ WANT_ANDS = 50
 
 # Translation units the pass touches: insns off -> on.
 WANT_TU = {
-    'stm32f4xx_hal_dma.c': (1114, 1107),
+    'stm32f4xx_hal_dma.c': (1113, 1106),
     'stm32f4xx_hal_exti.c': (291, 288),
     'stm32f4xx_hal_flash.c': (534, 532),
     'stm32f4xx_hal_flash_ex.c': (494, 487),

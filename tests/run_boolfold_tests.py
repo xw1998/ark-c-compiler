@@ -70,10 +70,10 @@ PIPELINE = ['-fopt-bot2', '-fopt-chainfold', '-fopt-pushpop', '-fopt-addrfold',
 # the shipping pipeline and it is measured exactly where it ships.
 BOTH = PIPELINE + [FLAG]
 
-PIN_OFF = (7265, 287755)     # PIPELINE (S140: -fopt-strength value-form
+PIN_OFF = (7264, 287725)     # PIPELINE (S140: -fopt-strength value-form
                              # pow2 rule shaved 4; S134: -fopt-litpool moved address
                              # constants into the pool, all 3 units below moved)
-PIN_ON = (7172, 285395)      # PIPELINE + FLAG (delta -93 / -2,360); since
+PIN_ON = (7171, 285365)      # PIPELINE + FLAG (delta -93 / -2,360); since
                              # S137 this is the recommended pipeline (BOTH)
 CHANGED = {
     'stm32f4xx_hal_rcc.c':     (1053, 988),

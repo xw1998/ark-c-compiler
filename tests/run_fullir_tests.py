@@ -66,15 +66,15 @@ BEST = ['-fopt-bot2', '-fopt-chainfold', '-fopt-pushpop', '-fopt-addrfold',
         '-fopt-spill', '-fopt-logbranch', '-fopt-isel2', '-fopt-boolfold',
         '-fopt-split', '-fopt-arghint', '-fopt-widepool']
 
-PIN_OFF = (6937, 276870)
-PIN_ON = (6715, 269958)
+PIN_OFF = (6936, 276840)
+PIN_ON = (6714, 269928)
 
 # unit: (off, on) instruction counts.  No unit grows; main.c changes text
 # without changing its count.
 CHANGED = {
     'main.c':                        (88, 88),
     'stm32f4xx_hal_cortex.c':        (390, 385),
-    'stm32f4xx_hal_dma.c':           (1015, 932),
+    'stm32f4xx_hal_dma.c':           (1014, 931),
     'stm32f4xx_hal_exti.c':          (270, 261),
     'stm32f4xx_hal_flash.c':         (518, 424),
     'stm32f4xx_hal_gpio.c':          (457, 444),

@@ -853,6 +853,28 @@ change**; full `make test` not run (no source change). armcc still not beaten: 6
 
 On the S173 best combo 6,156, measured per the pre-registration (`docs/S179SIZE.en.md`): across 95 TUs, no `--size-weight` and `--size-weight=5` `.s` files are byte-identical (and equal the S173 baseline); baseline instructions re-checked 6,156; `.s` text measures 257,427 B (historical 257,636 B differs by 209 B, reference column only, not used for decisions). Real code bytes use `-c` ARKOBJ2 `code_len`: `stm32f4xx_hal_dma.c` under `COMBO` succeeds with `-S` (923 insns) but fails `-c` (CBZ target is the next instruction, unencodable, plus a 4-byte size/emit disagreement 2234 vs 2230); dropping only `-fopt-brclean` bypasses it, so the primary metric covers only the other 94 TUs. armcc 95 ELF objects' `SHF_EXECINSTR` total 13,920 B (matches `docs/COMPARISON.md`); the same 94-TU subset is 12,202 B (DMA 1,718 B). arkc w=5 94-TU code bytes **15,976 B** vs armcc same 94 TU 12,202 B = **1.309x** (+3,774 B); even 94 TUs are still larger than armcc's full 95 TU 13,920 B (+2,056 B), and instructions 6,156 > 5,625 -> **neither bytes nor instructions beat armcc**. `--size-weight` 0..9 swept (94 TU): w0 5,199 insns / 15,880 code bytes (-96 B / -34 insns vs w5), w1 15,916 (-60), w2 15,936 (-40), w3 15,908 (-68), w4 15,900 (-76, no unit growth), w5 15,976, w6 15,992 (+16), w7 16,040 (+64), w8 16,048 (+72), w9 16,072 (+96); largest net saving is only **-96 B < 200 B**, and every weight except w4/w5 has a unit growing in bytes (w0/w1 `flash_ex` +4/+12 B, w2/w3 +8 B and +1 insn; w6–w9 `ll_utils`/`hal_cortex`/`flash_ex` grow) -> **no weight adopted, default stays 5, default value unchanged**. Link: the 95 `COMBO` objects are unavailable due to the DMA `-c` failure; 94 objects with `-link --vector-table --reloc-text` first report 16 global refs needing `--reloc-data`, then missing `__aeabi_lmul`/`__aeabi_uldivmod`; adding `aeabi.o` still misses `__aeabi_uldivmod`, adding `aeabi_divmod.o` links. Fallback largest closure (94 COMBO + DMA minus `-fopt-brclean` + `aeabi.o` + `aeabi_divmod.o`, `--reloc-data --reloc-text --vector-table`) = **29,780 B**; `--vector-table` on/off same size (no `Reset_Handler` in the corpus, table not triggered); `--split_sections` objects link to the same **29,780 B** (linker has no section-level dead-code elimination; per criteria not implemented, only reported). Read-only measurement, no source change, no full `make test`; newly found DMA `-c` defect left for a separate fix. armcc still not beaten.
 
+### S180: fix the unencodable CBZ in `stm32f4xx_hal_dma.c` under COMBO `-c` and re-measure 95-TU code bytes — DMA compiles with `-c` under COMBO (2,230 B / 922 insns); 95-TU w5 code bytes 18,206 B vs armcc 13,920 B (1.3078x), insns 6,155 vs 5,625 (1.0942x), armcc still not beaten; no weight w0–w9 clears the 200 B bar, default stays 5; full linked image 29,680 B
+
+Root cause: `-fopt-cbz` fuses `CMP #0 + BEQ/BNE` only with `ninstr >= 1`, but later text passes
+(`-fopt-brclean` in the common case) can empty the region, aiming the CBZ at the next instruction
+(Thumb T1 offset -2, unencodable); `-S` succeeds while `-c` fails. Fix: `ark_cbz_prune_function()`
+in `src/backend/arm/backend_arm.c` (only `ARKCC_FEATURE_OPT_CBZ && enable_opt_cbz && !fn_user_asm`,
+runs after `-fopt-keep`; same conservative scanner, deletes a CBZ/CBNZ whose target is the next
+fall-through execution position, skips IT blocks, assembler rejection of hand-written CBZ
+unchanged), and the big guard/`#endif` gains `ARKCC_FEATURE_OPT_CBZ`. `tests/run_cbz_tests.py`
+adds the `cbzreg` fixture. DMA `-c` now succeeds (2,230 B / 922 insns, was 923; the 4-byte
+size/emit gap disappeared with the errored CBZ skip and `.align` cascade; assembler unchanged).
+16-way parallel re-measure of 95 TU x `--size-weight=0..9` (950 `-S`/`-c` runs, 0 errors, ~58 s):
+w0 6,121/18,110, w1 6,133/18,146, w2 6,147/18,166, w3 6,139/18,138, w4 6,138/18,130 (no growth,
+-76 B), w5 6,155/**18,206**, w6 6,158/18,222, w7 6,169/18,270, w8 6,177/18,278, w9 6,184/18,302;
+largest net saving -96 B < 200 B and all but w4/w5 have a growing unit -> not adopted, default
+stays 5. Versus armcc 95 objects' `SHF_EXECINSTR` 13,920 B: **18,206 / 13,920 = 1.3078x (+4,286 B)**
+and instructions **6,155 / 5,625 = 1.0942x (+530)** — **armcc still not beaten in either metric**.
+All 95 COMBO objects + `aeabi.o` + `aeabi_divmod.o` link (`--reloc-data --reloc-text`) to a
+**29,680 B** image (S179 fallback metric 29,780 B), same with or without `--vector-table`.
+Deleting 1 CBZ shifted the fixed pins/per-unit tables/SHA of 23 test scripts (no user WIP oracle
+touched; `run_brclean_tests.py` mirrors the CBZ prune before comparing). See `docs/S180CBZ.en.md`.
+
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |

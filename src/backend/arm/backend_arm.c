@@ -20572,7 +20572,7 @@ static void ark_deadins_function(AsmBuffer *b, int from) {
 }
 #endif /* ARKCC_FEATURE_OPT_DEADINS */
 
-#if ARKCC_FEATURE_OPT_LADDER || ARKCC_FEATURE_OPT_REGBIRTH || ARKCC_FEATURE_OPT_CHAINFOLD || ARKCC_FEATURE_OPT_DEADBLK || ARKCC_FEATURE_OPT_BRCLEAN || ARKCC_FEATURE_OPT_STACKFRAME || ARKCC_FEATURE_OPT_BITTEST
+#if ARKCC_FEATURE_OPT_LADDER || ARKCC_FEATURE_OPT_REGBIRTH || ARKCC_FEATURE_OPT_CHAINFOLD || ARKCC_FEATURE_OPT_DEADBLK || ARKCC_FEATURE_OPT_BRCLEAN || ARKCC_FEATURE_OPT_STACKFRAME || ARKCC_FEATURE_OPT_BITTEST || ARKCC_FEATURE_OPT_CBZ
 /* ---------------------------------------------------------------------------
  * S15: ladder-local redundancy (docs/EXPR_MODEL.md section 17)
  *
@@ -21887,6 +21887,81 @@ static void ark_brclean_function(AsmBuffer *b, int from) {
     pp_splice(b, from, &out);
 }
 #endif /* ARKCC_FEATURE_OPT_BRCLEAN */
+#if ARKCC_FEATURE_OPT_CBZ
+/* ---------------------------------------------------------------------------
+ * CBZ/CBNZ to the very next instruction cleanup (after every text pass).
+ *
+ * `-fopt-cbz` fuses `CMP rX,#0` + `BEQ/BNE .L` into `CBZ/CBNZ rX, .L` only
+ * when the region to `.L` has at least one instruction (ninstr >= 1).  A later
+ * pass can delete the last instruction in that region -- in the common case
+ * `-fopt-brclean` deletes a `B .Lnext` sitting between the CBZ and its target
+ * when `.L` and `.Lnext` are adjacent labels -- leaving the branch aimed at
+ * the instruction that follows it.  That form has no Thumb T1 encoding:
+ * offset = target - (pc + 4) = -2, and the assembler rightly refuses it.
+ *
+ * The branch is a no-op: taken or not, control falls through to the same
+ * label.  This pass runs after the last text pass that can delete an
+ * instruction, deletes exactly that shape (same conservative scanner as
+ * brclean: blank lines, comments, label runs and through directives are
+ * skipped, a real instruction or data directive ends the search, IT blocks
+ * are left alone), and never touches a branch that reaches anything else.
+ * ------------------------------------------------------------------------- */
+static void ark_cbz_prune_function(AsmBuffer *b, int from) {
+    int n, i, fend = -1, ndel = 0, itleft = 0;
+    AsmBuffer out;
+    char t[256];
+
+    n = ld_scan(b, from);
+    if (n < 2) return;
+
+    for (i = 0; i < n; i++) {
+        if (ld_ll[i] >= (int)sizeof t) return;
+        if (pp_trim(b->buf + ld_ls[i], ld_ll[i], t, sizeof t) < 0) return;
+        if (!strncmp(t, ".size", (size_t)5)) { fend = i; break; }
+    }
+    if (fend < 2) return;
+
+    memset(ld_del, 0, (size_t)n);
+    for (i = 0; i < fend; i++) {
+        int c, j, hit = 0;
+        const char *tgt;
+
+        if (ld_kd[i] != 1) continue;
+        c = db_it_count(ld_iv[i].mn);
+        if (c >= 0) { itleft = c; continue; }
+        if (itleft > 0) { itleft--; continue; }
+        if (strcmp(ld_iv[i].mn, "CBZ") && strcmp(ld_iv[i].mn, "CBNZ")) continue;
+        if (ld_iv[i].nops != 2) continue;
+        tgt = ld_iv[i].op[1];
+        if (tgt[0] != '.' || ld_find_label(tgt) < 0) continue;
+
+        for (j = i + 1; j < fend; j++) {
+            if (ld_kd[j] == 2) {
+                if (!strcmp(ld_lname[ld_lidx[j]], tgt)) { hit = 1; break; }
+                continue;                       /* a different label: keep looking */
+            }
+            if (ld_kd[j] == 1) break;           /* a real instruction: not a no-op */
+            if (ld_ll[j] >= (int)sizeof t) break;
+            if (pp_trim(b->buf + ld_ls[j], ld_ll[j], t, sizeof t) < 0) { hit = 0; break; }
+            if (!t[0] || t[0] == ';' || t[0] == '@') continue;
+            if (t[0] == '.') {
+                if (db_thru_dir(t) || db_mark_dir(t)) continue;
+                break;                          /* data or unknown directive */
+            }
+            break;
+        }
+        if (hit) { ld_del[i] = 1; ndel++; }
+    }
+    if (ndel <= 0) return;
+
+    asmbuf_init(&out);
+    for (i = 0; i < n; i++) {
+        if (i < fend && ld_del[i]) continue;
+        pp_copy_line(&out, b->buf + ld_ls[i], ld_ll[i]);
+    }
+    pp_splice(b, from, &out);
+}
+#endif /* ARKCC_FEATURE_OPT_CBZ */
 #if ARKCC_FEATURE_OPT_BITTEST
 /* ---------------------------------------------------------------------------
  * S96: bit-test fusion (-fopt-bittest) -- docs/EXPR_MODEL.md section 96.
@@ -22144,7 +22219,7 @@ static void ark_orphanframe_function(AsmBuffer *b, int from) {
     pp_splice(b, from, &out);
 }
 #endif /* ARKCC_FEATURE_OPT_STACKFRAME */
-#endif /* ARKCC_FEATURE_OPT_LADDER || ARKCC_FEATURE_OPT_REGBIRTH || ARKCC_FEATURE_OPT_DEADBLK || ARKCC_FEATURE_OPT_BRCLEAN || ARKCC_FEATURE_OPT_STACKFRAME || ARKCC_FEATURE_OPT_BITTEST */
+#endif /* ARKCC_FEATURE_OPT_LADDER || ARKCC_FEATURE_OPT_REGBIRTH || ARKCC_FEATURE_OPT_DEADBLK || ARKCC_FEATURE_OPT_BRCLEAN || ARKCC_FEATURE_OPT_STACKFRAME || ARKCC_FEATURE_OPT_BITTEST || ARKCC_FEATURE_OPT_CBZ */
 
 #if ARKCC_FEATURE_OPT_PUSHPOP
 /* ------------------- value-stack round trip elimination -------------------
@@ -31416,6 +31491,15 @@ arm_skip_text_opts:
          * and sp lands on the address the body was written for. */
         if (g_config.enable_opt_keep && !fn_user_asm)
             ark_keep_function(&buf, fstart, ark_ret_mask(f->ret_type));
+#endif
+#if ARKCC_FEATURE_OPT_CBZ
+        /* S180: a late pass (brclean, deadblk, coal2, keep, ...) may delete
+         * the last instruction between a CBZ/CBNZ and its target, turning it
+         * into a branch to the next instruction -- unencodable in T1.  The
+         * branch is a no-op, so delete it on the final text.  Runs last so
+         * every pass that can shrink a region is already done. */
+        if (g_config.enable_opt_cbz && !fn_user_asm)
+            ark_cbz_prune_function(&buf, fstart);
 #endif
 
 arm_skip_frame_opts:

@@ -62,8 +62,8 @@ PIPELINE = ['-fopt-bot2', '-fopt-chainfold', '-fopt-pushpop', '-fopt-addrfold',
             '-fopt-spill', '-fopt-logbranch', '-fopt-isel2', '-fopt-boolfold']
 BOTH = PIPELINE + [FLAG]
 
-PIN_OFF = (7172, 285395)     # PIPELINE (S140 total; `len`, not UTF-8 bytes)
-PIN_ON = (7020, 282113)      # PIPELINE + FLAG: -152 instructions / -3,282 bytes
+PIN_OFF = (7171, 285365)     # PIPELINE (S140 total; `len`, not UTF-8 bytes)
+PIN_ON = (7019, 282083)      # PIPELINE + FLAG: -152 instructions / -3,282 bytes
 CHANGED = {
     'gpio.c':                  (45, 43),
     'main.c':                  (92, 77),

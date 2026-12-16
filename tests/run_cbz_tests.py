@@ -202,6 +202,23 @@ int main(void) { return cbzfr_body(1) & 0xFF; }
 """
 FLAGREAD_WANT = 1
 
+# CBZREG: an empty `if` body with a following statement.  The text still has
+# `CBZ rX, .L0` / `B .L1` / `.L0:` / `.L1:`; -fopt-brclean deletes the `B .L1`
+# because the next thing is `.L1`, which leaves the CBZ aimed at the very next
+# instruction -- an offset of -2 that Thumb T1 cannot encode.  The final CBZ
+# prune pass must delete the no-op branch so `-c` succeeds.
+CBZREG = """\
+int cbzreg_pad;
+int cbzreg(int *p)
+{
+    if (p[0]) { }
+    p[1] = 2;
+    return p[1];
+}
+int main(void) { int x[2] = {0, 0}; return cbzreg(x); }
+"""
+CBZREG_WANT = 2
+
 CASES = [
     ('short', SHORT, py_short(), True),
     ('long', LONG, py_long(), False),
@@ -565,6 +582,31 @@ def main():
         check(rc != 0 and 'r0-r7' in log,
               'the assembler rejects `CBZ r8` instead of masking it',
               'rc=%d' % rc)
+
+        # --- 10. a late pass deleting the region leaves no unencodable CBZ -
+        write(os.path.join(work, 'cbzreg.c'), CBZREG)
+        rg_flags = ['-fopt-vstack', '-fopt-addr', FLAG, '-fopt-brclean']
+        rg_text, rg_blob, rg_err = build(arkcc, work, 'cbzreg', rg_flags, 'br')
+        if rg_err:
+            check(False, 'the cbz+brclean fixture builds', rg_err[0][:120])
+        else:
+            check(count_cbz(rg_text) == 0,
+                  'a CBZ left pointing at the next instruction is removed',
+                  'cbz=%d' % count_cbz(rg_text))
+            rg_obj = os.path.join(work, 'cbzreg.o')
+            rc, log = run([arkcc, '-target', 'arm', '-O2', '-mcpu', 'Cortex-M4',
+                           '--reloc-data', '-c', '-o', rg_obj,
+                           os.path.join(work, 'cbzreg.c')] + rg_flags, work)
+            check(rc == 0, 'the cbz+brclean fixture compiles to an object',
+                  'rc=%d%s' % (rc, (': ' + log.strip().splitlines()[0][:80])
+                               if rc and log.strip() else ''))
+            if not HAVE_UNICORN:
+                skip('cbzreg: emulator value', 'unicorn missing')
+            else:
+                st, val, _ = run_image(rg_blob)
+                check(st == 'returned' and val == CBZREG_WANT,
+                      'cbzreg returns %d' % CBZREG_WANT,
+                      '%s=%s' % (st, val))
 
         # --- 5. cropped out, refused ----------------------------------------
         trimmed, why = build_arkcc(work, ['-DARKCC_FEATURE_OPT_CBZ=0'], 'arkcc_nocbz')
