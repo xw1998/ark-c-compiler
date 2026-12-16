@@ -806,6 +806,27 @@ multi-use/memory-use immediates are free, which is illegal.  The first measureme
 not implemented, no source change**; full `make test` not run (no source change).  armcc still not
 beaten: 6,156 / 5,625 = 1.094× (531 more, +9.4%).  See `docs/WHOLEMODEL.en.md`.
 
+### S177: full SSA/value-form rewrite (S8b) — criteria frozen first, then ceiling; strict union 398/402, widest gross 536 (still 1 above 5,619), not started, no source change; armcc still not beaten
+
+On the S173 best combo baseline 6,156, carrying S8b's historical frozen criterion (reach 5,619 to
+start = net saving 537) and S176's official bar (reaching 5,625 needs static ceiling >=531), the
+same CFG + backward liveness per-instruction annotation dedups S176's whole model with new S8b
+buckets: `CMP#0+BEQ/BNE->CBZ` 56 (68 raw; 3 high reg / 8 far / 1 backward / 17 flag-live excluded),
+`B/Bcc` to next 4, in-block duplicate load CSE 12 (volatile/MMIO not distinguished), in-block
+redundant `MOV#imm` 6, in-block pure ALU CSE 20, `AND/ORR/EOR/BIC+CMP#0->TST` 7 sites,
+`STR->LDR` same-slot forwarding 7, multi-use `MOV#imm` all-folded 0, unreachable 0, raw single-use
+`MOV#imm` 14 (10 overlap S176, only 4 new); new buckets overlap S176 core union by 22 and add 100
+net -> strict union **398/402** -> 6,156-402 = **5,754** (still **129** above armcc 5,625; without
+raw 398 -> 5,758, 133 above). Stack use: 87 `[sp]` accesses + 53 SP frame adjusts = 140 across 17
+functions; 2 are mandatory AAPCS stack-argument loads (`HAL_DMAEx_MultiBufferStart` `[sp,#24]`,
+`HAL_DMAEx_MultiBufferStart_IT` `[sp,#72]`) and cannot be removed. Counting at most 138 as free
+gives gross **536** (532 without raw) -> 6,156-536 = **5,620**, still **1** above historical target
+5,619; mistakenly counting the 2 mandatory loads gives 538 (illegal). Gross 536 charges no new
+callee-saved save/spill cost and includes unclassified volatile load CSE, clearing the official
+5,625 bar by only 5, so any loss drops below 531. **S8b stays closed -> not started, not
+implemented, no `-fopt-ra-model`, no source change**; full `make test` not run (no source change).
+armcc still not beaten: 6,156 / 5,625 = 1.094× (531 more, +9.4%). See `docs/S8BEVAL.en.md`.
+
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |
