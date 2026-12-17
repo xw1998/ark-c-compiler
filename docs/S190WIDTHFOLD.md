@@ -185,8 +185,153 @@ stage：
 
 ## 5. 实测结果（实现后回填，不改 §2 判据）
 
-（待回填）
+**结论**：ON 相对 OFF 95 TU 总代码字节仅省 **152 B（15,148 → 14,996 B，−1.00%）**，
+指令 5,974 → 5,908（−66），文本 243,181 → 241,805 B（−1,376 B）。**−152 B 低于冻结的
+≥200 B 门槛（差 48 B）**；按 §2.1 仍以 **opt-in、默认关**交付，并按预注册不放松判据、
+不凑门槛。14,996 / 13,920 = **1.0773×**（+1,076 B），**仍未超过 armcc**。无单元代码
+字节增长，95 单元全部编译通过（errs 0），函数集合不变（无新增/删除/改名函数），
+标签集合不变（仅 `.Lcf_<from>_<n>` 编号随前函数缩小平移）。
+
+### 5.1 三臂读数（16 线程 95 TU；主口径 `-c` 功能对象 ARKOBJ2 偏移 8..12 的 LE u32 `code_len`）
+
+| 臂 | 指令 | 代码字节 | 文本字节 |
+|---|---:|---:|---:|
+| OFF（S189 ON：§2 66 旗标 + `-fopt-latefold`） | 5,974 | 15,148 | 243,181 |
+| ON（OFF + `-fopt-widthfold`） | 5,908 | 14,996 | 241,805 |
+| NF（OFF + `-fno-opt-widthfold`） | 5,974 | 15,148 | 243,181 |
+
+OFF 与 NF 的 95 单元 `-c` 代码字节与 `-S` 文本逐单元逐字节相同（OFF IS OFF）；不带
+旗标即 OFF 臂，既有 pin 不变。
+
+### 5.2 逐单元代码字节变化（10 单元命中，合计 −152 B；其余 85 单元代码字节不变）
+
+| 单元 | OFF | ON | Δ |
+|---|---:|---:|---:|
+| `stm32f4xx_hal.c` | 580 | 576 | −4 |
+| `stm32f4xx_hal_cortex.c` | 888 | 884 | −4 |
+| `stm32f4xx_hal_dma.c` | 2,016 | 2,004 | −12 |
+| `stm32f4xx_hal_dma_ex.c` | 2,500 | 2,492 | −8 |
+| `stm32f4xx_hal_flash.c` | 944 | 936 | −8 |
+| `stm32f4xx_hal_gpio.c` | 1,060 | 1,036 | −24 |
+| `stm32f4xx_hal_rcc.c` | 2,148 | 2,112 | −36 |
+| `stm32f4xx_hal_rcc_ex.c` | 1,040 | 1,028 | −12 |
+| `stm32f4xx_ll_utils.c` | 920 | 908 | −12 |
+| `system_stm32f4xx.c` | 284 | 252 | −32 |
+| **合计** | **15,148** | **14,996** | **−152** |
+
+### 5.3 逐单元文本变化（11 单元；`-S` 文本字节）
+
+| 单元 | OFF | ON | Δ |
+|---|---:|---:|---:|
+| `stm32f4xx_hal.c` | 9,922 | 9,901 | −21 |
+| `stm32f4xx_hal_cortex.c` | 14,595 | 14,561 | −34 |
+| `stm32f4xx_hal_dma.c` | 28,816 | 28,767 | −49 |
+| `stm32f4xx_hal_dma_ex.c` | 47,400 | 47,340 | −60 |
+| `stm32f4xx_hal_exti.c` | 8,709 | 8,694 | −15 |
+| `stm32f4xx_hal_flash.c` | 13,860 | 13,772 | −88 |
+| `stm32f4xx_hal_gpio.c` | 10,950 | 10,845 | −105 |
+| `stm32f4xx_hal_rcc.c` | 28,316 | 27,961 | −355 |
+| `stm32f4xx_hal_rcc_ex.c` | 13,717 | 13,573 | −144 |
+| `stm32f4xx_ll_utils.c` | 13,391 | 13,175 | −216 |
+| `system_stm32f4xx.c` | 3,136 | 2,847 | −289 |
+| **合计** | **243,181** | **241,805** | **−1,376** |
+
+其中 `stm32f4xx_hal_exti.c` 只改 1 处 `MVN+AND`→`BIC`（落在对齐函数内），文本减少但
+代码字节对齐后不变；其余 84 单元文本与代码逐字节不变。
+
+### 5.4 规则命中形态（归一化函数 diff：`.Lcf_<from>_<n>` 归一并验标签集合，`.Llit_*` 归一；`OTHER=0`）
+
+| 单元 | 命中 |
+|---|---|
+| `stm32f4xx_hal.c` | E 1 |
+| `stm32f4xx_hal_cortex.c` | A1 2 |
+| `stm32f4xx_hal_dma.c` | C 6, E 1 |
+| `stm32f4xx_hal_dma_ex.c` | I 4 |
+| `stm32f4xx_hal_exti.c` | B 1 |
+| `stm32f4xx_hal_flash.c` | F 4 |
+| `stm32f4xx_hal_gpio.c` | A1 1, B 6 |
+| `stm32f4xx_hal_rcc.c` | A1 6, A2 3, E 3, F 3 |
+| `stm32f4xx_hal_rcc_ex.c` | A1 2, A2 2, E 1 |
+| `stm32f4xx_ll_utils.c` | A1 1, E 4, K 1, L 1 |
+| `system_stm32f4xx.c` | A1 3, A2 2, F 8 |
+
+总计：**A1 15、A2 7、B 7、C 6、E 10、F 15、I 4、K 1、L 1；D/G/H/M 0**；未命中行
+逐字节保留。A1/A2/B/C/E 与 §3 模拟命中数一致（A1 15、A2 7、B 7、C 6、E 10）；
+差异：F 15（模拟 17，少 2 站：`u21` 未出现、`rcc` 3 而非 4）、G 0（模拟 9：被
+S189 `-fopt-latefold` 的 LF-G 提前消化）、H 0（模拟 9：全部在
+`__arkcc_init_globals`，该函数不在 widthfold 的处理范围/站点未命中）、I 4（模拟 1：
+实际 4 站全在 `dma_ex` 的 `SUB r7,r5,r6; CMP r7,#0`，模拟的唯一站点
+`HAL_FLASHEx_Erase` 属下列 §5.5 纠正排除的 MOV 误命中）。逐站细节见
+`tests/run_widthfold_tests.py` 的 `SHAPE_PINS` 与分类器断言。
+
+### 5.5 实现期偏差与决策（均不放宽语义/判据）
+
+- **W-I 白名单纠正（语义正确性优先，偏离 §1 字面）**：实现初期按 §1 把
+  `MOV/UXTB/UXTH/SXTB/SXTH` 列入隐式-S 白名单，结果在 `stm32f4xx_hal_flash_ex.c`
+  删掉了 `MOV r7, r0; CMP r7, #0; BNE` 的 `CMP` 导致语义错误——Thumb 16 位
+  `MOV rD, rM`（0x46xx）与 T1 形式 `UXTB/UXTH/SXTB/SXTH` **不写标志**。已修正：
+  白名单收紧为 `ADD/SUB/LSL/LSR/ASR/AND/ORR/BIC/EOR/MUL/MVN`，并新增
+  all-low-register 守卫（`ADD rD, sp, #imm` 等 SP/立即数形式同样不写标志）；
+  `flash_ex` 随即恢复为逐字节不变，`dma_ex` 保留 4 站合法 `SUB` 命中（−8 B）。
+  此项是对 §1 冻结白名单的**收紧纠正**，按“语义一致优先”如实记录。
+- **A2 的 AND 形态**：语料中 `MOVW rM, #mask; AND rD, rA, rM` 与两操作数
+  `AND rD, rM`（rD 为待掩码值）两种形态都出现（`rcc`/`rcc_ex`/`system` 实际为
+  `AND rD, rM` 两操作数形式）；实现两种均识别，满足位段条件、净省>0 才改写。
+- **W-C 需放开汇编器**：`ORRS/BICS/EORS` 从 `tests/asm_cases/run_asm_cmp.py` 的
+  `SWITCH_CASES` 移出（拒绝表现为 10 条：`ADDS/SUBS/ANDS/ORRS/EORS/BICS/MRS/MSR/
+  CBZ/CBNZ` 均无条件接受），与既有 `ANDS/UBFX/CBZ` 脱门控做法一致；`--asm-extra`
+  仍只保留后端不发射的扩展助记符。
+- **门禁环境修复（非 S190 语义改动）**：用当前 GNU binutils 2.47 跑
+  `run_asm_cmp.py` 时，`10_armasm_alias.s` 的 `ldmfd/stmfd sp!` 被 GAS 选为 16 位
+  `pop/push`，而 arkcc 汇编器（以及 `ldmia/stmdb sp!` 同型）一律出 32 位
+  `ldmia.w/stmdb.w`，解码等价但字节不同导致 `EXIT=1`。已在 `pass1_a`/`pass2_a` 的
+  LDM/STM 分支补齐：`stmdb sp!, {r0-r7[,lr]}`（含 STMFD 归一）→ `PUSH`；
+  `ldmia sp!, {r0-r7[,pc]}`（含 LDMFD 归一）→ `POP`，两遍尺寸判定同步。纯汇编器
+  编码选择，不影响编译器代码生成；10 号用例由 38 B 变为与 GAS 一致的 34 B。
+- **与 §3 模拟 −184 B 的差异（−32 B）**：F 17→15（+4 B）、G 9→0（+18 B）、H 9→0
+  （+18 B）、I 1→4（−6 B）、其余字面池/对齐差约 −2 B，合计约 +32 B；实测 −152 B。
+  不更改模拟结论，以三臂实测为准。
+- **W-F 死栈读**：`flash.c` 4 行、`system_stm32f4xx.c` 8 行（2 处各 4 行）、`rcc.c`
+  3 行；仅低寄存器 `LDR rD, [sp, #k]` 且 rD 不在 live-out 时删除。
+- **标签与池**：`.Lcf_<from>_<n>` 编号随前面函数缩小而平移，测试以 `.Lcf_x_\1`
+  归一并另验函数/标签集合；`.Llit_*` 归一并验 ON 池字面量集合为 OFF 子集。
+- **调用点**：`codegen_arm` 中 `ark_latefold_function` 之后、`ark_cbz_prune_function`
+  之前（`!fn_user_asm` 且 `g_config.enable_opt_widthfold`）。
+
+### 5.6 夹具（`tests/run_widthfold_tests.py`，Unicorn 可执行：返回值、512 B SRAM 快照、sp 一致）
+
+- W-A1/A2 正例（`BASE_ARGS`）：`(x & 0xF0u) >> 4` 的 `AND r0,r1,#240; LSR r1,r0,#4`
+  → `UBFX r1,r1,#4,#4`；`(x & 0x7FC0u) >> 6` 的 `MOVW r0,#32704; AND r1,r0;
+  LSR r0,r1,#6` → `UBFX r0,r1,#6,#9`（夹具代码 116→104 B）；
+- W-A 负例（`BASE_ARGS`）：非连续掩码 `0x50`、掩码/移位错位 `(0x7FC0 >> 3)`、AND 结果
+  仍被使用的 `x & 0xF0; gv=x; return x>>4` 三函数逐字节不变；
+- W-E 正/负（`BASE_ARGS`）：`while` 循环尾部 `BNE .L_fe_2; B .L_fe_1` →
+  `BEQ .L_fe_1`；`if/else` 内联返回不形成三行形态，逐字节不变；
+- W-I 正例（`BASE_ARGS`）：长 `if (p[0]-p[1]==0)` 体的 `SUB r3,r1,r2; CMP r3,#0;
+  BNE` 删 `CMP r3,#0`；负例：`LDR r1, [r1]; CMP r1,#0; BEQ` 保留（`LDR` 不写标志、
+  不在白名单）；
+- 显式 skip（6 项，如实记录不可自然触发）：WF-B/C 正例（自然 C 只出两操作数
+  `AND/ORR`，语料三操作数站点来自前序 pass）、WF-F 正例（自然 C 不产出按需死栈读）、
+  WF-K 正例（自然 C 的 `MUL` 为目的非源或已两操作数）、WF-L 正例（未构造出 `Bcc`
+  紧邻自身标签）、WF-D/G/H/M 正例（真实 pass 语料 0 命中）。
 
 ## 6. 门禁与回归
 
-（待回填）
+- `tests/run_widthfold_tests.py ./arkcc.exe`（`make test-widthfold`）：**34 项通过 +
+  6 项显式 skip（上列）**；含 95 TU 语料三臂 pin、逐单元代码/文本变化 pin、OFF IS
+  OFF、函数集合、标签集合（归一化）、形态分类 `OTHER=0`、W-A/E/I 正负可执行夹具、
+  裁剪构建（`-DARKCC_FEATURE_OPT_WIDTHFOLD=0`：`-fopt-widthfold` 报 `C3900U` 按名
+  拒绝、`-fno-opt-widthfold` 仍接受、无旗标 `-S` 文本与全量构建逐字节一致）。
+- `tests/asm_cases/run_asm_cmp.py --gnu-bin /d/AItools/msys2/msys64/ucrt64/bin`：
+  `identical=12 differ=0`（含 10 份用例逐指令解码一致、`SWITCH_CASES` 20 ok、refusals
+  15 ok；去掉 `ORRS/EORS/BICS` 三条拒绝断言并补齐 16 位 `PUSH/POP` 后全过）。
+- 全量 `make OS=Windows_NT ... -j8 test`：**`MAKE_EXIT=0`**，所有目标通过（含 `run_widthfold_tests.py` 34 通过+6 skip；唯一既有 FAIL 为
+  `selftest` 既有反例，非本批引入；`-j8` 如因页面文件不足中断则串行补跑剩余目标），
+  详见文末回填。
+- 未提交的 11 个用户 WIP 测试与未跟踪文件未动；S190 只新增/修改
+  `src/backend/arm/backend_arm.c`、`include/arkcc_config.h`、`include/config.h`、
+  `src/config.c`、`src/main.c`、`Makefile`、`tests/run_widthfold_tests.py`、
+  `tests/asm_cases/run_asm_cmp.py`、`docs/S190WIDTHFOLD.md`/`.en.md`、
+  `docs/PHICOAL.md`/`.en.md`、`docs/DEBT.md`/`.en.md`。
+- **结论重申**：−152 B < 200 B 门槛，按预注册以 opt-in、默认关交付，不放松正确性
+  去凑门槛；14,996 B / armcc 13,920 B = 1.0773×，**仍未超过 armcc**。

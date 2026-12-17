@@ -1149,6 +1149,55 @@ immediates for F3 ADD/SUB (needs assembler support first); relax the LF-G 64 B r
 bound and add a negative fixture where the target path directly reads flags; H empty-B
 shapes before label normalisation.
 
+### S190: width folding - UBFX/BIC/two-address S-forms/dual-branch inversion/dead stack reads/late MOVW+CBZ/implicit-S/empty branch (`-fopt-widthfold`) - 95-TU code bytes 15,148 -> 14,996 B (-152 B, -1.00%), instructions 5,974 -> 5,908, still 1.0773x armcc's 13,920 B (not beaten; below the 200 B bar)
+
+S190 adds a text-level pass `ark_widthfold_function` in `src/backend/arm/backend_arm.c`
+(after `ark_latefold_function`, before `ark_cbz_prune_function`, user inline-asm functions
+skipped), fixed order W-A1 -> W-M: A1 `AND #mask; LSR` -> `UBFX` (15 sites); A2
+`MOVW #mask; AND; LSR` (2- and 3-operand AND) -> `UBFX` (7); B `MVN; AND` -> `BIC` (7);
+C three-operand logic with dead destination -> two-address S form (ORRS/ANDS/BICS/EORS,
+6); D `AND+CMP+Bcc` -> `ANDS` (0); E `Bcc .Lx; B .Ly; .Lx:` -> `Bcc_inv .Ly` (10); F
+delete dead stack read `LDR rD,[sp,#k]` (15); G late CBZ rescan (0); H `MOVW` -> `MOV`
+(0); I delete `CMP rD,#0` after an implicit flag-setting instruction (4); K two-address
+`MUL rD,rA,rB` when the destination is not a source (1); L delete an empty conditional
+branch (1); M delete dead-result TST/TEQ (0). Deviations recorded: **W-I whitelist
+correction** - the pre-registration section 1 whitelist originally included
+MOV/UXTB/UXTH/SXTB/SXTH, which deleted the `CMP` in
+`MOV r7, r0; CMP r7, #0; BNE` in `stm32f4xx_hal_flash_ex.c`; 16-bit Thumb `MOV rD,rM`
+(0x46xx) and T1 extends do not write flags, so the whitelist is now
+ADD/SUB/LSL/LSR/ASR/AND/ORR/BIC/EOR/MUL/MVN with an all-low-register guard: `flash_ex`
+is byte-identical again and `dma_ex` keeps its 4 valid SUB sites. **W-C**:
+`ORRS/BICS/EORS` are ungated from the assembler's `--asm-extra` and their three
+rejection assertions removed from `tests/asm_cases/run_asm_cmp.py` (`SWITCH_CASES` has
+10 entries; the compiler must assemble its own output, same precedent as
+ANDS/UBFX/CBZ). **Gate-environment fix**: GNU binutils 2.47 encodes `ldmfd/stmfd sp!`
+as 16-bit pop/push while arkc's assembler only emitted 32-bit `ldmia.w/stmdb.w`; the
+assembler's `pass1_a`/`pass2_a` now emit PUSH for `stmdb sp!,{r0-r7[,lr]}` and POP for
+`ldmia sp!,{r0-r7[,pc]}` (assembler encoding only, compiler codegen unchanged). A2
+supports both corpus AND shapes (3-operand `AND rD,rA,rM` and 2-operand `AND rD,rM`).
+`.Lcf_<from>_<n>` numbers shift with smaller preceding functions; tests normalise and
+check the sets. Adds `ARKCC_FEATURE_OPT_WIDTHFOLD` (trimmed 0),
+`-fopt-widthfold`/`-fno-opt-widthfold`, trimmed `C3900U`, `test-widthfold`; default off.
+
+95-TU three arms (OFF = S189 ON: 5,974 / 15,148 B / 243,181 text): `-fno-`
+byte-identical; ON **5,908 insns / 14,996 B / 241,805 text (-152 B, -1.00%)**, 10 units
+drop code bytes (`dma_ex` 2,500 -> 2,492, `cortex` 888 -> 884, `flash` 944 -> 936,
+`dma` 2,016 -> 2,004, `rcc` 2,148 -> 2,112, `rcc_ex` 1,040 -> 1,028, `ll_utils`
+920 -> 908, `hal` 580 -> 576, `system` 284 -> 252, `gpio` 1,060 -> 1,036), 11 units
+change text (`exti` text-only 8,709 -> 8,694), the other 84 units unchanged, 0 growth,
+function/label sets unchanged; shapes A1 15 / A2 7 / B 7 / C 6 / D 0 / E 10 / F 15 /
+G 0 / H 0 / I 4 / K 1 / L 1 / M 0 / OTHER 0 (the pre-implementation simulation was
+-184 B, 32 B more: F 17->15, G 9->0, H 9->0, I 1->4, plus about -2 B alignment/pool).
+`tests/run_widthfold_tests.py` **34 passed + 6 explicit skips** (WF-B/C, WF-F, WF-K,
+WF-L, WF-D/G/H/M are not naturally triggerable from C / 0 corpus hits, recorded
+honestly); `tests/asm_cases/run_asm_cmp.py` `identical=12 differ=0`. **-152 B misses the
+frozen 200 B bar (48 B short)**, so per pre-registration it stays **opt-in, off by
+default, not in the recommended list**; 14,996 / 13,920 = **1.0773x** (+1,076 B) -
+**armcc still not beaten**. See `docs/S190WIDTHFOLD.en.md`. Future byte channels (not
+implemented): chase the 0-hit D/G/H/M sites and add natural-C fixtures; widen F's
+stack-read shapes and E's cross-block shapes; add natural-C positives for WF-B/C/F/K/L;
+keep looking for text-level channels that stack and are not defeated by the 48 B gap.
+
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |

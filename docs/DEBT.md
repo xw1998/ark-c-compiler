@@ -939,6 +939,48 @@ S189 在 `src/backend/arm/backend_arm.c` 新增文本层 pass `ark_latefold_func
 F3 允许 ADD/SUB 修正立即数（需先补汇编器支持）；LF-G 放宽 64 B 区域上界并补目标路径
 直接读标志的负例；H 在标签规范化前的空 B 形态。
 
+### S190：宽度折叠——UBFX/BIC/二地址 S 形态/双分支反转/死栈读/迟到 MOVW·CBZ/隐式 S/空分支（`-fopt-widthfold`）——95 TU 代码字节 15,148 → 14,996 B（−152 B，−1.00%），指令 5,974 → 5,908，仍为 armcc 13,920 B 的 1.0773×（未超过；未达 200 B 门槛）
+
+S190 在 `src/backend/arm/backend_arm.c` 新增文本层 pass `ark_widthfold_function`
+（`ark_latefold_function` 之后、`ark_cbz_prune_function` 之前，用户内联汇编函数跳过），
+固定顺序 W-A1→W-M：A1 `AND #mask; LSR` → `UBFX`（15 站）；A2 `MOVW #mask; AND; LSR`
+（含 2/3 操作数 AND）→ `UBFX`（7 站）；B `MVN; AND` → `BIC`（7 站）；C 三操作数逻辑
+指令目的死时改二地址 S 形态（ORRS/ANDS/BICS/EORS，6 站）；D `AND+CMP+Bcc` → `ANDS`
+（0 站）；E `Bcc .Lx; B .Ly; .Lx:` → `Bcc_inv .Ly`（10 站）；F 删死栈读
+`LDR rD,[sp,#k]`（15 站）；G 迟到 CBZ 再扫（0 站）；H `MOVW` → `MOV`（0 站）；
+I 隐式写标志指令后删 `CMP rD,#0`（4 站）；K `MUL rD,rA,rB` 目的非源时二地址化
+（1 站）；L 删空条件分支（1 站）；M 删死结果 TST/TEQ（0 站）。实现偏差如实记录：
+**W-I 白名单纠正**——实现初期按预注册 §1 把 MOV/UXTB/UXTH/SXTB/SXTH 列入隐式-S
+白名单，在 `stm32f4xx_hal_flash_ex.c` 误删 `MOV r7,r0; CMP r7,#0; BNE` 的 `CMP`，
+因为 16 位 `MOV rD,rM`(0x46xx) 与 T1 扩展指令不写标志；已收紧为
+ADD/SUB/LSL/LSR/ASR/AND/ORR/BIC/EOR/MUL/MVN 并加 all-low-register 守卫，`flash_ex`
+恢复逐字节不变，`dma_ex` 保留 4 站合法 SUB 命中。**W-C**：`ORRS/BICS/EORS` 从汇编器
+`--asm-extra` 门控移出并从 `tests/asm_cases/run_asm_cmp.py` 删除三条拒绝断言
+（`SWITCH_CASES` 10 条；编译器需能汇编自身输出，与 ANDS/UBFX/CBZ 先例一致）。
+**门禁环境修复**：当前 GNU binutils 2.47 把 `ldmfd/stmfd sp!` 编为 16 位 pop/push，
+arkcc 汇编器原只出 32 位 `ldmia.w/stmdb.w`，已在 `pass1_a`/`pass2_a` 补齐
+`stmdb sp!,{r0-r7[,lr]}`→PUSH、`ldmia sp!,{r0-r7[,pc]}`→POP（仅汇编器编码选择，
+不影响编译器代码生成）。A2 语料中两种 AND 形态（3 操作数 `AND rD,rA,rM` 与 2 操作数
+`AND rD,rM`）均支持。`.Lcf_<from>_<n>` 编号随前函数缩小平移，测试归一化并另验集合。
+新增 `ARKCC_FEATURE_OPT_WIDTHFOLD`（裁剪 0）、`-fopt-widthfold`/`-fno-opt-widthfold`、
+裁剪 `C3900U`、`test-widthfold`；默认关。
+
+95 TU 三臂（OFF 臂 = S189 ON：5,974 / 15,148 B / 243,181 文本）：`-fno-` 逐字节同；
+ON **5,908 条 / 14,996 B / 241,805 文本（−152 B、−1.00%）**，10 单元代码下降
+（`dma_ex` 2,500→2,492、`cortex` 888→884、`flash` 944→936、`dma` 2,016→2,004、
+`rcc` 2,148→2,112、`rcc_ex` 1,040→1,028、`ll_utils` 920→908、`hal` 580→576、
+`system` 284→252、`gpio` 1,060→1,036），11 单元文本变化（含 `exti` 仅文本
+8,709→8,694），其余 84 单元不变，0 增长、函数与标签集合不变；形态 A1 15 / A2 7 /
+B 7 / C 6 / D 0 / E 10 / F 15 / G 0 / H 0 / I 4 / K 1 / L 1 / M 0 / OTHER 0（与实现前
+模拟 −184 B 差 −32 B：F 17→15、G 9→0、H 9→0、I 1→4、对齐/池约 −2 B）。
+`tests/run_widthfold_tests.py` **34 项通过+6 项显式 skip**（WF-B/C、WF-F、WF-K、WF-L、
+WF-D/G/H/M 自然 C/语料不可触发，如实记录）；`tests/asm_cases/run_asm_cmp.py`
+`identical=12 differ=0`。**−152 B 未达冻结的 200 B 门槛（差 48 B）**，按预注册仍
+**opt-in、默认关、不进推荐配置**；14,996 / 13,920 = **1.0773×**（+1,076 B），
+**仍未超过 armcc**。见 `docs/S190WIDTHFOLD.md`。后续字节通道（未实现）：把 D/G/H/M
+（本管线 0 命中）逐站追因并补自然 C 夹具；放宽 F 的栈读模式与 E 的跨块形态；
+补齐 WF-B/C/F/K/L 的自然 C 正例；继续寻找低于 48 B 单价、可叠加的文本层通道。
+
 ## 5. 板端欠账（`docs/BOARD_VALIDATION.md` §8，仍然成立）
 
 | 欠账 | 现状 |
