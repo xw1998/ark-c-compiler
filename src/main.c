@@ -784,6 +784,14 @@ int main(int argc, char **argv) {
             return 1;
         }
 #endif
+#if !ARKCC_FEATURE_OPT_REG16B
+        else if (strcmp(a, "-fopt-reg16b") == 0) {
+            fprintf(stderr,
+                    "Fatal error: C3900U: -fopt-reg16b is not compiled into "
+                    "this build (rebuild with -DARKCC_FEATURE_OPT_REG16B=1)\n");
+            return 1;
+        }
+#endif
 #if !ARKCC_FEATURE_OPT_WIDEPOOL
         else if (strcmp(a, "-fopt-widepool") == 0) {
             fprintf(stderr,

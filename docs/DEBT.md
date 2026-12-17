@@ -824,6 +824,28 @@ S185 在 `src/backend/arm/backend_arm.c` 新增文本层 pass `ark_reg16_functio
 通过 200 B 门槛，按预注册仍以 **opt-in、默认关**交付；16,044 / 13,920 = **1.1526×**
 （+2,124 B），指令 6,095 / 5,625 = 1.0836×，**仍未超过 armcc**。见 `docs/S185REG16.md`。
 
+### S186：三操作数二地址扩展与单比特分支融合（`-fopt-reg16b`）——95 TU 代码字节 16,044 → 15,820 B（−224 B，−1.40%），指令保持 6,095，仍为 armcc 13,920 B 的 1.1365×（未超过）
+
+S186 在 `src/backend/arm/backend_arm.c` 新增文本层 pass `ark_reg16b_function`（`ark_reg16_function`
+之后、`ark_cbz_prune_function` 之前，用户内联汇编函数跳过）：固定顺序 R2→R1，每阶段重新做
+标签感知 CFG/寄存器与精确标志活跃性分析。R2 把低寄存器三操作数 `AND/ORR/EOR/BIC/MUL/LSL/LSR/ASR
+rD,rA,rX`（`D!=A`、原宽 4 B、标志死、`D` 不活跃且 `S` 处不活跃）折成二地址 `OP rS,X`
+（`S=A` 八种；`S=B` 仅 AND/ORR/EOR/MUL），沿 CFG 重命名 `D` 后续使用（精确 BFS：拒 IT/条件、
+PUSH/POP 提及、`BL/BLX` 规则、写 `S` 条件、CFG 双侧后继、纯写 `D` 停止）；R1 把同基本块相邻
+`AND rD,rA,#(1<<k)` + `CBZ/CBNZ rD,L`（中间无标签）改为 `LSL rD,rA,#(31-k)` + `BPL/BMI L`
+（只带标签），每站净省 2 B。实现期修正：R1 分支只输出标签操作数（避免 `BPL r0` 错误编码，
+修后 15,876 → 15,820 B）；−238 B 模拟与实测差 14 B 源于模拟多计 3 个有标签阻隔的 R1 站（6 B）
+与 4 单元字面量池前 `.align 4` 填充各 2 B（8 B），实现符合预注册。新增
+`ARKCC_FEATURE_OPT_REG16B`（STM32_MIN/!SSA_EMIT 裁剪 0）、`-fopt-reg16b`/`-fno-opt-reg16b`、
+裁剪 `C3900U`、`test-reg16b`；默认关。16 线程 95 TU 三臂（OFF 臂 = S185 ON：6,095 / 16,044 B /
+246,533 文本）：`-fno-` 逐字节同；ON **6,095 条 / 15,820 B / 245,993 文本（−224 B、−1.40%）**，
+R2=85 / R1=31 站点、renames=85，11 单元代码下降（`hal_dma` −60、`hal_cortex`/`hal_gpio` 各 −32、
+`hal_rcc` −28、`hal_exti` −24、`hal_flash` −16、`system`/`hal_rcc_ex`/`ll_utils` 各 −8、
+`hal_flash_ex`/`hal_pwr` 各 −4），其余 84 单元逐字节不变，0 增长、指令与函数集合不变。
+`tests/run_reg16b_tests.py` 23 项全过（OFF IS OFF、pin、逐行形态、正/负例夹具语义一致、裁剪
+`C3900U`）。−224 B 过 200 B 门槛（余 24 B），按预注册仍 **opt-in、默认关**；
+15,820 / 13,920 = **1.1365×**（+1,900 B），**仍未超过 armcc**。见 `docs/S186REG16B.md`。
+
 ## 5. 板端欠账（`docs/BOARD_VALIDATION.md` §8，仍然成立）
 
 | 欠账 | 现状 |

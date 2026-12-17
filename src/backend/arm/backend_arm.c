@@ -26519,7 +26519,7 @@ static void ark_boolbr_function(AsmBuffer *b, int from)
 }
 #endif /* ARKCC_FEATURE_OPT_BOOLBR */
 
-#if ARKCC_FEATURE_OPT_REG16
+#if ARKCC_FEATURE_OPT_REG16 || ARKCC_FEATURE_OPT_REG16B
 /* ---------------------------------------------------------------------------
  * S185: 16-bit register forms and two-address logic rewrite (-fopt-reg16).
  *
@@ -27566,6 +27566,10 @@ static int rg_flags_dead_after(RFunc *f, int idx)
     return rc;
 }
 
+#endif /* ARKCC_FEATURE_OPT_REG16 || ARKCC_FEATURE_OPT_REG16B: shared analysis tools */
+
+#if ARKCC_FEATURE_OPT_REG16
+
 /* ---------------- stage A: high-register web demotion ---------------- */
 
 static void rg_apply_A(RgLines *L, int *changed)
@@ -28407,6 +28411,486 @@ static void ark_reg16_function(AsmBuffer *b, int from)
     free(L.v);
 }
 #endif /* ARKCC_FEATURE_OPT_REG16 */
+
+#if ARKCC_FEATURE_OPT_REG16B
+/* ---------------------------------------------------------------------------
+ * S186: three-operand two-address expansion and single-bit branch fusion
+ * (-fopt-reg16b).
+ *
+ * Two conservative stages over one function's finished assembly, in a fixed
+ * order (R2 then R1):
+ *   R2  `op rD,rA,rX` (op in AND/ORR/EOR/BIC/MUL/LSL/LSR/ASR, all low regs,
+ *       D != A, 4-byte form, flags dead after the site) -> `op rS,rX` (2 bytes)
+ *       with S dead after the site, renaming D's use web to S along the
+ *       label-aware CFG;
+ *   R1  `AND rD,rA,#(1<<k)` + `CBZ/CBNZ rD,L` (same basic block, D and flags
+ *       dead after the branch) -> `LSL rD,rA,#(31-k)` + `BPL/BMI L`.  k=31
+ *       emits `LSL #0`, which the assembler encodes as the 16-bit MOVS.
+ * Untouched lines stay byte-identical; off by default; see docs/S186REG16B.md.
+ * ------------------------------------------------------------------------- */
+
+static int rg16b_is_it(const char *mn)
+{
+    return !strcmp(mn, "IT") || !strcmp(mn, "ITE") || !strcmp(mn, "ITT") ||
+           !strcmp(mn, "ITEE") || !strcmp(mn, "ITET") || !strcmp(mn, "ITTE") ||
+           !strcmp(mn, "ITTT");
+}
+
+/* Sound model of the flags write actually performed by the assembler's
+ * chosen 16/32-bit encoding (three-operand logic is always 32-bit and does
+ * not set flags; 16-bit ADD/SUB/shift/MUL set flags). */
+static int rg16b_writes_flags(const char *mn, const char *ops)
+{
+    static const char *const alus[] = {
+        "AND","ORR","BIC","EOR","LSL","LSR","ASR","ADD","SUB","ADC","SBC",
+        "MUL","NEG","MVN",0
+    };
+    static const char *const expl[] = {
+        "ANDS","ORRS","BICS","EORS","ADDS","SUBS","LSLS","LSRS","ASRS","MULS",0
+    };
+    char o[8][96];
+    int n, i, ml = (int)strlen(mn);
+    if (!strcmp(mn, "CMP") || !strcmp(mn, "CMN") ||
+        !strcmp(mn, "TST") || !strcmp(mn, "TEQ")) return 1;
+    if (rg_has_cond_suffix(mn)) return 0;
+    if (ml > 0 && mn[ml-1] == 'S' && ml < 24) {
+        char b[24];
+        memcpy(b, mn, (size_t)ml); b[ml] = 0; b[ml-1] = 0;
+        for (i = 0; alus[i]; i++) if (!strcmp(b, alus[i])) return 1;
+    }
+    for (i = 0; expl[i]; i++) if (!strcmp(mn, expl[i])) return 1;
+    n = ops && ops[0] ? rg_split_ops(ops, o, 8) : 0;
+    if (!strcmp(mn, "AND") || !strcmp(mn, "ORR") ||
+        !strcmp(mn, "BIC") || !strcmp(mn, "EOR")) {
+        if (n == 2 && rg_low(o[0]) && rg_low(o[1])) return 1;
+        return 0;   /* 3-operand logic is always the 32-bit form, S = 0 */
+    }
+    if (!strcmp(mn, "LSL") || !strcmp(mn, "LSR") || !strcmp(mn, "ASR")) {
+        if (n == 2 && rg_low(o[0]) && rg_low(o[1])) return 1;
+        if (n == 3 && rg_low(o[0]) && rg_low(o[1])) {
+            if (o[2][0] == '#') return 1;
+            if (rg_low(o[2]) && !strcmp(o[0], o[1])) return 1;
+        }
+        return 0;
+    }
+    if (!strcmp(mn, "SUB") || !strcmp(mn, "ADD")) {
+        if (!strcmp(mn, "SUB") && n == 2 && rg_low(o[0]) && rg_low(o[1]))
+            return 1;
+        if (n == 3 && rg_low(o[0]) && rg_low(o[1])) {
+            if (o[2][0] == '#') {
+                int imm = rg_parse_imm(o[2]);
+                if (imm == -1000000) return 0;
+                if (!strcmp(o[0], o[1]) && imm >= 0 && imm <= 255) return 1;
+                if (imm >= 0 && imm <= 7) return 1;
+                return 0;
+            }
+            if (rg_low(o[2])) return 1;
+        }
+        return 0;
+    }
+    if (!strcmp(mn, "MUL")) {
+        if (n == 2 && rg_low(o[0]) && rg_low(o[1])) return 1;
+        if (n == 3 && rg_low(o[0]) && rg_low(o[1]) &&
+            !strcmp(o[0], o[1])) return 1;
+    }
+    return 0;
+}
+
+static void rg16b_flags_live(RFunc *f, int *fla)
+{
+    int nb = f->nb, i;
+    int *use, *defs, *lin, *lout;
+    int changed = 1;
+    if (nb <= 0) return;
+    use  = (int *)calloc((size_t)(nb + 1), sizeof(int));
+    defs = (int *)calloc((size_t)(nb + 1), sizeof(int));
+    lin  = (int *)calloc((size_t)(nb + 1), sizeof(int));
+    lout = (int *)calloc((size_t)(nb + 1), sizeof(int));
+    if (!use || !defs || !lin || !lout) {
+        free(use); free(defs); free(lin); free(lout);
+        return;
+    }
+    for (i = 0; i < nb; i++) {
+        int a = f->blks[i].a, b = f->blks[i].b, u = 0, d = 0, p;
+        for (p = a; p < b; p++) {
+            int wf = rg16b_writes_flags(f->ins[p].mn, f->ins[p].ops);
+            int rf = rg_reads_flags(f->ins[p].mn);
+            if (!d && rf) u = 1;
+            if (wf) d = 1;
+        }
+        use[i] = u; defs[i] = d;
+    }
+    while (changed) {
+        changed = 0;
+        for (i = nb - 1; i >= 0; i--) {
+            int out = 0, inb, s;
+            for (s = 0; s < f->blks[i].ns; s++)
+                out |= lin[f->blks[i].s[s]];
+            inb = use[i] | (defs[i] ? 0 : out);
+            if (out != lout[i] || inb != lin[i]) {
+                lout[i] = out; lin[i] = inb; changed = 1;
+            }
+        }
+    }
+    for (i = 0; i < nb; i++) {
+        int live = lout[i], p;
+        for (p = f->blks[i].b - 1; p >= f->blks[i].a; p--) {
+            RgIns *o = &f->ins[p];
+            int wf = rg16b_writes_flags(o->mn, o->ops);
+            int rf = rg_reads_flags(o->mn);
+            fla[p] = live;
+            live = rf ? 1 : (wf ? 0 : live);
+        }
+    }
+    free(use); free(defs); free(lin); free(lout);
+}
+
+/* Walk D's use web after site fi and collect the lines whose rD must become
+ * rS.  Returns 0 when the web cannot be renamed safely. */
+static int rg16b_rename_ok(RFunc *f, int fi, int D, int S,
+                           int **ren_out, int *nren_out)
+{
+    int n = f->n, ok = 1;
+    int *seen = 0, *qpos = 0, *qdl = 0, qh = 0, qt = 0, qcap;
+    int *ren = 0, nren = 0, capren = 0;
+
+    *ren_out = 0; *nren_out = 0;
+    qcap = 2 * n + 16;
+    seen = (int *)calloc((size_t)(2 * (n + 2)), sizeof(int));
+    qpos = (int *)malloc((size_t)qcap * sizeof(int));
+    qdl  = (int *)malloc((size_t)qcap * sizeof(int));
+    if (!seen || !qpos || !qdl) { free(seen); free(qpos); free(qdl); return 0; }
+
+#define RG16B_PUSH(pp_, dd_) do { \
+        if (ok) { \
+            int p_ = (pp_), d_ = (dd_); \
+            if (qt >= qcap) { \
+                int z_; \
+                if (qh > 0) { \
+                    for (z_ = qh; z_ < qt; z_++) { qpos[z_-qh] = qpos[z_]; qdl[z_-qh] = qdl[z_]; } \
+                    qt -= qh; qh = 0; \
+                } \
+                if (qt >= qcap) { \
+                    int nc_ = qcap * 2; \
+                    int *nq_ = (int *)realloc(qpos, (size_t)nc_ * sizeof(int)); \
+                    if (!nq_) { ok = 0; } \
+                    else { \
+                        qpos = nq_; \
+                        nq_ = (int *)realloc(qdl, (size_t)nc_ * sizeof(int)); \
+                        if (!nq_) { ok = 0; } \
+                        else { qdl = nq_; qcap = nc_; } \
+                    } \
+                } \
+            } \
+            if (ok) { qpos[qt] = p_; qdl[qt] = d_; qt++; } \
+        } \
+    } while (0)
+
+    if (fi + 1 < n)
+        RG16B_PUSH(fi + 1, (f->ins[fi].la >> D) & 1);
+    while (qh < qt && ok) {
+        int pp = qpos[qh], dl = qdl[qh], key, rD, wD, rS, wS, Dlive, bi, s;
+        RgIns *o;
+        const char *mn, *ops;
+        qh++;
+        if (pp >= n) continue;
+        key = pp * 2 + (dl ? 1 : 0);
+        if (seen[key]) continue;
+        seen[key] = 1;
+        if (!dl) continue;
+        o = &f->ins[pp];
+        mn = o->mn; ops = o->ops;
+        if (rg16b_is_it(mn) || rg_has_cond_suffix(mn)) { ok = 0; break; }
+        rD = (o->rd >> D) & 1; wD = (o->wr >> D) & 1;
+        rS = (o->rd >> S) & 1; wS = (o->wr >> S) & 1;
+        Dlive = (o->la >> D) & 1;
+        if (!strcmp(mn, "PUSH") || !strcmp(mn, "POP")) {
+            if (rg_mentions_reg(ops, D) || rg_mentions_reg(ops, S) ||
+                wD || wS) { ok = 0; break; }
+        }
+        if (!strcmp(mn, "BL") || !strcmp(mn, "BLX")) {
+            if (D < 4) { ok = 0; break; }   /* implicit argument regs */
+            if (D == 12 || D == 14) continue;   /* clobbered: path stops */
+            if (S == 0 || S == 1 || S == 2 || S == 3 || S == 12 || S == 14) {
+                ok = 0; break;
+            }
+            if (pp + 1 < n) RG16B_PUSH(pp + 1, Dlive);
+            continue;
+        }
+        if (rS) { ok = 0; break; }
+        if (wS && (rD || Dlive)) {
+            /* allowed only when this instruction reads D and D is dead after,
+             * so `instr rS,...` reads the renamed value and overwrites S. */
+            if (!(rD && !Dlive)) { ok = 0; break; }
+        }
+        if (wD && !rD) continue;    /* new D definition: web ends */
+        if (rD) {
+            int k2;
+            for (k2 = 0; k2 < nren; k2++) if (ren[k2] == pp) break;
+            if (k2 == nren) {
+                if (nren >= capren) {
+                    int nc = capren ? capren * 2 : 16;
+                    int *nr = (int *)realloc(ren, (size_t)nc * sizeof(int));
+                    if (!nr) { ok = 0; break; }
+                    ren = nr; capren = nc;
+                }
+                ren[nren++] = pp;
+            }
+            if (wD || (wS && !Dlive)) continue;
+        } else {
+            if (wD) continue;
+            if (!Dlive) continue;
+        }
+        bi = f->posblk[pp];
+        if (pp == f->blks[bi].b - 1) {
+            if ((!strcmp(mn, "POP") && strstr(ops, "pc")) ||
+                !strcmp(mn, "BX")) continue;
+            for (s = 0; s < f->blks[bi].ns; s++)
+                RG16B_PUSH(f->blks[f->blks[bi].s[s]].a, Dlive);
+        } else {
+            RG16B_PUSH(pp + 1, Dlive);
+        }
+    }
+#undef RG16B_PUSH
+    free(seen); free(qpos); free(qdl);
+    if (!ok) { free(ren); return 0; }
+    *ren_out = ren; *nren_out = nren;
+    return 1;
+}
+
+static void rg16b_apply_R2(RgLines *L, int *changed)
+{
+    RFunc f;
+    char **repl = 0;
+    int *used = 0, *fla = 0;
+    int i, any = 0;
+
+    rg_analyse(L, &f);
+    if (f.n == 0) { rg_func_free(&f); return; }
+    repl = (char **)calloc((size_t)(L->n + 1), sizeof(char *));
+    used = (int *)calloc((size_t)(L->n + 1), sizeof(int));
+    fla  = (int *)calloc((size_t)(f.n + 1), sizeof(int));
+    if (!repl || !used || !fla) goto done;
+    rg16b_flags_live(&f, fla);
+
+    for (i = 0; i < f.n; i++) {
+        RgIns *o = &f.ins[i];
+        char ops[8][96];
+        int nops, D, A, B, t, srcs, ok = 0, which = 0;
+        int *ren = 0, nren = 0, k2, conflict = 0;
+        if (strcmp(o->mn, "AND") && strcmp(o->mn, "ORR") &&
+            strcmp(o->mn, "EOR") && strcmp(o->mn, "BIC") &&
+            strcmp(o->mn, "MUL") && strcmp(o->mn, "LSL") &&
+            strcmp(o->mn, "LSR") && strcmp(o->mn, "ASR")) continue;
+        if (rg_width(o->mn, o->ops) != 4) continue;
+        nops = o->ops[0] ? rg_split_ops(o->ops, ops, 8) : 0;
+        if (nops != 3) continue;
+        if (!rg_low(ops[0]) || !rg_low(ops[1]) || !rg_low(ops[2])) continue;
+        if (strlen(ops[0]) != 2 || strlen(ops[1]) != 2 ||
+            strlen(ops[2]) != 2) continue;
+        D = rg_reg_exact(ops[0]);
+        A = rg_reg_exact(ops[1]);
+        B = rg_reg_exact(ops[2]);
+        if (D < 0 || A < 0 || B < 0 || D == A) continue;
+        if (fla[i] != 0) continue;
+        srcs = (!strcmp(o->mn, "AND") || !strcmp(o->mn, "ORR") ||
+                !strcmp(o->mn, "EOR") || !strcmp(o->mn, "MUL")) ? 2 : 1;
+        for (t = 0; t < srcs; t++) {
+            int S = t ? B : A;
+            if ((o->la >> S) & 1) continue;   /* S must be dead after site */
+            if (!rg16b_rename_ok(&f, i, D, S, &ren, &nren)) continue;
+            ok = 1; which = t;
+            break;
+        }
+        if (!ok) { free(ren); continue; }
+
+        if (used[o->line]) conflict = 1;
+        for (k2 = 0; k2 < nren && !conflict; k2++)
+            if (used[f.ins[ren[k2]].line]) conflict = 1;
+        if (!conflict) {
+            int S = which ? B : A;
+            const char *snm = ops[which ? 2 : 1];
+            const char *xnm = ops[which ? 1 : 2];
+            const char *raw = L->v[o->line];
+            int ind = 0, len;
+            char *nl;
+            while (raw[ind] == ' ' || raw[ind] == '\t') ind++;
+            len = ind + (int)strlen(o->mn) + 2 + (int)strlen(snm) +
+                  2 + (int)strlen(xnm) + 2;
+            nl = (char *)malloc((size_t)len + 4);
+            if (nl) {
+                int k = 0;
+                memcpy(nl, raw, (size_t)ind); k = ind;
+                k += sprintf(nl + k, "%s %s, %s", o->mn, snm, xnm);
+                repl[o->line] = nl;
+                used[o->line] = 1;
+                for (k2 = 0; k2 < nren; k2++) {
+                    int ln = f.ins[ren[k2]].line;
+                    const char *rw = L->v[ln];
+                    char *rb = (char *)malloc(strlen(rw) + 8);
+                    if (!rb) continue;
+                    rg_replace_reg(rw, rb, (int)strlen(rw) + 8, D, S);
+                    repl[ln] = rb;
+                    used[ln] = 1;
+                }
+                any = 1;
+            }
+        }
+        free(ren);
+    }
+    if (any) {
+        for (i = 0; i < L->n; i++) {
+            if (repl[i]) {
+                free(L->v[i]);
+                L->v[i] = repl[i];
+                repl[i] = 0;
+            }
+        }
+        *changed = 1;
+    }
+    /* fall through to cleanup */
+done:
+    if (repl) for (i = 0; i < L->n; i++) free(repl[i]);
+    free(repl);
+    free(used);
+    free(fla);
+    rg_func_free(&f);
+}
+
+static void rg16b_apply_R1(RgLines *L, int *changed)
+{
+    RFunc f;
+    char **repl = 0;
+    int *fla = 0;
+    int i, any = 0;
+
+    rg_analyse(L, &f);
+    if (f.n == 0) { rg_func_free(&f); return; }
+    repl = (char **)calloc((size_t)(L->n + 1), sizeof(char *));
+    fla  = (int *)calloc((size_t)(f.n + 1), sizeof(int));
+    if (!repl || !fla) { free(repl); free(fla); rg_func_free(&f); return; }
+    rg16b_flags_live(&f, fla);
+
+    for (i = 0; i < f.n; i++) {
+        RgIns *o = &f.ins[i], *br;
+        char ops[8][96], bops[8][96];
+        const char *raw, *braw;
+        char *nl, *bnl, *end = 0;
+        unsigned long uv;
+        int nops, nb, D, A, k, ind, bind;
+        if (strcmp(o->mn, "AND") != 0) continue;
+        if (rg_width(o->mn, o->ops) != 4) continue;
+        nops = o->ops[0] ? rg_split_ops(o->ops, ops, 8) : 0;
+        if (nops != 3) continue;
+        if (!rg_low(ops[0]) || !rg_low(ops[1])) continue;
+        if (strlen(ops[0]) != 2 || strlen(ops[1]) != 2) continue;
+        if (ops[2][0] != '#') continue;
+        uv = strtoul(ops[2] + 1, &end, 0);
+        if (end == ops[2] + 1 ||
+            (end && *end && *end != ' ' && *end != '\t')) continue;
+        if (uv == 0 || (uv & (uv - 1)) != 0 || uv > 0x80000000UL) continue;
+        k = 0;
+        while (k < 32 && !((uv >> k) & 1UL)) k++;
+        if (k > 31) continue;
+        if (i + 1 >= f.n) continue;
+        br = &f.ins[i + 1];
+        if (strcmp(br->mn, "CBZ") != 0 && strcmp(br->mn, "CBNZ") != 0) continue;
+        if (f.posblk[i] != f.posblk[i + 1]) continue;
+        nb = br->ops[0] ? rg_split_ops(br->ops, bops, 8) : 0;
+        if (nb < 2 || strcmp(bops[0], ops[0]) != 0) continue;
+        D = rg_reg_exact(ops[0]);
+        A = rg_reg_exact(ops[1]);
+        if (D < 0 || A < 0) continue;
+        if ((br->la >> D) & 1) continue;   /* D dead after the branch */
+        if (fla[i + 1] != 0) continue;     /* flags dead after the branch */
+
+        raw = L->v[o->line];
+        ind = 0;
+        while (raw[ind] == ' ' || raw[ind] == '\t') ind++;
+        nl = (char *)malloc((size_t)ind + 64);
+        if (!nl) continue;
+        memcpy(nl, raw, (size_t)ind);
+        sprintf(nl + ind, "LSL r%d, r%d, #%d", D, A, 31 - k);
+        braw = L->v[br->line];
+        bind = 0;
+        while (braw[bind] == ' ' || braw[bind] == '\t') bind++;
+        bnl = (char *)malloc(strlen(braw) + 8);
+        if (!bnl) { free(nl); continue; }
+        sprintf(bnl, "%.*s%s %s", bind, braw,
+                strcmp(br->mn, "CBZ") == 0 ? "BPL" : "BMI", bops[nb - 1]);
+        repl[o->line] = nl;
+        repl[br->line] = bnl;
+        any = 1;
+    }
+    if (any) {
+        for (i = 0; i < L->n; i++) {
+            if (repl[i]) {
+                free(L->v[i]);
+                L->v[i] = repl[i];
+                repl[i] = 0;
+            }
+        }
+        *changed = 1;
+    }
+    for (i = 0; i < L->n; i++) free(repl[i]);
+    free(repl);
+    free(fla);
+    rg_func_free(&f);
+}
+
+static void ark_reg16b_function(AsmBuffer *b, int from)
+{
+    RgLines L;
+    int pos = from, cap = 128, changed = 0;
+    int last_nl = (b->len > from && b->buf[b->len - 1] == '\n');
+    int i;
+
+    L.v = (char **)malloc((size_t)cap * sizeof(char *));
+    L.n = 0;
+    if (!L.v) return;
+    while (pos < b->len) {
+        int len = 0, k;
+        char *s;
+        while (pos + len < b->len && b->buf[pos + len] != '\n') len++;
+        if (L.n >= cap) {
+            char **grown = (char **)realloc(L.v, (size_t)cap * 2 * sizeof(char *));
+            if (!grown) { for (k = 0; k < L.n; k++) free(L.v[k]); free(L.v); return; }
+            L.v = grown; cap *= 2;
+        }
+        s = (char *)malloc((size_t)len + 1);
+        if (!s) { for (k = 0; k < L.n; k++) free(L.v[k]); free(L.v); return; }
+        for (k = 0; k < len; k++) s[k] = b->buf[pos + k];
+        s[len] = 0;
+        L.v[L.n++] = s;
+        pos += len + 1;
+    }
+
+    rg16b_apply_R2(&L, &changed);
+    rg16b_apply_R1(&L, &changed);
+
+    if (changed) {
+        AsmBuffer out;
+        int diff;
+        asmbuf_init(&out);
+        for (i = 0; i < L.n; i++) {
+            asmbuf_puts(&out, L.v[i]);
+            if (i + 1 < L.n || last_nl) asmbuf_putc(&out, '\n');
+        }
+        diff = (out.len != b->len - from) ||
+               (out.len && memcmp(out.buf, b->buf + from, (size_t)out.len) != 0);
+        if (diff) {
+            asmbuf_reserve(b, from + out.len + 1);
+            if (from + out.len + 1 <= b->cap) {
+                for (i = 0; i < out.len; i++) b->buf[from + i] = out.buf[i];
+                b->buf[from + out.len] = 0;
+                b->len = from + out.len;
+            }
+        }
+    }
+    for (i = 0; i < L.n; i++) free(L.v[i]);
+    free(L.v);
+}
+#endif /* ARKCC_FEATURE_OPT_REG16B */
 
 
 /* ------------------ bitmask complement cleanup (-fopt-bitmask) -----------
@@ -34798,6 +35282,10 @@ arm_skip_text_opts:
 #if ARKCC_FEATURE_OPT_REG16
         if (g_config.enable_opt_reg16 && !fn_user_asm)
             ark_reg16_function(&buf, fstart);
+#endif
+#if ARKCC_FEATURE_OPT_REG16B
+        if (g_config.enable_opt_reg16b && !fn_user_asm)
+            ark_reg16b_function(&buf, fstart);
 #endif
 #if ARKCC_FEATURE_OPT_CBZ
         /* S180: a late pass (brclean, deadblk, coal2, keep, ...) may delete

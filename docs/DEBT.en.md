@@ -1003,6 +1003,36 @@ positive/live negative fixtures matching in value/512 B snapshot/sp, cropped `C3
 default**; 16,044 / 13,920 = **1.1526x** (+2,124 B), instructions 6,095 / 5,625 = 1.0836x —
 **armcc still not beaten**. See `docs/S185REG16.en.md`.
 
+### S186: three-operand two-address extension and single-bit branch fusion (`-fopt-reg16b`) — 95-TU code bytes 16,044 -> 15,820 B (-224 B, -1.40%), instructions stay 6,095, still 1.1365x armcc's 13,920 B (not beaten)
+
+S186 adds a text-level pass `ark_reg16b_function` in `src/backend/arm/backend_arm.c` (after
+`ark_reg16_function`, before `ark_cbz_prune_function`, skipping user inline-assembly
+functions): fixed order R2->R1, re-running label-aware CFG, register liveness and exact flag
+liveness each stage. R2 folds a low-register three-operand
+`AND/ORR/EOR/BIC/MUL/LSL/LSR/ASR rD,rA,rX` (`D!=A`, 4 B originally, flags dead, `D` dead and
+`S` not live at the site) into the two-address `OP rS,X` (`S=A` for all eight; `S=B` only for
+AND/ORR/EOR/MUL) and renames `D`'s subsequent use web along the CFG (exact BFS: rejects
+IT/conditional, PUSH/POP mentions, `BL/BLX` rules, conditional `S` writes, both CFG
+successors, stops at pure `D` defs); R1 rewrites adjacent same-block
+`AND rD,rA,#(1<<k)` + `CBZ/CBNZ rD,L` (no label between) into `LSL rD,rA,#(31-k)` +
+`BPL/BMI L` (label only), saving 2 B per site. Implementation-time fixes: the R1 branch now
+emits only the label operand (avoiding the mis-encoded `BPL r0`; after the fix 15,876 ->
+15,820 B); the 14 B gap between the -238 B simulation and the measurement comes from 3
+label-separated R1 sites the simulator over-counted (6 B) and 2 B of `.align 4` literal-pool
+padding in each of 4 units (8 B); the implementation follows the pre-registration. Adds
+`ARKCC_FEATURE_OPT_REG16B` (0 on STM32_MIN/!SSA_EMIT), `-fopt-reg16b`/`-fno-opt-reg16b`,
+cropped `C3900U`, `test-reg16b`; off by default. 16-thread 95-TU three arms (OFF = S185 ON:
+6,095 / 16,044 B / 246,533 text): `-fno-` byte-identical; ON **6,095 insns / 15,820 B /
+245,993 text (-224 B, -1.40%)**, R2=85 / R1=31 sites, renames=85; 11 units lose code bytes
+(`hal_dma` -60, `hal_cortex`/`hal_gpio` -32 each, `hal_rcc` -28, `hal_exti` -24, `hal_flash`
+-16, `system`/`hal_rcc_ex`/`ll_utils` -8 each, `hal_flash_ex`/`hal_pwr` -4 each), the other
+84 units byte-identical, 0 growth, instruction and function sets unchanged.
+`tests/run_reg16b_tests.py` passes all 23 checks (OFF IS OFF, pins, per-line shape,
+positive/negative fixtures matching, cropped `C3900U`). At -224 B it clears the 200 B bar
+(24 B spare) and per the pre-registration still ships **opt-in, off by default**;
+15,820 / 13,920 = **1.1365x** (+1,900 B) - **armcc still not beaten**. See
+`docs/S186REG16B.en.md`.
+
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |
