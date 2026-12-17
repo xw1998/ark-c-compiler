@@ -174,8 +174,159 @@ pass `ark_latefold_function(AsmBuffer *b, int from)`，仿 S188 `ark_epimerge_fu
 
 ## 5. 实测结果（实现后回填，不改 §2 判据）
 
-（待回填）
+**结论**：ON 相对 OFF 95 TU 总代码字节仅省 **132 B（15,280 → 15,148 B，−0.86%）**，
+指令 6,037 → 5,974（−63），文本 244,119 → 243,181 B（−938 B）。**−132 B 低于冻结的
+≥200 B 门槛（差 68 B）**；按 §2.1 仍以 **opt-in、默认关**交付，并按预注册不放松判据、
+不凑门槛。15,148 / 13,920 = **1.0882×**（+1,228 B），**仍未超过 armcc**。无单元代码
+字节增长，95 单元全部编译通过（errs 0），函数集合不变（无新增/删除/改名函数），
+标签集合不变（仅 `.Lcf_<from>_<n>` 编号随前函数缩小平移、`.Llit` 池标签随池共享重排）。
 
-## 6. 门禁与回归（实现后回填）
+### 5.1 三臂读数（16 线程 95 TU；主口径 `-c` 功能对象 ARKOBJ2 偏移 8..12 的 LE u32 `code_len`）
 
-（待回填）
+| 臂 | 指令 | 代码字节 | 文本字节 |
+|---|---:|---:|---:|
+| OFF（S188 ON：`-fopt-poolshare -fopt-litnarrow -fopt-lowtmp -fopt-boolbr -fopt-reg16 -fopt-reg16b -fopt-cmphoist -fopt-epimerge`） | 6,037 | 15,280 | 244,119 |
+| ON（OFF + `-fopt-latefold`） | 5,974 | 15,148 | 243,181 |
+| NF（OFF + `-fno-opt-latefold`） | 6,037 | 15,280 | 244,119 |
+
+OFF 与 NF 的 95 单元 `-c` 代码字节与 `-S` 文本逐单元逐字节相同（OFF IS OFF）；不带
+旗标即 OFF 臂，既有 pin 不变。
+
+### 5.2 逐单元代码字节变化（7 单元命中，合计 −132 B；其余 88 单元代码字节不变）
+
+| 单元 | OFF | ON | Δ |
+|---|---:|---:|---:|
+| `stm32f4xx_hal_cortex.c` | 912 | 888 | −24 |
+| `stm32f4xx_hal_dma.c` | 2,024 | 2,016 | −8 |
+| `stm32f4xx_hal_dma_ex.c` | 2,560 | 2,500 | −60 |
+| `stm32f4xx_hal_flash_ex.c` | 1,096 | 1,072 | −24 |
+| `stm32f4xx_hal_rcc.c` | 2,156 | 2,148 | −8 |
+| `stm32f4xx_hal_rcc_ex.c` | 1,044 | 1,040 | −4 |
+| `stm32f4xx_ll_utils.c` | 924 | 920 | −4 |
+| **合计** | **15,280** | **15,148** | **−132** |
+
+### 5.3 逐单元文本变化（11 单元；`-S` 文本字节）
+
+| 单元 | OFF | ON | Δ |
+|---|---:|---:|---:|
+| `gpio.c` | 1,079 | 1,075 | −4 |
+| `main.c` | 2,284 | 2,280 | −4 |
+| `system_stm32f4xx.c` | 3,152 | 3,136 | −16 |
+| `stm32f4xx_hal_cortex.c` | 14,787 | 14,595 | −192 |
+| `stm32f4xx_hal_dma.c` | 28,873 | 28,816 | −57 |
+| `stm32f4xx_hal_dma_ex.c` | 47,783 | 47,400 | −383 |
+| `stm32f4xx_hal_flash.c` | 13,876 | 13,860 | −16 |
+| `stm32f4xx_hal_flash_ex.c` | 15,195 | 15,019 | −176 |
+| `stm32f4xx_hal_rcc.c` | 28,375 | 28,316 | −59 |
+| `stm32f4xx_hal_rcc_ex.c` | 13,733 | 13,717 | −16 |
+| `stm32f4xx_ll_utils.c` | 13,406 | 13,391 | −15 |
+| **合计** | **244,119** | **243,181** | **−938** |
+
+其中 `gpio.c`/`main.c` 只改 1 处 4 B `ADD`→2 B `MOV`（落在 4 字节对齐函数内），
+`system_stm32f4xx.c`/`stm32f4xx_hal_flash.c` 文本减少但代码字节对齐后不变；其余 84
+单元文本与代码逐字节不变。
+
+### 5.4 规则命中形态（归一化函数 diff：`.Lcf_<from>_<n>` 编号归一为 `.Lcf_x_<n>`，`.Llit_*` 归一；`OTHER=0`）
+
+| 单元 | 命中 |
+|---|---|
+| `gpio.c` | D 1 |
+| `main.c` | D 1 |
+| `system_stm32f4xx.c` | A 1 |
+| `stm32f4xx_hal_cortex.c` | A 12 |
+| `stm32f4xx_hal_dma.c` | A 1, F 4, G 1 |
+| `stm32f4xx_hal_dma_ex.c` | E1 2, E2 2, F 3, G 19 |
+| `stm32f4xx_hal_flash.c` | A 1 |
+| `stm32f4xx_hal_flash_ex.c` | A 11 |
+| `stm32f4xx_hal_rcc.c` | A 3, G 1 |
+| `stm32f4xx_hal_rcc_ex.c` | A 1 |
+| `stm32f4xx_ll_utils.c` | F 1 |
+
+总计：**A 30、D 2、E1 2、E2 2、F 8、G 21；B/C/H 0**；未命中行逐字节保留。与 §3 模拟
+的差异如实记录：模拟的 LF-B 36 站、LF-C 8 站、LF-H 3 站在最终 ON/OFF diff 中 **0 命中**
+（该管线中这些候选已被前序 pass 或 S189 更早的 stage 改写/不再满足冻结判据）；LF-A
+实际 30 站、LF-D 2、LF-E1 2、LF-E2 2 与模拟一致；LF-F 8 站（比模拟 7 多 1：`dma_ex`
+两处 3→1 形态计 F+G，另有 1 处删 `MOV r5,#0`、`dma` 4、`ll_utils` 1）；LF-G 21 站
+（比模拟 23 少 2：LF-F 先折叠或删除了部分候选站点）。逐站细节见
+`tests/run_latefold_tests.py` 的 `SHAPE_PINS` 与分类器断言。
+
+### 5.5 实现期偏差与决策（均不放宽语义/判据）
+
+- **活跃性重算（更保守）**：`rg_analyse` 默认把 r0..r3 视为函数出口死亡；`lf_prepare`
+  在 `rg_analyse` 后按 CFG 重算每条指令的 `la/lb`，无后继的终端块按
+  `ark_ret_mask(f->ret_type)`（调用点把返回类型掩码传入
+  `ark_latefold_function(&buf, fstart, ark_ret_mask(f->ret_type))`）置活跃；尾部 `B`
+  目标不是函数内标签（尾调用）或 `BX` 非 `lr` 时按 `0xF`（r0..r3 参数）活跃。保证
+  返回值和尾调用实参不会被 LF-B/LF-C 误删。
+- **移位索引寄存器**：共享 `rg_rw` 对 `[rB, rX, LSL #k]` 的 rX 未计入读集；
+  `lf_prepare` 用 `lf_bracket_regs` 把访存方括号地址内的寄存器并入该指令 `rd` 后再
+  重算活跃性。仅作用于 latefold 局部数据，不改共享分析工具的既有 OFF 行为。
+- **LF-D**：实现以 `if (!(2 < 4)) continue;` 硬判定宽度（`ADD rD, sp, #0` 4 B、
+  `MOV rD, sp` 2 B），与 §2 `rg_width(新) < rg_width(旧)` 等价，改写为 `MOV rD, sp`；
+  实测 `gpio.c`/`main.c` 各 1 站。
+- **LF-B/LF-C**：LF-B 仅精确 `MOV`、两操作数均为寄存器、rD≠rS、rD 不在指令
+  `o->la` 且 `rg_flags_dead_after` 为真才删；LF-C 仅纯读操作数且 `rg_width` 不增；
+  语料 0 命中（语义由负例夹具与 B 负例覆盖）。
+- **LF-E**：E1 首用为 `MEM rT,[rB,rZ]` 或 `[rB,rZ,LSL #k]`、访存后 rZ 不活跃；E2
+  三行 `MOV rZ,#0; LSL rI,rZ,#k; MEM rT,[rB,rI]`；语料 E1 2、E2 2（均在 `dma_ex`）。
+- **LF-F 立即数收紧**：`lf_imm_ok_add` 实现为 `return v <= 4095u;`——ArkCC 汇编器对
+  `ADD/SUB #imm` 仅接受 0..4095 的 ADDW/SUBW 形态，超过 4095 的修正立即数会被汇编器
+  拒（实现期 `stm32f4xx_hal_rcc.c` 生成 `ADD r5, r4, #65536` 触发汇编错误发现）；比
+  §2 冻结的“`thumb_imm12_a` 或 0..4095”更严格；语料 F3 0 命中（该候选站被拒）。
+- **LF-G**：实现双路径 BFS（`lf_g_path_safe`），步数预算 256，区域保守上界 ≤64 B
+  （每条指令 4 B、字面量加载 8 B）；整组标志写者（`CMP/CMN/TST/TEQ/ADDS/SUBS`）
+  结束该路径，`BL`/`BX lr`/含 pc 的 `POP` 视为标志死亡结束路径，遇读标志/部分写者/
+  `IT`/条件后缀/未知指令/非 CBZ-CBNZ 条件分支即拒绝。
+- **标签与池**：`.Lcf_<from>_<n>` 数字随前面函数缩小导致 fstart 平移；测试以
+  `.Lcf_x_\1` 归一并另验标签集合；`.Llit_*` 归一为 `.Llit_x` 并验 ON 池字面量集合为
+  OFF 子集。
+- **调用点**：`codegen_arm` 中 `ark_epimerge_function` 之后、`ark_cbz_prune_function`
+  之前（`!fn_user_asm` 且 `g_config.enable_opt_latefold`）。
+
+### 5.6 夹具（`tests/run_latefold_tests.py`，Unicorn 可执行：返回值、512 B SRAM 快照、sp 一致）
+
+主 pin/shape 用 `BASE_ARGS`（S188 ON）。自然 C 在完整管线下部分形态会被前序 pass
+抢先改写，故部分夹具用最小旗标或关掉 `-fopt-cbz`：
+- LF-A 正/负（`BASE_ARGS`）：`u32 fa(volatile u8*)` 的 `LDRB r1,[r0,#0]; UXTB r0,r1`
+  → `LDRB r0,[r0,#0]`（代码 80→76 B）；负例 `i32 fa(volatile s8*)` / `i32 fb(volatile
+  s16*)` 的 `LDRB+SXTB` / `LDRSH+SXTH` 逐字节不变；
+- LF-D 正/负（`BASE_ARGS`）：`ADD r0, sp, #0`→`MOV r0, sp`（代码 84→80 B）；负例中
+  `ADD r0, sp, #0` 改 MOV、`ADD r1, r0, #4` 保留；
+- LF-E1/F3 正（最小旗标 `[]`）：`MOV r7,#0; ADD r5,r8,r7`→`ADD r5,r8,#0`（F3）+
+  `MOV r7,#0; LDR r0,[r8,r7]`→`LDR r0,[r8]`（E1）（代码 130→122 B）；
+- LF-F1 正 + G 区域 >64 B 负（`BASE_ARGS`）：`MOV r1,#0; CMP r1,r0`→`CMP r0,#0`
+  （保留 BNE、不融合 CBZ）；LF-F2 正：`MOV r1,#2; CMP r1,r2`→`CMP r2,#2`；
+  LF-F 负：`y==5000/32704/4095` 的 `MOVW+CMP` 逐字节不变；
+- LF-G 正/负（`BASE_ARGS + -fno-opt-cbz`，否则两臂都被 `ark_cbz_prune_function`
+  先融合成 CBNZ）：`CMP r0,#0; BNE`→`CBNZ r0`；else 体 >64 B 时保持 `CMP+BNE`
+  逐字节不变；
+- LF-C 正（最小旗标 `[]`）：7 参数函数 `MOV r8,r5; LSL r7,r8,#2; MOV r0,r8` →
+  `LSL r7,r5,#2; MOV r0,r5`；LF-B 负（`BASE_ARGS`）：`MOV r0,r1; BX lr` 保留
+  （rD 是返回值 live-out）；
+- LF-H 正/负（最小旗标 `[]`）：`B .L_main_2` 紧邻 `.L_main_2:` 被删；`B .L_fh_1`
+  与目标间夹 `.L_fh_0:` 保留；
+- 显式 skip（3 项，如实记录不可自然触发）：LF-B 正例（自然 C 语料无死 `MOV rD,rS`，
+  尝试 `-fno-opt-dce`/`-fno-opt-copyprop` 等仍无）、LF-E2 正例（自然 C 未产出三行
+  `MOV rZ,#0; LSL rI,rZ,#k; MEM [rB,rI]`）、LF-G 直接读标志负例（自然 C 目标块先
+  `CMP` 覆盖标志；>64 B 区域负例已覆盖）；另 LF-C 负例、LF-E1 负例、LF-A 源仍活跃
+  负例未构造自然 C 夹具，规则完整校验并由语料 diff 验证。
+
+## 6. 门禁与回归
+
+- `tests/run_latefold_tests.py ./arkcc.exe`（`make test-latefold`）：**48 项通过 +
+  3 项显式 skip（上列）**；含 95 TU 语料三臂 pin、逐单元代码/文本变化 pin、OFF IS
+  OFF、函数集合、标签集合（归一化）、形态分类 `OTHER=0`、13 组可执行夹具、裁剪构建
+  （`-DARKCC_FEATURE_OPT_LATEFOLD=0`：`-fopt-latefold` 报 `C3900U` 按名拒绝、
+  `-fno-opt-latefold` 仍接受、无旗标 `-S` 文本与全量构建逐字节一致）。
+- 全量 `make OS=Windows_NT ... -j8 test`：此前所有目标通过（唯一既有 FAIL 为
+  `selftest` 既有反例，非本批引入）；`-j8` 并发时 `test-poolreload` 因系统页面文件
+  不足报 `OSError: [WinError 1455]` 中断（环境内存压力，非编译/测试失败）。随后串行
+  补跑剩余 9 个目标（`test-poolreload test-litnarrow test-lowtmp test-boolbr
+  test-reg16 test-reg16b test-cmphoist test-epimerge test-latefold`）**全部通过，
+  `MAKE_EXIT=0`**（含 `test-latefold` 48 项通过 + 3 项 skip）。
+- 未提交的 11 个用户 WIP 测试与未跟踪文件未动；S189 只新增/修改
+  `src/backend/arm/backend_arm.c`、`include/arkcc_config.h`、`include/config.h`、
+  `src/config.c`、`src/main.c`、`Makefile`、`tests/run_latefold_tests.py`、
+  `docs/S189LATEFOLD.md`/`.en.md`、`docs/PHICOAL.md`/`.en.md`、`docs/DEBT.md`。
+- **结论重申**：−132 B < 200 B 门槛，按预注册以 opt-in、默认关交付，不放松正确性
+  去凑门槛；15,148 B / armcc 13,920 B = 1.0882×，**仍未超过 armcc**。

@@ -1261,6 +1261,17 @@
 #   define ARKCC_FEATURE_OPT_EPIMERGE 1
 # endif
 #endif
+/* ARKCC_FEATURE_OPT_LATEFOLD: -fopt-latefold, S189 late folding (load zero-
+ * extension merge, dead MOV/copy propagation, zero-index simplification,
+ * constant folding, double-path safe CBZ re-scan, empty branch deletion).
+ * Cropped in the STM32 profile like the other text-pass features. */
+#ifndef ARKCC_FEATURE_OPT_LATEFOLD
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_SSA_EMIT
+#   define ARKCC_FEATURE_OPT_LATEFOLD 0
+# else
+#   define ARKCC_FEATURE_OPT_LATEFOLD 1
+# endif
+#endif
 /* ARKCC_FEATURE_OPT_POOLSHARE: -fopt-poolshare, S181 TU-wide literal pool
  * sharing.  One pass over the finished TU text merges every function's
  * literal pool into one shared pool at the end of the unit, one word per

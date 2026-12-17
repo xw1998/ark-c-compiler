@@ -26519,7 +26519,7 @@ static void ark_boolbr_function(AsmBuffer *b, int from)
 }
 #endif /* ARKCC_FEATURE_OPT_BOOLBR */
 
-#if ARKCC_FEATURE_OPT_REG16 || ARKCC_FEATURE_OPT_REG16B || ARKCC_FEATURE_OPT_CMPHOIST || ARKCC_FEATURE_OPT_EPIMERGE
+#if ARKCC_FEATURE_OPT_REG16 || ARKCC_FEATURE_OPT_REG16B || ARKCC_FEATURE_OPT_CMPHOIST || ARKCC_FEATURE_OPT_EPIMERGE || ARKCC_FEATURE_OPT_LATEFOLD
 /* ---------------------------------------------------------------------------
  * S185: 16-bit register forms and two-address logic rewrite (-fopt-reg16).
  *
@@ -27566,7 +27566,7 @@ static int rg_flags_dead_after(RFunc *f, int idx)
     return rc;
 }
 
-#endif /* ARKCC_FEATURE_OPT_REG16 || ARKCC_FEATURE_OPT_REG16B || ARKCC_FEATURE_OPT_CMPHOIST || ARKCC_FEATURE_OPT_EPIMERGE: shared analysis tools */
+#endif /* ARKCC_FEATURE_OPT_REG16 || ARKCC_FEATURE_OPT_REG16B || ARKCC_FEATURE_OPT_CMPHOIST || ARKCC_FEATURE_OPT_EPIMERGE || ARKCC_FEATURE_OPT_LATEFOLD: shared analysis tools */
 
 #if ARKCC_FEATURE_OPT_REG16
 
@@ -30133,6 +30133,1188 @@ static void ark_epimerge_function(AsmBuffer *b, int from)
     epi_free(&cur);
 }
 #endif /* ARKCC_FEATURE_OPT_EPIMERGE */
+
+#if ARKCC_FEATURE_OPT_LATEFOLD
+/* ---------------------------------------------------------------------------
+ * S189: late folding (-fopt-latefold).
+ *
+ * A self-contained text-layer pass over one function's finished assembly,
+ * running eight conservative rules in a fixed order A -> H:
+ *   A  LDRB+LDRH zero-extension merge (LDRB rS; UXTB rD -> LDRB rD);
+ *   B  dead register MOV deletion;
+ *   C  dead MOV copy propagation within one basic block;
+ *   D  ADD rD, sp, #0 -> MOV rD, sp;
+ *   E  zero-index load/store simplification (MOV #0 + [rB, rZ] / LSL chain);
+ *   F  constant folding into CMP / ADD / SUB / AND / ORR / BIC / EOR;
+ *   G  double-path safe CBZ/CBNZ re-scan (CMP rX,#0 + BEQ/BNE -> CBZ/CBNZ);
+ *   H  empty branch deletion (B .Lx directly followed by .Lx:).
+ * Untouched lines stay byte-identical; off by default; see docs/S189LATEFOLD.md.
+ * ------------------------------------------------------------------------- */
+typedef struct {
+    char **v;
+    int n;
+    int cap;
+} LfLines;
+
+static char *lf_dup(const char *s)
+{
+    size_t n = strlen(s) + 1;
+    char *p = (char *)malloc(n);
+    if (p) memcpy(p, s, n);
+    return p;
+}
+
+static int lf_push(LfLines *o, const char *s)
+{
+    if (o->n >= o->cap) {
+        int nc = o->cap ? o->cap * 2 : 128;
+        char **g = (char **)realloc(o->v, (size_t)nc * sizeof(char *));
+        if (!g) return 0;
+        o->v = g;
+        o->cap = nc;
+    }
+    o->v[o->n] = lf_dup(s);
+    if (!o->v[o->n]) return 0;
+    o->n++;
+    return 1;
+}
+
+static void lf_free(LfLines *o)
+{
+    int i;
+    for (i = 0; i < o->n; i++) free(o->v[i]);
+    free(o->v);
+    o->v = 0;
+    o->n = 0;
+    o->cap = 0;
+}
+
+static int lf_is_ins(const char *line, char *mn, int mnsz, char *ops, int opssz)
+{
+    char t[1024];
+    int len;
+    rg_trim_copy(line, t, sizeof t);
+    len = (int)strlen(t);
+    if (!len || t[0] == '.' || t[0] == '@' || t[0] == ';') return 0;
+    if (t[len-1] == ':') return 0;
+    if (!rg_head(t, mn, mnsz, ops, opssz)) return 0;
+    return mn[0] != 0;
+}
+
+static int lf_func_label(const char *line, char *name, int sz)
+{
+    char t[1024];
+    int n, i;
+    if (!line || (line[0] == ' ' || line[0] == '\t')) return 0;
+    rg_trim_copy(line, t, sizeof t);
+    n = (int)strlen(t);
+    if (n < 2 || t[n-1] != ':' || t[0] == '.') return 0;
+    t[n-1] = 0;
+    if (!(t[0] == '_' || (t[0] >= 'A' && t[0] <= 'Z') ||
+          (t[0] >= 'a' && t[0] <= 'z'))) return 0;
+    for (i = 1; t[i]; i++) {
+        char c = t[i];
+        if (!(c == '_' || c == '.' || (c >= 'A' && c <= 'Z') ||
+              (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))) return 0;
+    }
+    strncpy(name, t, (size_t)sz - 1);
+    name[sz-1] = 0;
+    return name[0] != 0;
+}
+
+static int lf_seg_stop(const char *line)
+{
+    if (!strncmp(line, ".section", 8)) return 1;
+    if (!strncmp(line, ".align", 6)) return 1;
+    return 0;
+}
+
+static void lf_emit_ins(const char *orig, const char *text, char *out, int sz)
+{
+    int ind = 0;
+    while (orig[ind] == ' ' || orig[ind] == '\t') ind++;
+    snprintf(out, (size_t)sz, "%.*s%s", ind, orig, text);
+}
+
+static char *lf_retext(const char *orig, const char *mn, const char *ops)
+{
+    char txt[512], out[640];
+    if (ops && ops[0]) snprintf(txt, sizeof txt, "%s %s", mn, ops);
+    else snprintf(txt, sizeof txt, "%s", mn);
+    lf_emit_ins(orig, txt, out, sizeof out);
+    return lf_dup(out);
+}
+
+static int lf_skip_line(const char *line)
+{
+    char t[1024];
+    int n;
+    rg_trim_copy(line, t, sizeof t);
+    n = (int)strlen(t);
+    if (!n) return 1;
+    if (t[0] == '@' || t[0] == ';') return 1;
+    if (t[0] == '.' && t[n-1] != ':') {
+        if (!strncmp(t, ".loc", 4) || !strncmp(t, ".cfi", 4) ||
+            !strncmp(t, ".file", 5)) return 1;
+    }
+    return 0;
+}
+
+static int lf_only_pseudo(LfLines *in, int l1, int l2)
+{
+    int i;
+    for (i = l1 + 1; i < l2; i++)
+        if (!lf_skip_line(in->v[i])) return 0;
+    return 1;
+}
+
+static int lf_parse_imm_u(const char *s, unsigned *out)
+{
+    char *end = 0;
+    unsigned long v;
+    if (!s || s[0] != '#') return 0;
+    s++;
+    if (*s == '-') {
+        v = strtoul(s + 1, &end, 0);
+        if (end == s + 1) return 0;
+        while (*end == ' ' || *end == '\t' || *end == '\r') end++;
+        if (*end) return 0;
+        *out = (unsigned)(0u - (unsigned)v);
+        return 1;
+    }
+    v = strtoul(s, &end, 0);
+    if (end == s) return 0;
+    while (*end == ' ' || *end == '\t' || *end == '\r') end++;
+    if (*end) return 0;
+    *out = (unsigned)v;
+    return 1;
+}
+
+static int lf_imm_ok_alu12(unsigned v)
+{
+    unsigned a, b, c;
+    if (v <= 255u) return 1;
+    return thumb_imm12_a(v, &a, &b, &c);
+}
+
+static int lf_imm_ok_add(unsigned v)
+{
+    /* ArkCC's assembler accepts only ADDW/SUBW 0..4095 for ADD/SUB #imm;
+     * modified-immediate values above 4095 are rejected (S189 §5). */
+    return v <= 4095u;
+}
+
+typedef struct {
+    RgLines L;
+    RFunc f;
+    char **pv;
+} LfFunc;
+
+static unsigned lf_retmask = 0xFu;
+
+static int lf_bracket_regs(const char *ops)
+{
+    int i = 0, depth = 0, mask = 0;
+    if (!ops) return 0;
+    while (ops[i]) {
+        if (ops[i] == '[') { depth++; i++; continue; }
+        if (ops[i] == ']') { if (depth > 0) depth--; i++; continue; }
+        if (depth > 0) {
+            char tok[32];
+            int j = 0, r;
+            if ((ops[i] >= 'a' && ops[i] <= 'z') ||
+                (ops[i] >= 'A' && ops[i] <= 'Z')) {
+                while ((ops[i] >= 'a' && ops[i] <= 'z') ||
+                       (ops[i] >= 'A' && ops[i] <= 'Z') ||
+                       (ops[i] >= '0' && ops[i] <= '9')) {
+                    if (j < 31) tok[j++] = ops[i];
+                    i++;
+                }
+                tok[j] = 0;
+                r = rg_rn(tok);
+                if (r >= 0) mask |= 1 << r;
+                continue;
+            }
+        }
+        i++;
+    }
+    return mask;
+}
+
+static int lf_prepare(LfLines *in, int a, int b, LfFunc *lf)
+{
+    int i, len = b - a;
+    memset(lf, 0, sizeof *lf);
+    lf->pv = (char **)calloc((size_t)(len + 1), sizeof(char *));
+    if (!lf->pv) return 0;
+    for (i = 0; i < len; i++) lf->pv[i] = in->v[a+i];
+    lf->L.v = lf->pv;
+    lf->L.n = len;
+    rg_analyse(&lf->L, &lf->f);
+    /* rg_rw drops the shifted index register of `[rB, rX, LSL #k]` forms
+     * (rg_memregs leaves `rX, LSL #k` unmatched); add every register inside
+     * a bracketed address operand to rd for loads/stores. */
+    for (i = 0; i < lf->f.n; i++) {
+        RgIns *ins = &lf->f.ins[i];
+        if (!strncmp(ins->mn, "LDR", 3) || !strncmp(ins->mn, "STR", 3) ||
+            !strncmp(ins->mn, "VLDR", 4) || !strncmp(ins->mn, "VSTR", 4))
+            ins->rd |= lf_bracket_regs(ins->ops);
+    }
+    /* rg_analyse's liveness leaves r0..r3 dead at function exit; a return
+     * value or tail-call argument prepared just before POP-pc / BX lr / B
+     * must stay live.  Recompute liveness with r0..r3 live out of every
+     * terminal block (no successors) and rewrite each instruction's
+     * la/lb masks. */
+    if (lf->f.nb > 0 && lf->f.ins) {
+        int nb = lf->f.nb;
+        int *use = (int *)calloc((size_t)(nb + 1), sizeof(int));
+        int *defs = (int *)calloc((size_t)(nb + 1), sizeof(int));
+        int *lin = (int *)calloc((size_t)(nb + 1), sizeof(int));
+        int *lout = (int *)calloc((size_t)(nb + 1), sizeof(int));
+        if (use && defs && lin && lout) {
+            int changed = 1;
+            for (i = 0; i < nb; i++) {
+                int a0 = lf->f.blks[i].a, b0 = lf->f.blks[i].b;
+                int u = 0, d = 0, p;
+                for (p = a0; p < b0; p++) {
+                    u |= lf->f.ins[p].rd & ~d;
+                    d |= lf->f.ins[p].wr;
+                }
+                use[i] = u;
+                defs[i] = d;
+            }
+            while (changed) {
+                changed = 0;
+                for (i = nb - 1; i >= 0; i--) {
+                    int out = 0, inb, s0;
+                    for (s0 = 0; s0 < lf->f.blks[i].ns; s0++)
+                        out |= lin[lf->f.blks[i].s[s0]];
+                    if (lf->f.blks[i].ns == 0) {
+                        int rm = lf_retmask;
+                        RgIns *last = &lf->f.ins[lf->f.blks[i].b - 1];
+                        if (!strcmp(last->mn, "B")) {
+                            char tgt[96];
+                            int lj, found = 0;
+                            rg_target_label(last->ops, tgt, sizeof tgt);
+                            for (lj = 0; lj < lf->f.nlab; lj++)
+                                if (!strcmp(lf->f.labs[lj].name, tgt)) {
+                                    found = 1;
+                                    break;
+                                }
+                            if (!found) rm = 0xF; /* tail call: args r0..r3 */
+                        } else if (!strcmp(last->mn, "BX") &&
+                                   !rg_ieq(last->ops, "lr")) {
+                            rm = 0xF;
+                        }
+                        out |= rm;
+                    }
+                    inb = use[i] | (out & ~defs[i]);
+                    if (out != lout[i] || inb != lin[i]) {
+                        lout[i] = out;
+                        lin[i] = inb;
+                        changed = 1;
+                    }
+                }
+            }
+            for (i = 0; i < nb; i++) {
+                int live = lout[i], p;
+                for (p = lf->f.blks[i].b - 1; p >= lf->f.blks[i].a; p--) {
+                    lf->f.ins[p].la = live;
+                    live = (live & ~lf->f.ins[p].wr) | lf->f.ins[p].rd;
+                    lf->f.ins[p].lb = live;
+                }
+            }
+        }
+        free(use);
+        free(defs);
+        free(lin);
+        free(lout);
+    }
+    return 1;
+}
+
+static void lf_done(LfFunc *lf)
+{
+    rg_func_free(&lf->f);
+    free(lf->pv);
+    lf->pv = 0;
+}
+
+static int lf_finish(LfLines *in, int a, int b, LfLines *out,
+                     char **rep, int *drop, int *changed)
+{
+    int len = b - a, i, any = 0;
+    for (i = 0; i < len; i++)
+        if (drop[i] || (rep && rep[i])) { any = 1; break; }
+    if (!any) {
+        for (i = a; i < b; i++)
+            if (!lf_push(out, in->v[i])) return -1;
+        return 0;
+    }
+    for (i = 0; i < len; i++) {
+        if (drop[i]) continue;
+        if (rep && rep[i]) {
+            if (!lf_push(out, rep[i])) return -1;
+        } else if (!lf_push(out, in->v[a+i])) return -1;
+    }
+    *changed = 1;
+    return 0;
+}
+
+static void lf_free_rep(char **rep, int len)
+{
+    int i;
+    if (!rep) return;
+    for (i = 0; i < len; i++) free(rep[i]);
+    free(rep);
+}
+
+/* ---------------- stage A: load + zero-extension merge ---------------- */
+
+static int lf_rewrite_A(LfLines *in, int a, int b, LfLines *out)
+{
+    LfFunc lf;
+    int len = b - a, j, rc = 0, changed = 0;
+    char **rep = 0;
+    int *drop = 0;
+    if (!lf_prepare(in, a, b, &lf)) return -1;
+    rep = (char **)calloc((size_t)(len + 1), sizeof(char *));
+    drop = (int *)calloc((size_t)(len + 1), sizeof(int));
+    if (!rep || !drop) { rc = -1; goto done; }
+    for (j = 0; j + 1 < lf.f.n; j++) {
+        RgIns *i1 = &lf.f.ins[j], *i2 = &lf.f.ins[j+1];
+        char o1[8][96], o2[8][96], newops[256];
+        int n1, n2, rS, rD, oldw, neww;
+        if (drop[i1->line] || drop[i2->line]) continue;
+        if (!((!strcmp(i1->mn, "LDRB") && !strcmp(i2->mn, "UXTB")) ||
+              (!strcmp(i1->mn, "LDRH") && !strcmp(i2->mn, "UXTH")))) continue;
+        if (!lf_only_pseudo(in, a + i1->line, a + i2->line)) continue;
+        n1 = rg_split_ops(i1->ops, o1, 8);
+        n2 = rg_split_ops(i2->ops, o2, 8);
+        if (n1 != 2 || n2 != 2) continue;
+        if (o1[1][0] != '[') continue;
+        rS = rg_reg_exact(o1[0]);
+        rD = rg_reg_exact(o2[0]);
+        if (rS < 0 || rD < 0) continue;
+        if (rg_reg_exact(o2[1]) != rS) continue;
+        if (rD == rS) {
+            drop[i2->line] = 1;
+            continue;
+        }
+        if (i2->la & (1 << rS)) continue;
+        snprintf(newops, sizeof newops, "%s, %s", o2[0], o1[1]);
+        oldw = rg_width(i1->mn, i1->ops) + rg_width(i2->mn, i2->ops);
+        neww = rg_width(i1->mn, newops);
+        if (oldw - neww <= 0) continue;
+        rep[i1->line] = lf_retext(in->v[a + i1->line], i1->mn, newops);
+        if (!rep[i1->line]) { rc = -1; goto done; }
+        drop[i2->line] = 1;
+    }
+    if (lf_finish(in, a, b, out, rep, drop, &changed) < 0) rc = -1;
+    else rc = changed;
+done:
+    lf_free_rep(rep, len);
+    free(drop);
+    lf_done(&lf);
+    return rc;
+}
+
+/* ---------------- stage B: dead register MOV deletion ---------------- */
+
+static int lf_rewrite_B(LfLines *in, int a, int b, LfLines *out)
+{
+    LfFunc lf;
+    int len = b - a, j, rc = 0, changed = 0;
+    char **rep = 0;
+    int *drop = 0;
+    if (!lf_prepare(in, a, b, &lf)) return -1;
+    rep = (char **)calloc((size_t)(len + 1), sizeof(char *));
+    drop = (int *)calloc((size_t)(len + 1), sizeof(int));
+    if (!rep || !drop) { rc = -1; goto done; }
+    for (j = 0; j < lf.f.n; j++) {
+        RgIns *o = &lf.f.ins[j];
+        char op[8][96];
+        int n, rd, rs;
+        if (strcmp(o->mn, "MOV") != 0) continue;
+        n = rg_split_ops(o->ops, op, 8);
+        if (n != 2) continue;
+        rd = rg_reg_exact(op[0]);
+        rs = rg_reg_exact(op[1]);
+        if (rd < 0 || rs < 0 || rd == rs) continue;
+        if (o->la & (1 << rd)) continue;
+        if (!rg_flags_dead_after(&lf.f, j)) continue;
+        drop[o->line] = 1;
+    }
+    if (lf_finish(in, a, b, out, rep, drop, &changed) < 0) rc = -1;
+    else rc = changed;
+done:
+    lf_free_rep(rep, len);
+    free(drop);
+    lf_done(&lf);
+    return rc;
+}
+
+/* ---------------- stage C: dead MOV copy propagation ---------------- */
+
+static int lf_c_pure_mn(const char *mn)
+{
+    static const char *const ok[] = {
+        "CMP", "CMN", "TST", "TEQ", "STR", "STRB", "STRH",
+        "ADD", "SUB", "AND", "ORR", "BIC", "EOR",
+        "LSL", "LSR", "ASR", "MOV", "MVN", "NEG",
+        "UXTB", "UXTH", "SXTB", "SXTH", "MUL",
+        "REV", "REV16", "REVSH", "RBIT", "CLZ",
+        "ADC", "SBC", "PUSH", "UDIV", "SDIV", 0
+    };
+    int i;
+    for (i = 0; ok[i]; i++) if (!strcmp(mn, ok[i])) return 1;
+    return 0;
+}
+
+static int lf_rewrite_C(LfLines *in, int a, int b, LfLines *out)
+{
+    LfFunc lf;
+    int len = b - a, j, rc = 0, changed = 0;
+    char **rep = 0;
+    int *drop = 0;
+    if (!lf_prepare(in, a, b, &lf)) return -1;
+    rep = (char **)calloc((size_t)(len + 1), sizeof(char *));
+    drop = (int *)calloc((size_t)(len + 1), sizeof(int));
+    if (!rep || !drop) { rc = -1; goto done; }
+    for (j = 0; j < lf.f.n; j++) {
+        RgIns *d = &lf.f.ins[j];
+        char op[8][96];
+        int n, rd, rs, bi, end, p, ok = 1, stopped = 0, nrew = 0;
+        int pline[64];
+        char *ptext[64];
+        if (drop[d->line] || rep[d->line]) continue;
+        if (strcmp(d->mn, "MOV") != 0) continue;
+        n = rg_split_ops(d->ops, op, 8);
+        if (n != 2) continue;
+        rd = rg_reg_exact(op[0]);
+        rs = rg_reg_exact(op[1]);
+        if (rd < 0 || rs < 0 || rd == rs) continue;
+        if (!rg_flags_dead_after(&lf.f, j)) continue;
+        bi = lf.f.posblk[j];
+        end = lf.f.blks[bi].b;
+        for (p = j + 1; p < end; p++) {
+            RgIns *o = &lf.f.ins[p];
+            int r_rd = (o->rd >> rd) & 1;
+            int w_rd = (o->wr >> rd) & 1;
+            int w_rs = (o->wr >> rs) & 1;
+            int k = rg_branch_kind(o->mn);
+            int call = !strcmp(o->mn, "BL") || !strcmp(o->mn, "BLX");
+            int popret = 0;
+            if (!strcmp(o->mn, "POP")) {
+                int bits = 0;
+                if (rg_reglist_bits(o->ops, &bits) && (bits & (1 << 15)))
+                    popret = 1;
+            }
+            if (drop[o->line] || rep[o->line]) { ok = 0; break; }
+            if (w_rd) {
+                if (r_rd) { ok = 0; break; }
+                stopped = 1;
+                break;
+            }
+            if (w_rs) {
+                if (r_rd) { ok = 0; break; }
+                if (o->la & (1 << rd)) { ok = 0; break; }
+                stopped = 1;
+                break;
+            }
+            if (r_rd) {
+                char newops[256];
+                if (k || call || !strncmp(o->mn, "IT", 2) ||
+                    rg_has_cond_suffix(o->mn) || !lf_c_pure_mn(o->mn) ||
+                    popret) { ok = 0; break; }
+                if (!strcmp(o->mn, "PUSH")) {
+                    int bits = 0;
+                    if (!rg_reglist_bits(o->ops, &bits) ||
+                        (bits & (1 << rs))) { ok = 0; break; }
+                }
+                if (nrew >= 64) { ok = 0; break; }
+                rg_replace_reg(o->ops, newops, sizeof newops, rd, rs);
+                if (rg_width(o->mn, newops) > rg_width(o->mn, o->ops)) {
+                    ok = 0;
+                    break;
+                }
+                pline[nrew] = o->line;
+                ptext[nrew] = lf_retext(in->v[a + o->line], o->mn, newops);
+                if (!ptext[nrew]) { ok = 0; break; }
+                nrew++;
+                continue;
+            }
+            if (k || call || !strncmp(o->mn, "IT", 2) ||
+                rg_has_cond_suffix(o->mn) || !strcmp(o->mn, "BX") || popret) {
+                if (o->la & (1 << rd)) { ok = 0; break; }
+                stopped = 1;
+                break;
+            }
+        }
+        if (ok && !stopped) {
+            if (end <= j + 1 || (lf.f.ins[end-1].la & (1 << rd))) ok = 0;
+        }
+        if (ok && nrew >= 1) {
+            int t;
+            drop[d->line] = 1;
+            for (t = 0; t < nrew; t++) rep[pline[t]] = ptext[t];
+        } else {
+            int t;
+            for (t = 0; t < nrew; t++) free(ptext[t]);
+        }
+    }
+    if (lf_finish(in, a, b, out, rep, drop, &changed) < 0) rc = -1;
+    else rc = changed;
+done:
+    lf_free_rep(rep, len);
+    free(drop);
+    lf_done(&lf);
+    return rc;
+}
+
+/* ---------------- stage D: ADD rD, sp, #0 -> MOV rD, sp ---------------- */
+
+static int lf_rewrite_D(LfLines *in, int a, int b, LfLines *out)
+{
+    LfFunc lf;
+    int len = b - a, j, rc = 0, changed = 0;
+    char **rep = 0;
+    int *drop = 0;
+    if (!lf_prepare(in, a, b, &lf)) return -1;
+    rep = (char **)calloc((size_t)(len + 1), sizeof(char *));
+    drop = (int *)calloc((size_t)(len + 1), sizeof(int));
+    if (!rep || !drop) { rc = -1; goto done; }
+    for (j = 0; j < lf.f.n; j++) {
+        RgIns *o = &lf.f.ins[j];
+        char op[8][96], newops[128];
+        int n, rd;
+        unsigned imm;
+        if (strcmp(o->mn, "ADD") != 0) continue;
+        n = rg_split_ops(o->ops, op, 8);
+        if (n != 3) continue;
+        rd = rg_reg_exact(op[0]);
+        if (rd < 0) continue;
+        if (rg_rn(op[1]) != 13) continue;
+        if (!lf_parse_imm_u(op[2], &imm) || imm != 0) continue;
+        /* Width: ADD rD, sp, #0 for rD != sp is the 4 B Thumb-2 form;
+         * MOV rD, sp is the 2 B high-register MOV T1.  The generic model
+         * does not know sp in MOV T1, so check the real widths here. */
+        if (!(2 < 4)) continue;
+        snprintf(newops, sizeof newops, "%s, sp", op[0]);
+        rep[o->line] = lf_retext(in->v[a + o->line], "MOV", newops);
+        if (!rep[o->line]) { rc = -1; goto done; }
+    }
+    if (lf_finish(in, a, b, out, rep, drop, &changed) < 0) rc = -1;
+    else rc = changed;
+done:
+    lf_free_rep(rep, len);
+    free(drop);
+    lf_done(&lf);
+    return rc;
+}
+
+/* ---------------- stage E: zero-index load/store simplification -------- */
+
+static int lf_mem_bi(const char *op, char *base_txt, int basesz,
+                     int *base, int *idx, int *has_lsl)
+{
+    char t[128], inner[128], parts[4][96];
+    int n, np, b, x;
+    rg_trim_copy(op, t, sizeof t);
+    n = (int)strlen(t);
+    if (n < 3 || t[0] != '[' || t[n-1] != ']') return 0;
+    memcpy(inner, t + 1, (size_t)(n - 2));
+    inner[n-2] = 0;
+    np = rg_split_ops(inner, parts, 4);
+    if (np != 2 && np != 3) return 0;
+    b = rg_rn(parts[0]);
+    if (b < 0 || b == 15) return 0;
+    x = rg_reg_exact(parts[1]);
+    if (x < 0) return 0;
+    *has_lsl = 0;
+    if (np == 3) {
+        char kind[32], num[32];
+        int k;
+        if (sscanf(parts[2], "%31s %31s", kind, num) == 2 &&
+            !strcmp(kind, "LSL") && num[0] == '#') {
+            k = rg_parse_imm(num);
+            if (k < 0 || k > 31) return 0;
+            *has_lsl = 1;
+        } else {
+            return 0;
+        }
+    }
+    *base = b;
+    *idx = x;
+    if (base_txt) {
+        strncpy(base_txt, parts[0], (size_t)basesz - 1);
+        base_txt[basesz-1] = 0;
+    }
+    return 1;
+}
+
+static int lf_mem_mn(const char *mn)
+{
+    return !strcmp(mn, "LDR") || !strcmp(mn, "STR") ||
+           !strcmp(mn, "LDRB") || !strcmp(mn, "STRB") ||
+           !strcmp(mn, "LDRH") || !strcmp(mn, "STRH");
+}
+
+static int lf_rewrite_E(LfLines *in, int a, int b, LfLines *out)
+{
+    LfFunc lf;
+    int len = b - a, j, rc = 0, changed = 0;
+    char **rep = 0;
+    int *drop = 0;
+    if (!lf_prepare(in, a, b, &lf)) return -1;
+    rep = (char **)calloc((size_t)(len + 1), sizeof(char *));
+    drop = (int *)calloc((size_t)(len + 1), sizeof(int));
+    if (!rep || !drop) { rc = -1; goto done; }
+    for (j = 0; j < lf.f.n; j++) {
+        RgIns *m = &lf.f.ins[j];
+        char op[8][96], newops[256], base_txt[32];
+        int n, rz, bi, end, p, matched = 0;
+        unsigned imm;
+        if (drop[m->line] || rep[m->line]) continue;
+        if (strcmp(m->mn, "MOV") != 0) continue;
+        n = rg_split_ops(m->ops, op, 8);
+        if (n != 2) continue;
+        rz = rg_reg_exact(op[0]);
+        if (rz < 0 || rz > 7) continue;
+        if (!lf_parse_imm_u(op[1], &imm) || imm != 0) continue;
+        if (!rg_flags_dead_after(&lf.f, j)) continue;
+        bi = lf.f.posblk[j];
+        end = lf.f.blks[bi].b;
+        /* E2: MOV #0 ; LSL rI, rZ, #k ; MEM rT, [rB, rI] */
+        if (j + 2 < end) {
+            RgIns *l = &lf.f.ins[j+1], *c = &lf.f.ins[j+2];
+            if (!drop[l->line] && !rep[l->line] &&
+                !drop[c->line] && !rep[c->line] &&
+                lf_only_pseudo(in, a + m->line, a + l->line) &&
+                lf_only_pseudo(in, a + l->line, a + c->line) &&
+                !strcmp(l->mn, "LSL")) {
+                char lo[8][96], co[8][96];
+                int ln = rg_split_ops(l->ops, lo, 8);
+                int cn = rg_split_ops(c->ops, co, 8);
+                int ri = -1, base = -1, idx = -1, lsl = 0, rT;
+                unsigned sh;
+                if (ln == 3 && cn == 2 && lf_mem_mn(c->mn) &&
+                    rg_reg_exact(lo[0]) == (ri = rg_reg_exact(lo[0])) &&
+                    ri >= 0 && rg_reg_exact(lo[1]) == rz &&
+                    lf_parse_imm_u(lo[2], &sh) && sh >= 1 && sh <= 31 &&
+                    rg_flags_dead_after(&lf.f, j+1) &&
+                    !(l->la & (1 << rz))) {
+                    rT = rg_reg_exact(co[0]);
+                    if (rT >= 0 && lf_mem_bi(co[1], base_txt, sizeof base_txt,
+                                             &base, &idx, &lsl) &&
+                        !lsl && idx == ri && base != rz && base != ri &&
+                        rT != rz &&
+                        !(c->la & (1 << ri))) {
+                        int oldw, neww;
+                        snprintf(newops, sizeof newops, "%s, [%s]", co[0], base_txt);
+                        oldw = rg_width(m->mn, m->ops) +
+                               rg_width(l->mn, l->ops) +
+                               rg_width(c->mn, c->ops);
+                        neww = rg_width(c->mn, newops);
+                        if (oldw - neww > 0) {
+                            rep[c->line] = lf_retext(in->v[a + c->line], c->mn, newops);
+                            if (!rep[c->line]) { rc = -1; goto done; }
+                            drop[m->line] = 1;
+                            drop[l->line] = 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        /* E1: first use of rZ is MEM rT, [rB, rZ] or [rB, rZ, LSL #k] */
+        for (p = j + 1; p < end && !matched; p++) {
+            RgIns *c = &lf.f.ins[p];
+            char co[8][96];
+            int cn, rT, base = -1, idx = -1, lsl = 0;
+            if (drop[c->line] || rep[c->line]) break;
+            if (((c->wr >> rz) & 1)) break;
+            if (rg_has_cond_suffix(c->mn) || rg_branch_kind(c->mn) ||
+                !strncmp(c->mn, "IT", 2)) break;
+            if (!rg_mentions_reg(c->ops, rz)) {
+                if (c->rd & (1 << rz)) break;
+                continue;
+            }
+            if (!lf_mem_mn(c->mn)) break;
+            cn = rg_split_ops(c->ops, co, 8);
+            if (cn != 2) break;
+            rT = rg_reg_exact(co[0]);
+            if (rT < 0) break;
+            if (!lf_mem_bi(co[1], base_txt, sizeof base_txt, &base, &idx, &lsl))
+                break;
+            if (idx != rz) break;
+            if (base == rz || rT == rz) break;
+            if (c->la & (1 << rz)) break;
+            snprintf(newops, sizeof newops, "%s, [%s]", co[0], base_txt);
+            {
+                int oldw = rg_width(m->mn, m->ops) + rg_width(c->mn, c->ops);
+                int neww = rg_width(c->mn, newops);
+                if (oldw - neww > 0) {
+                    rep[c->line] = lf_retext(in->v[a + c->line], c->mn, newops);
+                    if (!rep[c->line]) { rc = -1; goto done; }
+                    drop[m->line] = 1;
+                    matched = 1;
+                }
+            }
+            break;
+        }
+    }
+    if (lf_finish(in, a, b, out, rep, drop, &changed) < 0) rc = -1;
+    else rc = changed;
+done:
+    lf_free_rep(rep, len);
+    free(drop);
+    lf_done(&lf);
+    return rc;
+}
+
+/* ---------------- stage F: constant folding ---------------- */
+
+static int lf_rewrite_F(LfLines *in, int a, int b, LfLines *out)
+{
+    LfFunc lf;
+    int len = b - a, j, rc = 0, changed = 0;
+    char **rep = 0;
+    int *drop = 0;
+    if (!lf_prepare(in, a, b, &lf)) return -1;
+    rep = (char **)calloc((size_t)(len + 1), sizeof(char *));
+    drop = (int *)calloc((size_t)(len + 1), sizeof(int));
+    if (!rep || !drop) { rc = -1; goto done; }
+    for (j = 0; j < lf.f.n; j++) {
+        RgIns *d = &lf.f.ins[j];
+        char dop[8][96];
+        int dn, rz, bi, end, p;
+        unsigned imm;
+        const char *imm_txt;
+        if (drop[d->line] || rep[d->line]) continue;
+        if (strcmp(d->mn, "MOV") != 0 && strcmp(d->mn, "MOVW") != 0) continue;
+        dn = rg_split_ops(d->ops, dop, 8);
+        if (dn != 2) continue;
+        rz = rg_reg_exact(dop[0]);
+        if (rz < 0) continue;
+        if (dop[1][0] != '#') continue;
+        if (!lf_parse_imm_u(dop[1], &imm)) continue;
+        if (!rg_flags_dead_after(&lf.f, j)) continue;
+        imm_txt = dop[1];
+        bi = lf.f.posblk[j];
+        end = lf.f.blks[bi].b;
+        for (p = j + 1; p < end; p++) {
+            RgIns *c = &lf.f.ins[p];
+            char co[8][96], newops[256];
+            int cn, r_rz, w_rz, k, call, popret = 0;
+            if (drop[c->line] || rep[c->line]) break;
+            k = rg_branch_kind(c->mn);
+            call = !strcmp(c->mn, "BL") || !strcmp(c->mn, "BLX");
+            if (!strcmp(c->mn, "POP")) {
+                int bits = 0;
+                if (rg_reglist_bits(c->ops, &bits) && (bits & (1 << 15)))
+                    popret = 1;
+            }
+            if (!strcmp(c->mn, "BX")) popret = 1;
+            if (k || call || !strncmp(c->mn, "IT", 2) || popret ||
+                rg_has_cond_suffix(c->mn)) break;
+            w_rz = (c->wr >> rz) & 1;
+            r_rz = (c->rd >> rz) & 1;
+            if (w_rz) break;
+            if (!r_rz) {
+                if (rg_mentions_reg(c->ops, rz)) break;
+                continue;
+            }
+            cn = rg_split_ops(c->ops, co, 8);
+            /* F1: MOV rZ,#imm; CMP rZ,rX; BEQ/BNE label */
+            if (!strcmp(c->mn, "CMP") && cn == 2 &&
+                rg_reg_exact(co[0]) == rz &&
+                rg_reg_exact(co[1]) >= 0 && rg_reg_exact(co[1]) <= 7) {
+                int nx = p + 1;
+                if (nx < lf.f.n && !drop[lf.f.ins[nx].line] &&
+                    !rep[lf.f.ins[nx].line] &&
+                    (!strcmp(lf.f.ins[nx].mn, "BEQ") || !strcmp(lf.f.ins[nx].mn, "BNE")) &&
+                    lf_only_pseudo(in, a + c->line, a + lf.f.ins[nx].line)) {
+                    int oldw, neww;
+                    if (!lf_imm_ok_alu12(imm)) break;
+                    if (c->la & (1 << rz)) break;
+                    snprintf(newops, sizeof newops, "%s, %s", co[1], imm_txt);
+                    oldw = rg_width(d->mn, d->ops) + rg_width(c->mn, c->ops);
+                    neww = rg_width("CMP", newops);
+                    if (oldw - neww > 0) {
+                        rep[c->line] = lf_retext(in->v[a + c->line], "CMP", newops);
+                        if (!rep[c->line]) { rc = -1; goto done; }
+                        drop[d->line] = 1;
+                    }
+                }
+                break;
+            }
+            /* F2: MOV rZ,#imm; CMP rX,rZ */
+            if (!strcmp(c->mn, "CMP") && cn == 2 &&
+                rg_reg_exact(co[0]) >= 0 && rg_reg_exact(co[1]) == rz) {
+                int oldw, neww;
+                if (!lf_imm_ok_alu12(imm)) break;
+                if (c->la & (1 << rz)) break;
+                snprintf(newops, sizeof newops, "%s, %s", co[0], imm_txt);
+                oldw = rg_width(d->mn, d->ops) + rg_width(c->mn, c->ops);
+                neww = rg_width("CMP", newops);
+                if (oldw - neww > 0) {
+                    rep[c->line] = lf_retext(in->v[a + c->line], "CMP", newops);
+                    if (!rep[c->line]) { rc = -1; goto done; }
+                    drop[d->line] = 1;
+                }
+                break;
+            }
+            /* F3: ADD/SUB rD,rX,rZ */
+            if ((!strcmp(c->mn, "ADD") || !strcmp(c->mn, "SUB")) && cn == 3 &&
+                rg_reg_exact(co[0]) >= 0 && rg_reg_exact(co[1]) >= 0 &&
+                rg_reg_exact(co[2]) == rz) {
+                int oldw, neww;
+                if (!lf_imm_ok_add(imm)) break;
+                if (c->la & (1 << rz)) break;
+                snprintf(newops, sizeof newops, "%s, %s, %s",
+                         co[0], co[1], imm_txt);
+                oldw = rg_width(d->mn, d->ops) + rg_width(c->mn, c->ops);
+                neww = rg_width(c->mn, newops);
+                if (oldw - neww > 0) {
+                    rep[c->line] = lf_retext(in->v[a + c->line], c->mn, newops);
+                    if (!rep[c->line]) { rc = -1; goto done; }
+                    drop[d->line] = 1;
+                }
+                break;
+            }
+            /* F3 logic: AND/ORR/BIC/EOR rD, rZ */
+            if ((!strcmp(c->mn, "AND") || !strcmp(c->mn, "ORR") ||
+                 !strcmp(c->mn, "BIC") || !strcmp(c->mn, "EOR")) && cn == 2 &&
+                rg_reg_exact(co[0]) >= 0 && rg_reg_exact(co[1]) == rz) {
+                unsigned ia, ib, ic;
+                int oldw, neww;
+                if (!thumb_imm12_a(imm, &ia, &ib, &ic)) break;
+                if (c->la & (1 << rz)) break;
+                snprintf(newops, sizeof newops, "%s, %s, %s",
+                         co[0], co[0], imm_txt);
+                oldw = rg_width(d->mn, d->ops) + rg_width(c->mn, c->ops);
+                neww = rg_width(c->mn, newops);
+                if (oldw - neww > 0) {
+                    rep[c->line] = lf_retext(in->v[a + c->line], c->mn, newops);
+                    if (!rep[c->line]) { rc = -1; goto done; }
+                    drop[d->line] = 1;
+                }
+                break;
+            }
+            break;
+        }
+    }
+    if (lf_finish(in, a, b, out, rep, drop, &changed) < 0) rc = -1;
+    else rc = changed;
+done:
+    lf_free_rep(rep, len);
+    free(drop);
+    lf_done(&lf);
+    return rc;
+}
+
+/* ---------------- stage G: double-path safe CBZ/CBNZ ---------------- */
+
+static int lf_g_full_writer(const char *mn)
+{
+    if (!strcmp(mn, "CMP") || !strcmp(mn, "CMN") ||
+        !strcmp(mn, "TST") || !strcmp(mn, "TEQ")) return 1;
+    if (!strcmp(mn, "ADDS") || !strcmp(mn, "SUBS")) return 1;
+    return 0;
+}
+
+static int lf_g_known(const char *mn)
+{
+    static const char *const ok[] = {
+        "MOV", "MOVW", "MOVT", "MVN", "NEG",
+        "ADD", "SUB", "AND", "ORR", "BIC", "EOR",
+        "LSL", "LSR", "ASR", "MUL", "UDIV", "SDIV",
+        "UXTB", "UXTH", "SXTB", "SXTH",
+        "REV", "REV16", "REVSH", "RBIT", "CLZ",
+        "LDR", "LDRB", "LDRH", "LDRSB", "LDRSH", "VLDR",
+        "STR", "STRB", "STRH", "VSTR",
+        "PUSH", "POP", "DSB", "ISB", "DMB", "NOP",
+        "SEV", "WFE", "WFI", "YIELD", "CPSID", "CPSIE", 0
+    };
+    int i;
+    for (i = 0; ok[i]; i++) if (!strcmp(mn, ok[i])) return 1;
+    return 0;
+}
+
+static int lf_find_label(RFunc *f, const char *name)
+{
+    int j;
+    for (j = 0; j < f->nlab; j++)
+        if (!strcmp(f->labs[j].name, name)) return f->labs[j].pos;
+    return -1;
+}
+
+static int lf_g_path_safe(RFunc *f, int start)
+{
+    int n = f->n, ok = 1, used = 0, head = 0, tail = 0;
+    int *seen, *q;
+    if (start == n) return 1;
+    if (start < 0 || start > n) return 0;
+    seen = (int *)calloc((size_t)(n + 2), sizeof(int));
+    q = (int *)calloc((size_t)(n + 4), sizeof(int));
+    if (!seen || !q) { free(seen); free(q); return 0; }
+    seen[start] = 1;
+    q[tail++] = start;
+    while (head < tail && ok) {
+        int p = q[head++];
+        RgIns *o = &f->ins[p];
+        const char *mn = o->mn;
+        if (++used > 256) { ok = 0; break; }
+        if (lf_g_full_writer(mn)) continue;
+        if (!strcmp(mn, "BL")) continue;
+        if (!strcmp(mn, "BX")) {
+            char t[32];
+            rg_trim_copy(o->ops, t, sizeof t);
+            if (rg_ieq(t, "lr")) continue;
+            ok = 0;
+            break;
+        }
+        if (!strcmp(mn, "POP")) {
+            int bits = 0;
+            if (rg_reglist_bits(o->ops, &bits) && (bits & (1 << 15)))
+                continue;
+        }
+        if (!strncmp(mn, "IT", 2) || rg_has_cond_suffix(mn) ||
+            rg_reads_flags(mn)) { ok = 0; break; }
+        if (rg_writes_flags_def(mn, o->ops)) { ok = 0; break; }
+        {
+            int k = rg_branch_kind(mn);
+            if (k == 1) {
+                char tgt[96];
+                int t;
+                rg_target_label(o->ops, tgt, sizeof tgt);
+                t = lf_find_label(f, tgt);
+                if (t < 0 || t > n) { ok = 0; break; }
+                if (t < n && !seen[t]) { seen[t] = 1; q[tail++] = t; }
+                continue;
+            }
+            if (k == 2) {
+                char tgt[96];
+                int t;
+                if (strcmp(mn, "CBZ") != 0 && strcmp(mn, "CBNZ") != 0) {
+                    ok = 0;
+                    break;
+                }
+                rg_target_label(o->ops, tgt, sizeof tgt);
+                t = lf_find_label(f, tgt);
+                if (t < 0 || t > n) { ok = 0; break; }
+                if (t < n && !seen[t]) { seen[t] = 1; q[tail++] = t; }
+                if (p + 1 < n && !seen[p+1]) { seen[p+1] = 1; q[tail++] = p + 1; }
+                continue;
+            }
+            if (k == 3 || k == 4) { ok = 0; break; }
+            if (!lf_g_known(mn)) { ok = 0; break; }
+            if (p + 1 < n && !seen[p+1]) { seen[p+1] = 1; q[tail++] = p + 1; }
+        }
+    }
+    free(seen);
+    free(q);
+    return ok;
+}
+
+static int lf_is_literal_load(const RgIns *o)
+{
+    char op[8][96];
+    int n;
+    if (strncmp(o->mn, "LDR", 3) != 0) return 0;
+    n = rg_split_ops(o->ops, op, 8);
+    return n == 2 && op[1][0] == '.';
+}
+
+static int lf_rewrite_G(LfLines *in, int a, int b, LfLines *out)
+{
+    LfFunc lf;
+    int len = b - a, j, rc = 0, changed = 0;
+    char **rep = 0;
+    int *drop = 0;
+    if (!lf_prepare(in, a, b, &lf)) return -1;
+    rep = (char **)calloc((size_t)(len + 1), sizeof(char *));
+    drop = (int *)calloc((size_t)(len + 1), sizeof(int));
+    if (!rep || !drop) { rc = -1; goto done; }
+    for (j = 0; j + 1 < lf.f.n; j++) {
+        RgIns *i1 = &lf.f.ins[j], *i2 = &lf.f.ins[j+1];
+        char o1[8][96], o2[8][96], newops[256];
+        int n1, n2, rX, tgt, ninstr, idx, sz;
+        unsigned imm;
+        if (drop[i1->line] || drop[i2->line] ||
+            rep[i1->line] || rep[i2->line]) continue;
+        if (strcmp(i1->mn, "CMP") != 0) continue;
+        n1 = rg_split_ops(i1->ops, o1, 8);
+        if (n1 != 2) continue;
+        rX = rg_reg_exact(o1[0]);
+        if (rX < 0 || rX > 7) continue;
+        if (!lf_parse_imm_u(o1[1], &imm) || imm != 0) continue;
+        if (strcmp(i2->mn, "BEQ") != 0 && strcmp(i2->mn, "BNE") != 0) continue;
+        if (!lf_only_pseudo(in, a + i1->line, a + i2->line)) continue;
+        n2 = rg_split_ops(i2->ops, o2, 8);
+        if (n2 != 1 || o2[0][0] != '.') continue;
+        tgt = lf_find_label(&lf.f, o2[0]);
+        if (tgt < 0 || tgt > lf.f.n) continue;
+        if (tgt <= j + 1) continue;
+        ninstr = tgt - (j + 2);
+        if (ninstr < 1) continue;
+        sz = 0;
+        for (idx = j + 2; idx < tgt && idx < lf.f.n; idx++) {
+            sz += lf_is_literal_load(&lf.f.ins[idx]) ? 8 : 4;
+            if (sz > 64) break;
+        }
+        if (sz > 64) continue;
+        if (!lf_g_path_safe(&lf.f, j + 2)) continue;
+        if (!lf_g_path_safe(&lf.f, tgt)) continue;
+        snprintf(newops, sizeof newops, "%s, %s", o1[0], o2[0]);
+        rep[i2->line] = lf_retext(in->v[a + i2->line],
+                                  !strcmp(i2->mn, "BEQ") ? "CBZ" : "CBNZ",
+                                  newops);
+        if (!rep[i2->line]) { rc = -1; goto done; }
+        drop[i1->line] = 1;
+    }
+    if (lf_finish(in, a, b, out, rep, drop, &changed) < 0) rc = -1;
+    else rc = changed;
+done:
+    lf_free_rep(rep, len);
+    free(drop);
+    lf_done(&lf);
+    return rc;
+}
+
+/* ---------------- stage H: empty branch deletion ---------------- */
+
+static int lf_rewrite_H(LfLines *in, int a, int b, LfLines *out)
+{
+    int len = b - a, i, rc = 0, changed = 0;
+    char **rep = 0;
+    int *drop = (int *)calloc((size_t)(len + 1), sizeof(int));
+    if (!drop) return -1;
+    for (i = a; i < b; i++) {
+        char mn[24], ops[256];
+        if (drop[i - a]) continue;
+        if (!lf_is_ins(in->v[i], mn, sizeof mn, ops, sizeof ops)) continue;
+        if (strcmp(mn, "B") != 0) continue;
+        {
+            char o[8][96], lab[256], want[260], t[1024];
+            int n = rg_split_ops(ops, o, 8), j;
+            if (n != 1 || o[0][0] != '.') continue;
+            j = i + 1;
+            while (j < b && lf_skip_line(in->v[j])) j++;
+            if (j >= b) continue;
+            rg_trim_copy(in->v[j], t, sizeof t);
+            snprintf(lab, sizeof lab, "%s:", o[0]);
+            (void)want;
+            if (!strcmp(t, lab)) drop[i - a] = 1;
+        }
+    }
+    if (lf_finish(in, a, b, out, rep, drop, &changed) < 0) rc = -1;
+    else rc = changed;
+    free(drop);
+    return rc;
+}
+
+/* ---------------- stage driver ---------------- */
+
+typedef int (*LfRewrite)(LfLines *, int, int, LfLines *);
+
+static int lf_apply_stage(LfLines *in, LfLines *out, LfRewrite rw)
+{
+    int changed = 0, pos = 0;
+    while (pos < in->n) {
+        char fn[128];
+        if (lf_func_label(in->v[pos], fn, sizeof fn)) {
+            int b = pos + 1, r;
+            while (b < in->n && !lf_func_label(in->v[b], fn, sizeof fn) &&
+                   !lf_seg_stop(in->v[b])) b++;
+            r = rw(in, pos, b, out);
+            if (r < 0) return -1;
+            if (r > 0) changed = 1;
+            pos = b;
+        } else {
+            if (!lf_push(out, in->v[pos])) return -1;
+            pos++;
+        }
+    }
+    return changed;
+}
+
+static void ark_latefold_function(AsmBuffer *b, int from, unsigned retmask)
+{
+    LfLines cur, out;
+    int pos = from, cap = 128, changed = 0;
+    int last_nl = (b->len > from && b->buf[b->len - 1] == '\n');
+    int i;
+    lf_retmask = retmask;
+
+    cur.v = (char **)malloc((size_t)cap * sizeof(char *));
+    cur.n = 0;
+    cur.cap = cap;
+    if (!cur.v) return;
+    while (pos < b->len) {
+        int len = 0, k;
+        char *s;
+        while (pos + len < b->len && b->buf[pos + len] != '\n') len++;
+        if (cur.n >= cur.cap) {
+            char **grown = (char **)realloc(cur.v, (size_t)cur.cap * 2 * sizeof(char *));
+            if (!grown) { lf_free(&cur); return; }
+            cur.v = grown;
+            cur.cap *= 2;
+        }
+        s = (char *)malloc((size_t)len + 1);
+        if (!s) { lf_free(&cur); return; }
+        for (k = 0; k < len; k++) s[k] = b->buf[pos + k];
+        s[len] = 0;
+        cur.v[cur.n++] = s;
+        pos += len + 1;
+    }
+
+#define LF_RUN_STAGE(FN) do { \
+        int r; \
+        memset(&out, 0, sizeof out); \
+        r = lf_apply_stage(&cur, &out, FN); \
+        if (r >= 0) { \
+            changed |= r; \
+            lf_free(&cur); \
+            cur = out; \
+        } else { \
+            lf_free(&out); \
+        } \
+    } while (0)
+
+    LF_RUN_STAGE(lf_rewrite_A);
+    LF_RUN_STAGE(lf_rewrite_B);
+    LF_RUN_STAGE(lf_rewrite_C);
+    LF_RUN_STAGE(lf_rewrite_D);
+    LF_RUN_STAGE(lf_rewrite_E);
+    LF_RUN_STAGE(lf_rewrite_F);
+    LF_RUN_STAGE(lf_rewrite_G);
+    LF_RUN_STAGE(lf_rewrite_H);
+#undef LF_RUN_STAGE
+
+    if (changed) {
+        AsmBuffer nb;
+        int diff;
+        asmbuf_init(&nb);
+        for (i = 0; i < cur.n; i++) {
+            asmbuf_puts(&nb, cur.v[i]);
+            if (i + 1 < cur.n || last_nl) asmbuf_putc(&nb, '\n');
+        }
+        diff = (nb.len != b->len - from) ||
+               (nb.len && memcmp(nb.buf, b->buf + from, (size_t)nb.len) != 0);
+        if (diff) {
+            asmbuf_reserve(b, from + nb.len + 1);
+            if (from + nb.len + 1 <= b->cap) {
+                for (i = 0; i < nb.len; i++) b->buf[from + i] = nb.buf[i];
+                b->buf[from + nb.len] = 0;
+                b->len = from + nb.len;
+            }
+        }
+    }
+    lf_free(&cur);
+}
+#endif /* ARKCC_FEATURE_OPT_LATEFOLD */
 
 
 
@@ -36537,6 +37719,10 @@ arm_skip_text_opts:
 #if ARKCC_FEATURE_OPT_EPIMERGE
         if (g_config.enable_opt_epimerge && !fn_user_asm)
             ark_epimerge_function(&buf, fstart);
+#endif
+#if ARKCC_FEATURE_OPT_LATEFOLD
+        if (g_config.enable_opt_latefold && !fn_user_asm)
+            ark_latefold_function(&buf, fstart, ark_ret_mask(f->ret_type));
 #endif
 #if ARKCC_FEATURE_OPT_CBZ
         /* S180: a late pass (brclean, deadblk, coal2, keep, ...) may delete

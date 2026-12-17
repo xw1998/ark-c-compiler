@@ -905,6 +905,40 @@ S 4 / lepi 12 / OTHER 0。`tests/run_epimerge_tests.py` 33 项全过（OFF IS OF
 `MOV.W` 修改立即数的汇编器缺口、E 的宽 B 放宽、T 多调用/保存寄存器形态；另 `-fopt-reg16`
 在某些 R 夹具形态疑似误编译为既有欠账、需后续复核。
 
+### S189：收尾折叠——装载零扩展合并、死 MOV/拷贝传播、零索引简化、常量折叠、双路径安全 CBZ 再扫与空 B 删除（`-fopt-latefold`）——95 TU 代码字节 15,280 → 15,148 B（−132 B，−0.86%），指令 6,037 → 5,974，仍为 armcc 13,920 B 的 1.0882×（未超过；未达 200 B 门槛）
+
+S189 在 `src/backend/arm/backend_arm.c` 新增文本层 pass `ark_latefold_function`
+（`ark_epimerge_function` 之后、`ark_cbz_prune_function` 之前，用户内联汇编函数跳过），
+固定顺序 LF-A→LF-H：A 合并 `LDRB/LDRH + UXTB/UXTH`（30 站）；B 删死 `MOV rD,rS`
+（0 站）；C 死 MOV 拷贝传播（0 站）；D `ADD rD,sp,#0`→`MOV rD,sp`（2 站）；E1/E2
+零索引访存简化（各 2 站）；F 常量折叠 `MOV/MOVW #imm` 进 `CMP/ADD/SUB/AND/ORR/BIC/EOR`
+（8 站）；G 在收尾文本上再扫 `CMP rX,#0; BEQ/BNE` → `CBZ/CBNZ`，要求两条后继路径上
+标志在任何读标志指令前被整组写者覆盖（BFS ≤256 步、区域 ≤64 B；21 站）；H 删紧邻空
+`B`（0 站）。实现偏差如实记录：`lf_prepare` 在 `rg_analyse` 后按 CFG 重算活跃性
+（终端块按 `ark_ret_mask(f->ret_type)`；尾调用 `B` 目标非函数内标签、非 `lr` `BX`
+按 `0xF` r0..r3 活跃），保证返回/尾调用实参不被误删；`lf_bracket_regs` 把
+`[rB,rX,LSL #k]` 的移位索引寄存器并入读集（仅 latefold 局部，不改共享 OFF）；
+`lf_imm_ok_add` 收紧为 `v <= 4095`（汇编器只接受 ADDW/SUBW 0..4095，实现期 `rcc`
+的 `ADD r5,r4,#65536` 触发汇编错误发现；比冻结更严格，语料 F3 0 命中）；LF-D 以
+`2<4` 硬判定（等价）；LF-G 双路径 BFS 预算 256、区域 ≤64 B；`.Lcf_<from>_<n>` 编号
+随前函数缩小平移。新增 `ARKCC_FEATURE_OPT_LATEFOLD`（STM32_MIN/!SSA_EMIT 裁剪 0）、
+`-fopt-latefold`/`-fno-opt-latefold`、裁剪 `C3900U`、`test-latefold`；默认关。
+16 线程 95 TU 三臂（OFF 臂 = S188 ON：6,037 / 15,280 B / 244,119 文本）：`-fno-`
+逐字节同；ON **5,974 条 / 15,148 B / 243,181 文本（−132 B、−0.86%）**，7 单元代码
+下降（`dma_ex` 2,560→2,500、`cortex` 912→888、`flash_ex` 1,096→1,072、`dma`
+2,024→2,016、`rcc` 2,156→2,148、`rcc_ex` 1,044→1,040、`ll_utils` 924→920），
+11 单元文本变化，其余 84 单元文本与代码逐字节不变，0 增长、函数与标签集合不变；
+形态 A 30 / D 2 / E1 2 / E2 2 / F 8 / G 21 / B 0 / C 0 / H 0 / OTHER 0（与实现前模拟
+差异：B 36、C 8、H 3 实际 0 命中，具体逐站原因未追；F 8 比模拟 7 多 1；G 21 比模拟
+23 少 2）。`tests/run_latefold_tests.py` 全部通过（3 项显式 skip：LF-B 正例、LF-E2
+正例、LF-G 直接读标志负例无法由自然 C 触发，如实记录；13 组可执行夹具语义一致、
+裁剪 `C3900U`）。**−132 B 未达冻结的 200 B 门槛（差 68 B）**，按预注册仍
+**opt-in、默认关、不进推荐配置**，不放松正确性去凑门槛；15,148 / 13,920 =
+**1.0882×**（+1,228 B），**仍未超过 armcc**。见 `docs/S189LATEFOLD.md`。后续字节通道
+（未实现）：把 LF-B/LF-C/LF-H 的剩余候选逐一追查（本管线语料 0 命中，逐站原因未追）；
+F3 允许 ADD/SUB 修正立即数（需先补汇编器支持）；LF-G 放宽 64 B 区域上界并补目标路径
+直接读标志的负例；H 在标签规范化前的空 B 形态。
+
 ## 5. 板端欠账（`docs/BOARD_VALIDATION.md` §8，仍然成立）
 
 | 欠账 | 现状 |

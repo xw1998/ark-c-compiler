@@ -193,10 +193,182 @@ Config wiring (as S188): `ARKCC_FEATURE_OPT_LATEFOLD` (0 for
 Call site: in `codegen_arm` text pass chain after `ark_epimerge_function`
 (`g_config.enable_opt_latefold && !fn_user_asm`), before `ark_cbz_prune_function`.
 
-## 5. Measured results (to fill in after implementation; criteria in section 2 unchanged)
+## 5. Measured results (filled in after implementation; criteria in section 2 unchanged)
 
-(to be filled in)
+**Result**: the ON arm saves only **132 B** of total 95-TU code bytes over OFF
+(15,280 -> 15,148 B, -0.86%); instructions 6,037 -> 5,974 (-63), text 244,119 ->
+243,181 B (-938 B). **-132 B is below the frozen >=200 B bar (68 B short)**; under
+section 2.1 the switch still ships **opt-in, off by default**, and the criteria are
+not relaxed to chase the bar. 15,148 / 13,920 = **1.0882x** (+1,228 B), **armcc is
+still not beaten**. No unit grows code bytes, all 95 units compile (errs 0), the
+function set is unchanged (no function added/removed/renamed), the label set is
+unchanged (only `.Lcf_<from>_<n>` numbers shift with smaller preceding functions
+and `.Llit` pool labels reorder with pool sharing).
 
-## 6. Gates and regression (to fill in after implementation)
+### 5.1 Three arms (16 threads, 95 TUs; primary metric = `-c` object ARKOBJ2 bytes 8..12 LE u32 `code_len`)
 
-(to be filled in)
+| Arm | Instructions | Code bytes | Text bytes |
+|---|---:|---:|---:|
+| OFF (S188 ON: `-fopt-poolshare -fopt-litnarrow -fopt-lowtmp -fopt-boolbr -fopt-reg16 -fopt-reg16b -fopt-cmphoist -fopt-epimerge`) | 6,037 | 15,280 | 244,119 |
+| ON (OFF + `-fopt-latefold`) | 5,974 | 15,148 | 243,181 |
+| NF (OFF + `-fno-opt-latefold`) | 6,037 | 15,280 | 244,119 |
+
+OFF and NF are byte-identical per unit in both `-c` code bytes and `-S` text
+(OFF IS OFF); with no flag the OFF arm is the default and existing pins hold.
+
+### 5.2 Per-unit code bytes (7 units changed, -132 B total; other 88 units unchanged)
+
+| Unit | OFF | ON | Delta |
+|---|---:|---:|---:|
+| `stm32f4xx_hal_cortex.c` | 912 | 888 | -24 |
+| `stm32f4xx_hal_dma.c` | 2,024 | 2,016 | -8 |
+| `stm32f4xx_hal_dma_ex.c` | 2,560 | 2,500 | -60 |
+| `stm32f4xx_hal_flash_ex.c` | 1,096 | 1,072 | -24 |
+| `stm32f4xx_hal_rcc.c` | 2,156 | 2,148 | -8 |
+| `stm32f4xx_hal_rcc_ex.c` | 1,044 | 1,040 | -4 |
+| `stm32f4xx_ll_utils.c` | 924 | 920 | -4 |
+| **Total** | **15,280** | **15,148** | **-132** |
+
+### 5.3 Per-unit text (`-S` text bytes; 11 units changed)
+
+| Unit | OFF | ON | Delta |
+|---|---:|---:|---:|
+| `gpio.c` | 1,079 | 1,075 | -4 |
+| `main.c` | 2,284 | 2,280 | -4 |
+| `system_stm32f4xx.c` | 3,152 | 3,136 | -16 |
+| `stm32f4xx_hal_cortex.c` | 14,787 | 14,595 | -192 |
+| `stm32f4xx_hal_dma.c` | 28,873 | 28,816 | -57 |
+| `stm32f4xx_hal_dma_ex.c` | 47,783 | 47,400 | -383 |
+| `stm32f4xx_hal_flash.c` | 13,876 | 13,860 | -16 |
+| `stm32f4xx_hal_flash_ex.c` | 15,195 | 15,019 | -176 |
+| `stm32f4xx_hal_rcc.c` | 28,375 | 28,316 | -59 |
+| `stm32f4xx_hal_rcc_ex.c` | 13,733 | 13,717 | -16 |
+| `stm32f4xx_ll_utils.c` | 13,406 | 13,391 | -15 |
+| **Total** | **244,119** | **243,181** | **-938** |
+
+`gpio.c`/`main.c` rewrite one 4 B ADD to a 2 B MOV inside a 4-byte-aligned function;
+`system_stm32f4xx.c`/`stm32f4xx_hal_flash.c` shrink in text but keep aligned code
+bytes; the other 84 units are byte-identical in text and code.
+
+### 5.4 Rule shape (normalised function diff: `.Lcf_<from>_<n>` -> `.Lcf_x_<n>`, `.Llit_*` normalised; `OTHER=0`)
+
+| Unit | Hits |
+|---|---|
+| `gpio.c` | D 1 |
+| `main.c` | D 1 |
+| `system_stm32f4xx.c` | A 1 |
+| `stm32f4xx_hal_cortex.c` | A 12 |
+| `stm32f4xx_hal_dma.c` | A 1, F 4, G 1 |
+| `stm32f4xx_hal_dma_ex.c` | E1 2, E2 2, F 3, G 19 |
+| `stm32f4xx_hal_flash.c` | A 1 |
+| `stm32f4xx_hal_flash_ex.c` | A 11 |
+| `stm32f4xx_hal_rcc.c` | A 3, G 1 |
+| `stm32f4xx_hal_rcc_ex.c` | A 1 |
+| `stm32f4xx_ll_utils.c` | F 1 |
+
+Totals: **A 30, D 2, E1 2, E2 2, F 8, G 21; B/C/H 0**; untouched lines stay
+byte-identical. Differences from the section 3 simulation are reported as observed:
+LF-B 36 simulated sites, LF-C 8 and LF-H 3 ended up with **0 hits** in the final
+ON/OFF diff (in this pipeline those candidates were already rewritten by earlier
+passes or earlier S189 stages / no longer meet the frozen criteria); LF-A 30, LF-D 2,
+LF-E1 2, LF-E2 2 match the simulation; LF-F 8 (one more than the simulated 7: two
+3->1 forms in `dma_ex` count F+G, one `MOV r5,#0` deletion, `dma` 4, `ll_utils` 1);
+LF-G 21 (two fewer than the simulated 23: LF-F folded or deleted some candidates
+first). Per-site details are asserted by `SHAPE_PINS` and the classifier in
+`tests/run_latefold_tests.py`.
+
+### 5.5 Implementation deviations and decisions (no semantic relaxation)
+
+- **Liveness recomputation (more conservative)**: `rg_analyse` treats r0..r3 as dead
+  at function exit; after `rg_analyse`, `lf_prepare` recomputes each instruction's
+  `la/lb` over the CFG, marking terminal blocks with no successors live by
+  `ark_ret_mask(f->ret_type)` (the call site passes the return-type mask into
+  `ark_latefold_function(&buf, fstart, ark_ret_mask(f->ret_type))`); a trailing `B`
+  whose target is not a function-local label (tail call) or a non-`lr` `BX` marks
+  `0xF` (r0..r3 arguments) live. Return values and tail-call arguments can never be
+  deleted by LF-B/LF-C.
+- **Shifted index register**: shared `rg_rw` misses the rX of `[rB, rX, LSL #k]`;
+  `lf_prepare` ORs every register inside a bracketed address into the instruction's
+  `rd` via `lf_bracket_regs` before recomputing liveness. Local to latefold; shared
+  analysis tools' existing OFF behaviour is unchanged.
+- **LF-D**: implemented as the hard check `if (!(2 < 4)) continue;` (`ADD rD, sp, #0`
+  is 4 B, `MOV rD, sp` is 2 B), equivalent to section 2's
+  `rg_width(new) < rg_width(old)`; rewrites to `MOV rD, sp`; `gpio.c`/`main.c` one
+  site each.
+- **LF-B/LF-C**: LF-B deletes only an exact `MOV` with two register operands,
+  rD != rS, rD not in the instruction's `o->la`, and `rg_flags_dead_after`; LF-C only
+  rewrites pure-read operands without increasing `rg_width`; 0 corpus hits (semantics
+  covered by the negative fixtures).
+- **LF-E**: E1's first use is `MEM rT,[rB,rZ]` or `[rB,rZ,LSL #k]` with rZ dead after
+  the access; E2 is the three lines `MOV rZ,#0; LSL rI,rZ,#k; MEM rT,[rB,rI]`; corpus
+  hits E1 2 and E2 2 (both in `dma_ex`).
+- **LF-F immediate tightening**: `lf_imm_ok_add` is `return v <= 4095u;` - ArkCC's
+  assembler accepts only ADDW/SUBW 0..4095 for `ADD/SUB #imm`, and modified immediates
+  above 4095 are rejected (found during implementation when `stm32f4xx_hal_rcc.c`
+  emitted `ADD r5, r4, #65536` and the assembler refused it); stricter than section
+  2's "`thumb_imm12_a` or 0..4095"; corpus F3 0 hits (that site is rejected).
+- **LF-G**: dual-path BFS (`lf_g_path_safe`) with a 256-step budget and a conservative
+  <=64 B region bound (4 B per instruction, 8 B per literal load); a full flag writer
+  (`CMP/CMN/TST/TEQ/ADDS/SUBS`) ends a path, `BL`/`BX lr`/`POP` with pc end a path as
+  flags dead; flag readers, partial writers, `IT`, conditional suffixes, unknown
+  instructions or non-CBZ/CBNZ conditional branches reject.
+- **Labels and pools**: `.Lcf_<from>_<n>` numbers shift when earlier functions shrink;
+  the test normalises to `.Lcf_x_\1` and also checks the label set; `.Llit_*` is
+  normalised to `.Llit_x` and the ON pool word set must be a subset of OFF.
+- **Call site**: `codegen_arm`, after `ark_epimerge_function` and before
+  `ark_cbz_prune_function` (`!fn_user_asm` and `g_config.enable_opt_latefold`).
+
+### 5.6 Fixtures (`tests/run_latefold_tests.py`, Unicorn-executable: return value, 512 B SRAM snapshot, sp identical)
+
+Pins/shape use `BASE_ARGS` (S188 ON). Under the full pipeline some shapes would be
+rewritten by earlier passes, so a few fixtures use minimal flags or disable
+`-fopt-cbz`:
+- LF-A pos/neg (`BASE_ARGS`): `u32 fa(volatile u8*)` `LDRB r1,[r0,#0]; UXTB r0,r1`
+  -> `LDRB r0,[r0,#0]` (code 80 -> 76 B); neg `i32 fa(volatile s8*)` /
+  `i32 fb(volatile s16*)` keep `LDRB+SXTB` / `LDRSH+SXTH` byte-identical;
+- LF-D pos/neg (`BASE_ARGS`): `ADD r0, sp, #0` -> `MOV r0, sp` (code 84 -> 80 B);
+  neg rewrites that ADD but keeps `ADD r1, r0, #4`;
+- LF-E1/F3 pos (minimal flags `[]`): `MOV r7,#0; ADD r5,r8,r7` -> `ADD r5,r8,#0` (F3)
+  + `MOV r7,#0; LDR r0,[r8,r7]` -> `LDR r0,[r8]` (E1) (code 130 -> 122 B);
+- LF-F1 pos + G >64 B region neg (`BASE_ARGS`): `MOV r1,#0; CMP r1,r0` -> `CMP r0,#0`
+  (keeps BNE, no CBZ); LF-F2 pos: `MOV r1,#2; CMP r1,r2` -> `CMP r2,#2`; LF-F neg:
+  `y==5000/32704/4095` keep `MOVW+CMP` byte-identical;
+- LF-G pos/neg (`BASE_ARGS + -fno-opt-cbz`, otherwise both arms are already fused to
+  CBNZ by `ark_cbz_prune_function`): `CMP r0,#0; BNE` -> `CBNZ r0`; with a >64 B else
+  body `CMP+BNE` stays byte-identical;
+- LF-C pos (minimal flags `[]`): 7-argument function `MOV r8,r5; LSL r7,r8,#2;
+  MOV r0,r8` -> `LSL r7,r5,#2; MOV r0,r5`; LF-B neg (`BASE_ARGS`): `MOV r0,r1; BX lr`
+  kept (rD is the live-out return value);
+- LF-H pos/neg (minimal flags `[]`): `B .L_main_2` adjacent to `.L_main_2:` deleted;
+  `B .L_fh_1` with `.L_fh_0:` in between kept;
+- explicit skips (3, reported as not naturally triggerable): LF-B positive (natural C
+  emits no dead `MOV rD,rS`; tried `-fno-opt-dce`/`-fno-opt-copyprop` etc.), LF-E2
+  positive (natural C never produced the three lines `MOV rZ,#0; LSL rI,rZ,#k;
+  MEM [rB,rI]`), LF-G direct-flag-read negative (natural C overwrites flags with CMP
+  first; the >64 B region negative is covered above); LF-C negative, LF-E1 negative
+  and LF-A source-still-live negative were not constructible from natural C; rules
+  are fully checked and verified by the corpus diff.
+
+## 6. Gates and regression
+
+- `tests/run_latefold_tests.py ./arkcc.exe` (`make test-latefold`): **48 checks pass +
+  3 explicit skips** (listed above); covers the 95-TU three-arm pins, per-unit
+  code/text pins, OFF IS OFF, function set, normalised label set, shape classifier
+  with `OTHER=0`, 13 executable fixtures, and the trimmed build
+  (`-DARKCC_FEATURE_OPT_LATEFOLD=0`: `-fopt-latefold` rejected by name with `C3900U`,
+  `-fno-opt-latefold` still accepted, no-flag `-S` text byte-identical to the full
+  build).
+- Full `make OS=Windows_NT ... -j8 test`: every earlier target passed (the only
+  pre-existing FAIL is the `selftest` negative case, not introduced here); under `-j8`
+  `test-poolreload` aborted with `OSError: [WinError 1455]` because the system paging
+  file ran out (memory pressure, not a compile/test failure). The remaining 9 targets
+  (`test-poolreload test-litnarrow test-lowtmp test-boolbr test-reg16 test-reg16b
+  test-cmphoist test-epimerge test-latefold`) were then rerun serially and **all pass,
+  `MAKE_EXIT=0`** (including `test-latefold` 48 pass + 3 skips).
+- The 11 user WIP test files and untracked files are untouched; S189 only adds/edits
+  `src/backend/arm/backend_arm.c`, `include/arkcc_config.h`, `include/config.h`,
+  `src/config.c`, `src/main.c`, `Makefile`, `tests/run_latefold_tests.py`,
+  `docs/S189LATEFOLD.md`/`.en.md`, `docs/PHICOAL.md`/`.en.md`, `docs/DEBT.md`.
+- **Restated**: -132 B < 200 B bar; shipped opt-in and off by default under the
+  pre-registration, without relaxing correctness to chase the bar; 15,148 B / armcc
+  13,920 B = 1.0882x, **armcc still not beaten**.

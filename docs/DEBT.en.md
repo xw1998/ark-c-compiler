@@ -1107,6 +1107,48 @@ sites), the assembler gap for `MOV.W` modified immediates, wide-B relaxation in 
 multi-call/saved-register shapes; also `-fopt-reg16` is suspected of miscompiling some R
 fixture shapes as pre-existing debt to re-verify later.
 
+### S189: late folding - load zero-extension merge, dead MOV/copy propagation, zero-index simplification, constant folding, dual-path-safe CBZ rescan and empty-B deletion (`-fopt-latefold`) - 95-TU code bytes 15,280 -> 15,148 B (-132 B, -0.86%), instructions 6,037 -> 5,974, still 1.0882x armcc's 13,920 B (not beaten; below the 200 B bar)
+
+S189 adds a text-level pass `ark_latefold_function` in `src/backend/arm/backend_arm.c`
+(after `ark_epimerge_function`, before `ark_cbz_prune_function`, user inline-asm functions
+skipped), fixed order LF-A -> LF-H: A merges `LDRB/LDRH + UXTB/UXTH` (30 sites); B
+deletes dead `MOV rD,rS` (0); C dead-MOV copy propagation (0); D `ADD rD,sp,#0` ->
+`MOV rD,sp` (2); E1/E2 zero-index access simplification (2 each); F constant folding of
+`MOV/MOVW #imm` into `CMP/ADD/SUB/AND/ORR/BIC/EOR` (8); G rescans `CMP rX,#0; BEQ/BNE`
+-> `CBZ/CBNZ` on the final text requiring flags overwritten by a full writer before any
+flag read on both successor paths (BFS <=256 steps, region <=64 B; 21 sites); H deletes
+an empty `B` directly before its label (0). Deviations recorded: `lf_prepare` recomputes
+liveness over the CFG after `rg_analyse` (terminal blocks live by
+`ark_ret_mask(f->ret_type)`; tail-call `B` to a non-local label and non-`lr` `BX` mark
+`0xF` r0..r3 live) so returns/tail-call arguments are never deleted; `lf_bracket_regs`
+adds shifted index registers of `[rB,rX,LSL #k]` to the read set (local to latefold,
+shared OFF unchanged); `lf_imm_ok_add` is tightened to `v <= 4095` (the assembler only
+accepts ADDW/SUBW 0..4095; `ADD r5,r4,#65536` in `rcc` failed assembly during
+implementation; stricter than frozen, corpus F3 0 hits); LF-D uses the hard `2<4` width
+check (equivalent); LF-G dual-path BFS budget 256, region <=64 B; `.Lcf_<from>_<n>`
+numbers shift with smaller preceding functions. Adds `ARKCC_FEATURE_OPT_LATEFOLD`
+(trimmed 0 for STM32_MIN/!SSA_EMIT), `-fopt-latefold`/`-fno-opt-latefold`, trimmed
+`C3900U`, `test-latefold`; default off. 16-thread 95-TU three arms (OFF arm = S188 ON:
+6,037 / 15,280 B / 244,119 text): `-fno-` byte-identical; ON **5,974 insns / 15,148 B /
+243,181 text (-132 B, -0.86%)**, 7 units drop code bytes (`dma_ex` 2,560 -> 2,500,
+`cortex` 912 -> 888, `flash_ex` 1,096 -> 1,072, `dma` 2,024 -> 2,016, `rcc` 2,156 ->
+2,148, `rcc_ex` 1,044 -> 1,040, `ll_utils` 924 -> 920), 11 units change text, the other
+84 units byte-identical in text and code, 0 growth, function/label sets unchanged; shape
+A 30 / D 2 / E1 2 / E2 2 / F 8 / G 21 / B 0 / C 0 / H 0 / OTHER 0 (simulation
+differences: B 36, C 8, H 3 got 0 actual hits, per-site reason not investigated; F 8 is
+one more than simulated 7; G 21 is two fewer than simulated 23).
+`tests/run_latefold_tests.py` all pass (3 explicit skips: LF-B positive, LF-E2 positive,
+LF-G direct-flag-read negative are not naturally triggerable from C; 13 executable
+fixtures semantically identical, trimmed `C3900U`). **-132 B misses the frozen 200 B bar
+(68 B short)**, so per pre-registration it stays **opt-in, off by default, not in the
+recommended list**, without relaxing correctness to chase the bar; 15,148 / 13,920 =
+**1.0882x** (+1,228 B) - **armcc still not beaten**. See `docs/S189LATEFOLD.en.md`.
+Future byte channels (not implemented): chase each remaining LF-B/LF-C/LF-H candidate
+(0 corpus hits in this pipeline, per-site reason not investigated); allow modified
+immediates for F3 ADD/SUB (needs assembler support first); relax the LF-G 64 B region
+bound and add a negative fixture where the target path directly reads flags; H empty-B
+shapes before label normalisation.
+
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |

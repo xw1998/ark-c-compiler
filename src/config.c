@@ -112,6 +112,7 @@ void config_init(void) {
     g_config.enable_opt_reg16b = 0;
     g_config.enable_opt_cmphoist = 0;
     g_config.enable_opt_epimerge = 0;
+    g_config.enable_opt_latefold = 0;
     g_config.enable_opt_spill    = 0;
     g_config.enable_opt_ldhoist  = 0;
     g_config.enable_opt_stackframe = 0;
@@ -626,6 +627,8 @@ void config_apply_args(int argc, char **argv) {
                 g_config.enable_opt_cmphoist            = enable;
             else if (ark_streq(name, "opt-epimerge") || ark_streq(name, "epimerge"))
                 g_config.enable_opt_epimerge            = enable;
+            else if (ark_streq(name, "opt-latefold") || ark_streq(name, "latefold"))
+                g_config.enable_opt_latefold            = enable;
             else if (ark_streq(name, "opt-spill") || ark_streq(name, "spill"))
                 g_config.enable_opt_spill               = enable;
             else if (ark_streq(name, "opt-ldhoist") || ark_streq(name, "ldhoist"))
@@ -799,6 +802,7 @@ void config_print(void) {
     ark_log("  opt_reg16b=%d\n", g_config.enable_opt_reg16b);
     ark_log("  opt_cmphoist=%d\n", g_config.enable_opt_cmphoist);
     ark_log("  opt_epimerge=%d\n", g_config.enable_opt_epimerge);
+    ark_log("  opt_latefold=%d\n", g_config.enable_opt_latefold);
     ark_log("  dce_cfg=%d reloc_data=%d reg_top=%d rt_lazy=%d asm_extra=%d\n",
             g_config.enable_dce_cfg, g_config.enable_reloc_data,
             g_config.enable_reg_top, g_config.enable_rt_lazy,
