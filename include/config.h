@@ -61,6 +61,7 @@ typedef struct {
     int enable_opt_reg16;           /* -fopt-reg16: 16 位寄存器形态与三操作数逻辑二地址改写（S185） */
     int enable_opt_reg16b;          /* -fopt-reg16b: 三操作数二地址扩展与单比特分支融合（S186） */
     int enable_opt_cmphoist;        /* -fopt-cmphoist: 宽比较立即数提升与比较链偏移归一化（S187） */
+    int enable_opt_epimerge;        /* -fopt-epimerge: 尾声合并/尾调用折叠/零比较折叠/自复制删除（S188） */
     int enable_opt_spill;           /* -fopt-spill: 删跨块的栈往返（各臂 PUSH、汇合点 POP 的同一寄存器） */
     int enable_opt_ldhoist;         /* -fopt-ldhoist: 同一地址的重复装载提升到专用寄存器（S12-1） */
     int enable_opt_stackframe;      /* -fopt-stackframe: 删帧基址 MOV r6,sp/MOV sp,r6，改走 sp（S13） */

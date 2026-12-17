@@ -869,6 +869,42 @@ pin、逐行形态、正/负例夹具语义一致、裁剪 `C3900U`）。−232 
 按预注册仍 **opt-in、默认关**；15,588 / 13,920 = **1.1198×**（+1,668 B），**仍未超过 armcc**。
 见 `docs/S187CMPHOIST.md`。
 
+### S188：尾声合并、尾调用折叠、零比较折叠与自复制删除（`-fopt-epimerge`）——95 TU 代码字节 15,588 → 15,280 B（−308 B，−1.98%），指令 6,097 → 6,037，仍为 armcc 13,920 B 的 1.0977×（未超过）
+
+S188 在 `src/backend/arm/backend_arm.c` 新增文本层 pass `ark_epimerge_function`
+（`ark_cmphoist_function` 之后、`ark_cbz_prune_function` 之前，用户内联汇编函数跳过），
+固定顺序 E→T→R→S：E 把同函数内 ≥2 个寄存器表与尾部形态相同的 `POP {...,pc}` 返回点
+（尾宽 ≥4 B 的站点）合并为最后返回点处的共享尾声 `.Lepi_<fn>:` + `B .Lepi_<fn>`
+（46 站改写，其余 12 个函数插入 `.Lepi_` 标签）；T 把单 `BL` wrapper
+`PUSH {...,lr}; [纯 r0..r3 setup]; BL t; POP {...,pc}` 折叠为删 PUSH/POP、`BL`→`B`
+（8 个；wrapper 符号与 target 函数均保留，函数集合不变）；R 把 4 B 宽
+`SUB/ADD rD,rA,rB; CMP rD,#0; BEQ/BNE` 改为 `SUBS/ADDS ...; BEQ/BNE`（删 2 B CMP，
+要求分支后两条后继路径在任何读标志指令前必遇 `CMP/CMN/TST/TEQ/ADDS/SUBS` 或返回，
+19 站）；S 删除 `MOV rD,rD`（4 站）。偏差如实记录：R 实际 19 站（模拟 39 站），u21
+`HAL_DMAEx_MultiBufferStart_IT` 另 20 个低寄存器 `SUB r7,r4,r6` 被汇编器编为 16 位
+`SUBS`（`rg_width==2`），按冻结判据“`rg_width` 必须为 4”拒收、未放宽；实测 −308 B
+比模拟 −272 B 多省 36 B、指令 6,037 比模拟 6,017 多 20 条（少命中 20 站 +20 条/40 B，
+后续文本 pass 重优化、`.Lcf` 重编号、`.Llit` 重排/池共享使文本与字节更小）；E/T/S
+站数与模拟一致；文本在个别单元变长（`exti` +68、`pwr_ex` +83 等，`B .Lepi_<fn>` 与标签
+行文本更长，代码仍不增长）；负例中 E 尾部宽 2 B 站点（`w2dr`）、R 低寄存器 16 位 SUB +
+`BGE`（`nlt`）、T 两调用/store/含标签（`wrap2`/`wrap_save`/`wrap_lab`）已用夹具覆盖，
+E 寄存器表不同/尾部混合/`BX`/`IT`、R 分支后先读标志未自然产出，规则完整校验、如实记录。
+新增 `ARKCC_FEATURE_OPT_EPIMERGE`（STM32_MIN/!SSA_EMIT 裁剪 0）、`-fopt-epimerge`/
+`-fno-opt-epimerge`、裁剪 `C3900U`、`test-epimerge`；默认关。16 线程 95 TU 三臂
+（OFF 臂 = S187 ON：6,097 / 15,588 B / 245,925 文本）：`-fno-` 逐字节同；ON
+**6,037 条 / 15,280 B / 244,119 文本（−308 B、−1.98%）**，11 单元代码下降（`dma_ex`
+2,684 → 2,560、`rcc` 2,244 → 2,156、`cortex` 952 → 912、`dma` 2,036 → 2,024、`rcc_ex`
+1,056 → 1,044、`pwr_ex` 372 → 364、`ll_utils` 932 → 924、`it` 24 → 20、`exti` 592 → 588、
+`flash` 948 → 944、`flash_ex` 1,100 → 1,096），其余 84 单元文本与代码逐字节不变，0 增长、
+函数集合不变、仅新增 12 个 `.Lepi_` 标签；形态 E_plain 25 / E_add 21 / T 8 / R 19 /
+S 4 / lepi 12 / OTHER 0。`tests/run_epimerge_tests.py` 33 项全过（OFF IS OFF、pin、
+逐函数块形态分类、E/R/S/T 正负例夹具语义一致、裁剪 `C3900U`）。−308 B 过 200 B 门槛
+（余 108 B），按预注册仍 **opt-in、默认关**；15,280 / 13,920 = **1.0977×**（+1,360 B），
+**仍未超过 armcc**。见 `docs/S188EPIMERGE.md`。后续字节通道（未实现）：已汇编为 16 位
+`SUBS` 的低寄存器 `SUB/ADD` 站点删 `CMP`（u21 20 站）、`LDRB+UXTB` 等冗余扩展（约 31 站）、
+`MOV.W` 修改立即数的汇编器缺口、E 的宽 B 放宽、T 多调用/保存寄存器形态；另 `-fopt-reg16`
+在某些 R 夹具形态疑似误编译为既有欠账、需后续复核。
+
 ## 5. 板端欠账（`docs/BOARD_VALIDATION.md` §8，仍然成立）
 
 | 欠账 | 现状 |

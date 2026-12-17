@@ -1062,6 +1062,51 @@ the 200 B bar (32 B spare) and per the pre-registration still ships **opt-in, of
 default**; 15,588 / 13,920 = **1.1198x** (+1,668 B) - **armcc still not beaten**. See
 `docs/S187CMPHOIST.en.md`.
 
+### S188: epilogue merge, tail-call folding, zero-compare folding and self-copy deletion (`-fopt-epimerge`) — 95-TU code bytes 15,588 -> 15,280 B (-308 B, -1.98%), instructions 6,097 -> 6,037, still 1.0977x armcc's 13,920 B (not beaten)
+
+S188 adds a text-level pass `ark_epimerge_function` in `src/backend/arm/backend_arm.c`
+(after `ark_cmphoist_function`, before `ark_cbz_prune_function`, skipping user
+inline-assembly functions), fixed order E -> T -> R -> S: E merges >=2 `POP {...,pc}`
+return sites with identical register lists and tail shape in one function (sites with
+tail width >= 4 B) into a shared epilogue `.Lepi_<fn>:` + `B .Lepi_<fn>` at the last
+return site (46 sites rewritten; `.Lepi_` labels inserted in 12 functions); T folds a
+single-`BL` wrapper `PUSH {...,lr}; [pure r0..r3 setup]; BL t; POP {...,pc}` by dropping
+PUSH/POP and turning `BL` into `B` (8 wrappers; wrapper symbol and target function both
+kept, function set unchanged); R rewrites 4 B wide `SUB/ADD rD,rA,rB; CMP rD,#0; BEQ/BNE`
+into `SUBS/ADDS ...; BEQ/BNE` (2 B CMP removed; both successors after the branch must hit
+`CMP/CMN/TST/TEQ/ADDS/SUBS` or a return before any flag read; 19 sites); S deletes
+`MOV rD,rD` (4 sites). Deviations recorded as-is: R hits 19 sites (simulation 39); the
+other 20 low-register `SUB r7,r4,r6` in u21 `HAL_DMAEx_MultiBufferStart_IT` are encoded by
+the assembler as 16-bit `SUBS` (`rg_width==2`) and rejected by the frozen criterion
+"`rg_width` must be 4", which was not relaxed; measured -308 B saves 36 B more than the
+-272 B simulation and 6,037 instructions is 20 more than the simulated 6,017 (20 fewer
+sites = +20 insns/+40 B, offset by later text-pass re-optimisation, `.Lcf` renumbering and
+`.Llit` reordering/pool sharing making text and bytes smaller); E/T/S counts match the
+simulation; text grows in a few units (`exti` +68, `pwr_ex` +83, etc. because `B .Lepi_<fn>`
+plus the label line is longer) while code never grows; among negative cases, E 2 B tail
+sites (`w2dr`), R low-register 16-bit SUB + `BGE` (`nlt`) and T two calls/store/labels
+(`wrap2`/`wrap_save`/`wrap_lab`) are covered by fixtures, while E different register
+lists/mixed tail/`BX`/`IT` and R flags read before the writer did not arise naturally; the
+implementation still checks all frozen conditions, recorded honestly. Adds
+`ARKCC_FEATURE_OPT_EPIMERGE` (0 on STM32_MIN/!SSA_EMIT), `-fopt-epimerge`/
+`-fno-opt-epimerge`, cropped `C3900U`, `test-epimerge`; off by default. 16-thread 95-TU
+three arms (OFF = S187 ON: 6,097 / 15,588 B / 245,925 text): `-fno-` byte-identical; ON
+**6,037 insns / 15,280 B / 244,119 text (-308 B, -1.98%)**, 11 units lose code bytes
+(`dma_ex` 2,684 -> 2,560, `rcc` 2,244 -> 2,156, `cortex` 952 -> 912, `dma` 2,036 -> 2,024,
+`rcc_ex` 1,056 -> 1,044, `pwr_ex` 372 -> 364, `ll_utils` 932 -> 924, `it` 24 -> 20, `exti`
+592 -> 588, `flash` 948 -> 944, `flash_ex` 1,100 -> 1,096), the other 84 units byte-identical
+in text and code, 0 growth, function set unchanged, only 12 `.Lepi_` labels added; shapes
+E_plain 25 / E_add 21 / T 8 / R 19 / S 4 / lepi 12 / OTHER 0. `tests/run_epimerge_tests.py`
+passes all 33 checks (OFF IS OFF, pins, per-function-block shape census, E/R/S/T positive and
+negative fixture semantics, cropped `C3900U`). At -308 B it clears the 200 B bar (108 B
+spare) and per the pre-registration still ships **opt-in, off by default**; 15,280 / 13,920 =
+**1.0977x** (+1,360 B) - **armcc still not beaten**. See `docs/S188EPIMERGE.en.md`. Future
+byte channels (not implemented): deleting `CMP` on low-register `SUB/ADD` sites already
+assembled as 16-bit `SUBS` (20 sites in u21), redundant `LDRB+UXTB`-style extensions (~31
+sites), the assembler gap for `MOV.W` modified immediates, wide-B relaxation in E, and T
+multi-call/saved-register shapes; also `-fopt-reg16` is suspected of miscompiling some R
+fixture shapes as pre-existing debt to re-verify later.
+
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |

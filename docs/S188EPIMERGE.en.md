@@ -156,8 +156,123 @@ Call site: in the `codegen_arm` text pass chain after `ark_cmphoist_function`
 
 ## 5. Measured results
 
-(to be filled in after implementation; pre-registered criteria unchanged)
+### 5.1 Implementation notes and deviations (pre-registered criteria unchanged)
+
+The frozen 200 B threshold, "opt-in, off by default" and "OFF IS OFF" rules of §2 are
+unchanged; differences between simulation and implementation are recorded honestly:
+
+1. **R hits 19 sites (simulation 39)**: the pre-implementation simulation counted all 39
+   `SUB r7,r4,r9/r6; CMP r7,#0; BEQ` sites in u21 `HAL_DMAEx_MultiBufferStart_IT`; the pass
+   fires on 19 sites only (all in `stm32f4xx_hal_dma_ex.c`). The other 20 are
+   `SUB r7,r4,r6` (r4/r6 are low registers), which the assembler encodes as 16-bit `SUBS`
+   (`rg_width` reports 2) and do not satisfy the frozen rule "`rg_width` must be 4 (32-bit
+   non-flag-setting form)"; they are rejected by the frozen criterion and the pass does not
+   relax it. Those 20 sites keep the original 16-bit `SUB` + `CMP` shape in ON text.
+2. **Measured saves 36 B more than simulated**: the pre-registered expectation was ON 6,017
+   instructions / 15,316 B / 244,901 text / 1.1003x; measured 6,037 instructions / 15,280 B /
+   244,119 text / 1.0977x. R missing 20 sites adds 20 instructions and 40 B, while later text
+   passes (`cbz_prune`, etc.), assembler re-layout/relaxation, `.Lcf_*` label renumbering,
+   `.Llit_*` pool reordering and `-fopt-poolshare` shared-pool site changes make both bytes
+   and text smaller; the net effect is 36 B more saved. E 46 sites / T 8 / S 4 match the
+   simulation; measured numbers govern.
+3. **Text bytes may rise in a few units**: E replaces a 2/4 B `POP {..pc}` with
+   `B .Lepi_<fn>` plus a label line, so text gets longer (`stm32f4xx_hal_exti.c` +68,
+   `stm32f4xx_hal_flash.c` +13, `stm32f4xx_hal_pwr_ex.c` +83, `stm32f4xx_hal_rcc_ex.c` +51,
+   etc.), while code bytes never grow (a rewritten site has tail width >= 4 B and B is at
+   most 4 B wide; when a 4 B tail meets a relaxed 4 B `B.w` the two are equal, no growth).
+4. **Negative fixture coverage**: among the negative cases listed in the pre-registration,
+   executable fixtures naturally cover: E 2 B tail sites kept (`w2dr`: 4 return sites with
+   low-register 16-bit POP, text and code byte-identical across arms); R low-register 16-bit
+   `SUB` with a `BGE` branch (`nlt`, covering both width 2 and the non-`BEQ/BNE` condition,
+   byte-identical across arms); T two calls / store+call / labels in body (`wrap2`/
+   `wrap_save`/`wrap_lab`, blocks kept byte-identical). E "different register lists, mixed
+   tail shape (ADD vs none), presence of `BX`/`IT`" and R "flags read first after the branch
+   (`BCC`/`ADC`, etc.)" did not arise naturally as triggerable fixtures in this corpus/build
+   shape; the implementation still checks the frozen conditions completely (rejecting any
+   site that fails) and the tests back this with the shape census and 0 OTHER on the corpus;
+   recorded honestly as not naturally covered.
+5. **E inserts `.Lepi_<fn>` labels only inside the same function**: the label name derives
+   from the function name; the 12 corpus labels (1-2 hit functions per unit) do not collide;
+   the function set is unchanged (after T folding both the wrapper symbol and the target
+   function remain).
+
+### 5.2 Three-arm measurement (16 threads, 95 TUs, 0 errors)
+
+| Arm | Instructions | Code bytes | Text bytes |
+| --- | ---: | ---: | ---: |
+| OFF (S187 ON baseline, `-fopt-epimerge` off) | 6,097 | 15,588 | 245,925 |
+| ON (`-fopt-epimerge`) | 6,037 | **15,280** | 244,119 |
+| NF (`-fno-opt-epimerge`) | 6,097 | 15,588 | 245,925 |
+
+- ON vs OFF **-308 B (-1.98%)**, passes the frozen **200 B threshold** (108 B margin);
+  `-fno-` is byte-identical to OFF (95/95, zero diff in text and code).
+- ON 15,280 / 13,920 = **1.0977x** (+1,360 B), **armcc is still not beaten**.
+- Instructions 6,097 -> 6,037 (-60); no unit grows; function set and label set unchanged
+  (only `.Lepi_<fn>` added).
+- 11 units drop code bytes; the other 84 are byte-identical in code bytes (all 11 units
+  with code drop also change text; the other 84 are byte-identical in text too):
+
+| Unit | Code bytes | Instructions | Text bytes |
+| --- | --- | --- | --- |
+| `stm32f4xx_it.c` | 24 -> 20 (-4) | 11 -> 9 (-2) | 1,859 -> 1,823 |
+| `stm32f4xx_hal_cortex.c` | 952 -> 912 (-40) | 380 -> 367 (-13) | 15,018 -> 14,787 |
+| `stm32f4xx_hal_dma.c` | 2,036 -> 2,024 (-12) | 891 -> 890 (-1) | 28,921 -> 28,873 |
+| `stm32f4xx_hal_dma_ex.c` | 2,684 -> 2,560 (-124) | 1,061 -> 1,039 (-22) | 48,684 -> 47,783 |
+| `stm32f4xx_hal_exti.c` | 592 -> 588 (-4) | 247 (unchanged) | 8,641 -> 8,709 |
+| `stm32f4xx_hal_flash.c` | 948 -> 944 (-4) | 381 (unchanged) | 13,863 -> 13,876 |
+| `stm32f4xx_hal_flash_ex.c` | 1,100 -> 1,096 (-4) | 447 -> 446 (-1) | 15,202 -> 15,195 |
+| `stm32f4xx_hal_pwr_ex.c` | 372 -> 364 (-8) | 134 (unchanged) | 7,089 -> 7,172 |
+| `stm32f4xx_hal_rcc.c` | 2,244 -> 2,156 (-88) | 844 -> 825 (-19) | 29,137 -> 28,375 |
+| `stm32f4xx_hal_rcc_ex.c` | 1,056 -> 1,044 (-12) | 386 (unchanged) | 13,682 -> 13,733 |
+| `stm32f4xx_ll_utils.c` | 932 -> 924 (-8) | 343 -> 341 (-2) | 13,442 -> 13,406 |
+
+- Shape census (per-function-block normalised diff classification, 11 text-changed units):
+  **E_plain = 25, E_add = 21 (E total 46 sites), T = 8, R = 19, S = 4, `.Lepi_` labels = 12,
+  OTHER = 0**; every `B .Lepi_X` has a matching label, all label names belong to the function
+  set, and the remaining label set is unchanged. Per unit:
+
+| Unit | Shapes |
+| --- | --- |
+| `stm32f4xx_it.c` | T 1 |
+| `stm32f4xx_hal_cortex.c` | S 1, T 6 |
+| `stm32f4xx_hal_dma.c` | S 1, E_plain 4, lepi 1 |
+| `stm32f4xx_hal_dma_ex.c` | E_plain 1, E_add 3, lepi 2, R 19 |
+| `stm32f4xx_hal_exti.c` | E_plain 2, lepi 2 |
+| `stm32f4xx_hal_flash.c` | E_plain 1, lepi 1 |
+| `stm32f4xx_hal_flash_ex.c` | E_add 1, lepi 1 |
+| `stm32f4xx_hal_pwr_ex.c` | E_plain 4, lepi 1 |
+| `stm32f4xx_hal_rcc.c` | E_add 17, E_plain 7, lepi 2, S 2 |
+| `stm32f4xx_hal_rcc_ex.c` | E_plain 6, lepi 2 |
+| `stm32f4xx_ll_utils.c` | T 1 |
+
+- Off by default (opt-in); the cropped build rejects the flag by name with `C3900U`.
 
 ## 6. Gates and regression
 
-(to be filled in after implementation)
+- New `tests/run_epimerge_tests.py` (`make test-epimerge`), **all 33 checks pass**: 95-TU
+  corpus; OFF IS OFF (`-fno-` text and `-c` code byte-identical, and byte-identical to the
+  S187 ON pin 6,097 / 15,588 / 245,925); OFF/ON totals pin (-> 6,037 / 15,280 / 244,119);
+  -308 B / -1.98% / 200 B threshold cleared / 1.0977x armcc not beaten; 11 units pinned per
+  unit for code and text; the other 84 units byte-identical in code and text; 0 growth;
+  function set unchanged; per-function-block normalised diff shape census (E_plain 25 /
+  E_add 21 / T 8 / R 19 / S 4 / lepi 12 / OTHER 0, `.Lepi_` labels paired one-to-one with
+  `B .Lepi_`, remaining label set unchanged, ON `.word` value set subset of OFF); positive
+  and negative fixture semantics (Unicorn runs both arms: return values, 512 B SRAM snapshot
+  and sp identical):
+  - E positive `e2r` (6 return sites, code 236 -> 228, `B .Lepi_f` and `.Lepi_f:` appear,
+    val=89 identical), E negative `w2dr` (4 return sites with low-register 16-bit POP width
+    2, arms byte-identical, val=43);
+  - R positive `rr` (`SUB r7,r8,r6; CMP r7,#0; BEQ` -> `SUBS r7,r8,r6`, code 592 -> 584,
+    val=64), R negative `nlt` (low-register `SUB r2,r0,r1; CMP r2,#0; BGE`, arms
+    byte-identical, val=18);
+  - S positive `s3r` (one `MOV r0, r0` deleted, code 184 -> 180, val=40);
+  - T positive `wrap3` (two TUs, `-c --vector-table --reloc-data` + `-link`,
+    `PUSH {r4,lr}/BL target/POP {r4,pc}` -> `B target`, val=6 and snapshot/sp identical),
+    T negative `wrap2` (two calls), `wrap_save` (store+call), `wrap_lab` (labels/branch in
+    body) keep their blocks byte-identical;
+  - cropped build `-DARKCC_FEATURE_OPT_EPIMERGE=0`: `-fopt-epimerge` rejected by name with
+    `C3900U` including the flag name, `-fno-opt-epimerge` rc=0, no-flag `-S` byte-identical
+    to the full build.
+- Full `make OS=Windows_NT ... PATH=... -j8 test`: **MAKE_EXIT=0** (all 124 test targets
+  pass: 120 scripts + 4 inline targets; the only FAIL is the pre-existing `selftest`
+  counter-example; new `test-epimerge` passes all 33 checks).

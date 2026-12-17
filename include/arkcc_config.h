@@ -1251,6 +1251,16 @@
 #   define ARKCC_FEATURE_OPT_CMPHOIST 1
 # endif
 #endif
+/* ARKCC_FEATURE_OPT_EPIMERGE: -fopt-epimerge, S188 epilogue merge, tail-call
+ * wrapper folding, zero-compare folding and self-copy deletion.  Cropped in
+ * the STM32 profile like the other text-pass features. */
+#ifndef ARKCC_FEATURE_OPT_EPIMERGE
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_SSA_EMIT
+#   define ARKCC_FEATURE_OPT_EPIMERGE 0
+# else
+#   define ARKCC_FEATURE_OPT_EPIMERGE 1
+# endif
+#endif
 /* ARKCC_FEATURE_OPT_POOLSHARE: -fopt-poolshare, S181 TU-wide literal pool
  * sharing.  One pass over the finished TU text merges every function's
  * literal pool into one shared pool at the end of the unit, one word per

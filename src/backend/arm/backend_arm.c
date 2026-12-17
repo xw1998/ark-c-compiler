@@ -26519,7 +26519,7 @@ static void ark_boolbr_function(AsmBuffer *b, int from)
 }
 #endif /* ARKCC_FEATURE_OPT_BOOLBR */
 
-#if ARKCC_FEATURE_OPT_REG16 || ARKCC_FEATURE_OPT_REG16B || ARKCC_FEATURE_OPT_CMPHOIST
+#if ARKCC_FEATURE_OPT_REG16 || ARKCC_FEATURE_OPT_REG16B || ARKCC_FEATURE_OPT_CMPHOIST || ARKCC_FEATURE_OPT_EPIMERGE
 /* ---------------------------------------------------------------------------
  * S185: 16-bit register forms and two-address logic rewrite (-fopt-reg16).
  *
@@ -27566,7 +27566,7 @@ static int rg_flags_dead_after(RFunc *f, int idx)
     return rc;
 }
 
-#endif /* ARKCC_FEATURE_OPT_REG16 || ARKCC_FEATURE_OPT_REG16B || ARKCC_FEATURE_OPT_CMPHOIST: shared analysis tools */
+#endif /* ARKCC_FEATURE_OPT_REG16 || ARKCC_FEATURE_OPT_REG16B || ARKCC_FEATURE_OPT_CMPHOIST || ARKCC_FEATURE_OPT_EPIMERGE: shared analysis tools */
 
 #if ARKCC_FEATURE_OPT_REG16
 
@@ -29377,6 +29377,762 @@ static void ark_cmphoist_function(AsmBuffer *b, int from)
     free(L.v);
 }
 #endif /* ARKCC_FEATURE_OPT_CMPHOIST */
+
+#if ARKCC_FEATURE_OPT_EPIMERGE
+/* ---------------------------------------------------------------------------
+ * S188: epilogue merge, tail-call folding, zero-compare folding and self-copy
+ * deletion (-fopt-epimerge).
+ *
+ * A self-contained text-layer pass over one function's finished assembly,
+ * running four conservative rules in a fixed order:
+ *   E  merge identical POP-pc epilogues of one function into a shared
+ *      .Lepi_<fn> label (sites with a tail narrower than 4 B stay untouched,
+ *      so a B can never be wider than the tail it replaces);
+ *   T  fold a single-BL tail-call wrapper into a plain `B target`, keeping
+ *      the wrapper symbol and the target function;
+ *   R  fold `SUB/ADD rD,rA,rB; CMP rD,#0; Bcc` (4 B wide form) into
+ *      `SUBS/ADDS rD,rA,rB; Bcc` when flags are dead on both successors;
+ *   S  delete `MOV rD, rD` (register MOV does not touch flags).
+ * Untouched lines stay byte-identical; off by default; see docs/S188EPIMERGE.md.
+ * ------------------------------------------------------------------------- */
+typedef struct {
+    char **v;
+    int n;
+    int cap;
+} EpiLines;
+
+static char *epi_dup(const char *s)
+{
+    size_t n = strlen(s) + 1;
+    char *p = (char *)malloc(n);
+    if (p) memcpy(p, s, n);
+    return p;
+}
+
+static int epi_push(EpiLines *o, const char *s)
+{
+    if (o->n >= o->cap) {
+        int nc = o->cap ? o->cap * 2 : 128;
+        char **g = (char **)realloc(o->v, (size_t)nc * sizeof(char *));
+        if (!g) return 0;
+        o->v = g;
+        o->cap = nc;
+    }
+    o->v[o->n] = epi_dup(s);
+    if (!o->v[o->n]) return 0;
+    o->n++;
+    return 1;
+}
+
+static void epi_free(EpiLines *o)
+{
+    int i;
+    for (i = 0; i < o->n; i++) free(o->v[i]);
+    free(o->v);
+    o->v = 0;
+    o->n = 0;
+    o->cap = 0;
+}
+
+typedef struct {
+    int line;
+    char mn[24];
+    char ops[256];
+} EpiIns;
+
+static int epi_is_ins(const char *line, char *mn, int mnsz, char *ops, int opssz)
+{
+    char t[1024];
+    int len;
+    rg_trim_copy(line, t, sizeof t);
+    len = (int)strlen(t);
+    if (!len || t[0] == '.' || t[0] == '@' || t[0] == ';') return 0;
+    if (t[len-1] == ':') return 0;
+    if (!rg_head(t, mn, mnsz, ops, opssz)) return 0;
+    return mn[0] != 0;
+}
+
+static int epi_func_label(const char *line, char *name, int sz)
+{
+    char t[1024];
+    int n, i;
+    if (!line || (line[0] == ' ' || line[0] == '\t')) return 0;
+    rg_trim_copy(line, t, sizeof t);
+    n = (int)strlen(t);
+    if (n < 2 || t[n-1] != ':' || t[0] == '.') return 0;
+    t[n-1] = 0;
+    if (!(t[0] == '_' || (t[0] >= 'A' && t[0] <= 'Z') ||
+          (t[0] >= 'a' && t[0] <= 'z'))) return 0;
+    for (i = 1; t[i]; i++) {
+        char c = t[i];
+        if (!(c == '_' || c == '.' || (c >= 'A' && c <= 'Z') ||
+              (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))) return 0;
+    }
+    strncpy(name, t, (size_t)sz - 1);
+    name[sz-1] = 0;
+    return name[0] != 0;
+}
+
+/* The segment stops where the simulator's function splitter stops: an
+ * unindented .section or .align directive, or the next function label. */
+static int epi_seg_stop(const char *line)
+{
+    if (!strncmp(line, ".section", 8)) return 1;
+    if (!strncmp(line, ".align", 6)) return 1;
+    return 0;
+}
+
+static int epi_collect_ins(EpiLines *d, int a, int b, EpiIns **out)
+{
+    int i, n = 0;
+    EpiIns *ins = (EpiIns *)calloc((size_t)(b - a + 1), sizeof(EpiIns));
+    if (!ins) return -1;
+    for (i = a; i < b; i++) {
+        if (!epi_is_ins(d->v[i], ins[n].mn, sizeof ins[n].mn, ins[n].ops, sizeof ins[n].ops))
+            continue;
+        ins[n].line = i - a;
+        n++;
+    }
+    *out = ins;
+    return n;
+}
+
+static void epi_emit_ins(const char *orig, const char *text, char *out, int sz)
+{
+    int ind = 0;
+    while (orig[ind] == ' ' || orig[ind] == '\t') ind++;
+    snprintf(out, (size_t)sz, "%.*s%s", ind, orig, text);
+}
+
+static int epi_parse_addsp(const char *mn, const char *ops, char *imm, int immsz)
+{
+    char o[4][96];
+    int n, v;
+    if (strcmp(mn, "ADD") != 0) return 0;
+    n = rg_split_ops(ops, o, 4);
+    if (n != 3) return 0;
+    if (strcmp(o[0], "sp") != 0 || strcmp(o[1], "sp") != 0) return 0;
+    if (o[2][0] != '#') return 0;
+    v = rg_parse_imm(o[2]);
+    if (v == -1000000 || v < 0) return 0;
+    if (imm) { strncpy(imm, o[2], (size_t)immsz - 1); imm[immsz-1] = 0; }
+    return 1;
+}
+
+static int epi_has_label_in(const EpiLines *d, int a, int b)
+{
+    int i;
+    for (i = a; i < b; i++) {
+        char t[1024];
+        int n;
+        rg_trim_copy(d->v[i], t, sizeof t);
+        n = (int)strlen(t);
+        if (n > 1 && t[n-1] == ':') return 1;
+    }
+    return 0;
+}
+
+static int epi_doc_has_lepi(const EpiLines *d)
+{
+    int i;
+    for (i = 0; i < d->n; i++) {
+        char t[1024];
+        rg_trim_copy(d->v[i], t, sizeof t);
+        if (!strncmp(t, ".Lepi_", 6)) return 1;
+    }
+    return 0;
+}
+
+/* ---------------- stage E: epilogue merge ---------------- */
+
+static int epi_rewrite_E(EpiLines *in, int a, int b, const char *fn, EpiLines *out)
+{
+    EpiIns *ins = 0;
+    int ni = epi_collect_ins(in, a, b, &ins);
+    int i, sites[64], nsites = 0;
+    int hasadd = 0, addline[64], rewritten = 0;
+    char addimm[64], label[200];
+    int *drop = 0, *brepl = 0;
+    int rc = 0;
+
+    if (ni < 0) return -1;
+    if (ni < 2) goto copy;
+
+    for (i = 0; i < ni; i++) {
+        if (strcmp(ins[i].mn, "BX") == 0 || strcmp(ins[i].mn, "BLX") == 0 ||
+            !strncmp(ins[i].mn, "IT", 2)) goto copy;
+    }
+    for (i = 0; i < ni; i++) {
+        int bits = 0;
+        if (strcmp(ins[i].mn, "POP") != 0) continue;
+        if (!rg_reglist_bits(ins[i].ops, &bits)) continue;
+        if (!(bits & (1 << 15))) continue;
+        if (nsites >= 64) goto copy;
+        if (nsites > 0 && strcmp(ins[sites[0]].ops, ins[i].ops) != 0) goto copy;
+        sites[nsites++] = i;
+    }
+    if (nsites < 2) goto copy;
+
+    for (i = 0; i < nsites; i++) {
+        int pi = sites[i];
+        int ha = 0;
+        char imm[64];
+        imm[0] = 0;
+        addline[i] = -1;
+        if (pi > 0 && epi_parse_addsp(ins[pi-1].mn, ins[pi-1].ops, imm, sizeof imm)) {
+            if (ins[pi-1].line + 1 != ins[pi].line) goto copy;
+            ha = 1;
+            addline[i] = ins[pi-1].line;
+        }
+        if (i == 0) {
+            hasadd = ha;
+            strcpy(addimm, imm);
+        } else {
+            if (ha != hasadd || strcmp(imm, addimm) != 0) goto copy;
+        }
+    }
+
+    snprintf(label, sizeof label, ".Lepi_%s", fn);
+    drop = (int *)calloc((size_t)(b - a + 1), sizeof(int));
+    brepl = (int *)calloc((size_t)(b - a + 1), sizeof(int));
+    if (!drop || !brepl) { free(drop); free(brepl); goto copy; }
+
+    for (i = 0; i < nsites - 1; i++) {
+        int pi = sites[i];
+        int w = rg_width("POP", ins[pi].ops);
+        if (hasadd) w += rg_width("ADD", ins[pi-1].ops);
+        if (w < 4) continue;
+        if (hasadd) drop[addline[i]] = 1;
+        brepl[ins[pi].line] = 1;
+        rewritten++;
+    }
+    if (!rewritten) goto copy;
+
+    {
+        int last = sites[nsites-1];
+        int lab_at = hasadd ? addline[nsites-1] : ins[last].line;
+        for (i = 0; i < b - a; i++) {
+            if (i == lab_at) {
+                char labline[256];
+                snprintf(labline, sizeof labline, "%s:", label);
+                if (!epi_push(out, labline)) { rc = -1; goto done; }
+            }
+            if (drop[i]) continue;
+            if (brepl[i]) {
+                char bl[256];
+                epi_emit_ins(in->v[a+i], "", bl, sizeof bl);
+                snprintf(bl, sizeof bl, "%sB %s", bl, label);
+                if (!epi_push(out, bl)) { rc = -1; goto done; }
+            } else {
+                if (!epi_push(out, in->v[a+i])) { rc = -1; goto done; }
+            }
+        }
+        rc = 1;
+    }
+    goto done;
+
+copy:
+    for (i = a; i < b; i++)
+        if (!epi_push(out, in->v[i])) { rc = -1; goto done; }
+    rc = 0;
+
+done:
+    free(drop);
+    free(brepl);
+    free(ins);
+    return rc;
+}
+
+static int epi_apply_E(EpiLines *in, EpiLines *out)
+{
+    int changed = 0, pos = 0;
+    int have_lepi = epi_doc_has_lepi(in);
+    while (pos < in->n) {
+        char fn[128];
+        if (epi_func_label(in->v[pos], fn, sizeof fn)) {
+            int b = pos + 1;
+            while (b < in->n && !epi_func_label(in->v[b], fn, sizeof fn) &&
+                   !epi_seg_stop(in->v[b])) b++;
+            if (have_lepi) {
+                int i;
+                for (i = pos; i < b; i++)
+                    if (!epi_push(out, in->v[i])) return -1;
+            } else {
+                char fname[128];
+                int r;
+                epi_func_label(in->v[pos], fname, sizeof fname);
+                r = epi_rewrite_E(in, pos, b, fname, out);
+                if (r < 0) return -1;
+                if (r > 0) changed = 1;
+            }
+            pos = b;
+        } else {
+            if (!epi_push(out, in->v[pos])) return -1;
+            pos++;
+        }
+    }
+    return changed;
+}
+
+/* ---------------- stage T: tail-call wrapper folding ---------------- */
+
+static int epi_reglist_seq(const char *ops, int *seq, int max, int *count)
+{
+    char inner[256];
+    int n = (int)strlen(ops), k, i;
+    char o[12][96];
+    if (n < 2 || ops[0] != '{' || ops[n-1] != '}') return 0;
+    if (n - 2 >= (int)sizeof inner) return 0;
+    memcpy(inner, ops + 1, (size_t)(n - 2));
+    inner[n-2] = 0;
+    k = rg_split_ops(inner, o, 12);
+    if (k <= 0) return 0;
+    i = 0;
+    for (int t = 0; t < k; t++) {
+        char *dash = strchr(o[t], '-');
+        if (dash) {
+            char a1[16], a2[16];
+            int r0, r1;
+            *dash = 0;
+            rg_trim_copy(o[t], a1, sizeof a1);
+            rg_trim_copy(dash + 1, a2, sizeof a2);
+            r0 = rg_rn(a1);
+            r1 = rg_rn(a2);
+            if (r0 < 0 || r1 < r0) return 0;
+            for (; r0 <= r1; r0++) {
+                if (i >= max) return 0;
+                seq[i++] = r0;
+            }
+        } else {
+            int r = rg_rn(o[t]);
+            if (r < 0 || i >= max) return 0;
+            seq[i++] = r;
+        }
+    }
+    *count = i;
+    return 1;
+}
+
+static int epi_rewrite_T(EpiLines *in, int a, int b, EpiLines *out)
+{
+    EpiIns *ins = 0;
+    int ni, i, rc = 0;
+    int pseq[16], lseq[16], np = 0, nl = 0;
+    int saved = 0, bl_idx = -1;
+    char tgt[128];
+
+    ni = epi_collect_ins(in, a, b, &ins);
+    if (ni < 0) return -1;
+    if (ni < 3) goto copy;
+    /* no label lines besides the function's own leading label */
+    for (i = a + 1; i < b; i++) {
+        char t[1024];
+        int n;
+        rg_trim_copy(in->v[i], t, sizeof t);
+        n = (int)strlen(t);
+        if (n > 1 && t[n-1] == ':') goto copy;
+    }
+    if (strcmp(ins[0].mn, "PUSH") != 0 || strcmp(ins[ni-1].mn, "POP") != 0) goto copy;
+    if (!epi_reglist_seq(ins[0].ops, pseq, 16, &np)) goto copy;
+    if (!epi_reglist_seq(ins[ni-1].ops, lseq, 16, &nl)) goto copy;
+    if (np < 1 || nl < 1 || pseq[np-1] != 14 || lseq[nl-1] != 15) goto copy;
+    if (np != nl) goto copy;
+    for (i = 0; i < np - 1; i++) {
+        if (pseq[i] != lseq[i]) goto copy;
+        saved |= 1 << pseq[i];
+    }
+    if (saved & ((1 << 13) | (1 << 14) | (1 << 15))) goto copy;
+
+    for (i = 1; i < ni - 1; i++) {
+        char o[8][96];
+        int n;
+        if (!strcmp(ins[i].mn, "BL")) {
+            if (bl_idx >= 0) goto copy;
+            n = rg_split_ops(ins[i].ops, o, 8);
+            if (n != 1) goto copy;
+            bl_idx = i;
+            strncpy(tgt, o[0], sizeof tgt - 1);
+            tgt[sizeof tgt - 1] = 0;
+            continue;
+        }
+        n = rg_split_ops(ins[i].ops, o, 8);
+        if (!strcmp(ins[i].mn, "MOV") || !strcmp(ins[i].mn, "MOVW") ||
+            !strcmp(ins[i].mn, "MOVT")) {
+            int rd;
+            if (n != 2) goto copy;
+            rd = rg_rn(o[0]);
+            if (rd < 0 || rd > 12 || (saved & (1 << rd))) goto copy;
+            continue;
+        }
+        if (!strcmp(ins[i].mn, "LSL") || !strcmp(ins[i].mn, "LSR") ||
+            !strcmp(ins[i].mn, "ASR") || !strcmp(ins[i].mn, "ADD") ||
+            !strcmp(ins[i].mn, "SUB") || !strcmp(ins[i].mn, "AND") ||
+            !strcmp(ins[i].mn, "ORR") || !strcmp(ins[i].mn, "BIC") ||
+            !strcmp(ins[i].mn, "EOR")) {
+            int rd, ra;
+            if (n != 3) goto copy;
+            rd = rg_rn(o[0]);
+            ra = rg_rn(o[1]);
+            if (rd < 0 || rd > 3 || ra < 0 || ra > 3) goto copy;
+            if ((saved & (1 << rd)) || (saved & (1 << ra))) goto copy;
+            if (o[2][0] != '#') goto copy;
+            continue;
+        }
+        goto copy;
+    }
+    if (bl_idx < 0 || !tgt[0]) goto copy;
+
+    {
+        int bl_line = ins[bl_idx].line;
+        int push_line = ins[0].line;
+        int pop_line = ins[ni-1].line;
+        for (i = 0; i < b - a; i++) {
+            if (i == push_line || i == pop_line) continue;
+            if (i == bl_line) {
+                char bt[256];
+                epi_emit_ins(in->v[a+i], "", bt, sizeof bt);
+                snprintf(bt, sizeof bt, "%sB %s", bt, tgt);
+                if (!epi_push(out, bt)) { rc = -1; goto done; }
+            } else {
+                if (!epi_push(out, in->v[a+i])) { rc = -1; goto done; }
+            }
+        }
+        rc = 1;
+        goto done;
+    }
+
+copy:
+    for (i = a; i < b; i++)
+        if (!epi_push(out, in->v[i])) { rc = -1; goto done; }
+    rc = 0;
+done:
+    free(ins);
+    return rc;
+}
+
+static int epi_apply_T(EpiLines *in, EpiLines *out)
+{
+    int changed = 0, pos = 0;
+    while (pos < in->n) {
+        char fn[128];
+        if (epi_func_label(in->v[pos], fn, sizeof fn)) {
+            int b = pos + 1, r;
+            while (b < in->n && !epi_func_label(in->v[b], fn, sizeof fn) &&
+                   !epi_seg_stop(in->v[b])) b++;
+            r = epi_rewrite_T(in, pos, b, out);
+            if (r < 0) return -1;
+            if (r > 0) changed = 1;
+            pos = b;
+        } else {
+            if (!epi_push(out, in->v[pos])) return -1;
+            pos++;
+        }
+    }
+    return changed;
+}
+
+/* ---------------- stage R: zero-compare folding ---------------- */
+
+static int epi_full_flags_writer(const char *mn)
+{
+    if (!strcmp(mn, "CMP") || !strcmp(mn, "CMN") ||
+        !strcmp(mn, "TST") || !strcmp(mn, "TEQ")) return 1;
+    if (!strcmp(mn, "ADDS") || !strcmp(mn, "SUBS")) return 1;
+    return 0;
+}
+
+static int epi_label_pos(RFunc *f, const char *name)
+{
+    int j;
+    for (j = 0; j < f->nlab; j++)
+        if (!strcmp(f->labs[j].name, name)) return f->labs[j].pos;
+    return -1;
+}
+
+/* Flags (C/V, which differ between CMP rD,#0 and SUBS) must be overwritten
+ * on both successors before any flag read. */
+static int epi_flags_dead_both(RFunc *f, int fall_idx, int tgt_idx)
+{
+    int n = f->n, ok = 1;
+    int *seen, *q;
+    int head = 0, tail = 0;
+    if (n <= 0 || fall_idx < 0 || fall_idx >= n || tgt_idx < 0 || tgt_idx >= n) return 0;
+    seen = (int *)calloc((size_t)(n + 1), sizeof(int));
+    q = (int *)calloc((size_t)(2 * n + 8), sizeof(int));
+    if (!seen || !q) { free(seen); free(q); return 0; }
+    seen[fall_idx] = 1; q[tail++] = fall_idx;
+    if (!seen[tgt_idx]) { seen[tgt_idx] = 1; q[tail++] = tgt_idx; }
+    while (head < tail && ok) {
+        int p = q[head++];
+        RgIns *o = &f->ins[p];
+        int k;
+        if (epi_full_flags_writer(o->mn)) continue;
+        if (!strncmp(o->mn, "IT", 2)) { ok = 0; break; }
+        if (rg_reads_flags(o->mn)) { ok = 0; break; }
+        k = rg_branch_kind(o->mn);
+        if (k == 3) { ok = 0; break; }
+        if (k == 4) {
+            char t[32];
+            rg_trim_copy(o->ops, t, sizeof t);
+            if (strcmp(t, "lr") == 0) continue;
+            ok = 0;
+            break;
+        }
+        if (!strcmp(o->mn, "POP")) {
+            int bits = 0;
+            if (rg_reglist_bits(o->ops, &bits) && (bits & (1 << 15))) continue;
+        }
+        if (k == 1) {
+            char tgt[96];
+            int t;
+            rg_target_label(o->ops, tgt, sizeof tgt);
+            t = epi_label_pos(f, tgt);
+            if (t < 0 || t >= n) { ok = 0; break; }
+            if (!seen[t]) { seen[t] = 1; q[tail++] = t; }
+        } else if (k == 2) {
+            char tgt[96];
+            int t;
+            if (p + 1 >= n) { ok = 0; break; }
+            if (!seen[p+1]) { seen[p+1] = 1; q[tail++] = p + 1; }
+            rg_target_label(o->ops, tgt, sizeof tgt);
+            t = epi_label_pos(f, tgt);
+            if (t < 0 || t >= n) { ok = 0; break; }
+            if (!seen[t]) { seen[t] = 1; q[tail++] = t; }
+        } else {
+            if (p + 1 >= n) { ok = 0; break; }
+            if (!seen[p+1]) { seen[p+1] = 1; q[tail++] = p + 1; }
+        }
+    }
+    free(seen);
+    free(q);
+    return ok;
+}
+
+static int epi_rewrite_R(EpiLines *in, int a, int b, EpiLines *out)
+{
+    RgLines L;
+    RFunc f;
+    char **pv = 0;
+    int len = b - a, i, t, rc = 0;
+    int *kind = 0;
+    char **rep = 0;
+
+    pv = (char **)calloc((size_t)(len + 1), sizeof(char *));
+    if (!pv) return -1;
+    for (i = 0; i < len; i++) pv[i] = in->v[a+i];
+    L.v = pv;
+    L.n = len;
+    rg_analyse(&L, &f);
+    if (f.n < 3) goto copy;
+
+    kind = (int *)calloc((size_t)(len + 1), sizeof(int));
+    rep = (char **)calloc((size_t)(len + 1), sizeof(char *));
+    if (!kind || !rep) { rc = -1; goto cleanup; }
+
+    for (t = 0; t + 2 < f.n; t++) {
+        RgIns *i1 = &f.ins[t], *i2 = &f.ins[t+1], *i3 = &f.ins[t+2];
+        char o1[8][96], o2[8][96], o3[8][96];
+        int n1, n2, n3, rd, ra, rb, tgt;
+        char tgtname[96], txt[256], line[512];
+        if (i1->line + 1 != i2->line || i2->line + 1 != i3->line) continue;
+        if (strcmp(i1->mn, "SUB") != 0 && strcmp(i1->mn, "ADD") != 0) continue;
+        n1 = rg_split_ops(i1->ops, o1, 8);
+        if (n1 != 3) continue;
+        rd = rg_reg_exact(o1[0]);
+        ra = rg_reg_exact(o1[1]);
+        rb = rg_reg_exact(o1[2]);
+        if (rd < 0 || ra < 0 || rb < 0) continue;
+        if (rg_width(i1->mn, i1->ops) != 4) continue;
+        if (strcmp(i2->mn, "CMP") != 0) continue;
+        n2 = rg_split_ops(i2->ops, o2, 8);
+        if (n2 != 2) continue;
+        if (rg_reg_exact(o2[0]) != rd) continue;
+        if (strcmp(o2[1], "#0") != 0) continue;
+        if (strcmp(i3->mn, "BEQ") != 0 && strcmp(i3->mn, "BNE") != 0) continue;
+        n3 = rg_split_ops(i3->ops, o3, 8);
+        if (n3 != 1) continue;
+        strncpy(tgtname, o3[0], sizeof tgtname - 1);
+        tgtname[sizeof tgtname - 1] = 0;
+        tgt = epi_label_pos(&f, tgtname);
+        if (tgt < 0) continue;
+        if (!epi_flags_dead_both(&f, t + 3, tgt)) continue;
+        kind[i1->line] = 1;
+        kind[i2->line] = 2;
+        snprintf(txt, sizeof txt, "%sS %s, %s, %s", i1->mn, o1[0], o1[1], o1[2]);
+        epi_emit_ins(in->v[a + i1->line], txt, line, sizeof line);
+        rep[i1->line] = epi_dup(line);
+        if (!rep[i1->line]) { rc = -1; goto cleanup; }
+    }
+    {
+        int any = 0;
+        for (i = 0; i < len; i++) if (kind[i]) { any = 1; break; }
+        if (!any) goto copy;
+        for (i = 0; i < len; i++) {
+            if (kind[i] == 2) continue;
+            if (kind[i] == 1) {
+                if (!epi_push(out, rep[i])) { rc = -1; goto cleanup; }
+            } else {
+                if (!epi_push(out, in->v[a+i])) { rc = -1; goto cleanup; }
+            }
+        }
+        rc = 1;
+        goto cleanup;
+    }
+
+copy:
+    for (i = a; i < b; i++)
+        if (!epi_push(out, in->v[i])) { rc = -1; goto cleanup; }
+    rc = 0;
+
+cleanup:
+    if (rep) {
+        for (i = 0; i < len; i++) free(rep[i]);
+        free(rep);
+    }
+    free(kind);
+    rg_func_free(&f);
+    free(pv);
+    return rc;
+}
+
+static int epi_apply_R(EpiLines *in, EpiLines *out)
+{
+    int changed = 0, pos = 0;
+    while (pos < in->n) {
+        char fn[128];
+        if (epi_func_label(in->v[pos], fn, sizeof fn)) {
+            int b = pos + 1, r;
+            while (b < in->n && !epi_func_label(in->v[b], fn, sizeof fn) &&
+                   !epi_seg_stop(in->v[b])) b++;
+            r = epi_rewrite_R(in, pos, b, out);
+            if (r < 0) return -1;
+            if (r > 0) changed = 1;
+            pos = b;
+        } else {
+            if (!epi_push(out, in->v[pos])) return -1;
+            pos++;
+        }
+    }
+    return changed;
+}
+
+/* ---------------- stage S: self-copy deletion ---------------- */
+
+static int epi_rewrite_S(EpiLines *in, int a, int b, EpiLines *out)
+{
+    int i, changed = 0;
+    for (i = a; i < b; i++) {
+        char mn[24], ops[256];
+        if (epi_is_ins(in->v[i], mn, sizeof mn, ops, sizeof ops) && !strcmp(mn, "MOV")) {
+            char o[8][96];
+            int n = rg_split_ops(ops, o, 8);
+            if (n == 2) {
+                int rd = rg_reg_exact(o[0]);
+                if (rd >= 0 && rd == rg_reg_exact(o[1])) { changed = 1; continue; }
+            }
+        }
+        if (!epi_push(out, in->v[i])) return -1;
+    }
+    return changed;
+}
+
+static int epi_apply_S(EpiLines *in, EpiLines *out)
+{
+    int changed = 0, pos = 0;
+    while (pos < in->n) {
+        char fn[128];
+        if (epi_func_label(in->v[pos], fn, sizeof fn)) {
+            int b = pos + 1, r;
+            while (b < in->n && !epi_func_label(in->v[b], fn, sizeof fn) &&
+                   !epi_seg_stop(in->v[b])) b++;
+            r = epi_rewrite_S(in, pos, b, out);
+            if (r < 0) return -1;
+            if (r > 0) changed = 1;
+            pos = b;
+        } else {
+            if (!epi_push(out, in->v[pos])) return -1;
+            pos++;
+        }
+    }
+    return changed;
+}
+
+static void ark_epimerge_function(AsmBuffer *b, int from)
+{
+    EpiLines cur, out;
+    int pos = from, cap = 128, changed = 0;
+    int last_nl = (b->len > from && b->buf[b->len - 1] == '\n');
+    int i;
+
+    cur.v = (char **)malloc((size_t)cap * sizeof(char *));
+    cur.n = 0;
+    cur.cap = cap;
+    if (!cur.v) return;
+    while (pos < b->len) {
+        int len = 0, k;
+        char *s;
+        while (pos + len < b->len && b->buf[pos + len] != '\n') len++;
+        if (cur.n >= cur.cap) {
+            char **grown = (char **)realloc(cur.v, (size_t)cur.cap * 2 * sizeof(char *));
+            if (!grown) { epi_free(&cur); return; }
+            cur.v = grown;
+            cur.cap *= 2;
+        }
+        s = (char *)malloc((size_t)len + 1);
+        if (!s) { epi_free(&cur); return; }
+        for (k = 0; k < len; k++) s[k] = b->buf[pos + k];
+        s[len] = 0;
+        cur.v[cur.n++] = s;
+        pos += len + 1;
+    }
+
+    memset(&out, 0, sizeof out);
+    {
+        int r = epi_apply_E(&cur, &out);
+        if (r >= 0) { changed |= r; epi_free(&cur); cur = out; memset(&out, 0, sizeof out); }
+        else epi_free(&out);
+    }
+    memset(&out, 0, sizeof out);
+    {
+        int r = epi_apply_T(&cur, &out);
+        if (r >= 0) { changed |= r; epi_free(&cur); cur = out; memset(&out, 0, sizeof out); }
+        else epi_free(&out);
+    }
+    memset(&out, 0, sizeof out);
+    {
+        int r = epi_apply_R(&cur, &out);
+        if (r >= 0) { changed |= r; epi_free(&cur); cur = out; memset(&out, 0, sizeof out); }
+        else epi_free(&out);
+    }
+    memset(&out, 0, sizeof out);
+    {
+        int r = epi_apply_S(&cur, &out);
+        if (r >= 0) { changed |= r; epi_free(&cur); cur = out; memset(&out, 0, sizeof out); }
+        else epi_free(&out);
+    }
+
+    if (changed) {
+        AsmBuffer nb;
+        int diff;
+        asmbuf_init(&nb);
+        for (i = 0; i < cur.n; i++) {
+            asmbuf_puts(&nb, cur.v[i]);
+            if (i + 1 < cur.n || last_nl) asmbuf_putc(&nb, '\n');
+        }
+        diff = (nb.len != b->len - from) ||
+               (nb.len && memcmp(nb.buf, b->buf + from, (size_t)nb.len) != 0);
+        if (diff) {
+            asmbuf_reserve(b, from + nb.len + 1);
+            if (from + nb.len + 1 <= b->cap) {
+                for (i = 0; i < nb.len; i++) b->buf[from + i] = nb.buf[i];
+                b->buf[from + nb.len] = 0;
+                b->len = from + nb.len;
+            }
+        }
+    }
+    epi_free(&cur);
+}
+#endif /* ARKCC_FEATURE_OPT_EPIMERGE */
 
 
 
@@ -35777,6 +36533,10 @@ arm_skip_text_opts:
 #if ARKCC_FEATURE_OPT_CMPHOIST
         if (g_config.enable_opt_cmphoist && !fn_user_asm)
             ark_cmphoist_function(&buf, fstart);
+#endif
+#if ARKCC_FEATURE_OPT_EPIMERGE
+        if (g_config.enable_opt_epimerge && !fn_user_asm)
+            ark_epimerge_function(&buf, fstart);
 #endif
 #if ARKCC_FEATURE_OPT_CBZ
         /* S180: a late pass (brclean, deadblk, coal2, keep, ...) may delete
