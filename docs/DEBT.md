@@ -758,6 +758,27 @@ ON 臂 380 个字面量 LDR 中 289 个窄化（51 个 r0–r7 目标 >1020 B、
 夹具返回值/快照/sp 一致、裁剪 `C3900U`）。默认关闭 opt-in；16,672 / 13,920 = **1.1977×**
 （+2,752 B），指令 6,155 / 5,625 = 1.0942×，**仍未超过 armcc**。见 `docs/S182LITNARROW.md`。
 
+### S183：高寄存器临时降级到低寄存器（`-fopt-lowtmp`）——95 TU 代码字节 16,672 → 16,544 B（−128 B，−0.77%），指令仍 6,155 条，仍为 armcc 13,920 B 的 1.1885×（未超过）
+
+S183 在 `src/backend/arm/backend_arm.c` 的 `lv_pass` 增加 `keep_only == 6` 分支（`ark_lowtmp_function`，
+最多 8 轮至固定点），复用 CFG / `use/def/in/out` / `la[]` / `lv_repl_reg` / `lv_rebuild` / `lv_same` /
+`pp_splice`：只处理同一基本块内以纯写 r12 开头、块结束时 r12 不活跃的值链，顺序并入读 r12 的行
+（`ORR r12,r12,#1` 继续；`BLX r12` 作为链尾；遇到不读的写 r12/调用 clobber 结束），从空闲的 r0–r3
+中选候选（def 之后不活跃且链区间内不读不写），每条指令 `lv_same` 往返校验后整条链改名，使汇编器
+把 `MOV/STR/LDR/ADDS` 等选成 16 位编码；PUSH/POP、IT、跨块值流、间接调用参数保守跳过。新增
+`ARKCC_FEATURE_OPT_LOWTMP`（STM32_MIN 或 !SSA_EMIT 裁剪为 0，加入 `ARKCC_NEED_LV`）、`-fopt-lowtmp` /
+`-fno-opt-lowtmp`、裁剪构建 `C3900U`、`test-lowtmp`；默认关。16 线程重测 95 TU（COMBO +
+`-fopt-poolshare` + `-fopt-litnarrow` 基线）：OFF 6,155 条 / 16,672 B / 247,934 文本字节，`-fno-`
+逐字节同；ON 6,155 条 / 16,544 B / 247,870（文本 −64），**−128 B（−0.77%）**；12 单元代码下降
+（`stm32f4xx_hal.c` −48、`main.c` −16、`gpio.c`/`hal_rcc` 各 −12、`hal_gpio`/`ll_utils` 各 −8、
+`hal_msp`/`hal_flash`/`hal_flash_ex`/`hal_pwr`/`hal_pwr_ex`/`hal_rcc_ex` 各 −4），`stm32f4xx_hal_dma.c`
+仅文本 −2（对齐填充吸收，代码 +0），其余 82 单元文本与代码逐字节不变；13 单元文本变化、64 行改名、
+63 条指令 4→2 字节，0 增长、0 指令变化、函数集合不变。`tests/run_lowtmp_tests.py` 25 项全过
+（OFF IS OFF、pin、形态、两个夹具返回值/512 B 快照/sp 一致、`BLX r12` 保守保留、裁剪 `C3900U`）。
+−128 B 未过冻结的 200 B 门槛，按 S172 先例作为 **opt-in、默认关**交付，不进入推荐配置；
+16,544 / 13,920 = **1.1885×**（+2,624 B），指令 6,155 / 5,625 = 1.0942×，**仍未超过 armcc**。
+见 `docs/S183LOWTMP.md`。
+
 ## 5. 板端欠账（`docs/BOARD_VALIDATION.md` §8，仍然成立）
 
 | 欠账 | 现状 |

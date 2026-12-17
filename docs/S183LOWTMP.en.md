@@ -1,7 +1,7 @@
 # S183: demote high-register temporaries to low registers (`-fopt-lowtmp`)
 
-**Status**: pre-registered (criteria frozen before implementation; readings do not
-change the wording afterwards).
+**Status**: implemented (criteria frozen before implementation; readings do not
+change the wording afterwards); gate `test-lowtmp` added; opt-in, off by default.
 
 ## 1. Goal
 
@@ -72,7 +72,7 @@ volatile argument, so it is **out of scope** here (pure renaming only).
 ## 4. Implementation plan
 
 Add a `keep_only == 6` branch to `lv_pass` in `src/backend/arm/backend_arm.c`
-(`ark_lowtmp_function`, up to 4 rounds to a fixed point), reusing the existing
+(`ark_lowtmp_function`, up to 8 rounds to a fixed point), reusing the existing
 CFG, `use/def/in/out`, `la[]` live-after, `lv_repl_reg`/`lv_rebuild`/`lv_same`
 and `pp_splice`:
 
@@ -102,10 +102,79 @@ and `pp_splice`:
 
 ## 5. Measured results
 
-(to be filled in after implementation: three-arm readings, per-unit deltas, shape
-checks, gate and regression results.)
+Re-measured 95 TUs with 16 threads, three arms (primary metric: `-c` `ARKOBJ2`
+`code_len` at offset 8..12; text = `-S` byte count):
+
+| Arm | Flags | Insns | Code bytes | Text bytes |
+|---|---|---:|---:|---:|
+| OFF | COMBO + `-fopt-poolshare` + `-fopt-litnarrow` | 6,155 | 16,672 | 247,934 |
+| NF | OFF + `-fno-opt-lowtmp` | 6,155 | 16,672 | 247,934 |
+| ON | OFF + `-fopt-lowtmp` | 6,155 | **16,544** | 247,870 |
+
+- **OFF IS OFF**: NF and OFF are byte-identical unit by unit in both `-c` code
+  bytes and `-S` text; without the flag the default (off) is OFF.
+- **Gain**: ON saves **-128 B (-0.77%)** over OFF and -64 B of text; 0 units
+  grow, 0 instruction changes, function sets unchanged.
+- **Threshold**: -128 B < the frozen 200 B bar -> delivered as **opt-in, off by
+  default** per the pre-registration; it does not enter the recommended set.
+- **Against armcc**: 16,544 / 13,920 = **1.1885x** (+2,624 B), instructions
+  6,155 / 5,625 = 1.0942x — **armcc is still not beaten**.
+
+Per-unit code-byte deltas (12 units lose bytes, the other 83 are byte-identical
+in code):
+
+| Unit | OFF | ON | Delta |
+|---|---:|---:|---:|
+| `stm32f4xx_hal.c` | 636 | 588 | -48 |
+| `main.c` | 204 | 188 | -16 |
+| `gpio.c` | 96 | 84 | -12 |
+| `stm32f4xx_hal_rcc.c` | 2,352 | 2,340 | -12 |
+| `stm32f4xx_hal_gpio.c` | 1,212 | 1,204 | -8 |
+| `stm32f4xx_ll_utils.c` | 960 | 952 | -8 |
+| `stm32f4xx_hal_msp.c` | 40 | 36 | -4 |
+| `stm32f4xx_hal_flash.c` | 968 | 964 | -4 |
+| `stm32f4xx_hal_flash_ex.c` | 1,152 | 1,148 | -4 |
+| `stm32f4xx_hal_pwr.c` | 440 | 436 | -4 |
+| `stm32f4xx_hal_pwr_ex.c` | 396 | 392 | -4 |
+| `stm32f4xx_hal_rcc_ex.c` | 1,076 | 1,072 | -4 |
+| **Total** | | | **-128** |
+
+`stm32f4xx_hal_dma.c` text drops 29,591 -> 29,589 (-2, one renamed
+`LDR r12,.Llit`) but its code bytes stay 2,224 (the 2-byte shrink is absorbed
+by `.align` padding).
+
+Shape: 13 units change `-S` text, **64 lines** renamed, **63 instructions**
+shrink 32 -> 16 (4 -> 2 bytes); the other 82 units are byte-identical in text
+and code.  Normalizing `r0-r3` and `r12` to `rX` makes all 95 units line-for-line
+identical with the same line count and function-label set; every differing OFF
+line contains `r12` and every ON line has `r0-r3` and no `r12`.  Unit 19 keeps
+one renamed `LDR r0,.Llit_ps_1` at 4 bytes (the pool is out of T1 reach), the
+only one of the 64 lines that does not shrink.
+
+Why it falls short of the 170 B ceiling in section 3 (verified, not a defect):
+
+- unit 19 `HAL_DMA_IRQHandler`'s eight `LDR r12,[r4,#imm]; ...; ORR
+  r12,r12,#1; BLX r12` chains are skipped conservatively: `BLX` passes
+  arguments in r0-r3 (`lv_rw` treats r0-r3 as call reads), so no candidate low
+  register is proven neither read nor written across the chain;
+- units 04 `SystemCoreClockUpdate` (~10 lines) and 05 `HAL_SetTickFreq` (~4
+  lines) carry r12 values across basic blocks / branch joins; this batch only
+  renames same-block chains, so they are skipped;
+- the remaining r12 lines are PUSH/POP save lists (always 32-bit, 0 B) and
+  cross-block / indirect-call conservative sites;
+- alignment absorption: `stm32f4xx_hal_dma.c` is renamed but saves 0 code bytes;
+- merging duplicate loads in units 19/24 could save ~18 B more, but needs
+  instruction deletion and a volatile argument and stays out of scope.
 
 ## 6. Gate and regression
 
-(to be filled in after implementation: `tests/run_lowtmp_tests.py` checks,
-related regressions and the full `make test` result.)
+- `tests/run_lowtmp_tests.py` (`make test-lowtmp`) passes **all 25 checks**:
+  95 TUs compile, OFF IS OFF (`-c` and `-S`), OFF/ON total pins, 128 B and
+  <200 B bar record, 1.1885x record, per-unit pins for 12 units, 0 growth,
+  0 instruction change, 13 units change text, 82 units byte-identical, function
+  sets, text/object shape for 13 units (64 renamed lines, 63 4->2 shrinks),
+  two executable fixtures (r12 chain and indirect call) with identical value /
+  512 B SRAM snapshot / sp, `BLX r12` kept conservatively, crop build
+  `-DARKCC_FEATURE_OPT_LOWTMP=0` refuses with `C3900U` and writes the same text
+  without the flag.
+- Related regressions and the full `make test`: Related regressions `test-litnarrow`/`test-poolshare`/`test-branch`/`test-litpool`/`test-optcombo`/`test-fullopt` are part of the full `make test`; the full `make OS=Windows_NT ... PYTHON=... -j16 test` exited 0 (the log only has the pre-existing `FAIL selftest` opposite case, no new failure), and `test-lowtmp` passed all 25 checks inside it.

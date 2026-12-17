@@ -1195,6 +1195,20 @@
 #   define ARKCC_FEATURE_OPT_LITNARROW 1
 # endif
 #endif
+
+/* ARKCC_FEATURE_OPT_LOWTMP: -fopt-lowtmp, S183 demote high-register
+ * temporaries.  A backend text pass renames r12(ip) value chains (a pure
+ * write of r12 and its uses in one basic block) to an idle r0-r3 register
+ * when liveness proves that register dead, so the Thumb assembler can pick
+ * the 16-bit encoding of the same instruction.  Cropped in the STM32 profile
+ * like the other text-pass features. */
+#ifndef ARKCC_FEATURE_OPT_LOWTMP
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_SSA_EMIT
+#   define ARKCC_FEATURE_OPT_LOWTMP 0
+# else
+#   define ARKCC_FEATURE_OPT_LOWTMP 1
+# endif
+#endif
 /* ARKCC_FEATURE_OPT_POOLSHARE: -fopt-poolshare, S181 TU-wide literal pool
  * sharing.  One pass over the finished TU text merges every function's
  * literal pool into one shared pool at the end of the unit, one word per
@@ -1957,7 +1971,8 @@
     ARKCC_FEATURE_OPT_PUSHPOP || ARKCC_FEATURE_OPT_ISEL2 || \
     ARKCC_FEATURE_OPT_KEEP || ARKCC_FEATURE_OPT_COAL2 || \
     ARKCC_FEATURE_OPT_IMMREUSE || \
-    ARKCC_FEATURE_OPT_POOLRELOAD || ARKCC_FEATURE_OPT_CMPBASE
+    ARKCC_FEATURE_OPT_POOLRELOAD || ARKCC_FEATURE_OPT_CMPBASE || \
+    ARKCC_FEATURE_OPT_LOWTMP
 #  define ARKCC_NEED_LV     1
 #else
 #  define ARKCC_NEED_LV     0

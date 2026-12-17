@@ -1711,7 +1711,7 @@ static void ark_copyprop_function(AsmBuffer *b, int from) {
 #define LV_WINDOW 4
 #define LV_MAX_BLOCKS 1024
 #define LV_MAX_LABELS 256
-#if ARKCC_FEATURE_OPT_POOLRELOAD || ARKCC_FEATURE_OPT_CMPBASE
+#if ARKCC_FEATURE_OPT_POOLRELOAD || ARKCC_FEATURE_OPT_CMPBASE || ARKCC_FEATURE_OPT_LOWTMP
 /* S172: big switch functions overflow the 256-label table (HAL_DMAEx_Multi
  * BufferStart_IT has 660 labels), which would leave branch targets unresolved
  * and the dominator tree wrong.  Only the pool pass asks for the larger one,
@@ -2455,8 +2455,8 @@ static int lv_pass(AsmBuffer *b, int from, unsigned retmask, int af_only, int ke
     coal_on = g_config.enable_opt_coalesce && !af_only && !keep_only;
     nlab = 0;
     labcap = LV_MAX_LABELS;
-#if ARKCC_FEATURE_OPT_POOLRELOAD || ARKCC_FEATURE_OPT_CMPBASE
-    if (keep_only == 4 || keep_only == 5) labcap = LV_LAB_CAP;
+#if ARKCC_FEATURE_OPT_POOLRELOAD || ARKCC_FEATURE_OPT_CMPBASE || ARKCC_FEATURE_OPT_LOWTMP
+    if (keep_only == 4 || keep_only == 5 || keep_only == 6) labcap = LV_LAB_CAP;
 #endif
     for (i = 0; i < n; i++) {
         int L;
@@ -2481,8 +2481,8 @@ static int lv_pass(AsmBuffer *b, int from, unsigned retmask, int af_only, int ke
         if (t[0] == '.') continue;              /* directive */
         if (cp_parse(t, &iv[i])) kd[i] = 1;
     }
-#if ARKCC_FEATURE_OPT_POOLRELOAD || ARKCC_FEATURE_OPT_CMPBASE
-    if ((keep_only == 4 || keep_only == 5) && labovf) return 0;
+#if ARKCC_FEATURE_OPT_POOLRELOAD || ARKCC_FEATURE_OPT_CMPBASE || ARKCC_FEATURE_OPT_LOWTMP
+    if ((keep_only == 4 || keep_only == 5 || keep_only == 6) && labovf) return 0;
 #endif
     /* Instructions under an IT: conditional, so never a rewrite candidate. */
     for (i = 0; i < n; i++) {
@@ -4407,6 +4407,164 @@ static int lv_pass(AsmBuffer *b, int from, unsigned retmask, int af_only, int ke
     }
 #endif /* ARKCC_FEATURE_OPT_IMMREUSE */
 
+#if ARKCC_FEATURE_OPT_LOWTMP
+    /* ---------------- high-register temporary demotion (S183) -----------
+     * The backend uses r12(ip) as a scratch register and emits the 32-bit
+     * encoding of every instruction that names it, even when a low register
+     * is idle: `LDR r12,.Llit; LDR r0,[r12]` is 8 bytes, the same pair with
+     * r0 is 4.  A value chain inside one basic block that starts with a pure
+     * write of r12 and ends where that value dies is renamed to an idle
+     * r0-r3 register.  Liveness (`la[]` is live-after, computed above):
+     *
+     *   - candidate rX is dead after the def line (`la[i]` bit clear) and
+     *     no line of the chain range (after the def) reads or writes rX;
+     *   - the def line writes exactly r12 and does not read r12;
+     *   - the chain never crosses a block, label, IT line, branch or return;
+     *     a call clobber or a non-reading write of r12 ends it (the old
+     *     value is dead there); at block end r12 must not be live-out;
+     *   - only r0-r3 are used (caller-saved), so PUSH/POP never grows;
+     *   - every line of the chain round-trips through lv_same before any
+     *     rewrite; a failure leaves the chain untouched.
+     * Only register tokens change (`lv_repl_reg`); mnemonics, immediates and
+     * labels are untouched.  Off by default (-fopt-lowtmp).
+     */
+    if (keep_only == 6) {
+        int ch6 = 0;
+        AsmBuffer out6;
+        asmbuf_init(&out6);
+        for (i = 0; i < n; i++) {
+            int last = -1, cand = -1, k, bb6, ok = 1, ended = 0, bad = 0;
+            unsigned rd0, wr0;
+            if (kd[i] != 1 || it[i] || bof[i] < 0) {
+                pp_copy_line(&out6, b->buf + ls[i], ll[i]);
+                continue;
+            }
+            lv_rw(&iv[i], &rd0, &wr0);
+            if (wr0 != lv_bit(12) || (rd0 & lv_bit(12)) ||
+                !strcmp(iv[i].mn, "PUSH") || !strcmp(iv[i].mn, "POP") ||
+                lv_branch_kind(iv[i].mn) || lv_ends_block(&iv[i]) ||
+                lv_has_writeback(&iv[i])) {
+                pp_copy_line(&out6, b->buf + ls[i], ll[i]);
+                continue;
+            }
+            bb6 = bof[i];
+            last = i;
+            for (k = i + 1; k <= blk[bb6].last; k++) {
+                unsigned rd1, wr1;
+                int reads12, writes12;
+                if (kd[k] != 1) continue;
+                lv_rw(&iv[k], &rd1, &wr1);
+                reads12 = (rd1 & lv_bit(12)) != 0;
+                writes12 = (wr1 & lv_bit(12)) != 0;
+                if (!reads12 && !writes12) continue;
+                if (it[k]) { ok = 0; break; }
+                if (reads12) {
+                    last = k;
+                    if (lv_branch_kind(iv[k].mn) == 3) { ended = 1; break; }
+                    if (!writes12 && (lv_branch_kind(iv[k].mn) ||
+                                      lv_ends_block(&iv[k]))) { ok = 0; break; }
+                    if (iv[k].op[0][0] && lv_has_writeback(&iv[k])) { ok = 0; break; }
+                    if (writes12 && wr1 != lv_bit(12)) { ok = 0; break; }
+                } else if (writes12) {
+                    /* a plain write, including a call clobber: previous value
+                     * is dead from here on */
+                    if (lv_branch_kind(iv[k].mn) || lv_ends_block(&iv[k])) {
+                        ended = 1;
+                        break;
+                    }
+                    /* any other register written along with r12? a call */
+                    if (wr1 != lv_bit(12)) { ended = 1; break; }
+                    ended = 1;
+                    break;
+                }
+            }
+            if (ok && !ended && (blk[bb6].out & lv_bit(12))) ok = 0;
+            if (!ok) {
+                pp_copy_line(&out6, b->buf + ls[i], ll[i]);
+                continue;
+            }
+            for (k = 0; k < 4; k++) {
+                unsigned bitx = lv_bit(k);
+                int j, good = 1;
+                if (la[i] & bitx) continue;
+                for (j = i + 1; j <= last; j++) {
+                    unsigned rdj, wrj;
+                    if (kd[j] != 1) continue;
+                    lv_rw(&iv[j], &rdj, &wrj);
+                    /* a read of rX anywhere after the def sees the renamed
+                     * value; a write clobbers the chain unless it is the
+                     * final line's own result (e.g. `LDR r0,[r12]` becomes
+                     * `LDR r0,[r0]`, which never reads r0 back). */
+                    if (rdj & bitx) { good = 0; break; }
+                    if ((wrj & bitx) && j != last) { good = 0; break; }
+                    if ((wrj & bitx) &&
+                        (lv_branch_kind(iv[j].mn) || lv_has_writeback(&iv[j]))) {
+                        good = 0; break;
+                    }
+                }
+                if (good) { cand = k; break; }
+            }
+            if (cand < 0) {
+                pp_copy_line(&out6, b->buf + ls[i], ll[i]);
+                continue;
+            }
+            /* phase 1: every line that mentions r12 must round-trip */
+            for (k = i; k <= last && !bad; k++) {
+                unsigned gr, gw;
+                if (kd[k] != 1) continue;
+                lv_rw(&iv[k], &gr, &gw);
+                if (!((gr | gw) & lv_bit(12))) continue;
+                if (!lv_same(b, ls, ll, &iv[k], k)) bad = 1;
+            }
+            if (!bad) {
+                AsmBuffer blk6;
+                asmbuf_init(&blk6);
+                for (k = i; k <= last; k++) {
+                    unsigned gr, gw;
+                    char nw6[256];
+                    cp_ins t6;
+                    int v;
+                    if (kd[k] != 1) {
+                        pp_copy_line(&blk6, b->buf + ls[k], ll[k]);
+                        continue;
+                    }
+                    lv_rw(&iv[k], &gr, &gw);
+                    if (!((gr | gw) & lv_bit(12))) {
+                        pp_copy_line(&blk6, b->buf + ls[k], ll[k]);
+                        continue;
+                    }
+                    t6 = iv[k];
+                    for (v = 0; v < t6.nops; v++) {
+                        if (!cp_mentions(t6.op[v], 12)) continue;
+                        if (!lv_repl_reg(nw6, sizeof nw6, t6.op[v], 12, cand)) {
+                            bad = 1;
+                            break;
+                        }
+                        memcpy(t6.op[v], nw6, sizeof t6.op[v]);
+                    }
+                    if (bad) break;
+                    if (!lv_rebuild(nw6, sizeof nw6, &t6)) { bad = 1; break; }
+                    asmbuf_puts(&blk6, "    ");
+                    asmbuf_puts(&blk6, nw6);
+                    asmbuf_putc(&blk6, '\n');
+                }
+                if (!bad) {
+                    if (blk6.len > 0) asmbuf_puts(&out6, blk6.buf);
+                    ch6++;
+                    i = last;
+                    continue;
+                }
+            }
+            pp_copy_line(&out6, b->buf + ls[i], ll[i]);
+        }
+        if (ch6) {
+            pp_splice(b, from, &out6);
+            return ch6;
+        }
+        return 0;
+    }
+#endif /* ARKCC_FEATURE_OPT_LOWTMP */
+
     /* Rewrite walk. */
     asmbuf_init(&out);
     i = 0;
@@ -4913,6 +5071,20 @@ static void ark_immreuse_function(AsmBuffer *b, int from, unsigned retmask) {
     if (!g_config.enable_opt_immreuse) return;
     for (round = 0; round < 4; round++) {
         if (lv_pass(b, from, retmask, 0, 3) == 0) break;
+    }
+}
+#endif
+
+#if ARKCC_FEATURE_OPT_LOWTMP
+/* S183: high-register temporary demotion on the final text -- a chain that
+ * defines r12 and uses it inside one block is renamed to an idle r0-r3
+ * register so the assembler picks the 16-bit encoding (docs/S183LOWTMP.md).
+ * Runs before -fopt-cbz so a pruned branch sees the shorter text. */
+static void ark_lowtmp_function(AsmBuffer *b, int from, unsigned retmask) {
+    int round;
+    if (!g_config.enable_opt_lowtmp) return;
+    for (round = 0; round < 8; round++) {
+        if (lv_pass(b, from, retmask, 0, 6) == 0) break;
     }
 }
 #endif
@@ -31997,6 +32169,12 @@ arm_skip_text_opts:
          * and sp lands on the address the body was written for. */
         if (g_config.enable_opt_keep && !fn_user_asm)
             ark_keep_function(&buf, fstart, ark_ret_mask(f->ret_type));
+#endif
+#if ARKCC_FEATURE_OPT_LOWTMP
+        /* S183: r12 temporaries in one block are renamed to an idle r0-r3
+         * register when liveness proves it dead, enabling 16-bit encodings. */
+        if (g_config.enable_opt_lowtmp && !fn_user_asm)
+            ark_lowtmp_function(&buf, fstart, ark_ret_mask(f->ret_type));
 #endif
 #if ARKCC_FEATURE_OPT_CBZ
         /* S180: a late pass (brclean, deadblk, coal2, keep, ...) may delete

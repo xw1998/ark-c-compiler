@@ -918,6 +918,34 @@ loads of all 289 sites, FIRE and reach fixtures matching in value/snapshot/sp, c
 `C3900U`). Off by default (opt-in); 16,672 / 13,920 = **1.1977x** (+2,752 B), instructions
 6,155 / 5,625 = 1.0942x — **armcc still not beaten**. See `docs/S182LITNARROW.en.md`.
 
+### S183: Demote high-register temporaries to low registers (`-fopt-lowtmp`) — 95-TU code bytes 16,672 -> 16,544 B (-128 B, -0.77%), instructions still 6,155, still 1.1885x armcc's 13,920 B (not beaten)
+
+S183 adds a `keep_only == 6` branch to `lv_pass` in `src/backend/arm/backend_arm.c`
+(`ark_lowtmp_function`, up to 8 rounds to a fixed point), reusing the CFG, `use/def/in/out`,
+`la[]`, `lv_repl_reg`, `lv_rebuild`, `lv_same` and `pp_splice`: only value chains inside one
+basic block that start with a pure write of r12 and leave r12 dead at block end are renamed.
+Lines reading r12 join the chain (`ORR r12,r12,#1` continues; `BLX r12` ends it; a non-reading
+write of r12 or a call clobber ends it), a free r0-r3 is chosen (dead after the def and not
+read or written in the chain range), and every instruction is round-trip checked with
+`lv_same` before the whole chain is renamed so the assembler picks 16-bit encodings;
+PUSH/POP, IT, cross-block values and indirect-call argument registers are skipped
+conservatively. Adds `ARKCC_FEATURE_OPT_LOWTMP` (0 on STM32_MIN or !SSA_EMIT, in
+`ARKCC_NEED_LV`), `-fopt-lowtmp` / `-fno-opt-lowtmp`, cropped-build `C3900U`, `test-lowtmp`;
+off by default. Re-measured 95 TUs with 16 threads (COMBO + `-fopt-poolshare` +
+`-fopt-litnarrow` baseline): OFF 6,155 insns / 16,672 B / 247,934 text bytes, `-fno-`
+byte-identical; ON 6,155 insns / 16,544 B / 247,870 (-64 text), **-128 B (-0.77%)**; 12 units
+lose code bytes (`stm32f4xx_hal.c` -48, `main.c` -16, `gpio.c`/`hal_rcc` -12 each,
+`hal_gpio`/`ll_utils` -8 each, `hal_msp`/`hal_flash`/`hal_flash_ex`/`hal_pwr`/`hal_pwr_ex`/
+`hal_rcc_ex` -4 each), `stm32f4xx_hal_dma.c` text only -2 (alignment absorbs it, code +0),
+the other 82 units are byte-identical in text and code; 13 units change text, 64 lines
+renamed, 63 instructions shrink 4->2 bytes, 0 grow, 0 instruction change, function sets
+unchanged. `tests/run_lowtmp_tests.py` passes all 25 checks (OFF IS OFF, pins, shape, two
+fixtures matching in value/512 B snapshot/sp, `BLX r12` kept conservatively, cropped
+`C3900U`). At -128 B it misses the frozen 200 B bar, so per the S172 precedent it is
+delivered as **opt-in, off by default** and does not enter the recommended set;
+16,544 / 13,920 = **1.1885x** (+2,624 B), instructions 6,155 / 5,625 = 1.0942x —
+**armcc still not beaten**. See `docs/S183LOWTMP.en.md`.
+
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |
