@@ -1209,6 +1209,18 @@
 #   define ARKCC_FEATURE_OPT_LOWTMP 1
 # endif
 #endif
+/* ARKCC_FEATURE_OPT_BOOLBR: -fopt-boolbr, S184 fuse ITE + two MOVcc boolean
+ * materialization with the consumer CMP/CBZ branch.  A backend text pass
+ * deletes the ITE block and consumer test and rewrites the branch onto the
+ * original flags when rd is proven dead on both successors.  Cropped in the
+ * STM32 profile like the other text-pass features. */
+#ifndef ARKCC_FEATURE_OPT_BOOLBR
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_SSA_EMIT
+#   define ARKCC_FEATURE_OPT_BOOLBR 0
+# else
+#   define ARKCC_FEATURE_OPT_BOOLBR 1
+# endif
+#endif
 /* ARKCC_FEATURE_OPT_POOLSHARE: -fopt-poolshare, S181 TU-wide literal pool
  * sharing.  One pass over the finished TU text merges every function's
  * literal pool into one shared pool at the end of the unit, one word per

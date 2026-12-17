@@ -946,6 +946,30 @@ delivered as **opt-in, off by default** and does not enter the recommended set;
 16,544 / 13,920 = **1.1885x** (+2,624 B), instructions 6,155 / 5,625 = 1.0942x —
 **armcc still not beaten**. See `docs/S183LOWTMP.en.md`.
 
+### S184: Boolean materialisation fused with its consumer branch (`-fopt-boolbr`) — 95-TU code bytes 16,544 -> 16,340 B (-204 B, -1.23%), instructions 6,155 -> 6,090 (-65), still 1.1739x armcc's 13,920 B (not beaten)
+
+S184 adds a text-level pass `ark_boolbr_function` in `src/backend/arm/backend_arm.c` (in the
+`codegen_arm` text-pass chain after `ark_lowtmp_function` and before `ark_cbz_prune_function`,
+skipping user inline-assembly functions): a 0/1 boolean materialised by `ITE <C>` +
+`MOV<C> rd,#1` / `MOV<!C> rd,#0` after a `CMP` is fused with its consumer branch
+(`CMP rd,#0/#1 + BEQ/BNE` or `CBZ/CBNZ rd,label`) into `B<cond> label` on the original flags.
+It requires an immediately preceding flag-writing instruction, at most 20 neutral lines in
+between (no read/write of `rd`, no flag write or flag read, no branch or label), and `rd` dead on
+both successors of the consumer branch (conservative text-level liveness: `BL`/`BLX` clobber
+r0-r3 and end the path, r4+ continue; `ITE` + two `MOVcc` writing `rd` counts as an
+unconditional write; condition-suffixed or unknown instructions mentioning `rd` decline). Adds
+`ARKCC_FEATURE_OPT_BOOLBR` (0 on STM32_MIN or !SSA_EMIT), `-fopt-boolbr` / `-fno-opt-boolbr`,
+cropped `C3900U`, `test-boolbr`; off by default. 16-thread 95-TU three arms (OFF = S183 ON:
+6,155 / 16,544 B / 247,870 text): `-fno-` byte-identical; ON **6,090 insns / 16,340 B / 246,863
+text (-204 B, -1.23%, -65 instructions)**; all 18 pre-registered sites fire (11 `CMP+BEQ/BNE` +
+7 `CBZ/CBNZ`), 4 units lose code bytes (`hal_dma` -100, `hal_flash_ex` -12, `hal_gpio` -72,
+`hal_pwr_ex` -20), the other 91 units are byte-identical in text and code, 0 growth, function
+sets unchanged, 65 lines deleted. `tests/run_boolbr_tests.py` passes all 31 checks (OFF IS OFF,
+pins, per-unit text shape, positive/CBZ/live-rd fixtures matching in value/512 B snapshot/sp,
+cropped `C3900U`). At -204 B it clears the 200 B bar and per the pre-registration still ships
+**opt-in, off by default**; 16,340 / 13,920 = **1.1739x** (+2,420 B), instructions
+6,090 / 5,625 = 1.0827x — **armcc still not beaten**. See `docs/S184BOOLBR.en.md`.
+
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |

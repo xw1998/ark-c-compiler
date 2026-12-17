@@ -779,6 +779,25 @@ S183 在 `src/backend/arm/backend_arm.c` 的 `lv_pass` 增加 `keep_only == 6` �
 16,544 / 13,920 = **1.1885×**（+2,624 B），指令 6,155 / 5,625 = 1.0942×，**仍未超过 armcc**。
 见 `docs/S183LOWTMP.md`。
 
+### S184：布尔物化与消费分支融合（`-fopt-boolbr`）——95 TU 代码字节 16,544 → 16,340 B（−204 B，−1.23%），指令 6,155 → 6,090 条（−65），仍为 armcc 13,920 B 的 1.1739×（未超过）
+
+S184 在 `src/backend/arm/backend_arm.c` 新增文本层 pass `ark_boolbr_function`（`codegen_arm` 文本
+pass 链中 `ark_lowtmp_function` 之后、`ark_cbz_prune_function` 之前，用户内联汇编函数跳过）：
+把 `CMP` 后由 `ITE <C>` + `MOV<C> rd,#1` / `MOV<!C> rd,#0` 物化的 0/1 布尔值，与其消费分支
+`CMP rd,#0/#1 + BEQ/BNE` 或 `CBZ/CBNZ rd,label` 融合为原始标志上的 `B<cond> label`；要求紧邻
+前驱改写标志、中间至多 20 行中性行（不读写 `rd`、不改/读标志、无分支/标签）、`rd` 在消费分支
+两条后继上都先被写（文本层保守活跃性：`BL`/`BLX` 对 r0–r3 按调用 clobber 视为死、对 r4+ 继续，
+`ITE`+两条 `MOVcc` 写 `rd` 视为无条件写，条件后缀/未知指令提及 `rd` 放弃）。新增
+`ARKCC_FEATURE_OPT_BOOLBR`（STM32_MIN 或 !SSA_EMIT 裁剪 0）、`-fopt-boolbr`/`-fno-opt-boolbr`、
+裁剪 `C3900U`、`test-boolbr`；默认关。16 线程 95 TU 三臂（OFF 臂 = S183 ON：6,155 / 16,544 B /
+247,870 文本）：`-fno-` 逐字节同；ON **6,090 条 / 16,340 B / 246,863 文本（−204 B、−1.23%、
+−65 指令）**，18 个预注册站点全部命中（11 个 `CMP+BEQ/BNE` + 7 个 `CBZ/CBNZ`），4 单元代码下降
+（`hal_dma` −100、`hal_flash_ex` −12、`hal_gpio` −72、`hal_pwr_ex` −20），其余 91 单元文本与代码
+逐字节不变，0 增长、函数集合不变；删行 65。`tests/run_boolbr_tests.py` 31 项全过（OFF IS OFF、
+pin、逐单元形态比对、正/CBZ/活跃负例夹具语义一致、裁剪 `C3900U`）。−204 B 通过 200 B 门槛，
+按预注册仍以 **opt-in、默认关**交付；16,340 / 13,920 = **1.1739×**（+2,420 B），指令
+6,090 / 5,625 = 1.0827×，**仍未超过 armcc**。见 `docs/S184BOOLBR.md`。
+
 ## 5. 板端欠账（`docs/BOARD_VALIDATION.md` §8，仍然成立）
 
 | 欠账 | 现状 |

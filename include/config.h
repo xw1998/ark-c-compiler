@@ -57,6 +57,7 @@ typedef struct {
     int enable_opt_poolshare;       /* -fopt-poolshare: TU 级字面量池共享/去重（S181） */
     int enable_opt_litnarrow;       /* -fopt-litnarrow: 16 位可达的字面量池装载缩成 LDR T1（S182） */
     int enable_opt_lowtmp;          /* -fopt-lowtmp: 高寄存器临时（r12）改为空闲低寄存器 r0-r3 以启用 16 位编码（S183） */
+    int enable_opt_boolbr;          /* -fopt-boolbr: ITE+两条 MOVcc 布尔物化与消费分支融合（S184） */
     int enable_opt_spill;           /* -fopt-spill: 删跨块的栈往返（各臂 PUSH、汇合点 POP 的同一寄存器） */
     int enable_opt_ldhoist;         /* -fopt-ldhoist: 同一地址的重复装载提升到专用寄存器（S12-1） */
     int enable_opt_stackframe;      /* -fopt-stackframe: 删帧基址 MOV r6,sp/MOV sp,r6，改走 sp（S13） */

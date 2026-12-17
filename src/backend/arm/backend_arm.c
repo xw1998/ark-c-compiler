@@ -25796,6 +25796,729 @@ static void ark_cbz_function(AsmBuffer *b, int from)
 }
 #endif /* ARKCC_FEATURE_OPT_CBZ */
 
+#if ARKCC_FEATURE_OPT_BOOLBR
+/* ---------------------------------------------------------------------------
+ * S184: boolean materialization fused with its consumer branch (-fopt-boolbr).
+ *
+ * The emitter sometimes materializes a comparison result as 0/1 and then
+ * branches on it:
+ *
+ *      CMP  rA, rB                 ; sets flags for condition C
+ *      ITE  C
+ *      MOV  C  rd, #1              ; 4-byte MOVcc
+ *      MOV !C  rd, #0              ; 4-byte MOVcc
+ *      <neutral lines>             ; do not touch flags or rd
+ *      CMP  rd, #0                 ; or CBZ/CBNZ rd
+ *      BEQ  .Ltarget               ; or BNE
+ *
+ * The whole thing is the same branch as `B<cond> .Ltarget` on the original
+ * flags.  The pass deletes the ITE block and the consumer test, rewrites the
+ * consumer branch, and leaves every other line byte-for-byte untouched.
+ * rd must be provably dead on both successors of the consumer branch (written
+ * before any read, or dead through return / call clobber).  Off by default;
+ * see docs/S184BOOLBR.md.
+ * ------------------------------------------------------------------------- */
+typedef struct {
+    char *r;
+    char *t;
+    int   del;
+} BbrLine;
+
+static int bbr_ieq(const char *a, const char *b)
+{
+    while (*a && *b) {
+        int x = (*a >= 'a' && *a <= 'z') ? *a - 32 : *a;
+        int y = (*b >= 'a' && *b <= 'z') ? *b - 32 : *b;
+        if (x != y) return 0;
+        a++; b++;
+    }
+    return *a == *b;
+}
+
+static void bbr_trim(char *s)
+{
+    char *p = s;
+    int n;
+    while (*p == ' ' || *p == '\t') p++;
+    if (p != s) { char *d = s; while (*p) *d++ = *p++; *d = 0; }
+    n = (int)strlen(s);
+    while (n > 0 && (s[n-1] == ' ' || s[n-1] == '\t' || s[n-1] == '\r')) s[--n] = 0;
+}
+
+static int bbr_head(const char *t, char *mn, int mn_sz, char *rest, int rest_sz)
+{
+    int i = 0, j = 0;
+    while (t[i] && t[i] != ' ' && t[i] != '\t') {
+        int c = (t[i] >= 'a' && t[i] <= 'z') ? t[i] - 32 : t[i];
+        if (j < mn_sz - 1) mn[j++] = (char)c;
+        i++;
+    }
+    mn[j] = 0;
+    while (t[i] == ' ' || t[i] == '\t') i++;
+    j = 0;
+    while (t[i] && j < rest_sz - 1) rest[j++] = t[i++];
+    rest[j] = 0;
+    bbr_trim(rest);
+    return mn[0] != 0;
+}
+
+static int bbr_cond_known(const char *cc)
+{
+    static const char *const all[] = {
+        "EQ", "NE", "CS", "HS", "CC", "LO", "MI", "PL",
+        "VS", "VC", "HI", "LS", "GE", "LT", "GT", "LE", "AL", 0
+    };
+    int i;
+    if (!cc || !cc[0] || !cc[1] || cc[2]) return 0;
+    for (i = 0; all[i]; i++) if (bbr_ieq(cc, all[i])) return 1;
+    return 0;
+}
+
+static int bbr_cond_comp(const char *cc, char *out)
+{
+    static const char *const pairs[][2] = {
+        {"EQ","NE"}, {"CS","CC"}, {"HS","LO"}, {"MI","PL"},
+        {"VS","VC"}, {"HI","LS"}, {"GE","LT"}, {"GT","LE"}, {0,0}
+    };
+    int i;
+    for (i = 0; pairs[i][0]; i++) {
+        if (bbr_ieq(cc, pairs[i][0])) { strcpy(out, pairs[i][1]); return 1; }
+        if (bbr_ieq(cc, pairs[i][1])) { strcpy(out, pairs[i][0]); return 1; }
+    }
+    return 0;
+}
+
+static int bbr_parse_reg(const char *p, char *reg, int regsz, const char **after)
+{
+    int i = 0, s, n, k;
+    while (p[i] == ' ' || p[i] == '\t') i++;
+    if (p[i] != 'r' && p[i] != 'R') return 0;
+    s = i; i++;
+    if (p[i] < '0' || p[i] > '9') return 0;
+    i++;
+    if (p[i] >= '0' && p[i] <= '9') i++;
+    if ((p[i] >= '0' && p[i] <= '9') ||
+        (p[i] >= 'a' && p[i] <= 'z') ||
+        (p[i] >= 'A' && p[i] <= 'Z') || p[i] == '_') return 0;
+    n = i - s;
+    if (n >= regsz) return 0;
+    for (k = 0; k < n; k++) {
+        char c = p[s + k];
+        reg[k] = (k == 0 && c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+    }
+    reg[n] = 0;
+    if (after) *after = p + i;
+    return 1;
+}
+
+static int bbr_regnum(const char *reg)
+{
+    int n = 0;
+    if (!reg || (reg[0] != 'r' && reg[0] != 'R')) return -1;
+    if (reg[1] < '0' || reg[1] > '9') return -1;
+    n = reg[1] - '0';
+    if (reg[2] >= '0' && reg[2] <= '9') {
+        n = n * 10 + (reg[2] - '0');
+        if (reg[3]) return -1;
+    } else if (reg[2]) return -1;
+    return (n >= 0 && n <= 15) ? n : -1;
+}
+
+static int bbr_mentions(const char *t, const char *reg)
+{
+    int rl = (int)strlen(reg), i;
+    for (i = 0; t[i]; i++) {
+        int k;
+        char prev = i ? t[i-1] : 0;
+        if ((prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') ||
+            (prev >= '0' && prev <= '9') || prev == '_') continue;
+        for (k = 0; k < rl; k++) {
+            char a = t[i+k], b = reg[k];
+            if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+            if (a != b) break;
+        }
+        if (k == rl) {
+            char nx = t[i+rl];
+            if (!((nx >= 'a' && nx <= 'z') || (nx >= 'A' && nx <= 'Z') ||
+                  (nx >= '0' && nx <= '9') || nx == '_')) return 1;
+        }
+    }
+    return 0;
+}
+
+static int bbr_split_ops(const char *ops, char out[][96], int max)
+{
+    int n = 0, depth = 0, j = 0, i;
+    char cur[96];
+    for (i = 0; ; i++) {
+        char c = ops[i];
+        if (c == '[') depth++;
+        if (c == ']' && depth > 0) depth--;
+        if (c == ',' && depth == 0) {
+            cur[j] = 0; bbr_trim(cur);
+            if (n < max) { strcpy(out[n], cur); n++; }
+            j = 0;
+        } else if (c == 0) {
+            cur[j] = 0; bbr_trim(cur);
+            if (j && n < max) { strcpy(out[n], cur); n++; }
+            break;
+        } else if (j < (int)sizeof cur - 1) {
+            cur[j++] = c;
+        }
+    }
+    return n;
+}
+
+static int bbr_writes_flags(const char *mn)
+{
+    static const char *const w[] = {
+        "CMP", "CMN", "TST", "TEQ",
+        "ADDS", "SUBS", "ANDS", "ORRS", "EORS", "BICS", "MVNS",
+        "LSLS", "LSRS", "ASRS", "RORS", "MULS", "MOVS", "NEGS", 0
+    };
+    int i;
+    for (i = 0; w[i]; i++) if (bbr_ieq(mn, w[i])) return 1;
+    return 0;
+}
+
+static int bbr_reads_flags(const char *mn)
+{
+    static const char *const cc[] = {
+        "EQ", "NE", "CS", "HS", "CC", "LO", "MI", "PL",
+        "VS", "VC", "HI", "LS", "GE", "LT", "GT", "LE", "AL", 0
+    };
+    int n = (int)strlen(mn), i;
+    if (bbr_ieq(mn, "ADC") || bbr_ieq(mn, "SBC") || bbr_ieq(mn, "RSC")) return 1;
+    if (n >= 2 && (mn[0] == 'I' || mn[0] == 'i') && (mn[1] == 'T' || mn[1] == 't'))
+        return 1;
+    if (n < 3) return 0;
+    for (i = 0; cc[i]; i++) {
+        char a = mn[n-2], b = mn[n-1];
+        if (a >= 'a' && a <= 'z') a = (char)(a - 32);
+        if (b >= 'a' && b <= 'z') b = (char)(b - 32);
+        if (a == cc[i][0] && b == cc[i][1]) return 1;
+    }
+    return 0;
+}
+
+static int bbr_is_bcc(const char *mn)
+{
+    static const char *const cc[] = {
+        "BEQ", "BNE", "BCS", "BHS", "BCC", "BLO", "BMI", "BPL",
+        "BVS", "BVC", "BHI", "BLS", "BGE", "BLT", "BGT", "BLE", "BAL", 0
+    };
+    int i;
+    for (i = 0; cc[i]; i++) if (bbr_ieq(mn, cc[i])) return 1;
+    return 0;
+}
+
+static int bbr_is_branch_like(const char *mn)
+{
+    if (bbr_ieq(mn, "B") || bbr_ieq(mn, "BL") || bbr_ieq(mn, "BX") ||
+        bbr_ieq(mn, "BLX") || bbr_ieq(mn, "CBZ") || bbr_ieq(mn, "CBNZ"))
+        return 1;
+    if (bbr_is_bcc(mn)) return 1;
+    if (mn[0] == 'I' && mn[1] == 'T') {
+        int i;
+        for (i = 2; mn[i]; i++)
+            if (mn[i] != 'T' && mn[i] != 'E') return 0;
+        return 1;
+    }
+    return 0;
+}
+
+static int bbr_find_label(BbrLine *L, int nlines, const char *label)
+{
+    char want[160];
+    int i, n = (int)strlen(label);
+    if (n > 150) return -1;
+    memcpy(want, label, (size_t)n);
+    want[n] = ':';
+    want[n+1] = 0;
+    for (i = 0; i < nlines; i++) {
+        if (L[i].del) continue;
+        if (strcmp(L[i].t, want) == 0) return i;
+    }
+    return -1;
+}
+
+static int bbr_parse_movcc(const char *t, char *reg, int regsz, int *val, char *cc)
+{
+    char mn[24], rest[128], c2[8];
+    const char *after;
+    int k;
+    if (!bbr_head(t, mn, sizeof mn, rest, sizeof rest)) return 0;
+    if ((int)strlen(mn) != 5) return 0;
+    if (!((mn[0] == 'M' || mn[0] == 'm') && (mn[1] == 'O' || mn[1] == 'o') &&
+          (mn[2] == 'V' || mn[2] == 'v'))) return 0;
+    for (k = 0; k < 2; k++) c2[k] = mn[3 + k];
+    c2[2] = 0;
+    if (!bbr_cond_known(c2)) return 0;
+    if (!bbr_parse_reg(rest, reg, regsz, &after)) return 0;
+    while (*after == ' ' || *after == '\t') after++;
+    if (*after != ',') return 0;
+    after++;
+    while (*after == ' ' || *after == '\t') after++;
+    if (*after != '#' || (after[1] != '0' && after[1] != '1')) return 0;
+    if (after[2] && after[2] != ' ' && after[2] != '\t' && after[2] != '\r') return 0;
+    *val = after[1] - '0';
+    if (cc) strcpy(cc, c2);
+    return 1;
+}
+
+static int bbr_parse_cmp(const char *t, char *reg, int regsz, int *imm)
+{
+    char mn[24], rest[128];
+    const char *after;
+    if (!bbr_head(t, mn, sizeof mn, rest, sizeof rest)) return 0;
+    if (!bbr_ieq(mn, "CMP")) return 0;
+    if (!bbr_parse_reg(rest, reg, regsz, &after)) return 0;
+    while (*after == ' ' || *after == '\t') after++;
+    if (*after != ',') return 0;
+    after++;
+    while (*after == ' ' || *after == '\t') after++;
+    if (*after != '#' || (after[1] != '0' && after[1] != '1')) return 0;
+    if (after[2] && after[2] != ' ' && after[2] != '\t' && after[2] != '\r') return 0;
+    *imm = after[1] - '0';
+    return 1;
+}
+
+static int bbr_parse_cbz(const char *t, char *mn_out, char *reg, int regsz,
+                         char *label, int labelsz)
+{
+    char mn[24], rest[128];
+    const char *after;
+    int i = 0;
+    if (!bbr_head(t, mn, sizeof mn, rest, sizeof rest)) return 0;
+    if (!bbr_ieq(mn, "CBZ") && !bbr_ieq(mn, "CBNZ")) return 0;
+    if (!bbr_parse_reg(rest, reg, regsz, &after)) return 0;
+    while (*after == ' ' || *after == '\t') after++;
+    if (*after != ',') return 0;
+    after++;
+    while (*after == ' ' || *after == '\t') after++;
+    while (after[i] && after[i] != ' ' && after[i] != '\t' && after[i] != '\r' &&
+           i < labelsz - 1) { label[i] = after[i]; i++; }
+    label[i] = 0;
+    if (!label[0] || label[0] != '.') return 0;
+    while (after[i] == ' ' || after[i] == '\t' || after[i] == '\r') i++;
+    if (after[i]) return 0;
+    strcpy(mn_out, mn);
+    return 1;
+}
+
+static int bbr_parse_bcc(const char *t, char *mn_out, char *label, int labelsz)
+{
+    char mn[24], rest[128];
+    int i = 0;
+    if (!bbr_head(t, mn, sizeof mn, rest, sizeof rest)) return 0;
+    if (!bbr_is_bcc(mn) || bbr_ieq(mn, "BAL")) return 0;
+    while (rest[i] && rest[i] != ' ' && rest[i] != '\t' && rest[i] != '\r' &&
+           i < labelsz - 1) { label[i] = rest[i]; i++; }
+    label[i] = 0;
+    if (!label[0] || label[0] != '.') return 0;
+    while (rest[i] == ' ' || rest[i] == '\t' || rest[i] == '\r') i++;
+    if (rest[i]) return 0;
+    strcpy(mn_out, mn);
+    return 1;
+}
+
+static int bbr_branch_label(const char *rest, char *label, int labelsz)
+{
+    int i = 0;
+    while (rest[i] && rest[i] != ' ' && rest[i] != '\t' && rest[i] != '\r' &&
+           i < labelsz - 1) { label[i] = rest[i]; i++; }
+    label[i] = 0;
+    if (!label[0] || label[0] != '.') return 0;
+    while (rest[i] == ' ' || rest[i] == '\t' || rest[i] == '\r') i++;
+    return rest[i] == 0;
+}
+
+static int bbr_is_pure2(const char *base)
+{
+    static const char *const w[] = {
+        "MOV", "MOVW", "MOVT", "LDR", "LDRB", "LDRH", "LDRSB", "LDRSH",
+        "ADR", "MVN", "NEG", "UXTB", "UXTH", "SXTB", "SXTH",
+        "REV", "REV16", "REVSH", "CLZ", 0
+    };
+    int i;
+    for (i = 0; w[i]; i++) if (bbr_ieq(base, w[i])) return 1;
+    return 0;
+}
+
+/* Return 1 when `reg` is provably dead on both successors of the consumer
+ * branch (written before any read, or the path ends in a return/call clobber).
+ * Conservative on anything it does not recognise. */
+static int bbr_dead_after(BbrLine *L, int nlines, const char *reg,
+                          int s1, int s2)
+{
+    int *seen, *stk, sp = 0, rc = 1;
+    int regnum = bbr_regnum(reg);
+    seen = (int *)mem_pool_alloc((size_t)nlines * sizeof(int));
+    stk  = (int *)mem_pool_alloc((size_t)(nlines + 4) * sizeof(int));
+    if (!seen || !stk) return 0;
+    memset(seen, 0, (size_t)nlines * sizeof(int));
+
+#define BBR_PUSH(idx) do { \
+        int __x = (idx); \
+        if (__x < 0 || __x >= nlines) { rc = 0; goto done; } \
+        if (!seen[__x]) { seen[__x] = 1; if (sp < nlines) stk[sp++] = __x; } \
+    } while (0)
+
+    BBR_PUSH(s1);
+    BBR_PUSH(s2);
+    while (sp > 0 && rc) {
+        int i = stk[--sp];
+        char mn[24], rest[256];
+        const char *t = L[i].t;
+        int len, mentions;
+
+        if (!t[0] || t[0] == '@' || t[0] == ';') {
+            if (i + 1 < nlines) BBR_PUSH(i + 1); else rc = 0;
+            continue;
+        }
+        len = (int)strlen(t);
+        if (t[len - 1] == ':' || t[0] == '.') {
+            if (i + 1 < nlines) BBR_PUSH(i + 1); else rc = 0;
+            continue;
+        }
+        if (!bbr_head(t, mn, sizeof mn, rest, sizeof rest)) {
+            if (i + 1 < nlines) BBR_PUSH(i + 1); else rc = 0;
+            continue;
+        }
+        mentions = bbr_mentions(t, reg);
+
+        /* IT block: the two-MOVcc boolean materialization is an
+         * unconditional write of its register; anything else that mentions
+         * reg declines, anything else is stepped over. */
+        if (mn[0] == 'I' && mn[1] == 'T' && mn[2]) {
+            int cnt = (int)strlen(mn) - 1, j = i + 1, got = 0, bad = 0;
+            char r1[8], r2[8], c1[8], c2[8];
+            int v1 = 0, v2 = 0;
+            if (bbr_ieq(mn, "ITE")) {
+                int jj = j, k = 0;
+                char s1[256], s2[256];
+                memset(s1, 0, sizeof s1); memset(s2, 0, sizeof s2);
+                while (jj < nlines && k < 2) {
+                    const char *tj = L[jj].t;
+                    int lj = (int)strlen(tj);
+                    if (tj[0] && tj[0] != '.' && tj[lj-1] != ':' && tj[0] != '@') {
+                        if (k == 0) strcpy(s1, tj); else strcpy(s2, tj);
+                        k++;
+                    }
+                    jj++;
+                }
+                if (k == 2 && bbr_parse_movcc(s1, r1, sizeof r1, &v1, c1) &&
+                    bbr_parse_movcc(s2, r2, sizeof r2, &v2, c2) &&
+                    bbr_ieq(r1, r2) && bbr_ieq(r1, reg)) {
+                    continue;   /* unconditional write of reg: value is dead */
+                }
+                if (k == 2 && bbr_parse_movcc(s1, r1, sizeof r1, &v1, c1) &&
+                    bbr_parse_movcc(s2, r2, sizeof r2, &v2, c2) &&
+                    bbr_ieq(r1, r2)) {
+                    BBR_PUSH(jj);
+                    continue;
+                }
+            }
+            while (j < nlines && got < cnt) {
+                const char *tj = L[j].t;
+                int lj = (int)strlen(tj);
+                if (tj[0] && tj[0] != '.' && tj[lj-1] != ':' && tj[0] != '@') {
+                    if (bbr_mentions(tj, reg)) bad = 1;
+                    got++;
+                }
+                j++;
+            }
+            if (bad) { rc = 0; break; }
+            BBR_PUSH(j);
+            continue;
+        }
+        if (bbr_ieq(mn, "BL")) {
+            if (regnum >= 0 && regnum <= 3) continue;  /* call clobber */
+            BBR_PUSH(i + 1);
+            continue;
+        }
+        if (bbr_ieq(mn, "BLX")) {
+            if ((regnum >= 0 && regnum <= 3) || bbr_mentions(rest, reg)) continue;
+            BBR_PUSH(i + 1);
+            continue;
+        }
+        if (bbr_ieq(mn, "BX")) {
+            if (mentions) { rc = 0; break; }
+            continue;                                  /* return / tail call */
+        }
+        if (bbr_ieq(mn, "POP")) {
+            if (mentions) continue;                    /* written by the pop */
+            if (bbr_mentions(rest, "pc")) continue;    /* return */
+            BBR_PUSH(i + 1);
+            continue;
+        }
+        if (bbr_ieq(mn, "PUSH")) {
+            if (mentions) { rc = 0; break; }
+            BBR_PUSH(i + 1);
+            continue;
+        }
+        if (bbr_ieq(mn, "B") || bbr_ieq(mn, "BAL")) {
+            char lab[160];
+            int ti;
+            if (!bbr_branch_label(rest, lab, sizeof lab)) { rc = 0; break; }
+            ti = bbr_find_label(L, nlines, lab);
+            if (ti < 0) { rc = 0; break; }
+            BBR_PUSH(ti);
+            continue;
+        }
+        if (bbr_is_bcc(mn)) {
+            char lab[160];
+            int ti;
+            if (!bbr_branch_label(rest, lab, sizeof lab)) { rc = 0; break; }
+            ti = bbr_find_label(L, nlines, lab);
+            if (ti < 0) { rc = 0; break; }
+            BBR_PUSH(ti);
+            BBR_PUSH(i + 1);
+            continue;
+        }
+        if (bbr_ieq(mn, "CBZ") || bbr_ieq(mn, "CBNZ")) {
+            char mo[24], r[8], lab[160];
+            int ti;
+            if (!bbr_parse_cbz(t, mo, r, sizeof r, lab, sizeof lab)) { rc = 0; break; }
+            if (bbr_ieq(r, reg)) { rc = 0; break; }
+            ti = bbr_find_label(L, nlines, lab);
+            if (ti < 0) { rc = 0; break; }
+            BBR_PUSH(ti);
+            BBR_PUSH(i + 1);
+            continue;
+        }
+        if (bbr_ieq(mn, "CMP") || bbr_ieq(mn, "CMN") ||
+            bbr_ieq(mn, "TST") || bbr_ieq(mn, "TEQ")) {
+            if (mentions) { rc = 0; break; }
+            BBR_PUSH(i + 1);
+            continue;
+        }
+        if ((mn[0] == 'S' && mn[1] == 'T' && mn[2] == 'R') ||
+            (mn[0] == 'S' && mn[1] == 'T' && mn[2] == 'M')) {
+            if (mentions) { rc = 0; break; }
+            BBR_PUSH(i + 1);
+            continue;
+        }
+        if (!mentions) { BBR_PUSH(i + 1); continue; }
+
+        /* rd appears in a generic instruction: only accept a non-predicated
+         * pure write to rd as killing the value. */
+        {
+            char base[24], ops[8][96];
+            int nops, k, predicated = 0;
+            int blen = (int)strlen(mn);
+            if (blen > 2 && bbr_cond_known(mn + blen - 2)) {
+                predicated = 1;
+                memcpy(base, mn, (size_t)(blen - 2));
+                base[blen - 2] = 0;
+            } else {
+                strcpy(base, mn);
+            }
+            if (predicated) { rc = 0; break; }
+            nops = bbr_split_ops(rest, ops, 8);
+            if (nops < 1 || !bbr_ieq(ops[0], reg)) { rc = 0; break; }
+            for (k = 1; k < nops; k++)
+                if (bbr_mentions(ops[k], reg)) break;
+            if (k < nops) { rc = 0; break; }
+            if (nops >= 3 || bbr_is_pure2(base)) continue;
+            rc = 0; break;
+        }
+    }
+done:
+#undef BBR_PUSH
+    return rc;
+}
+
+static int bbr_derive_cond(const char *cond, int vc, int want_one, char *out)
+{
+    if ((vc == 1) == (want_one == 1)) {
+        strcpy(out, cond);
+        return 1;
+    }
+    return bbr_cond_comp(cond, out);
+}
+
+static int bbr_neutral_line(const char *t, const char *rd)
+{
+    char mn[24], rest[128];
+    int len = (int)strlen(t);
+    if (!t[0] || t[0] == '@' || t[0] == ';') return 1;
+    if (t[len - 1] == ':' || t[0] == '.') return 0;
+    if (!bbr_head(t, mn, sizeof mn, rest, sizeof rest)) return 1;
+    if (bbr_mentions(t, rd)) return 0;
+    if (bbr_writes_flags(mn) || bbr_reads_flags(mn)) return 0;
+    if (bbr_is_branch_like(mn)) return 0;
+    if (bbr_ieq(mn, "POP") && bbr_mentions(rest, "pc")) return 0;
+    return 1;
+}
+
+static void ark_boolbr_function(AsmBuffer *b, int from)
+{
+    BbrLine *L = 0;
+    int cap = 0, nlines = 0, i, pos, nact = 0;
+    int *del = 0;
+    char **repl = 0;
+    int last_nl = (b->len > from && b->buf[b->len - 1] == '\n');
+    AsmBuffer out;
+
+    pos = from;
+    while (pos < b->len) {
+        int len = 0;
+        while (pos + len < b->len && b->buf[pos + len] != '\n') len++;
+        if (nlines >= cap) {
+            int ncap = cap ? cap * 2 : 128;
+            BbrLine *grown = (BbrLine *)mem_pool_alloc(ncap * (int)sizeof(BbrLine));
+            if (!grown) return;
+            for (i = 0; i < nlines; i++) grown[i] = L[i];
+            L = grown;
+            cap = ncap;
+        }
+        L[nlines].r = (char *)mem_pool_alloc(len + 1);
+        L[nlines].t = (char *)mem_pool_alloc(len + 1);
+        if (!L[nlines].r || !L[nlines].t) return;
+        for (i = 0; i < len; i++) {
+            L[nlines].r[i] = b->buf[pos + i];
+            L[nlines].t[i] = b->buf[pos + i];
+        }
+        L[nlines].r[len] = 0;
+        L[nlines].t[len] = 0;
+        bbr_trim(L[nlines].t);
+        L[nlines].del = 0;
+        nlines++;
+        pos += len + 1;
+    }
+    del = (int *)mem_pool_alloc((size_t)(nlines + 1) * sizeof(int));
+    repl = (char **)mem_pool_alloc((size_t)(nlines + 1) * sizeof(char *));
+    if (!del || !repl) return;
+    for (i = 0; i < nlines; i++) { del[i] = 0; repl[i] = 0; }
+
+    for (i = 0; i < nlines; i++) {
+        char mn[24], rest[128], cond[8], ncond[8], nm[8];
+        char cmn[24], creg[8], breg[8], lab[160], outcond[8];
+        char m1n[24], m1rest[128], m2n[24], m2rest[128];
+        char r1[8], r2[8], c1[8], c2[8];
+        int v1 = 0, v2 = 0, j, k, kind = 0, cmp_idx = -1, br_idx = -1;
+        int imm = 0, want_one = 0, steps = 0, ok = 0;
+
+        if (!bbr_head(L[i].t, mn, sizeof mn, rest, sizeof rest)) continue;
+        if (!bbr_ieq(mn, "ITE")) continue;
+        if (!bbr_cond_known(rest)) continue;
+        strcpy(cond, rest);
+        if (!bbr_cond_comp(cond, ncond)) continue;
+        if (i + 2 >= nlines) continue;
+        if (!bbr_head(L[i+1].t, m1n, sizeof m1n, m1rest, sizeof m1rest)) continue;
+        if (!bbr_head(L[i+2].t, m2n, sizeof m2n, m2rest, sizeof m2rest)) continue;
+        if (!bbr_parse_movcc(L[i+1].t, r1, sizeof r1, &v1, c1)) continue;
+        if (!bbr_parse_movcc(L[i+2].t, r2, sizeof r2, &v2, c2)) continue;
+        if (!bbr_ieq(r1, r2)) continue;
+        if (!bbr_ieq(c1, cond) || !bbr_ieq(c2, ncond)) continue;
+        if (v1 == v2 || v1 < 0 || v1 > 1 || v2 < 0 || v2 > 1) continue;
+        strcpy(creg, r1);
+
+        /* immediately preceding live line must set the flags the ITE tests */
+        for (k = i - 1; k >= 0; k--) {
+            if (!L[k].t[0] || L[k].t[0] == '@' || L[k].t[0] == ';') continue;
+            break;
+        }
+        if (k < 0) continue;
+        {
+            int tl = (int)strlen(L[k].t);
+            if (L[k].t[tl - 1] == ':' || L[k].t[0] == '.') continue;
+            if (!bbr_head(L[k].t, cmn, sizeof cmn, lab, sizeof lab)) continue;
+            if (!bbr_writes_flags(cmn)) continue;
+            if (bbr_reads_flags(cmn)) continue;
+        }
+
+        /* scan neutral lines to the consumer */
+        j = i + 3;
+        while (j < nlines && steps < 20) {
+            int tl;
+            char curmn[24], currest[128];
+            if (!bbr_head(L[j].t, curmn, sizeof curmn, currest, sizeof currest)) {
+                if (L[j].t[0]) continue;
+                j++; steps++; continue;
+            }
+            tl = (int)strlen(L[j].t);
+            if (L[j].t[tl - 1] == ':' || L[j].t[0] == '.') break;
+
+            if (bbr_ieq(curmn, "CMP") &&
+                bbr_parse_cmp(L[j].t, breg, sizeof breg, &imm) &&
+                bbr_ieq(breg, creg)) {
+                if (j + 1 >= nlines) break;
+                if (!bbr_parse_bcc(L[j+1].t, nm, lab, sizeof lab)) break;
+                if (!bbr_ieq(nm, "BEQ") && !bbr_ieq(nm, "BNE")) break;
+                kind = 1;
+                cmp_idx = j;
+                br_idx = j + 1;
+                /* taken when value == want_one */
+                if (imm == 0) want_one = bbr_ieq(nm, "BNE") ? 1 : 0;
+                else          want_one = bbr_ieq(nm, "BEQ") ? 1 : 0;
+                ok = 1;
+                break;
+            }
+            if (bbr_ieq(curmn, "CBZ") || bbr_ieq(curmn, "CBNZ")) {
+                char mo[24];
+                if (!bbr_parse_cbz(L[j].t, mo, breg, sizeof breg, lab, sizeof lab))
+                    break;
+                if (!bbr_ieq(breg, creg)) break;
+                kind = 2;
+                br_idx = j;
+                want_one = bbr_ieq(mo, "CBNZ") ? 1 : 0;
+                ok = 1;
+                break;
+            }
+            if (!bbr_neutral_line(L[j].t, creg)) break;
+            j++; steps++;
+        }
+        if (!ok) continue;
+
+        {
+            int labidx = bbr_find_label(L, nlines, lab);
+            if (labidx < 0) continue;
+            if (!bbr_dead_after(L, nlines, creg, br_idx + 1, labidx))
+                continue;
+        }
+        if (!bbr_derive_cond(cond, v1, want_one, outcond)) continue;
+
+        /* record the rewrite */
+        del[i] = del[i+1] = del[i+2] = 1;
+        if (kind == 1) del[cmp_idx] = 1;
+        {
+            char line[256];
+            int n = 0, kk;
+            const char *p;
+            line[n++] = ' '; line[n++] = ' '; line[n++] = ' '; line[n++] = ' ';
+            line[n++] = 'B';
+            for (p = outcond; *p && n < 240; p++) line[n++] = *p;
+            line[n++] = ' ';
+            for (p = lab; *p && n < 250; p++) line[n++] = *p;
+            line[n] = 0;
+            repl[br_idx] = (char *)mem_pool_alloc((size_t)n + 1);
+            if (!repl[br_idx]) return;
+            for (kk = 0; kk <= n; kk++) repl[br_idx][kk] = line[kk];
+        }
+        nact++;
+        i = br_idx;   /* skip past this site */
+    }
+
+    if (!nact) return;
+    asmbuf_init(&out);
+    for (i = 0; i < nlines; i++) {
+        if (del[i]) continue;
+        if (repl[i]) asmbuf_puts(&out, repl[i]);
+        else asmbuf_puts(&out, L[i].r);
+        if (i + 1 < nlines || last_nl) asmbuf_putc(&out, '\n');
+    }
+    if (out.len == b->len - from &&
+        memcmp(out.buf, b->buf + from, out.len) == 0) return;
+    asmbuf_reserve(b, from + out.len + 1);
+    if (from + out.len + 1 > b->cap) return;
+    for (i = 0; i < out.len; i++) b->buf[from + i] = out.buf[i];
+    b->buf[from + out.len] = 0;
+    b->len = from + out.len;
+}
+#endif /* ARKCC_FEATURE_OPT_BOOLBR */
+
 /* ------------------ bitmask complement cleanup (-fopt-bitmask) -----------
  * `x &= ~mask` reaches this layer as three instructions, because the
  * frontend materialises the *complement* of the mask:
@@ -32175,6 +32898,12 @@ arm_skip_text_opts:
          * register when liveness proves it dead, enabling 16-bit encodings. */
         if (g_config.enable_opt_lowtmp && !fn_user_asm)
             ark_lowtmp_function(&buf, fstart, ark_ret_mask(f->ret_type));
+#endif
+#if ARKCC_FEATURE_OPT_BOOLBR
+        /* S184: ITE + two MOVcc boolean materialization fused with its
+         * consumer CMP/CBZ branch (docs/S184BOOLBR.md). */
+        if (g_config.enable_opt_boolbr && !fn_user_asm)
+            ark_boolbr_function(&buf, fstart);
 #endif
 #if ARKCC_FEATURE_OPT_CBZ
         /* S180: a late pass (brclean, deadblk, coal2, keep, ...) may delete

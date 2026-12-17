@@ -124,8 +124,76 @@ function text line by line:
 
 ## 5. Measured results
 
-(to be filled after implementation)
+95 TUs, three arms, 16 threads (re-checked: the OFF arm is byte-identical to
+the S183 ON arm):
+
+| Arm | Flags | Instructions | Code bytes | Text bytes |
+|---|---|---:|---:|---:|
+| OFF | S183 ON | 6,155 | 16,544 | 247,870 |
+| NF | OFF + `-fno-opt-boolbr` | 6,155 | 16,544 | 247,870 |
+| ON | OFF + `-fopt-boolbr` | **6,090** | **16,340** | **246,863** |
+
+- **OFF IS OFF**: with `-fno-opt-boolbr` all 95 units are byte-identical in `-c`
+  code bytes and `-S` text to the arm without the flag, and equal to the frozen
+  baseline (6,155 / 16,544 / 247,870).
+- **What it is worth**: ON saves **-204 B (-1.23%)** vs OFF, removes **65
+  instructions** (6,155 -> 6,090) and 1,007 text bytes; this matches the
+  pre-implementation simulation (theory 202 B, 2 B alignment absorbed in unit
+  32; measured equals the pre-registered -204 B byte for byte). Per-unit code
+  bytes: unit 19 `stm32f4xx_hal_dma.c` 2,224 -> 2,124 (-100, 9 sites), unit 26
+  `stm32f4xx_hal_flash_ex.c` 1,148 -> 1,136 (-12, 1 site), unit 32
+  `stm32f4xx_hal_gpio.c` 1,204 -> 1,132 (-72, 6 sites), unit 52
+  `stm32f4xx_hal_pwr_ex.c` 392 -> 372 (-20, 2 sites); the other 91 units are
+  byte-identical in text and code; 0 growth, function sets unchanged.
+- **Sites**: all 18 pre-registered sites fire (11 `CMP+BEQ/BNE` x 12 B + 7
+  `CBZ/CBNZ` x 10 B); 18 x 3 + 11 = 65 text lines removed.
+- **Bar and positioning**: -204 B **clears** the frozen 200 B bar; per the
+  pre-registration the switch is still delivered **opt-in, off by default**,
+  and existing test pins and the recommended configuration list are unchanged.
+- **Against armcc**: 16,340 / 13,920 = **1.1739x** (+2,420 B), instructions
+  6,090 / 5,625 = 1.0827x — **armcc still not beaten**.
+
+Implementation-time fix (frozen criteria unchanged): the first version of the
+liveness analysis treated "`ITE` + two `MOVcc` writing the same register" as
+"write then keep scanning", so 3 sites in unit 19 and 2 in unit 32 were
+rejected because a later `CMP rd,#0` (the consumer of another site in the
+chain) read `rd` (first measurement -144 B). Treating that pattern as an
+unconditional write of its register (the value is dead, path ends) gave 18/18
+sites and the pre-registered -204 B.
+
+**Limitations (as built)**:
+
+- Liveness is a conservative text-level scan: `BL`/`BLX` are treated per AAPCS
+  as clobbering r0-r3 (path dead), while r4+ continue to the next line,
+  matching §2 ("路径经返回/`BX`/`BL` 已死"); the "BL conservatively reads r0-r3"
+  wording in §4 is superseded by §2 (a callee does not preserve r0-r3, so any
+  value still live across a call must be written back first).
+- Between the `ITE` block and its consumer only up to 20 neutral lines are
+  allowed (no read/write of `rd`, no flag write or flag read, no branch, label
+  or directive); a `.loc`, a label or any unrecognised line abandons the site;
+  a condition-suffixed or unknown instruction that mentions `rd` declines.
+- Only the `MOV<C> rd,#1` / `MOV<!C> rd,#0` (either value order) materialisation
+  and the `CMP rd,#0/#1` + `BEQ/BNE`, `CBZ/CBNZ rd` consumers are recognised;
+  user inline-assembly functions (`fn_user_asm`) are skipped whole.
+- The pass runs after `ark_lowtmp_function` and before
+  `ark_cbz_prune_function`, reads only the `-S` text and knows nothing about
+  16/32-bit encoding widths; byte savings are measured on the `-c` `ARKOBJ2`
+  `code_len`.
 
 ## 6. Gate and regression
 
-(to be filled after implementation)
+- New `tests/run_boolbr_tests.py` (`make test-boolbr`), **all 31 checks pass**:
+  OFF IS OFF (`-fno-` text and `-c` byte-identical), OFF/ON totals pins,
+  -204 B / -65 instructions / per-unit pin of the 4 units / 0 growth /
+  function sets unchanged, 18 sites (11 CMP + 7 CBZ) with 65 lines removed,
+  per-unit text shape checked line by line against the pre-registered
+  condition derivation (neutral lines kept byte-for-byte, no label or
+  directive crossed), runnable fixtures (positive fixture with 1 `CMP#0+BEQ`
+  site; CBZ fixture with 6 sites covering `LO/EQ/NE/HI`; both arms return the
+  same value, 512 B SRAM snapshot and sp; the live-rd negative fixture keeps
+  its `ITE` block byte-identical in both arms), cropped build
+  `-DARKCC_FEATURE_OPT_BOOLBR=0` refuses by name with `C3900U` and writes the
+  same text as the full build when the flag is absent.
+- Full `make OS=Windows_NT ... -j16 test`: `MAKE_EXIT=0`, everything passed with
+  no failures (the pre-existing `FAIL selftest` counter-example did not occur in
+  this run; no new failures).
