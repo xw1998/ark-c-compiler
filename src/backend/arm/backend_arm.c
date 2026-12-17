@@ -26519,7 +26519,7 @@ static void ark_boolbr_function(AsmBuffer *b, int from)
 }
 #endif /* ARKCC_FEATURE_OPT_BOOLBR */
 
-#if ARKCC_FEATURE_OPT_REG16 || ARKCC_FEATURE_OPT_REG16B
+#if ARKCC_FEATURE_OPT_REG16 || ARKCC_FEATURE_OPT_REG16B || ARKCC_FEATURE_OPT_CMPHOIST
 /* ---------------------------------------------------------------------------
  * S185: 16-bit register forms and two-address logic rewrite (-fopt-reg16).
  *
@@ -27566,7 +27566,7 @@ static int rg_flags_dead_after(RFunc *f, int idx)
     return rc;
 }
 
-#endif /* ARKCC_FEATURE_OPT_REG16 || ARKCC_FEATURE_OPT_REG16B: shared analysis tools */
+#endif /* ARKCC_FEATURE_OPT_REG16 || ARKCC_FEATURE_OPT_REG16B || ARKCC_FEATURE_OPT_CMPHOIST: shared analysis tools */
 
 #if ARKCC_FEATURE_OPT_REG16
 
@@ -28891,6 +28891,493 @@ static void ark_reg16b_function(AsmBuffer *b, int from)
     free(L.v);
 }
 #endif /* ARKCC_FEATURE_OPT_REG16B */
+
+#if ARKCC_FEATURE_OPT_CMPHOIST
+/* ---------------------------------------------------------------------------
+ * S187: wide compare-immediate hoisting and compare-chain offset
+ * normalisation (-fopt-cmphoist).
+ *
+ * Two conservative stages over one function's finished assembly, fixed order
+ * N then H:
+ *   N  equal-compare chain `CMP rD,#k` + BEQ/BNE on the same low register rD
+ *      whose next instruction is again `CMP rD,#k'` (labels between branch
+ *      and next CMP unreferenced, rD dead after every branch, chain length >=2,
+ *      1 <= k1 <= 255, later k_i >= k1): first site -> `SUBS rD,rD,#k1`
+ *      (2 B, identical flags), later sites -> `CMP rD,#(k_i-k1)`;
+ *   H  function with a single frame `PUSH {..., lr}`, all returns `POP` with
+ *      pc, no IT/BX/pc-writing instructions and internal unconditional
+ *      branches: pick free callee-saved registers r4..r11 (saved-but-unused,
+ *      or completely unused and addable to PUSH/POP without width growth),
+ *      then hoist the most frequent 4 B wide `CMP rD,#k` (k <= 65535) to a
+ *      free register: `CMP rD,rX` (2 B) plus one `MOVW rX,#k` after the
+ *      frame PUSH (profit 2c-4 > 0, greedy by profit desc then k asc).
+ * Untouched lines stay byte-identical; off by default; see docs/S187CMPHOIST.md.
+ * ------------------------------------------------------------------------- */
+
+static int cmph_has_tok(const char *s, const char *tok)
+{
+    int i, tl = (int)strlen(tok);
+    for (i = 0; s[i]; i++) {
+        char prev, nx;
+        if (s[i] != tok[0]) continue;
+        if (strncmp(s + i, tok, (size_t)tl) != 0) continue;
+        prev = i ? s[i-1] : 0;
+        nx = s[i+tl];
+        if (!((prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') ||
+              (prev >= '0' && prev <= '9') || prev == '_') &&
+            !((nx >= 'a' && nx <= 'z') || (nx >= 'A' && nx <= 'Z') ||
+              (nx >= '0' && nx <= '9') || nx == '_'))
+            return 1;
+    }
+    return 0;
+}
+
+static int cmph_list_insert(const char *list, const char *tok, int reg,
+                            char *out, int outsz)
+{
+    int i, pos = -1, tl = (int)strlen(tok);
+    for (i = 0; list[i]; i++) {
+        char prev, nx;
+        if (strncmp(list + i, tok, (size_t)tl) != 0) continue;
+        prev = i ? list[i-1] : 0;
+        nx = list[i+tl];
+        if (!((prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') ||
+              (prev >= '0' && prev <= '9') || prev == '_') &&
+            !((nx >= 'a' && nx <= 'z') || (nx >= 'A' && nx <= 'Z') ||
+              (nx >= '0' && nx <= '9') || nx == '_')) {
+            pos = i;
+            break;
+        }
+    }
+    if (pos < 0) return 0;
+    if ((int)strlen(list) + 16 > outsz) return 0;
+    memcpy(out, list, (size_t)pos);
+    sprintf(out + pos, "r%d, %s", reg, list + pos);
+    return 1;
+}
+
+static int cmph_ins_is_pop_pc(const RgIns *o)
+{
+    return !strcmp(o->mn, "POP") && cmph_has_tok(o->ops, "pc");
+}
+
+static int cmph_is_bcond(const char *mn)
+{
+    return !strcmp(mn, "BEQ") || !strcmp(mn, "BNE");
+}
+
+static void cmph_apply_N(RgLines *L, int *changed)
+{
+    RFunc f;
+    int *ref = 0;
+    int i, j;
+
+    rg_analyse(L, &f);
+    if (f.n < 2 || f.nlab <= 0) { rg_func_free(&f); return; }
+    ref = (int *)calloc((size_t)f.nlab + 1, sizeof(int));
+    if (!ref) { rg_func_free(&f); return; }
+    for (i = 0; i < f.n; i++) {
+        char tgt[96];
+        if (!rg_branch_kind(f.ins[i].mn)) continue;
+        rg_target_label(f.ins[i].ops, tgt, sizeof tgt);
+        if (!tgt[0]) continue;
+        for (j = 0; j < f.nlab; j++)
+            if (!strcmp(f.labs[j].name, tgt)) ref[j] = 1;
+    }
+    i = 0;
+    while (i + 1 < f.n) {
+        RgIns *c0 = &f.ins[i];
+        char o[8][96];
+        int no, D, k1, st[64], brs[64], nb = 0, cur, ok = 1, s;
+        if (strcmp(c0->mn, "CMP") != 0) { i++; continue; }
+        no = c0->ops[0] ? rg_split_ops(c0->ops, o, 8) : 0;
+        if (no != 2 || !rg_low(o[0]) || o[1][0] != '#') { i++; continue; }
+        D = rg_reg_exact(o[0]);
+        k1 = rg_parse_imm(o[1]);
+        if (D < 0 || k1 == -1000000) { i++; continue; }
+        cur = i;
+        for (;;) {
+            RgIns *ci, *bi;
+            char co[8][96], bo[8][96];
+            int cn, bn;
+            if (cur + 1 >= f.n) break;
+            ci = &f.ins[cur];
+            bi = &f.ins[cur + 1];
+            if (strcmp(ci->mn, "CMP") != 0) break;
+            cn = ci->ops[0] ? rg_split_ops(ci->ops, co, 8) : 0;
+            if (cn != 2 || !rg_low(co[0]) || rg_reg_exact(co[0]) != D ||
+                co[1][0] != '#') break;
+            if (rg_parse_imm(co[1]) == -1000000) break;
+            if (!cmph_is_bcond(bi->mn)) break;
+            if (f.posblk[cur] != f.posblk[cur + 1]) break;
+            bn = bi->ops[0] ? rg_split_ops(bi->ops, bo, 8) : 0;
+            if (bn != 1) break;
+            if (nb >= 64) break;
+            st[nb] = cur;
+            brs[nb] = cur + 1;
+            nb++;
+            cur += 2;
+            if (cur >= f.n) break;
+            {
+                int bad = 0;
+                for (j = 0; j < f.nlab; j++)
+                    if (f.labs[j].pos == cur && ref[j]) { bad = 1; break; }
+                if (bad) break;
+            }
+        }
+        if (nb < 2) { i = nb >= 1 ? brs[nb-1] + 1 : i + 1; continue; }
+        /* validate the whole chain; on any failure skip to its end */
+        if (!(k1 >= 1 && k1 <= 255)) ok = 0;
+        for (s = 0; s < nb && ok; s++) {
+            RgIns *ci = &f.ins[st[s]], *bi = &f.ins[brs[s]];
+            char co[8][96];
+            int cn = ci->ops[0] ? rg_split_ops(ci->ops, co, 8) : 0, ki;
+            if (cn != 2 || co[1][0] != '#') { ok = 0; break; }
+            ki = rg_parse_imm(co[1]);
+            if (ki == -1000000) { ok = 0; break; }
+            if (s == 0 && ki != k1) { ok = 0; break; }
+            if (s > 0 && ki < k1) { ok = 0; break; }
+            {
+                char bo[8][96], tgt[96];
+                int bn = bi->ops[0] ? rg_split_ops(bi->ops, bo, 8) : 0, j2, tpos = -1;
+                int dead = 0;
+                if (bn == 1) {
+                    strcpy(tgt, bo[0]);
+                    for (j2 = 0; j2 < f.nlab; j2++)
+                        if (!strcmp(f.labs[j2].name, tgt)) { tpos = f.labs[j2].pos; break; }
+                    if (tpos < 0) dead = 0;
+                    else if (tpos >= f.n) dead = 1;
+                    else dead = !((f.ins[tpos].lb >> D) & 1);
+                }
+                if (!dead) { ok = 0; break; }
+            }
+        }
+        if (ok) {
+            int fall = brs[nb - 1] + 1;
+            if (fall < f.n && ((f.ins[fall].lb >> D) & 1)) {
+                ok = 0;
+            }
+        }
+        if (ok) {
+            for (s = 0; s < nb; s++) {
+                RgIns *ci = &f.ins[st[s]];
+                const char *raw = L->v[ci->line];
+                char co[8][96];
+                int ind = 0;
+                char *nl;
+                rg_split_ops(ci->ops, co, 8);
+                while (raw[ind] == ' ' || raw[ind] == '\t') ind++;
+                nl = (char *)malloc((size_t)ind + 64);
+                if (!nl) continue;
+                memcpy(nl, raw, (size_t)ind);
+                if (s == 0)
+                    sprintf(nl + ind, "SUBS r%d, r%d, #%d", D, D, k1);
+                else
+                    sprintf(nl + ind, "CMP r%d, #%d", D,
+                            rg_parse_imm(co[1]) - k1);
+                free(L->v[ci->line]);
+                L->v[ci->line] = nl;
+                *changed = 1;
+            }
+        }
+        i = cur;
+    }
+    free(ref);
+    rg_func_free(&f);
+}
+
+static void cmph_apply_H(RgLines *L, int *changed)
+{
+    RFunc f;
+    int i, j, ok = 1, npoppc = 0, push_bits = 0;
+    int *popidx = 0;
+    char (*pop_ops)[256] = 0;
+    char push_ops[256];
+    int cnt[16], free_regs[8], nfree = 0, naddB = 0;
+    int *ck = 0, *cc = 0, nc = 0, *selk = 0, *selc = 0, *selr = 0, nsel = 0;
+    char **repl = 0;
+    int push_line = -1, push_ind = 0;
+
+    rg_analyse(L, &f);
+    if (f.n < 2) { rg_func_free(&f); return; }
+    popidx = (int *)calloc((size_t)f.n + 1, sizeof(int));
+    pop_ops = (char (*)[256])calloc((size_t)f.n + 1, 256);
+    ck = (int *)calloc((size_t)f.n + 1, sizeof(int));
+    cc = (int *)calloc((size_t)f.n + 1, sizeof(int));
+    selk = (int *)calloc((size_t)f.n + 1, sizeof(int));
+    selc = (int *)calloc((size_t)f.n + 1, sizeof(int));
+    selr = (int *)calloc((size_t)f.n + 1, sizeof(int));
+    repl = (char **)calloc((size_t)L->n + 1, sizeof(char *));
+    if (!popidx || !pop_ops || !ck || !cc || !selk || !selc || !selr || !repl)
+        goto done;
+
+    if (strcmp(f.ins[0].mn, "PUSH") != 0) goto done;
+    {
+        char o[8][96];
+        int n = f.ins[0].ops[0] ? rg_split_ops(f.ins[0].ops, o, 8) : 0;
+        if (n != 1 || !rg_reglist_bits(o[0], &push_bits)) goto done;
+        if (!((push_bits >> 14) & 1) || ((push_bits >> 15) & 1)) goto done;
+        strcpy(push_ops, o[0]);
+        push_line = f.ins[0].line;
+    }
+    for (i = 0; i < f.n && ok; i++) {
+        const char *mn = f.ins[i].mn, *ops = f.ins[i].ops;
+        int bk;
+        if (mn[0] == 'I' && mn[1] == 'T') { ok = 0; break; }
+        if (!strcmp(mn, "BX") || !strcmp(mn, "BLX")) { ok = 0; break; }
+        if (!cmph_ins_is_pop_pc(&f.ins[i]) && cmph_has_tok(ops, "pc")) {
+            ok = 0;
+            break;
+        }
+        if (i != 0 && !strcmp(mn, "PUSH")) {
+            char o[8][96];
+            int n = ops[0] ? rg_split_ops(ops, o, 8) : 0, bits = 0;
+            if (n != 1 || !rg_reglist_bits(o[0], &bits) ||
+                (bits & ((1 << 14) | (1 << 15)))) { ok = 0; break; }
+        }
+        bk = rg_branch_kind(mn);
+        if (bk == 4) { ok = 0; break; }
+        if (bk == 1 || bk == 2) {
+            char tgt[96];
+            int found = 0;
+            rg_target_label(ops, tgt, sizeof tgt);
+            for (j = 0; j < f.nlab; j++)
+                if (!strcmp(f.labs[j].name, tgt)) { found = 1; break; }
+            if (!found) { ok = 0; break; }
+        }
+        if (cmph_ins_is_pop_pc(&f.ins[i])) {
+            char o[8][96];
+            int n = ops[0] ? rg_split_ops(ops, o, 8) : 0, bits = 0;
+            if (n != 1 || !rg_reglist_bits(o[0], &bits)) { ok = 0; break; }
+            popidx[npoppc] = i;
+            strcpy(pop_ops[npoppc], o[0]);
+            npoppc++;
+        }
+    }
+    if (!ok || npoppc == 0) goto done;
+    if (!cmph_ins_is_pop_pc(&f.ins[f.n - 1]) &&
+        strcmp(f.ins[f.n - 1].mn, "B") != 0) goto done;
+
+    memset(cnt, 0, sizeof cnt);
+    for (i = 0; i < f.n; i++)
+        for (j = 4; j <= 11; j++)
+            if (rg_mentions_reg(f.ins[i].ops, j)) cnt[j]++;
+    for (i = 4; i <= 11 && nfree < 8; i++) {
+        int in_push = (push_bits >> i) & 1, in_all_pop = 1, k;
+        for (j = 0; j < npoppc; j++) {
+            int bits = 0;
+            if (!rg_reglist_bits(pop_ops[j], &bits) || !((bits >> i) & 1))
+                in_all_pop = 0;
+        }
+        if (in_push && in_all_pop && cnt[i] == 1 + npoppc) {
+            free_regs[nfree++] = i;
+        } else if (cnt[i] == 0) {
+            char t[256];
+            int w0 = rg_width("PUSH", f.ins[0].ops);
+            int okw = 1;
+            if (!cmph_list_insert(push_ops, "lr", i, t, sizeof t) ||
+                rg_width("PUSH", t) != w0) okw = 0;
+            for (k = 0; k < npoppc && okw; k++) {
+                int w1 = rg_width("POP", pop_ops[k]);
+                if (!cmph_list_insert(pop_ops[k], "pc", i, t, sizeof t) ||
+                    rg_width("POP", t) != w1) okw = 0;
+            }
+            if (!okw) continue;
+            /* commit: register joins frame PUSH and every POP-pc */
+            if (!cmph_list_insert(push_ops, "lr", i, t, sizeof t)) continue;
+            strcpy(push_ops, t);
+            for (k = 0; k < npoppc; k++) {
+                if (cmph_list_insert(pop_ops[k], "pc", i, t, sizeof t))
+                    strcpy(pop_ops[k], t);
+            }
+            naddB++;
+            free_regs[nfree++] = i;
+        }
+    }
+    if (nfree == 0) goto done;
+
+    for (i = 0; i < f.n; i++) {
+        const RgIns *o = &f.ins[i];
+        char so[8][96];
+        int n = o->ops[0] ? rg_split_ops(o->ops, so, 8) : 0, k;
+        if (strcmp(o->mn, "CMP") != 0) continue;
+        if (rg_width(o->mn, o->ops) != 4) continue;
+        if (n != 2 || !rg_low(so[0]) || rg_reg_exact(so[0]) < 0 ||
+            so[1][0] != '#') continue;
+        k = rg_parse_imm(so[1]);
+        if (k < 0 || k > 65535) continue;
+        for (j = 0; j < nc; j++) if (ck[j] == k) break;
+        if (j == nc) { ck[nc] = k; cc[nc] = 0; nc++; }
+        cc[j]++;
+    }
+    /* greedy selection: profit 2c-4 > 0, profit desc then k asc */
+    {
+        int order[256], ncan = 0;
+        for (i = 0; i < nc && i < 256; i++)
+            if (2 * cc[i] - 4 > 0) order[ncan++] = i;
+        for (i = 1; i < ncan; i++) {
+            int v = order[i], p = i - 1;
+            while (p >= 0 && (cc[order[p]] < cc[v] ||
+                              (cc[order[p]] == cc[v] && ck[order[p]] > ck[v]))) {
+                order[p+1] = order[p];
+                p--;
+            }
+            order[p+1] = v;
+        }
+        for (i = 0; i < ncan && nsel < nfree; i++) {
+            char t[64];
+            int kk = ck[order[i]];
+            sprintf(t, "r7, r%d", free_regs[nsel]);
+            if (rg_width("CMP", t) != 2) continue;
+            selk[nsel] = kk;
+            selc[nsel] = cc[order[i]];
+            selr[nsel] = free_regs[nsel];
+            nsel++;
+        }
+    }
+    if (nsel == 0) goto done;
+
+    for (i = 0; i < f.n; i++) {
+        const RgIns *o = &f.ins[i];
+        char so[8][96];
+        int n = o->ops[0] ? rg_split_ops(o->ops, so, 8) : 0, k;
+        const char *raw;
+        int ind = 0, jj;
+        char *nl;
+        if (strcmp(o->mn, "CMP") != 0 || rg_width(o->mn, o->ops) != 4) continue;
+        if (n != 2 || !rg_low(so[0]) || so[1][0] != '#') continue;
+        k = rg_parse_imm(so[1]);
+        for (jj = 0; jj < nsel; jj++) if (selk[jj] == k) break;
+        if (jj == nsel) continue;
+        raw = L->v[o->line];
+        while (raw[ind] == ' ' || raw[ind] == '\t') ind++;
+        nl = (char *)malloc((size_t)ind + 64);
+        if (!nl) continue;
+        memcpy(nl, raw, (size_t)ind);
+        sprintf(nl + ind, "CMP %s, r%d", so[0], selr[jj]);
+        repl[o->line] = nl;
+    }
+    if (naddB > 0) {
+        const char *raw = L->v[push_line];
+        char *nl;
+        push_ind = 0;
+        while (raw[push_ind] == ' ' || raw[push_ind] == '\t') push_ind++;
+        nl = (char *)malloc((size_t)push_ind + 300);
+        if (nl) {
+            memcpy(nl, raw, (size_t)push_ind);
+            sprintf(nl + push_ind, "PUSH %s", push_ops);
+            repl[push_line] = nl;
+        }
+        for (j = 0; j < npoppc; j++) {
+            const char *praw = L->v[f.ins[popidx[j]].line];
+            int pind = 0;
+            char *pn;
+            while (praw[pind] == ' ' || praw[pind] == '\t') pind++;
+            pn = (char *)malloc((size_t)pind + 300);
+            if (!pn) continue;
+            memcpy(pn, praw, (size_t)pind);
+            sprintf(pn + pind, "POP %s", pop_ops[j]);
+            repl[f.ins[popidx[j]].line] = pn;
+        }
+    } else {
+        const char *raw = L->v[push_line];
+        push_ind = 0;
+        while (raw[push_ind] == ' ' || raw[push_ind] == '\t') push_ind++;
+    }
+    {
+        int newn = L->n + nsel, w = 0;
+        char **nv = (char **)malloc((size_t)(newn + 2) * sizeof(char *));
+        if (!nv) goto done;
+        for (i = 0; i < L->n; i++) {
+            if (repl[i]) {
+                free(L->v[i]);
+                nv[w++] = repl[i];
+                repl[i] = 0;
+            } else {
+                nv[w++] = L->v[i];
+            }
+            if (i == push_line) {
+                for (j = 0; j < nsel; j++) {
+                    char *mv = (char *)malloc((size_t)push_ind + 64);
+                    if (!mv) continue;
+                    memset(mv, ' ', (size_t)push_ind);
+                    sprintf(mv + push_ind, "MOVW r%d, #%d", selr[j], selk[j]);
+                    nv[w++] = mv;
+                }
+            }
+        }
+        free(L->v);
+        L->v = nv;
+        L->n = w;
+        *changed = 1;
+    }
+
+done:
+    free(repl);
+    free(popidx);
+    free(pop_ops);
+    free(ck);
+    free(cc);
+    free(selk);
+    free(selc);
+    free(selr);
+    rg_func_free(&f);
+}
+
+static void ark_cmphoist_function(AsmBuffer *b, int from)
+{
+    RgLines L;
+    int pos = from, cap = 128, changed = 0;
+    int last_nl = (b->len > from && b->buf[b->len - 1] == '\n');
+    int i;
+
+    L.v = (char **)malloc((size_t)cap * sizeof(char *));
+    L.n = 0;
+    if (!L.v) return;
+    while (pos < b->len) {
+        int len = 0, k;
+        char *s;
+        while (pos + len < b->len && b->buf[pos + len] != '\n') len++;
+        if (L.n >= cap) {
+            char **grown = (char **)realloc(L.v, (size_t)cap * 2 * sizeof(char *));
+            if (!grown) { for (k = 0; k < L.n; k++) free(L.v[k]); free(L.v); return; }
+            L.v = grown; cap *= 2;
+        }
+        s = (char *)malloc((size_t)len + 1);
+        if (!s) { for (k = 0; k < L.n; k++) free(L.v[k]); free(L.v); return; }
+        for (k = 0; k < len; k++) s[k] = b->buf[pos + k];
+        s[len] = 0;
+        L.v[L.n++] = s;
+        pos += len + 1;
+    }
+
+    cmph_apply_N(&L, &changed);
+    cmph_apply_H(&L, &changed);
+
+    if (changed) {
+        AsmBuffer out;
+        int diff;
+        asmbuf_init(&out);
+        for (i = 0; i < L.n; i++) {
+            asmbuf_puts(&out, L.v[i]);
+            if (i + 1 < L.n || last_nl) asmbuf_putc(&out, '\n');
+        }
+        diff = (out.len != b->len - from) ||
+               (out.len && memcmp(out.buf, b->buf + from, (size_t)out.len) != 0);
+        if (diff) {
+            asmbuf_reserve(b, from + out.len + 1);
+            if (from + out.len + 1 <= b->cap) {
+                for (i = 0; i < out.len; i++) b->buf[from + i] = out.buf[i];
+                b->buf[from + out.len] = 0;
+                b->len = from + out.len;
+            }
+        }
+    }
+    for (i = 0; i < L.n; i++) free(L.v[i]);
+    free(L.v);
+}
+#endif /* ARKCC_FEATURE_OPT_CMPHOIST */
+
 
 
 /* ------------------ bitmask complement cleanup (-fopt-bitmask) -----------
@@ -35286,6 +35773,10 @@ arm_skip_text_opts:
 #if ARKCC_FEATURE_OPT_REG16B
         if (g_config.enable_opt_reg16b && !fn_user_asm)
             ark_reg16b_function(&buf, fstart);
+#endif
+#if ARKCC_FEATURE_OPT_CMPHOIST
+        if (g_config.enable_opt_cmphoist && !fn_user_asm)
+            ark_cmphoist_function(&buf, fstart);
 #endif
 #if ARKCC_FEATURE_OPT_CBZ
         /* S180: a late pass (brclean, deadblk, coal2, keep, ...) may delete

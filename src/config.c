@@ -110,6 +110,7 @@ void config_init(void) {
     g_config.enable_opt_boolbr = 0;
     g_config.enable_opt_reg16 = 0;
     g_config.enable_opt_reg16b = 0;
+    g_config.enable_opt_cmphoist = 0;
     g_config.enable_opt_spill    = 0;
     g_config.enable_opt_ldhoist  = 0;
     g_config.enable_opt_stackframe = 0;
@@ -620,6 +621,8 @@ void config_apply_args(int argc, char **argv) {
                 g_config.enable_opt_reg16               = enable;
             else if (ark_streq(name, "opt-reg16b") || ark_streq(name, "reg16b"))
                 g_config.enable_opt_reg16b              = enable;
+            else if (ark_streq(name, "opt-cmphoist") || ark_streq(name, "cmphoist"))
+                g_config.enable_opt_cmphoist            = enable;
             else if (ark_streq(name, "opt-spill") || ark_streq(name, "spill"))
                 g_config.enable_opt_spill               = enable;
             else if (ark_streq(name, "opt-ldhoist") || ark_streq(name, "ldhoist"))
@@ -791,6 +794,7 @@ void config_print(void) {
     ark_log("  opt_boolbr=%d\n", g_config.enable_opt_boolbr);
     ark_log("  opt_reg16=%d\n", g_config.enable_opt_reg16);
     ark_log("  opt_reg16b=%d\n", g_config.enable_opt_reg16b);
+    ark_log("  opt_cmphoist=%d\n", g_config.enable_opt_cmphoist);
     ark_log("  dce_cfg=%d reloc_data=%d reg_top=%d rt_lazy=%d asm_extra=%d\n",
             g_config.enable_dce_cfg, g_config.enable_reloc_data,
             g_config.enable_reg_top, g_config.enable_rt_lazy,

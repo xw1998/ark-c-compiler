@@ -137,8 +137,93 @@ Call site: in `codegen_arm`'s text pass chain after `ark_reg16b_function`
 
 ## 5. Measured results
 
-To be filled after implementation.
+### 5.1 Implementation notes and deviations (frozen criteria unchanged)
+
+The frozen 200 B bar and "off by default, OFF IS OFF" rule in §2 are unchanged; the
+differences between simulation and implementation are recorded as-is:
+
+1. **Where N's `rD`-deadness test lands**: the pre-registration says post-branch `rD` is
+   dead on each chain branch (`rg_analyse`'s `la` bit not set). The implementation tests
+   it directly on the block-level `la` as "`rD` dead at the entry of every branch target
+   block and at the chain-end fall-through successor"; branch targets and fall-throughs
+   are successor blocks, so it equals the pre-registration. The first `1 <= k1 <= 255`,
+   later `k_i >= k1`, single-label `BEQ/BNE`, and unreferenced `.L` labels crossed inside
+   the chain are all filtered as pre-registered.
+2. **H's function constraints**: the pre-registration requires a single `PUSH {...,lr}`
+   first instruction, all returns as `POP {...,pc}`, and no `IT*`/`BX`/pc-writing
+   `MOV`/`LDM`. The implementation declines any other `PUSH` that contains `lr`/`pc`;
+   mid-function stack pushes/pops without `lr`/`pc` (e.g. `PUSH {r7}`/`POP {r7}` pseudo
+   patterns) are not declined by that clause, since the new register is only added to the
+   frame `PUSH` and all `POP-pc`s and never touches other stack operations. The other
+   constraints are as pre-registered; candidate registers are checked with `rg_width` so
+   PUSH/POP widths do not grow.
+3. **The 4 B gap between the -228 B simulation and the -232 B measurement**: measured
+   `stm32f4xx_hal_dma_ex.c` 2,916 -> 2,684 B (simulation 2,688 B), 4 B more saved. The
+   simulation estimated instruction widths and 4 B alignment; the measured object
+   `code_len` is 4 B smaller still. Rules, site filters and criteria are unchanged; the
+   measurement decides.
+4. **Number of text-changing units (code bytes still change in 1)**: §3's "the other 94
+   units stay byte-identical" holds only for the **code-byte** metric. N rewrites the
+   chain-head `CMP rD,#k` to `SUBS rD,rD,#k` and shifts later constants: text lines change
+   while instruction widths do not (2 B/2 B), so 2 more units change text only with code
+   bytes unchanged: `system_stm32f4xx.c` 1 chain (text +5 B) and
+   `stm32f4xx_hal_dma.c` 3 chains / 11 constant shifts (text +15 B). Combined: 23 N
+   heads (`dma_ex` 19 + `system` 1 + `dma` 3) and 30 N constant shifts (`dma_ex` 18 +
+   `system` 1 + `dma` 11).
+5. **`.Llit_ps_1/2` -> `.Llit_3_0_0/1` relabel (poolshare side effect, not a defect)**:
+   `-fopt-poolshare` runs at the end of `codegen_arm`; in the S186 OFF text of
+   `stm32f4xx_hal_dma_ex.c` two `LDR`s were selected as shared-pool sites
+   (`.Llit_ps_1`/`.Llit_ps_2`); after cmphoist adds/removes lines the poolshare
+   conservative upper-bound layout decision changes, those two sites are no longer
+   selected, and the original direct `.Llit_3_0_0/1` references remain. Both label pairs
+   carry byte-identical `.word` values (`0x40026458`, `0x4002640c`), so semantics and
+   code bytes are unchanged; the test allows and verifies "same-register `LDR` relabel
+   with equal literal values".
+
+### 5.2 Three-arm measurement (16 threads, 95 TUs, 0 errors)
+
+| Arm | Instructions | Code bytes | Text bytes |
+| --- | ---: | ---: | ---: |
+| OFF (S186 ON baseline, `-fopt-cmphoist` off) | 6,095 | 15,820 | 245,993 |
+| ON (`-fopt-cmphoist`) | 6,097 | **15,588** | 245,925 |
+| NF (`-fno-opt-cmphoist`) | 6,095 | 15,820 | 245,993 |
+
+- ON is **-232 B (-1.47%)** vs OFF and clears the frozen **200 B bar** (32 B spare);
+  `-fno-` is byte-identical to OFF (95/95, zero text and code diff).
+- ON 15,588 / 13,920 = **1.1198x** (+1,668 B) - **armcc still not beaten**.
+- Instruction count 6,095 -> 6,097 (+2, two `MOVW` initialisers; H sites become
+  `CMP rD,rX` and N keeps the count); no unit grows; function and label sets unchanged.
+- 1 unit loses code bytes; the other 94 units are byte-identical in code bytes (2 of them
+  change `-S` text only):
+
+| Unit | Code bytes | Instructions |
+| --- | --- | --- |
+| `stm32f4xx_hal_dma_ex.c` | 2,916 -> 2,684 (-232) | 1,059 -> 1,061 |
+
+- Shape counts (3 text-changing units combined): 23 N chains (23 `SUBS` heads, 30
+  constant shifts; `HAL_DMAEx_MultiBufferStart_IT` in `stm32f4xx_hal_dma_ex.c` 19 chains,
+  `stm32f4xx_hal_dma.c` 3 chains, `system_stm32f4xx.c` 1 chain); 116 H sites (`r10` =
+  1024, 59 sites; `r11` = 1120, 57 sites), 2 `MOVW` (`MOVW r10,#1024`,
+  `MOVW r11,#1120`), 1 frame `PUSH` row (adding r11 in `dma_ex`) and 4 `POP-pc` rows
+  (adding r11); 2 `LDR` pool relabels (`Llit_ps_1/2` -> `Llit_3_0_0/1`, equal literal
+  values). The other 92 units are byte-identical in `-S` text and `-c` code.
+- Off by default (opt-in); the cropped build refuses `-fopt-cmphoist` by name with `C3900U`.
 
 ## 6. Gate and regression
 
-To be filled after implementation.
+- New `tests/run_cmphoist_tests.py` (`make test-cmphoist`), **all 25 checks pass**: 95-TU
+  corpus, OFF IS OFF (`-fno-` text and `-c` byte-identical), OFF/ON total pins (6,095 /
+  15,820 / 245,993 -> 6,097 / 15,588 / 245,925), -232 B / -1.47% / clears the 200 B bar /
+  1.1198x armcc not beaten, 1 per-unit pin (`dma_ex` 2,916 -> 2,684), 0 growth, 3 units
+  change text and the other 92 are byte-identical in text and code, function sets
+  unchanged, per-line shape (after stripping inserted `MOVW` rows, line-aligned: N
+  `SUBS`/constant shifts, H `CMP rD,rX`, frame `PUSH`/`POP` adding one callee-saved
+  register, `LDR` pool relabel with equal literal values, no other insert/delete), site
+  pins (N 23 heads / 30 shifts; H `r10` 59 / `r11` 57; `MOVW` 2 / `PUSH` 1 / `POP` 4 /
+  `LDR` 2), positive fixture (`hit` fires N 1 chain 5 shifts, `many` fires H 5 sites to
+  `r6` + 1 `MOVW`, code 384 -> 376 B, return value 19, 512 B SRAM snapshot and sp
+  identical), negative fixture (`live_d`/`k1big`/`mixcond`/`midref`/`bxshape`/`lowprofit`/
+  `busy` kept byte-identical in both arms, return value 108, 512 B SRAM snapshot and sp
+  identical), cropped build `-DARKCC_FEATURE_OPT_CMPHOIST=0` refuses by name with `C3900U`
+  and writes the same text as the full build when off.
+- Full `make OS=Windows_NT ... -j16 test`: `MAKE_EXIT=0` (`-j8`: all 121 test scripts pass; the only FAIL is the pre-existing `selftest` counterexample, and the new `test-cmphoist` passes all 25 checks; `-j16` with 16x16 processes hit `WinError 1455` page-file exhaustion, and the rerun at lower parallelism passed).

@@ -1241,6 +1241,16 @@
 #   define ARKCC_FEATURE_OPT_REG16B 1
 # endif
 #endif
+/* ARKCC_FEATURE_OPT_CMPHOIST: -fopt-cmphoist, S187 wide compare-immediate
+ * hoisting and compare-chain offset normalization.  Cropped in the STM32
+ * profile like the other text-pass features. */
+#ifndef ARKCC_FEATURE_OPT_CMPHOIST
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_SSA_EMIT
+#   define ARKCC_FEATURE_OPT_CMPHOIST 0
+# else
+#   define ARKCC_FEATURE_OPT_CMPHOIST 1
+# endif
+#endif
 /* ARKCC_FEATURE_OPT_POOLSHARE: -fopt-poolshare, S181 TU-wide literal pool
  * sharing.  One pass over the finished TU text merges every function's
  * literal pool into one shared pool at the end of the unit, one word per

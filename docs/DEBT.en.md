@@ -1033,6 +1033,35 @@ positive/negative fixtures matching, cropped `C3900U`). At -224 B it clears the 
 15,820 / 13,920 = **1.1365x** (+1,900 B) - **armcc still not beaten**. See
 `docs/S186REG16B.en.md`.
 
+### S187: wide compare-immediate hoisting and compare-chain offset normalisation (`-fopt-cmphoist`) — 95-TU code bytes 15,820 -> 15,588 B (-232 B, -1.47%), instructions 6,095 -> 6,097, still 1.1198x armcc's 13,920 B (not beaten)
+
+S187 adds a text-level pass `ark_cmphoist_function` in `src/backend/arm/backend_arm.c`
+(after `ark_reg16b_function`, before `ark_cbz_prune_function`, skipping user inline-assembly
+functions): fixed order N->H. N rewrites a low-register equality compare chain (adjacent
+`CMP rD,#k` + `BEQ/BNE`, crossed `.L` labels unreferenced, chain length >=2, `1<=k1<=255`,
+`k_i>=k1`, `rD` dead at branch targets and chain-end fall-through) to `SUBS rD,rD,#k1` at
+the head and shifts later constants by `k_i-k1` (same 2 B width, same flags); H counts
+4 B `CMP rD,#k` in frame-shaped functions (single `PUSH {...,lr}` first instruction, all
+returns `POP {...,pc}`, no `IT*`/`BX`/pc writes), greedily hoists constants with benefit
+`2c-4>0` (descending benefit) into idle callee-saved registers (`r4..r11`, PUSH/POP width
+must not grow), rewrites sites to `CMP rD,rX`, inserts `MOVW rX,#k` after the frame `PUSH`
+and adds the register to the frame PUSH and all `POP-pc`s. Deviations recorded as-is:
+measured -232 B saves 4 B more than the -228 B simulation; 3 units change text
+(`system_stm32f4xx.c` 1 chain, `stm32f4xx_hal_dma.c` 3 chains, N shifts only, width and
+code unchanged); the 2 `LDR` pool relabels `.Llit_ps_1/2 -> .Llit_3_0_0/1` in `dma_ex` come
+from poolshare's conservative layout decision (equal literal values). Adds
+`ARKCC_FEATURE_OPT_CMPHOIST` (0 on STM32_MIN/!SSA_EMIT), `-fopt-cmphoist`/`-fno-opt-cmphoist`,
+cropped `C3900U`, `test-cmphoist`; off by default. 16-thread 95-TU three arms (OFF = S186
+ON: 6,095 / 15,820 B / 245,993 text): `-fno-` byte-identical; ON **6,097 insns / 15,588 B /
+245,925 text (-232 B, -1.47%)**, N 23 heads / 30 shifts, H `r10` 59 / `r11` 57, `MOVW` 2 /
+`PUSH` 1 / `POP` 4, `dma_ex` 2,916 -> 2,684 B (instructions 1,059 -> 1,061), the other 92
+units byte-identical in text and code (2 more text-only), 0 growth, function and label
+sets unchanged. `tests/run_cmphoist_tests.py` passes all 25 checks (OFF IS OFF, pins,
+per-line shape, positive/negative fixtures matching, cropped `C3900U`). At -232 B it clears
+the 200 B bar (32 B spare) and per the pre-registration still ships **opt-in, off by
+default**; 15,588 / 13,920 = **1.1198x** (+1,668 B) - **armcc still not beaten**. See
+`docs/S187CMPHOIST.en.md`.
+
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |

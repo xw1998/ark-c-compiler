@@ -846,6 +846,29 @@ R2=85 / R1=31 站点、renames=85，11 单元代码下降（`hal_dma` −60、`h
 `C3900U`）。−224 B 过 200 B 门槛（余 24 B），按预注册仍 **opt-in、默认关**；
 15,820 / 13,920 = **1.1365×**（+1,900 B），**仍未超过 armcc**。见 `docs/S186REG16B.md`。
 
+### S187：宽比较立即数提升与比较链偏移归一化（`-fopt-cmphoist`）——95 TU 代码字节 15,820 → 15,588 B（−232 B，−1.47%），指令 6,095 → 6,097，仍为 armcc 13,920 B 的 1.1198×（未超过）
+
+S187 在 `src/backend/arm/backend_arm.c` 新增文本层 pass `ark_cmphoist_function`（`ark_reg16b_function`
+之后、`ark_cbz_prune_function` 之前，用户内联汇编函数跳过）：固定顺序 N→H。N 把低寄存器相等
+比较链（相邻 `CMP rD,#k` + `BEQ/BNE`，链内跨过的 `.L` 标签不被引用，链长 ≥2、`1≤k1≤255`、
+`k_i≥k1`，分支目标与链末 fall-through 处 `rD` 死）首站改为 `SUBS rD,rD,#k1`、后续常数平移
+`k_i−k1`（同宽 2 B，标志一致）；H 对帧形函数（唯一 `PUSH {...,lr}` 首指令、返回全为
+`POP {...,pc}`、无 `IT*`/`BX`/写 pc）统计 4 B `CMP rD,#k`，收益 `2c−4>0` 的常数按收益降序贪心
+选入空闲 callee-saved 寄存器（`r4..r11`，PUSH/POP 宽度不增），站点改 `CMP rD,rX`，帧 `PUSH`
+后插 `MOVW rX,#k` 并加入帧 PUSH 与所有 `POP-pc`。偏差如实记录：实测 −232 B 比模拟 −228 B
+多省 4 B；文本变化 3 单元（`system_stm32f4xx.c` 1 链、`stm32f4xx_hal_dma.c` 3 链仅 N 平移，
+宽度不变、code 不变）；`dma_ex` 2 处 `LDR` 池标签 `.Llit_ps_1/2 → .Llit_3_0_0/1` 为 poolshare
+保守布局判定变化所致（字面量值相等）。新增 `ARKCC_FEATURE_OPT_CMPHOIST`
+（STM32_MIN/!SSA_EMIT 裁剪 0）、`-fopt-cmphoist`/`-fno-opt-cmphoist`、裁剪 `C3900U`、
+`test-cmphoist`；默认关。16 线程 95 TU 三臂（OFF 臂 = S186 ON：6,095 / 15,820 B / 245,993
+文本）：`-fno-` 逐字节同；ON **6,097 条 / 15,588 B / 245,925 文本（−232 B、−1.47%）**，
+N 首站 23 / 平移 30、H `r10` 59 / `r11` 57、`MOVW` 2 / `PUSH` 1 / `POP` 4，`dma_ex`
+2,916 → 2,684 B（指令 1,059 → 1,061），其余 92 单元文本与代码逐字节不变（另 2 单元仅文本
+变化），0 增长、函数与标签集合不变。`tests/run_cmphoist_tests.py` 25 项全过（OFF IS OFF、
+pin、逐行形态、正/负例夹具语义一致、裁剪 `C3900U`）。−232 B 过 200 B 门槛（余 32 B），
+按预注册仍 **opt-in、默认关**；15,588 / 13,920 = **1.1198×**（+1,668 B），**仍未超过 armcc**。
+见 `docs/S187CMPHOIST.md`。
+
 ## 5. 板端欠账（`docs/BOARD_VALIDATION.md` §8，仍然成立）
 
 | 欠账 | 现状 |
