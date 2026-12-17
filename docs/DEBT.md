@@ -740,6 +740,24 @@ OFF 18,206 B / 6,155 条 / 257,397 文本字节，ON 17,256 B / 6,155 条 / 247,
 距离保留块、裁剪构建）。默认关闭 opt-in；17,256 / 13,920 = **1.2397×**（+3,336 B），
 指令 6,155 / 5,625 = 1.0942×，**仍未超过 armcc**。见 `docs/S181POOLSHARE.md`。
 
+### S182：字面量池装载窄编码（`-fopt-litnarrow`）——95 TU 代码字节 17,256 → 16,672 B（−584 B，−3.38%），指令仍 6,155 条，仍为 armcc 13,920 B 的 1.1977×（未超过）
+
+S182 在汇编器（`src/backend/arm/backend_arm.c` 的 pass1/pass2 松弛）里把 `LDR r0–r7,<label>`
+字面量装载窄化为 16 位 Thumb T1（`01001 Rt imm8`，目标 4 字节对齐、对齐 PC 正向 0..1020 B），
+与 `-fopt-branch` 共用迭代固定点循环（最多 32 轮）和 `align_pcs`；要求站点与目标之间存在
+`.align`（缩短 2 字节由 padding 吸收）。不改 `-S` 文本，只改对象编码宽度；新增
+`ARKCC_FEATURE_OPT_LITNARROW`（STM32_MIN 裁剪为 0）、`-fopt-litnarrow` / `-fno-opt-litnarrow`、
+裁剪构建 `C3900U`、`test-litnarrow`。16 线程重测 95 TU（COMBO + `-fopt-poolshare` 基线）：
+OFF 6,155 条 / 17,256 B / 247,934 文本字节，`-fno-` 逐字节同；ON 6,155 条 / 16,672 B /
+247,934（文本 95 单元逐字节同），**−584 B（−3.38%）**；17 单元代码下降（`hal_cortex` −64、
+`rcc_ex` −64、`hal` −52、`flash` −52、`pwr` −48、`rcc` −44、`ll_utils` −44、`dma_ex` −40、
+`exti` −40、`flash_ex` −40、`gpio` −36、`pwr_ex` −32、`system` −12、`gpio.c`/`main.c`/
+`hal_msp.c`/`hal_dma` 各 −4），其余 78 单元代码逐字节不变；0 增长、0 指令变化、函数集合不变。
+ON 臂 380 个字面量 LDR 中 289 个窄化（51 个 r0–r7 目标 >1020 B、40 个 r8+ 保持 32 位）；
+`tests/run_litnarrow_tests.py` 22 项全过（含 289 站点 unicorn 单指令装载值一致、FIRE 与 reach
+夹具返回值/快照/sp 一致、裁剪 `C3900U`）。默认关闭 opt-in；16,672 / 13,920 = **1.1977×**
+（+2,752 B），指令 6,155 / 5,625 = 1.0942×，**仍未超过 armcc**。见 `docs/S182LITNARROW.md`。
+
 ## 5. 板端欠账（`docs/BOARD_VALIDATION.md` §8，仍然成立）
 
 | 欠账 | 现状 |

@@ -32774,6 +32774,19 @@ typedef struct AsmBranch {
 } AsmBranch;
 #endif
 
+#if ARKCC_FEATURE_OPT_LITNARROW
+/* -fopt-litnarrow (S182): one `LDR rd, <label>` literal-pool load recorded by
+ * pass 1.  `shrink` is the decision taken by arm_decide_litnarrow(): emit the
+ * 2-byte LDR literal T1 instead of the 4-byte LDR.W.  pass 2 walks the list
+ * by ordinal in text order, same as the branch list. */
+typedef struct AsmLitNarrow {
+    int   pc;
+    int   rd;
+    char *name;
+    int   shrink;
+} AsmLitNarrow;
+#endif
+
 typedef struct {
     const char    *src;
     unsigned char *out;
@@ -32812,8 +32825,17 @@ typedef struct {
     int            branch_decided;  /* how many entries carry a decision */
     int            plan_branches;   /* 1 = pass 1 records and pass 2 shrinks */
     int            branch_ord;      /* pass-2 cursor into branches[] */
+#endif
+#if ARKCC_FEATURE_OPT_BRANCH || ARKCC_FEATURE_OPT_LITNARROW
     int           *align_pcs;
     int            align_count, align_cap;
+#endif
+#if ARKCC_FEATURE_OPT_LITNARROW
+    AsmLitNarrow  *lits;
+    int            lit_count, lit_cap;
+    int            lit_decided;     /* how many entries carry a decision */
+    int            plan_litnarrow;  /* 1 = pass 1 records and pass 2 narrows */
+    int            lit_ord;         /* pass-2 cursor into lits[] */
 #endif
     int            pass2;
     /* Total byte count laid out by pass 1.  Pass 2 compares against its own
@@ -33186,7 +33208,9 @@ static int add_branch_a(ArmAsm *a, int pc, int cond, const char *name) {
     a->branch_count = idx + 1;
     return keep;
 }
+#endif
 
+#if ARKCC_FEATURE_OPT_BRANCH || ARKCC_FEATURE_OPT_LITNARROW
 static void add_align_a(ArmAsm *a, int pc) {
     if (a->align_count >= a->align_cap) {
         int nc = a->align_cap == 0 ? 16 : a->align_cap * 2;
@@ -33196,7 +33220,9 @@ static void add_align_a(ArmAsm *a, int pc) {
     }
     a->align_pcs[a->align_count++] = pc;
 }
+#endif
 
+#if ARKCC_FEATURE_OPT_BRANCH
 /* Decide, from the all-32-bit layout, which branches fit.  Returns the number
  * of entries whose flag changed (0 means the plan is settled). */
 static int arm_decide_branches(ArmAsm *a) {
@@ -33258,6 +33284,59 @@ static void emit_b16_a(ArmAsm *a, int cond, int target) {
         out16(a, 0xD000u | (unsigned)((cond & 0xF) << 8) |
                    (unsigned)((off >> 1) & 0xFF));
     }
+}
+#endif
+
+#if ARKCC_FEATURE_OPT_LITNARROW
+/* -fopt-litnarrow (S182): record one `LDR rd, <label>` site from pass 1.
+ * Returns the shrink flag this ordinal already carries (0 on the first run),
+ * so a re-layout pass keeps the previous decisions by ordinal. */
+static int add_litn_a(ArmAsm *a, int pc, int rd, const char *name) {
+    int idx = a->lit_count;
+    int keep = 0;
+    if (idx >= a->lit_cap) {
+        int nc = a->lit_cap == 0 ? 32 : a->lit_cap * 2;
+        a->lits = (AsmLitNarrow *)mem_realloc(a->lits,
+            a->lit_cap * (int)sizeof(AsmLitNarrow),
+            nc * (int)sizeof(AsmLitNarrow));
+        a->lit_cap = nc;
+    }
+    if (idx < a->lit_decided) keep = a->lits[idx].shrink;
+    a->lits[idx].pc = pc;
+    a->lits[idx].rd = rd;
+    a->lits[idx].name = mem_strdup(name);
+    a->lits[idx].shrink = keep;
+    a->lit_count = idx + 1;
+    return keep;
+}
+
+/* Decide which literal loads fit the 16-bit T1 form: `LDR rd, <label>` with
+ * rd r0-r7, a 4-byte-aligned target ahead of the aligned PC, and a byte
+ * offset in 0..1020 (imm8 * 4).  A `.align` between the site and the target
+ * is required so shrinking code ahead of the pool leaves the target aligned
+ * (the padding absorbs the 2-byte move).  Returns the number of entries whose
+ * flag changed. */
+static int arm_decide_litnarrow(ArmAsm *a) {
+    int i, changed = 0;
+    for (i = 0; i < a->lit_count; i++) {
+        AsmLitNarrow *s = &a->lits[i];
+        int tgt = find_label_a(a, s->name);
+        int fit = 0;
+        if (tgt >= 0 && s->rd >= 0 && s->rd <= 7 && (tgt & 3) == 0) {
+            int pbase = (s->pc + 4) & ~3;
+            int off = tgt - pbase;
+            int has_align = 0, j;
+            for (j = 0; j < a->align_count; j++) {
+                int ap = a->align_pcs[j];
+                if (ap >= s->pc && ap <= tgt) { has_align = 1; break; }
+            }
+            if (has_align && off >= 0 && off <= 1020 && (off & 3) == 0)
+                fit = 1;
+        }
+        if (fit != s->shrink) { s->shrink = fit; changed++; }
+    }
+    a->lit_decided = a->lit_count;
+    return changed;
 }
 #endif
 
@@ -33854,7 +33933,12 @@ static void pass1_a(ArmAsm *a) {
     a->literal_count = 0;
 #if ARKCC_FEATURE_OPT_BRANCH
     a->branch_count = 0;
+#endif
+#if ARKCC_FEATURE_OPT_BRANCH || ARKCC_FEATURE_OPT_LITNARROW
     a->align_count = 0;
+#endif
+#if ARKCC_FEATURE_OPT_LITNARROW
+    a->lit_count = 0;
 #endif
     while (*p) {
         char first[64];
@@ -33959,9 +34043,17 @@ static void pass1_a(ArmAsm *a) {
                 if (*p == '#') p++;
                 while (*p >= '0' && *p <= '9') { align = align * 10 + (*p - '0'); p++; }
                 if (align > 1) {
+#if ARKCC_FEATURE_OPT_BRANCH || ARKCC_FEATURE_OPT_LITNARROW
+                    /* remember where alignment padding may appear. */
 #if ARKCC_FEATURE_OPT_BRANCH
-                    /* -fopt-branch: remember where padding may appear. */
-                    if (a->plan_branches) add_align_a(a, pc);
+                    if (a->plan_branches
+#if ARKCC_FEATURE_OPT_LITNARROW
+                        || a->plan_litnarrow
+#endif
+                        ) add_align_a(a, pc);
+#elif ARKCC_FEATURE_OPT_LITNARROW
+                    if (a->plan_litnarrow) add_align_a(a, pc);
+#endif
 #endif
                     int rem = pc % align;
                     if (rem != 0) pc += align - rem;
@@ -34040,14 +34132,20 @@ static void pass1_a(ArmAsm *a) {
                     (void)n;
                     pc += 8;
                 } else if (*p != '[') {
-                    /* LDR rd, <label> -- -fopt-litpool's literal load.  The
-                     * 32-bit PC-relative form is always four bytes, so the
-                     * size does not depend on the distance, which pass 1
-                     * cannot know anyway. */
+                    /* LDR rd, <label> -- -fopt-litpool's literal load.
+                     * -fopt-litnarrow (S182) lays a site that fits 16 bits
+                     * out as two bytes; add_litn_a() returns the flag the
+                     * previous decision round attached to this ordinal. */
                     char name[64];
                     n = read_word_a(&p, name, (int)sizeof(name));
                     (void)n;
-                    pc += 4;
+#if ARKCC_FEATURE_OPT_LITNARROW
+                    if (a->plan_litnarrow && is_load1 && kind1 == 0 &&
+                        rt1 >= 0 && rt1 <= 7)
+                        pc += add_litn_a(a, pc, rt1, name) ? 2 : 4;
+                    else
+#endif
+                        pc += 4;
                 } else {
                     ArmMemOp m1;
                     parse_memop_a(a, &p, &m1, 1);
@@ -36353,8 +36451,22 @@ static void pass2_a(ArmAsm *a) {
                  * unreachable target is an error rather than a wrong value. */
                 char sym[64];
                 int addr, pbase, off;
+#if ARKCC_FEATURE_OPT_LITNARROW
+                int lit_shrink = 0;
+#endif
                 read_word_a(&p, sym, (int)sizeof(sym));
                 addr = find_label_a(a, sym);
+#if ARKCC_FEATURE_OPT_LITNARROW
+                if (a->plan_litnarrow && is_load && kind == 0 &&
+                    rd >= 0 && rd <= 7) {
+                    if (a->lit_ord < a->lit_count) {
+                        AsmLitNarrow *pl = &a->lits[a->lit_ord];
+                        if (pl->rd == rd && ark_streq(pl->name, sym))
+                            lit_shrink = pl->shrink;
+                    }
+                    a->lit_ord++;
+                }
+#endif
                 if (addr < 0) {
                     diag_tool(DIAG_SEV_ERROR, "arkcc",
                               "LDR literal-pool target %sq must be a label in "
@@ -36367,18 +36479,37 @@ static void pass2_a(ArmAsm *a) {
                      * form whose imm8 counts words. */
                     pbase = (a->pc + 4) & ~3;
                     off = addr - pbase;
-                    if (off < 0 || off > 4095) {
-                        char b1[12];
-                        diag_tool(DIAG_SEV_ERROR, "arkcc",
-                                  "LDR literal-pool target %sq is %s bytes from "
-                                  "the aligned PC; the encoding covers 0..4095 "
-                                  "bytes", sym, diag_num(b1, off),
-                                  0,0,0,0);
-                        a->hard_errors++;
-                        off = 0;
+#if ARKCC_FEATURE_OPT_LITNARROW
+                    if (lit_shrink) {
+                        if (off < 0 || off > 1020 || (off & 3) != 0) {
+                            char b1[12];
+                            diag_tool(DIAG_SEV_ERROR, "arkcc",
+                                      "internal layout error: narrowed LDR "
+                                      "literal target %sq is %s bytes from "
+                                      "the aligned PC", sym,
+                                      diag_num(b1, off), 0,0,0,0);
+                            a->hard_errors++;
+                            out16(a, 0xBF00);
+                        } else {
+                            out16(a, 0x4800u | ((unsigned)(rd & 7) << 8) |
+                                  (unsigned)((off >> 2) & 0xFF));
+                        }
+                    } else
+#endif
+                    {
+                        if (off < 0 || off > 4095) {
+                            char b1[12];
+                            diag_tool(DIAG_SEV_ERROR, "arkcc",
+                                      "LDR literal-pool target %sq is %s bytes from "
+                                      "the aligned PC; the encoding covers 0..4095 "
+                                      "bytes", sym, diag_num(b1, off),
+                                      0,0,0,0);
+                            a->hard_errors++;
+                            off = 0;
+                        }
+                        out16(a, 0xF8D0u | 15u);            /* LDR.W rt, [pc, #off] */
+                        out16(a, ((unsigned)(rd & 0xF) << 12) | (unsigned)(off & 0xFFF));
                     }
-                    out16(a, 0xF8D0u | 15u);            /* LDR.W rt, [pc, #off] */
-                    out16(a, ((unsigned)(rd & 0xF) << 12) | (unsigned)(off & 0xFFF));
                 }
             } else {
                 parse_memop_a(a, &p, &m, 0);
@@ -37466,8 +37597,15 @@ static int arm_assemble(const char *asm_text, unsigned char *out, int cap) {
 #if ARKCC_FEATURE_OPT_BRANCH
     a.branches = 0; a.branch_count = 0; a.branch_cap = 0;
     a.branch_decided = 0; a.branch_ord = 0;
-    a.align_pcs = 0; a.align_count = 0; a.align_cap = 0;
     a.plan_branches = g_config.enable_opt_branch ? 1 : 0;
+#endif
+#if ARKCC_FEATURE_OPT_BRANCH || ARKCC_FEATURE_OPT_LITNARROW
+    a.align_pcs = 0; a.align_count = 0; a.align_cap = 0;
+#endif
+#if ARKCC_FEATURE_OPT_LITNARROW
+    a.lits = 0; a.lit_count = 0; a.lit_cap = 0;
+    a.lit_decided = 0; a.lit_ord = 0;
+    a.plan_litnarrow = g_config.enable_opt_litnarrow ? 1 : 0;
 #endif
     /* --vector-table: hand the emitter a buffer whose first ARM_VT_SIZE bytes
      * are already claimed, zeroed.  The linker only fills the table in. */
@@ -37476,21 +37614,33 @@ static int arm_assemble(const char *asm_text, unsigned char *out, int cap) {
         if (ARM_VT_SIZE > cap) return -1;
         for (k = 0; k < ARM_VT_SIZE; k++) out[k] = 0;
     }
+    {
+        int planning = 0;
 #if ARKCC_FEATURE_OPT_BRANCH
-    if (a.plan_branches) {
-        /* Round 1 measures every branch at 4 bytes and decides which ones
-         * fit.  Round 2 re-lays the labels with the chosen widths so that
-         * alignment padding is exact; the decisions are kept because they
-         * can only become more valid as spans shrink. */
-        pass1_a(&a);
-        if (arm_decide_branches(&a) != 0)
-            pass1_a(&a);
-    } else {
-        pass1_a(&a);
-    }
-#else
-    pass1_a(&a);
+        if (a.plan_branches) planning = 1;
 #endif
+#if ARKCC_FEATURE_OPT_LITNARROW
+        if (a.plan_litnarrow) planning = 1;
+#endif
+        pass1_a(&a);
+        if (planning) {
+            /* Measure, decide which branches / literal loads fit a 16-bit
+             * encoding, re-lay the labels, and repeat until the decisions
+             * settle (shrinking only shortens spans; alignment padding can
+             * hide a 2-byte move, so a few rounds may be needed). */
+            int round, changed = 1;
+            for (round = 0; round < 32 && changed; round++) {
+                changed = 0;
+#if ARKCC_FEATURE_OPT_BRANCH
+                if (a.plan_branches) changed += arm_decide_branches(&a);
+#endif
+#if ARKCC_FEATURE_OPT_LITNARROW
+                if (a.plan_litnarrow) changed += arm_decide_litnarrow(&a);
+#endif
+                if (changed) pass1_a(&a);
+            }
+        }
+    }
     a.pc = g_arm_vt_reserve ? ARM_VT_SIZE : 0;
     pass2_a(&a);
     resolve_refs_a(&a);

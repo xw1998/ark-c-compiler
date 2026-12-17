@@ -896,6 +896,28 @@ reach blocks kept, cropped build). Off by default (opt-in); 17,256 / 13,920 = **
 (+3,336 B), instructions 6,155 / 5,625 = 1.0942x — **armcc still not beaten**. See
 `docs/S181POOLSHARE.en.md`.
 
+### S182: Narrow literal-pool loads (`-fopt-litnarrow`) — 95-TU code bytes 17,256 -> 16,672 B (-584 B, -3.38%), instructions still 6,155, still 1.1977x armcc's 13,920 B (not beaten)
+
+S182 narrows `LDR r0-r7,<label>` literal loads to the 16-bit Thumb T1 form (`01001 Rt imm8`,
+4-byte-aligned target, forward 0..1020 B from the aligned PC) inside the assembler
+(`src/backend/arm/backend_arm.c` pass1/pass2 relaxation), sharing the iterative fixed-point
+loop (up to 32 rounds) and `align_pcs` with `-fopt-branch`; it requires an `.align` between
+the site and the target (the 2-byte shrink is absorbed by padding). It does not change `-S`
+text, only object encoding widths. Adds `ARKCC_FEATURE_OPT_LITNARROW` (0 on STM32_MIN),
+`-fopt-litnarrow` / `-fno-opt-litnarrow`, cropped-build `C3900U`, `test-litnarrow`.
+Re-measured 95 TUs with 16 threads (COMBO + `-fopt-poolshare` baseline): OFF 6,155 insns /
+17,256 B / 247,934 text bytes, `-fno-` byte-identical; ON 6,155 insns / 16,672 B / 247,934
+(text byte-identical in all 95 TUs), **-584 B (-3.38%)**; 17 units lose code bytes
+(`hal_cortex` -64, `rcc_ex` -64, `hal` -52, `flash` -52, `pwr` -48, `rcc` -44, `ll_utils`
+-44, `dma_ex` -40, `exti` -40, `flash_ex` -40, `gpio` -36, `pwr_ex` -32, `system` -12,
+`gpio.c`/`main.c`/`hal_msp.c`/`hal_dma` -4 each), the other 78 units are byte-identical in
+code; 0 grow, 0 instruction change, function sets unchanged. Of 380 literal LDR sites in
+the ON arm, 289 narrow (51 r0-r7 sites have targets >1020 B, 40 use r8+ and stay 32-bit);
+`tests/run_litnarrow_tests.py` passes all 22 checks (including unicorn single-instruction
+loads of all 289 sites, FIRE and reach fixtures matching in value/snapshot/sp, cropped
+`C3900U`). Off by default (opt-in); 16,672 / 13,920 = **1.1977x** (+2,752 B), instructions
+6,155 / 5,625 = 1.0942x — **armcc still not beaten**. See `docs/S182LITNARROW.en.md`.
+
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |

@@ -1183,6 +1183,18 @@
 # endif
 #endif
 
+/* ARKCC_FEATURE_OPT_LITNARROW: -fopt-litnarrow, S182 16-bit literal-pool
+ * loads.  The assembler picks the 16-bit LDR literal T1 (01001 Rt imm8,
+ * r0-r7, forward 0..1020 B from the aligned PC, step 4) for `LDR rd, label`
+ * sites that fit instead of always emitting the 4-byte LDR.W.  Cropped in
+ * the STM32 profile like the other assembler-level encoders. */
+#ifndef ARKCC_FEATURE_OPT_LITNARROW
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN
+#   define ARKCC_FEATURE_OPT_LITNARROW 0
+# else
+#   define ARKCC_FEATURE_OPT_LITNARROW 1
+# endif
+#endif
 /* ARKCC_FEATURE_OPT_POOLSHARE: -fopt-poolshare, S181 TU-wide literal pool
  * sharing.  One pass over the finished TU text merges every function's
  * literal pool into one shared pool at the end of the unit, one word per
