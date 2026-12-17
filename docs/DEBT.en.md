@@ -970,6 +970,39 @@ cropped `C3900U`). At -204 B it clears the 200 B bar and per the pre-registratio
 **opt-in, off by default**; 16,340 / 13,920 = **1.1739x** (+2,420 B), instructions
 6,090 / 5,625 = 1.0827x — **armcc still not beaten**. See `docs/S184BOOLBR.en.md`.
 
+### S185: 16-bit register forms and two-address logic rewrites (`-fopt-reg16`) — 95-TU code bytes 16,340 -> 16,044 B (-296 B, -1.81%), instructions 6,090 -> 6,095 (+5), still 1.1526x armcc's 13,920 B (not beaten)
+
+S185 adds a text-level pass `ark_reg16_function` in `src/backend/arm/backend_arm.c` (in the
+`codegen_arm` text-pass chain after `ark_lowtmp_function` and `ark_boolbr_function`, before
+`ark_cbz_prune_function`, skipping user inline-assembly functions): the function text is split
+into lines and rewritten in four stages A->B->C->D; each stage re-parses a label-aware
+CFG/reaching-def/liveness model and rewrites only hit lines, copying untouched lines verbatim.
+Rule A demotes an entire high-register (r8-r12) reaching-def web to an idle low register
+(`L>=4` must be PUSHed and restored by every POP) without widening any instruction and with
+dead flags after any widening flag-writing form; rule B rewrites `AND/ORR/BIC/EOR rD,rA,rX`
+(low registers, `D!=A`, `A` dead afterwards and flags dead) to the two-address `OP rA,rX` and
+renames `D`'s later uses along the CFG (propagation stops at dead/redefined points; `PUSH/POP`,
+condition-suffixed instructions or reads/writes of `A` decline; `BL/BLX` handled as clobber);
+rule C rewrites `ANDS rD,rA,#(1<<k)` + `BEQ/BNE` (`D` dead and flags dead after) to
+`LSLS rD,rA,#(31-k)` and changes the branch to `BPL`/`BMI` (after the shift N is the original
+bit k); rule D picks non-overlapping high-register local copy windows (>=2 sites, gain>0,
+greedy) and inserts `MOV rL,rH` at the window start while rewriting sites. Implementation-time
+corrections: the simulator became label-aware; B's web stops propagating at dead/redefined
+points; C changes the branch to `BPL`/`BMI` (keeping Z as pre-registered was mathematically
+wrong), and the assembler gained `BMI`/`BPL` encoding for it. Adds
+`ARKCC_FEATURE_OPT_REG16` (0 on STM32_MIN or !SSA_EMIT), `-fopt-reg16` / `-fno-opt-reg16`,
+cropped `C3900U`, `test-reg16`; off by default. 16-thread 95-TU three arms (OFF = S184 ON:
+6,090 / 16,340 B / 246,863 text): `-fno-` byte-identical; ON **6,095 insns / 16,044 B / 246,533
+text (-296 B, -1.81%, +5 instructions)**; sites B=62 / C=38 / D=5, renames=133; 12 units lose
+code bytes (`hal_rcc` -68, `hal_exti` -44, `hal_gpio` -40, `hal_flash_ex` -32, `hal_dma` -28,
+`system` -20, `hal_pwr` -16, `hal_cortex`/`ll_utils` -12 each, `hal`/`dma_ex`/`rcc_ex` -8 each),
+the other 83 units are byte-identical in text and code, 0 growth, function sets unchanged.
+`tests/run_reg16_tests.py` passes all 23 checks (OFF IS OFF, pins, per-unit shape,
+positive/live negative fixtures matching in value/512 B snapshot/sp, cropped `C3900U`). At
+-296 B it clears the 200 B bar and per the pre-registration still ships **opt-in, off by
+default**; 16,044 / 13,920 = **1.1526x** (+2,124 B), instructions 6,095 / 5,625 = 1.0836x —
+**armcc still not beaten**. See `docs/S185REG16.en.md`.
+
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |

@@ -1221,6 +1221,16 @@
 #   define ARKCC_FEATURE_OPT_BOOLBR 1
 # endif
 #endif
+/* ARKCC_FEATURE_OPT_REG16: -fopt-reg16, S185 16-bit register forms and
+ * two-address logic rewrite (high-reg demotion, 3-op logic -> 2-op, ANDS+Z
+ * branch -> LSL, high-reg copy window).  Cropped in the STM32 profile. */
+#ifndef ARKCC_FEATURE_OPT_REG16
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_SSA_EMIT
+#   define ARKCC_FEATURE_OPT_REG16 0
+# else
+#   define ARKCC_FEATURE_OPT_REG16 1
+# endif
+#endif
 /* ARKCC_FEATURE_OPT_POOLSHARE: -fopt-poolshare, S181 TU-wide literal pool
  * sharing.  One pass over the finished TU text merges every function's
  * literal pool into one shared pool at the end of the unit, one word per

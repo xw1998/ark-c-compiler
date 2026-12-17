@@ -798,6 +798,32 @@ pin、逐单元形态比对、正/CBZ/活跃负例夹具语义一致、裁剪 `C
 按预注册仍以 **opt-in、默认关**交付；16,340 / 13,920 = **1.1739×**（+2,420 B），指令
 6,090 / 5,625 = 1.0827×，**仍未超过 armcc**。见 `docs/S184BOOLBR.md`。
 
+### S185：16 位寄存器形态与逻辑二地址改写（`-fopt-reg16`）——95 TU 代码字节 16,340 → 16,044 B（−296 B，−1.81%），指令 6,090 → 6,095 条（+5），仍为 armcc 13,920 B 的 1.1526×（未超过）
+
+S185 在 `src/backend/arm/backend_arm.c` 新增文本层 pass `ark_reg16_function`（`codegen_arm`
+文本 pass 链中 `ark_lowtmp_function`、`ark_boolbr_function` 之后，`ark_cbz_prune_function`
+之前，用户内联汇编函数跳过）：函数文本切行后按 A→B→C→D 四阶段依次改写，每阶段重新解析
+标签感知 CFG/reaching-def/liveness，只重写命中行、未命中行原样搬运。规则 A 高寄存器
+（r8–r12）reaching-def web 整条降级到空闲低寄存器（`L≥4` 须被 `PUSH` 且所有 `POP` 恢复），
+宽度不增大、widening 写标志须标志已死；规则 B `AND/ORR/BIC/EOR rD,rA,rX`（低寄存器、
+`D!=A`、`A` 之后不活跃且标志死）改二地址 `OP rA,rX` 并沿 CFG 重命名 `D` 的后续使用
+（不活跃/新定义处停止传播，`PUSH/POP`/条件后缀/`A` 被读写拒绝，`BL/BLX` 按 clobber 处理）；
+规则 C `ANDS rD,rA,#(1<<k)` + `BEQ/BNE`（之后 `D` 不活跃且标志死）改写为 `LSLS rD,rA,#(31-k)`
+并把分支改为 `BPL`/`BMI`（左移后 N 即原 bit k）；规则 D 高寄存器局部拷贝窗口（窗口内 ≥2
+站点、gain>0、不重叠贪心）在窗口起点插 `MOV rL,rH` 并改站点。实现期修正：模拟器改为
+标签感知；B 的 web 在不活跃/新定义处停止传播；C 的分支改 `BPL`/`BMI`（预注册沿用 Z
+有数学错误），并为此在汇编器补齐 `BMI`/`BPL` 编码。新增
+`ARKCC_FEATURE_OPT_REG16`（STM32_MIN 或 !SSA_EMIT 裁剪 0）、`-fopt-reg16`/`-fno-opt-reg16`、
+裁剪 `C3900U`、`test-reg16`；默认关。16 线程 95 TU 三臂（OFF 臂 = S184 ON：6,090 /
+16,340 B / 246,863 文本）：`-fno-` 逐字节同；ON **6,095 条 / 16,044 B / 246,533 文本
+（−296 B、−1.81%、+5 指令）**，站点 B=62 / C=38 / D=5、renames=133，12 单元代码下降
+（`hal_rcc` −68、`hal_exti` −44、`hal_gpio` −40、`hal_flash_ex` −32、`hal_dma` −28、
+`system` −20、`hal_pwr` −16、`hal_cortex`/`ll_utils` 各 −12、`hal`/`dma_ex`/`rcc_ex` 各 −8），
+其余 83 单元文本与代码逐字节不变，0 增长、函数集合不变。`tests/run_reg16_tests.py` 23 项
+全过（OFF IS OFF、pin、逐单元形态、正例/活跃负例夹具语义一致、裁剪 `C3900U`）。−296 B
+通过 200 B 门槛，按预注册仍以 **opt-in、默认关**交付；16,044 / 13,920 = **1.1526×**
+（+2,124 B），指令 6,095 / 5,625 = 1.0836×，**仍未超过 armcc**。见 `docs/S185REG16.md`。
+
 ## 5. 板端欠账（`docs/BOARD_VALIDATION.md` §8，仍然成立）
 
 | 欠账 | 现状 |
