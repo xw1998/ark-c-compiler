@@ -117,6 +117,7 @@ void config_init(void) {
     g_config.enable_opt_bytefold = 0;
     g_config.enable_opt_slimfold = 0;
     g_config.enable_opt_deepfold = 0;
+    g_config.enable_opt_dupfold = 0;
     g_config.enable_opt_spill    = 0;
     g_config.enable_opt_ldhoist  = 0;
     g_config.enable_opt_stackframe = 0;
@@ -641,6 +642,8 @@ void config_apply_args(int argc, char **argv) {
                 g_config.enable_opt_slimfold            = enable;
             else if (ark_streq(name, "opt-deepfold") || ark_streq(name, "deepfold"))
                 g_config.enable_opt_deepfold            = enable;
+            else if (ark_streq(name, "opt-dupfold") || ark_streq(name, "dupfold"))
+                g_config.enable_opt_dupfold             = enable;
             else if (ark_streq(name, "opt-spill") || ark_streq(name, "spill"))
                 g_config.enable_opt_spill               = enable;
             else if (ark_streq(name, "opt-ldhoist") || ark_streq(name, "ldhoist"))
@@ -819,6 +822,7 @@ void config_print(void) {
     ark_log("  opt_bytefold=%d\n", g_config.enable_opt_bytefold);
     ark_log("  opt_slimfold=%d\n", g_config.enable_opt_slimfold);
     ark_log("  opt_deepfold=%d\n", g_config.enable_opt_deepfold);
+    ark_log("  opt_dupfold=%d\n", g_config.enable_opt_dupfold);
     ark_log("  dce_cfg=%d reloc_data=%d reg_top=%d rt_lazy=%d asm_extra=%d\n",
             g_config.enable_dce_cfg, g_config.enable_reloc_data,
             g_config.enable_reg_top, g_config.enable_rt_lazy,

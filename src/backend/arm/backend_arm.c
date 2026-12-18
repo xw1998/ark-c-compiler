@@ -36195,6 +36195,9 @@ static void ark_vemit_report(void)
 #if ARKCC_FEATURE_OPT_DEEPFOLD
 static void ark_deepfold_text(AsmBuffer *b);
 #endif
+#if ARKCC_FEATURE_OPT_DUPFOLD
+static void ark_dupfold_text(AsmBuffer *b);
+#endif
 
 static char *codegen_arm(IrProgram *prog) {
     AsmBuffer buf;
@@ -40681,6 +40684,9 @@ arm_skip_frame_opts:
 #if ARKCC_FEATURE_OPT_DEEPFOLD
     if (g_config.enable_opt_deepfold && buf.len > 0) ark_deepfold_text(&buf);
 #endif
+#if ARKCC_FEATURE_OPT_DUPFOLD
+    if (g_config.enable_opt_dupfold && buf.len > 0) ark_dupfold_text(&buf);
+#endif
     return buf.buf;
 }
 
@@ -41203,21 +41209,28 @@ static int arm_decide_branches(ArmAsm *a) {
         if (tgt >= 0) {
             int base = b->pc + 4;
             int off = tgt - base;
-            int blocked = 0;
+            int has_align = 0;
             int j;
-            /* A forward target moves two bytes closer because this branch
-             * itself is about to shrink; every other shrink between the two
-             * shortens the span further, so this is an upper bound. */
-            if (tgt >= base) off -= 2;
             for (j = 0; j < a->align_count; j++) {
                 int ap = a->align_pcs[j];
                 int lo = b->pc < tgt ? b->pc : tgt;
                 int hi = b->pc < tgt ? tgt : b->pc;
-                if (ap > lo && ap <= hi) { blocked = 1; break; }
+                if (ap > lo && ap <= hi) { has_align = 1; break; }
             }
-            if (!blocked && (off & 1) == 0) {
-                if (b->cond < 0) fit = (off >= -2048 && off <= 2046);
-                else             fit = (off >= -256 && off <= 254);
+            /* A forward target moves two bytes closer because this branch
+             * itself is about to shrink; every other shrink between the two
+             * shortens the span further, so this is an upper bound.  Across
+             * an `.align` the padding can absorb the shrinkage instead, so
+             * use the current distance as the conservative bound. */
+            if (has_align && !g_config.enable_opt_dupfold) {
+                /* Pre-existing rule: an `.align` inside the span refuses
+                 * shrinking.  Keep it bit-exact when dupfold is off. */
+            } else {
+                if (tgt >= base && !has_align) off -= 2;
+                if ((off & 1) == 0) {
+                    if (b->cond < 0) fit = (off >= -2048 && off <= 2046);
+                    else             fit = (off >= -256 && off <= 254);
+                }
             }
         }
         if (fit != b->shrink) { b->shrink = fit; changed++; }
@@ -41302,6 +41315,10 @@ static int arm_decide_litnarrow(ArmAsm *a) {
             if (has_align && off >= 0 && off <= 1020 && (off & 3) == 0)
                 fit = 1;
         }
+        /* -fopt-dupfold emits symbolic `.Llit_lp_*` loads; never widen the
+         * pre-existing litnarrow switch beyond its own opt-in. */
+        if (!g_config.enable_opt_litnarrow && strncmp(s->name, ".Llit_lp_", 9) != 0)
+            fit = 0;
         if (fit != s->shrink) { s->shrink = fit; changed++; }
     }
     a->lit_decided = a->lit_count;
@@ -45551,7 +45568,11 @@ static int df_stage_p(DfLines *L, const int *rec) {
             }
             repl[li] = (char *)malloc(indn + 80);
             if (!repl[li]) { bad++; continue; }
-            sprintf(repl[li], "%sLDR %s, [pc, #%d]", ind, sites[si].reg, imm);
+            if (g_config.enable_opt_dupfold)
+                sprintf(repl[li], "%sLDR %s, .Llit_lp_%d", ind,
+                        sites[si].reg, ins[ai].lbl[ent]);
+            else
+                sprintf(repl[li], "%sLDR %s, [pc, #%d]", ind, sites[si].reg, imm);
         }
         if (bad > 0) { ok = 1; goto done; }
     }
@@ -45566,7 +45587,9 @@ static int df_stage_p(DfLines *L, const int *rec) {
             if (ins[ai].n <= 0) continue;
             if (li < 0 || li >= old_n) continue;
             B = &insblk[li];
-            if (ins[ai].pad == 2) {
+            if (g_config.enable_opt_dupfold) {
+                if (!df_lines_push(B, df_strdup("    .align 4"))) goto done;
+            } else if (ins[ai].pad == 2) {
                 if (!df_lines_push(B, df_strdup("    .byte 0, 0xbf"))) goto done;
             } else if (ins[ai].pad != 0) {
                 char buf[64];
@@ -45665,7 +45688,8 @@ static int df_layout_text(const char *text, int *rec, int nrec) {
     if (a.plan_branches) planning = 1;
 #endif
 #if ARKCC_FEATURE_OPT_LITNARROW
-    a.plan_litnarrow = g_config.enable_opt_litnarrow ? 1 : 0;
+    a.plan_litnarrow = (g_config.enable_opt_litnarrow ||
+                        g_config.enable_opt_dupfold) ? 1 : 0;
     if (a.plan_litnarrow) planning = 1;
 #endif
     if (rec && nrec > 0) memset(rec, 0, (size_t)nrec * sizeof(int));
@@ -45747,6 +45771,1310 @@ static void ark_deepfold_text(AsmBuffer *b) {
     }
     df_lines_free(&L);
 }
+
+#if ARKCC_FEATURE_OPT_DUPFOLD
+
+/* ================= S194 -fopt-dupfold: duplicate folding ==================
+ *
+ * Operates on the finished Thumb-2 assembly text of one translation unit,
+ * in the fixed order RLE -> POOL -> TM:
+ *   RLE   redundant LDR elimination (function-level CFG must analysis)
+ *   POOL  duplicate literal-pool .word dedup (TU level)
+ *   TM    strict-terminator tail merging (function level)
+ * Every rule is conservative; unmatched lines stay byte-identical.
+ * Whole pass is off unless g_config.enable_opt_dupfold is set.
+ */
+
+static void du_mn_base(const char *mn, char *out, size_t cap) {
+    size_t i = 0;
+    while (mn[i] && mn[i] != '.' && i + 1 < cap) {
+        out[i] = mn[i];
+        i++;
+    }
+    out[i] = 0;
+}
+
+static int du_is_bcc_base(const char *b) {
+    static const char *conds[] = {
+        "BEQ", "BNE", "BCS", "BHS", "BCC", "BLO", "BMI", "BPL",
+        "BVS", "BVC", "BHI", "BLS", "BGE", "BLT", "BGT", "BLE",
+        "BAL", 0
+    };
+    int i;
+    for (i = 0; conds[i]; i++)
+        if (strcmp(b, conds[i]) == 0) return 1;
+    return 0;
+}
+
+static int du_parse_ins(const char *line, char *mn, size_t mncap,
+                        char *ops, size_t opscap) {
+    char raw[512];
+    if (!df_ins_match(line, mn, mncap, raw, sizeof raw)) return 0;
+    df_strip_ops(raw, ops, opscap);
+    return 1;
+}
+
+static int du_first_reg12(const char *ops) {
+    DfOps o;
+    int r;
+    df_split_ops(ops, &o);
+    if (o.n < 1) return -1;
+    r = df_reg_bit(o.v[0]);
+    if (r < 0 || r > 12) return -1;
+    return r;
+}
+
+/* Parse "[rB]" or "[rB, #off]" (strict decimal offset). */
+static int du_parse_bracket(const char *s, int *base, int *off) {
+    size_t n, i, comma = (size_t)-1;
+    char inner[256], t1[80], t2[80];
+    size_t a, e, b;
+    long long v;
+    while (df_is_ws(*s)) s++;
+    n = strlen(s);
+    if (n < 3 || s[0] != '[' || s[n - 1] != ']') return 0;
+    if (n - 2 >= sizeof inner) return 0;
+    memcpy(inner, s + 1, n - 2);
+    inner[n - 2] = 0;
+    for (i = 0; inner[i]; i++) {
+        if (inner[i] == ',') { comma = i; break; }
+    }
+    if (comma == (size_t)-1) {
+        a = 0; e = strlen(inner);
+    } else {
+        a = 0; e = comma;
+    }
+    while (a < e && df_is_ws(inner[a])) a++;
+    while (e > a && df_is_ws(inner[e - 1])) e--;
+    if (e <= a || e - a >= sizeof t1) return 0;
+    memcpy(t1, inner + a, e - a);
+    t1[e - a] = 0;
+    b = (size_t)df_reg_bit(t1);
+    if (b < 0 || b > 13) return 0;
+    *base = (int)b;
+    *off = 0;
+    if (comma != (size_t)-1) {
+        a = comma + 1; e = strlen(inner);
+        while (a < e && df_is_ws(inner[a])) a++;
+        while (e > a && df_is_ws(inner[e - 1])) e--;
+        if (e <= a || e - a >= sizeof t2) return 0;
+        memcpy(t2, inner + a, e - a);
+        t2[e - a] = 0;
+        if (t2[0] != '#') return 0;
+        if (!df_py_int0(t2 + 1, &v) || v < 0 || v > 1000000) return 0;
+        *off = (int)v;
+    }
+    return 1;
+}
+
+static int du_parse_mem_ops(const char *ops, int *reg, int *base, int *off) {
+    DfOps o;
+    int r;
+    df_split_ops(ops, &o);
+    if (o.n != 2) return 0;
+    r = df_reg_bit(o.v[0]);
+    if (r < 0 || r > 12) return 0;
+    if (!du_parse_bracket(o.v[1], base, off)) return 0;
+    *reg = r;
+    return 1;
+}
+
+static int du_parse_ldr_strict(const char *mn, const char *ops,
+                               int *rd, int *base, int *off) {
+    if (strcmp(mn, "LDR") != 0) return 0;
+    return du_parse_mem_ops(ops, rd, base, off);
+}
+
+static int du_parse_str_strict(const char *mn, const char *ops,
+                               int *rs, int *base, int *off) {
+    if (strcmp(mn, "STR") != 0) return 0;
+    return du_parse_mem_ops(ops, rs, base, off);
+}
+
+static int du_branch_target(const char *base, const char *ops,
+                            char *tgt, size_t cap) {
+    DfOps o;
+    const char *p;
+    size_t n;
+    if (base[0] != 'B' && strcmp(base, "CBZ") != 0 &&
+        strcmp(base, "CBNZ") != 0) return 0;
+    if (strcmp(base, "CBZ") == 0 || strcmp(base, "CBNZ") == 0) {
+        df_split_ops(ops, &o);
+        if (o.n != 2) return 0;
+        p = o.v[1];
+    } else if (strcmp(base, "B") == 0 || du_is_bcc_base(base)) {
+        p = ops;
+        while (df_is_ws(*p)) p++;
+    } else {
+        return 0;
+    }
+    n = 0;
+    while (*p && !df_is_ws(*p) && *p != ',' && n + 1 < cap) {
+        tgt[n++] = *p++;
+    }
+    tgt[n] = 0;
+    return n > 0;
+}
+
+static int du_flush_rle(const char *base, const char *ops) {
+    if (strcmp(base, "B") == 0 || strcmp(base, "BX") == 0 ||
+        strcmp(base, "CBZ") == 0 || strcmp(base, "CBNZ") == 0 ||
+        du_is_bcc_base(base)) return 1;
+    if (strcmp(base, "POP") == 0 || strcmp(base, "LDM") == 0 ||
+        strcmp(base, "LDMIA") == 0 || strcmp(base, "LDMDB") == 0) {
+        if (df_contains_word(ops, "pc")) return 1;
+    }
+    return 0;
+}
+
+static int du_flush_tm(const char *base, const char *ops) {
+    if (du_flush_rle(base, ops)) return 1;
+    if (strcmp(base, "BL") == 0 || strcmp(base, "BLX") == 0) return 1;
+    return 0;
+}
+
+static int du_is_term_uncond(const char *base, const char *ops) {
+    if (strcmp(base, "B") == 0) return 1;
+    if (strcmp(base, "BX") == 0) return 1;
+    if (strcmp(base, "POP") == 0 && df_contains_word(ops, "pc")) return 1;
+    return 0;
+}
+
+typedef struct { int *v; int n, cap; } DuIV;
+
+static int du_iv_push(DuIV *a, int x) {
+    if (a->n >= a->cap) {
+        int nc = a->cap ? a->cap * 2 : 8;
+        int *nv = (int *)realloc(a->v, (size_t)nc * sizeof(int));
+        if (!nv) return 0;
+        a->v = nv;
+        a->cap = nc;
+    }
+    a->v[a->n++] = x;
+    return 1;
+}
+
+static void du_iv_free(DuIV *a) {
+    free(a->v);
+    a->v = 0;
+    a->n = a->cap = 0;
+}
+
+typedef struct { DuIV ins; } DuB;
+
+typedef struct { DuB *v; int n, cap; } DuBs;
+
+static DuB *du_bs_add(DuBs *bs, DuIV *cur) {
+    DuB *b;
+    if (bs->n >= bs->cap) {
+        int nc = bs->cap ? bs->cap * 2 : 8;
+        DuB *nv = (DuB *)realloc(bs->v, (size_t)nc * sizeof(DuB));
+        if (!nv) return 0;
+        bs->v = nv;
+        bs->cap = nc;
+    }
+    b = &bs->v[bs->n++];
+    b->ins = *cur;
+    memset(cur, 0, sizeof *cur);
+    return b;
+}
+
+static void du_bs_free(DuBs *bs) {
+    int i;
+    for (i = 0; i < bs->n; i++) du_iv_free(&bs->v[i].ins);
+    free(bs->v);
+    bs->v = 0;
+    bs->n = bs->cap = 0;
+}
+
+typedef struct { char name[128]; int blk; } DuLab;
+
+typedef struct { DuLab *v; int n, cap; } DuLabs;
+
+static int du_labs_push(DuLabs *ls, const char *name, int blk) {
+    if (ls->n >= ls->cap) {
+        int nc = ls->cap ? ls->cap * 2 : 16;
+        DuLab *nv = (DuLab *)realloc(ls->v, (size_t)nc * sizeof(DuLab));
+        if (!nv) return 0;
+        ls->v = nv;
+        ls->cap = nc;
+    }
+    df_copy_n(ls->v[ls->n].name, sizeof ls->v[ls->n].name, name);
+    ls->v[ls->n].blk = blk;
+    ls->n++;
+    return 1;
+}
+
+static int du_labs_find(const DuLabs *ls, const char *name) {
+    int i;
+    for (i = 0; i < ls->n; i++)
+        if (strcmp(ls->v[i].name, name) == 0) return ls->v[i].blk;
+    return -1;
+}
+
+static void du_labs_free(DuLabs *ls) {
+    free(ls->v);
+    ls->v = 0;
+    ls->n = ls->cap = 0;
+}
+
+typedef struct { int base; int off; } DuPair;
+
+typedef struct { DuPair *v; int n, cap; } DuPairs;
+
+static int du_pair_find(const DuPairs *ps, int base, int off) {
+    int i;
+    for (i = 0; i < ps->n; i++)
+        if (ps->v[i].base == base && ps->v[i].off == off) return i;
+    return -1;
+}
+
+static int du_pair_add(DuPairs *ps, int base, int off) {
+    if (du_pair_find(ps, base, off) >= 0) return 1;
+    if (ps->n >= ps->cap) {
+        int nc = ps->cap ? ps->cap * 2 : 16;
+        DuPair *nv = (DuPair *)realloc(ps->v, (size_t)nc * sizeof(DuPair));
+        if (!nv) return 0;
+        ps->v = nv;
+        ps->cap = nc;
+    }
+    ps->v[ps->n].base = base;
+    ps->v[ps->n].off = off;
+    ps->n++;
+    return 1;
+}
+
+static void du_pairs_free(DuPairs *ps) {
+    free(ps->v);
+    ps->v = 0;
+    ps->n = ps->cap = 0;
+}
+
+static void du_bs_clear_all(uint32_t *S, int nw) {
+    memset(S, 0, (size_t)nw * sizeof(uint32_t));
+}
+
+static void du_bs_remove_reg(uint32_t *S, const DuPairs *pairs, int rd) {
+    int p, v;
+    for (p = 0; p < pairs->n; p++) {
+        int b0 = p * 13;
+        if (pairs->v[p].base == rd) {
+            for (v = 0; v < 13; v++) {
+                int bit = b0 + v;
+                S[bit >> 5] &= ~(1u << (bit & 31));
+            }
+        }
+        {
+            int bit = b0 + rd;
+            S[bit >> 5] &= ~(1u << (bit & 31));
+        }
+    }
+}
+
+static void du_bs_remove_base(uint32_t *S, const DuPairs *pairs, int base) {
+    int p, v;
+    for (p = 0; p < pairs->n; p++) {
+        if (pairs->v[p].base == base) {
+            int b0 = p * 13;
+            for (v = 0; v < 13; v++) {
+                int bit = b0 + v;
+                S[bit >> 5] &= ~(1u << (bit & 31));
+            }
+        }
+    }
+}
+
+static void du_bs_set(uint32_t *S, const DuPairs *pairs, int base, int off,
+                      int val) {
+    int p = du_pair_find(pairs, base, off);
+    if (p >= 0 && val >= 0 && val <= 12) {
+        int bit = p * 13 + val;
+        S[bit >> 5] |= (1u << (bit & 31));
+    }
+}
+
+static int du_bs_test(const uint32_t *S, const DuPairs *pairs, int base,
+                      int off, int val) {
+    int p = du_pair_find(pairs, base, off);
+    int bit;
+    if (p < 0 || val < 0 || val > 12) return 0;
+    bit = p * 13 + val;
+    return (S[bit >> 5] >> (bit & 31)) & 1u;
+}
+
+static int du_known_dest(const char *b) {
+    static const char *names[] = {
+        "MOV", "MOVW", "MOVT", "MVN", "AND", "ORR", "BIC", "EOR",
+        "ADD", "SUB", "LSL", "LSR", "ASR", "MUL", "UDIV", "SDIV",
+        "UBFX", "UXTB", "UXTH", "SXTB", "SXTH", "MOVS", "ANDS",
+        "ORRS", "BICS", "SUBS", "ADDS", "MULS", "LSLS", "LSRS",
+        "ASRS", "MOVNE", "MOVEQ", "MOVCS", "MOVCC", "MOVMI", "MOVPL",
+        "MOVHI", "MOVLS", "MOVGE", "MOVLT", "MOVGT", "MOVLE", "ADDW",
+        "SUBW", "NEG", "RSB", "CMPNE", "CMPEQ", 0
+    };
+    int i;
+    for (i = 0; names[i]; i++)
+        if (strcmp(b, names[i]) == 0) return 1;
+    return 0;
+}
+
+static void du_rle_transfer(uint32_t *S, int nw, const DuPairs *pairs,
+                            const char *mn, const char *ops) {
+    char base[32];
+    int rd, rb, off;
+    du_mn_base(mn, base, sizeof base);
+    if (strncmp(mn, "IT", 2) == 0) {
+        du_bs_clear_all(S, nw);
+        return;
+    }
+    if (strcmp(base, "BL") == 0 || strcmp(base, "BLX") == 0) {
+        du_bs_clear_all(S, nw);
+        return;
+    }
+    if (strcmp(base, "BX") == 0) return;
+    if (strcmp(base, "B") == 0 || du_is_bcc_base(base) ||
+        strcmp(base, "CBZ") == 0 || strcmp(base, "CBNZ") == 0) return;
+    if (strcmp(base, "PUSH") == 0 || strcmp(base, "POP") == 0 ||
+        strncmp(base, "LDM", 3) == 0 || strncmp(base, "STM", 3) == 0) {
+        du_bs_clear_all(S, nw);
+        return;
+    }
+    if (strncmp(base, "ST", 2) == 0) {
+        if (du_parse_str_strict(mn, ops, &rd, &rb, &off)) {
+            du_bs_clear_all(S, nw);
+            if (rd != rb && rd >= 0 && rd <= 12)
+                du_bs_set(S, pairs, rb, off, rd);
+        } else {
+            du_bs_clear_all(S, nw);
+        }
+        return;
+    }
+    if (strcmp(base, "LDR") == 0) {
+        if (du_parse_ldr_strict(mn, ops, &rd, &rb, &off)) {
+            du_bs_remove_reg(S, pairs, rd);
+            if (rd != rb && rd >= 0 && rd <= 12)
+                du_bs_set(S, pairs, rb, off, rd);
+        } else {
+            rd = du_first_reg12(ops);
+            if (rd < 0) du_bs_clear_all(S, nw);
+            else du_bs_remove_reg(S, pairs, rd);
+        }
+        return;
+    }
+    if (strncmp(base, "LDR", 3) == 0) {
+        rd = du_first_reg12(ops);
+        if (rd < 0) du_bs_clear_all(S, nw);
+        else du_bs_remove_reg(S, pairs, rd);
+        return;
+    }
+    if ((strcmp(mn, "ADD") == 0 || strcmp(mn, "SUB") == 0 ||
+         strcmp(mn, "MOV") == 0 || strcmp(mn, "MOVW") == 0)) {
+        DfOps o;
+        df_split_ops(ops, &o);
+        if (o.n >= 1 && strcmp(o.v[0], "sp") == 0) {
+            du_bs_remove_base(S, pairs, 13);
+            return;
+        }
+    }
+    if (strcmp(base, "CMP") == 0 || strcmp(base, "CMN") == 0 ||
+        strcmp(base, "TST") == 0 || strcmp(base, "NOP") == 0 ||
+        strcmp(base, "WFE") == 0 || strcmp(base, "WFI") == 0 ||
+        strcmp(base, "SEV") == 0 || strcmp(base, "DSB") == 0 ||
+        strcmp(base, "DMB") == 0 || strcmp(base, "ISB") == 0 ||
+        strcmp(base, "CPSID") == 0) return;
+    if (base[0] == 'B' && (base[1] == 0 || base[1] == 'L' || base[1] == 'X'))
+        return;
+    rd = du_first_reg12(ops);
+    if (rd < 0) {
+        du_bs_clear_all(S, nw);
+        return;
+    }
+    if (!du_known_dest(base)) {
+        du_bs_clear_all(S, nw);
+        return;
+    }
+    du_bs_remove_reg(S, pairs, rd);
+}
+
+static void du_rle_function(const DfLines *L, int lo, int hi,
+                            unsigned char *del) {
+    DuBs blocks;
+    DuLabs labs;
+    DuIV cur;
+    DuPairs pairs;
+    int cur_nlabs = 0;
+    int skip = 0;
+    int i, bi, nb;
+    int *succ = 0;
+    int *nsucc = 0;
+    int *eu = 0, *ev = 0;
+    int ne = 0;
+    unsigned char *reach = 0;
+    int *queue = 0;
+    uint32_t *IN = 0, *OUT = 0, *tmp = 0, *s = 0;
+    int nbits, nwords = 0;
+    int changed = 1, iter = 0;
+
+    memset(&blocks, 0, sizeof blocks);
+    memset(&labs, 0, sizeof labs);
+    memset(&cur, 0, sizeof cur);
+    memset(&pairs, 0, sizeof pairs);
+
+    for (i = lo; i < hi; i++) {
+        char lab[128], mn[32], ops[512], base[32];
+        if (df_lbl_match(L->v[i], lab, sizeof lab)) {
+            if (cur.n > 0 || cur_nlabs > 0) {
+                if (!du_bs_add(&blocks, &cur)) { skip = 1; break; }
+                cur_nlabs = 0;
+            }
+            cur_nlabs = 1;
+            if (!du_labs_push(&labs, lab, blocks.n)) { skip = 1; break; }
+            continue;
+        }
+        if (du_parse_ins(L->v[i], mn, sizeof mn, ops, sizeof ops)) {
+            if (!du_iv_push(&cur, i)) { skip = 1; break; }
+            if (strncmp(mn, "IT", 2) == 0) skip = 1;
+            du_mn_base(mn, base, sizeof base);
+            if (strcmp(base, "BX") == 0 && strcmp(ops, "lr") != 0) skip = 1;
+            if (du_flush_rle(base, ops)) {
+                if (!du_bs_add(&blocks, &cur)) { skip = 1; break; }
+                cur_nlabs = 0;
+            }
+        }
+        if (skip) break;
+    }
+    if (!skip && (cur.n > 0 || cur_nlabs > 0)) {
+        if (!du_bs_add(&blocks, &cur)) skip = 1;
+    }
+    du_iv_free(&cur);
+    if (skip) {
+        du_bs_free(&blocks);
+        du_labs_free(&labs);
+        return;
+    }
+    nb = blocks.n;
+    if (nb == 0) {
+        du_bs_free(&blocks);
+        du_labs_free(&labs);
+        return;
+    }
+
+    /* unresolved .L branch targets: conservatively skip whole function */
+    for (bi = 0; bi < nb && !skip; bi++) {
+        DuB *b = &blocks.v[bi];
+        int k;
+        for (k = 0; k < b->ins.n; k++) {
+            char mn[32], ops[512], base[32], tgt[128];
+            int li = b->ins.v[k];
+            if (!du_parse_ins(L->v[li], mn, sizeof mn, ops, sizeof ops))
+                continue;
+            du_mn_base(mn, base, sizeof base);
+            if (du_branch_target(base, ops, tgt, sizeof tgt) &&
+                strncmp(tgt, ".L", 2) == 0 &&
+                du_labs_find(&labs, tgt) < 0) {
+                skip = 1;
+                break;
+            }
+        }
+    }
+    if (!skip) {
+        /* collect (base,off) pairs from strict LDR/STR */
+        for (bi = 0; bi < nb; bi++) {
+            DuB *b = &blocks.v[bi];
+            int k;
+            for (k = 0; k < b->ins.n; k++) {
+                char mn[32], ops[512];
+                int rd, rb, off;
+                int li = b->ins.v[k];
+                if (!du_parse_ins(L->v[li], mn, sizeof mn, ops, sizeof ops))
+                    continue;
+                if (du_parse_ldr_strict(mn, ops, &rd, &rb, &off) ||
+                    du_parse_str_strict(mn, ops, &rd, &rb, &off)) {
+                    if (!du_pair_add(&pairs, rb, off)) { skip = 1; break; }
+                }
+            }
+            if (skip) break;
+        }
+    }
+    if (skip || pairs.n == 0) {
+        du_pairs_free(&pairs);
+        du_bs_free(&blocks);
+        du_labs_free(&labs);
+        return;
+    }
+
+    succ = (int *)malloc((size_t)nb * 2 * sizeof(int));
+    nsucc = (int *)calloc((size_t)nb, sizeof(int));
+    eu = (int *)malloc((size_t)(nb * 2 + 4) * sizeof(int));
+    ev = (int *)malloc((size_t)(nb * 2 + 4) * sizeof(int));
+    if (!succ || !nsucc || !eu || !ev) goto cleanup;
+
+    for (bi = 0; bi < nb; bi++) {
+        DuB *b = &blocks.v[bi];
+        int succs[2];
+        int nsc = 0;
+        if (b->ins.n == 0) {
+            if (bi + 1 < nb) succs[nsc++] = bi + 1;
+        } else {
+            char mn[32], ops[512], base[32], tgt[128];
+            int li = b->ins.v[b->ins.n - 1];
+            if (du_parse_ins(L->v[li], mn, sizeof mn, ops, sizeof ops)) {
+                int t;
+                du_mn_base(mn, base, sizeof base);
+                if (strcmp(base, "B") == 0) {
+                    if (du_branch_target(base, ops, tgt, sizeof tgt)) {
+                        t = du_labs_find(&labs, tgt);
+                        if (t >= 0 && t < nb) succs[nsc++] = t;
+                    }
+                } else if (strcmp(base, "BX") == 0) {
+                    /* return: no edge */
+                } else if (du_is_bcc_base(base)) {
+                    if (du_branch_target(base, ops, tgt, sizeof tgt)) {
+                        t = du_labs_find(&labs, tgt);
+                        if (t >= 0 && t < nb) succs[nsc++] = t;
+                    }
+                    if (bi + 1 < nb) succs[nsc++] = bi + 1;
+                } else if (strcmp(base, "CBZ") == 0 ||
+                           strcmp(base, "CBNZ") == 0) {
+                    if (du_branch_target(base, ops, tgt, sizeof tgt)) {
+                        t = du_labs_find(&labs, tgt);
+                        if (t >= 0 && t < nb) succs[nsc++] = t;
+                    }
+                    if (bi + 1 < nb) succs[nsc++] = bi + 1;
+                } else {
+                    if (bi + 1 < nb) succs[nsc++] = bi + 1;
+                }
+            } else {
+                if (bi + 1 < nb) succs[nsc++] = bi + 1;
+            }
+        }
+        for (i = 0; i < nsc && i < 2; i++) {
+            succ[bi * 2 + i] = succs[i];
+            eu[ne] = bi;
+            ev[ne] = succs[i];
+            ne++;
+        }
+        nsucc[bi] = nsc;
+    }
+
+    reach = (unsigned char *)calloc((size_t)nb, 1);
+    queue = (int *)malloc((size_t)nb * sizeof(int));
+    if (!reach || !queue) goto cleanup;
+    {
+        int head = 0, tail = 0;
+        reach[0] = 1;
+        queue[tail++] = 0;
+        while (head < tail) {
+            int x = queue[head++];
+            int k;
+            for (k = 0; k < nsucc[x] && k < 2; k++) {
+                int y = succ[x * 2 + k];
+                if (!reach[y]) {
+                    reach[y] = 1;
+                    queue[tail++] = y;
+                }
+            }
+        }
+    }
+
+    nbits = pairs.n * 13;
+    nwords = (nbits + 31) / 32;
+    IN = (uint32_t *)calloc((size_t)nb * (size_t)nwords, sizeof(uint32_t));
+    OUT = (uint32_t *)calloc((size_t)nb * (size_t)nwords, sizeof(uint32_t));
+    tmp = (uint32_t *)malloc((size_t)nwords * sizeof(uint32_t));
+    s = (uint32_t *)malloc((size_t)nwords * sizeof(uint32_t));
+    if (!IN || !OUT || !tmp || !s) goto cleanup;
+
+    while (changed && iter < 200) {
+        changed = 0;
+        iter++;
+        for (bi = 0; bi < nb; bi++) {
+            uint32_t *inrow = IN + (size_t)bi * nwords;
+            uint32_t *outrow = OUT + (size_t)bi * nwords;
+            DuB *b = &blocks.v[bi];
+            int k;
+            if (bi == 0 || !reach[bi]) {
+                memset(tmp, 0, (size_t)nwords * sizeof(uint32_t));
+            } else {
+                int found = 0;
+                for (k = 0; k < ne; k++) {
+                    if (ev[k] == bi && reach[eu[k]]) {
+                        uint32_t *pout = OUT + (size_t)eu[k] * nwords;
+                        if (!found) {
+                            memcpy(tmp, pout,
+                                   (size_t)nwords * sizeof(uint32_t));
+                            found = 1;
+                        } else {
+                            int w;
+                            for (w = 0; w < nwords; w++) tmp[w] &= pout[w];
+                        }
+                    }
+                }
+                if (!found)
+                    memset(tmp, 0, (size_t)nwords * sizeof(uint32_t));
+            }
+            if (memcmp(tmp, inrow, (size_t)nwords * sizeof(uint32_t)) != 0) {
+                memcpy(inrow, tmp, (size_t)nwords * sizeof(uint32_t));
+                changed = 1;
+            }
+            memcpy(s, inrow, (size_t)nwords * sizeof(uint32_t));
+            for (k = 0; k < b->ins.n; k++) {
+                char mn[32], ops[512];
+                int li = b->ins.v[k];
+                if (du_parse_ins(L->v[li], mn, sizeof mn, ops, sizeof ops))
+                    du_rle_transfer(s, nwords, &pairs, mn, ops);
+            }
+            if (memcmp(s, outrow, (size_t)nwords * sizeof(uint32_t)) != 0) {
+                memcpy(outrow, s, (size_t)nwords * sizeof(uint32_t));
+                changed = 1;
+            }
+        }
+    }
+
+    for (bi = 0; bi < nb; bi++) {
+        uint32_t *inrow = IN + (size_t)bi * nwords;
+        DuB *b = &blocks.v[bi];
+        int k;
+        memcpy(s, inrow, (size_t)nwords * sizeof(uint32_t));
+        for (k = 0; k < b->ins.n; k++) {
+            char mn[32], ops[512];
+            int li = b->ins.v[k];
+            int rd, rb, off;
+            if (!du_parse_ins(L->v[li], mn, sizeof mn, ops, sizeof ops))
+                continue;
+            if (du_parse_ldr_strict(mn, ops, &rd, &rb, &off)) {
+                if (rd != rb && du_bs_test(s, &pairs, rb, off, rd)) {
+                    del[li] = 1;
+                    continue;
+                }
+            }
+            du_rle_transfer(s, nwords, &pairs, mn, ops);
+        }
+    }
+
+cleanup:
+    free(IN);
+    free(OUT);
+    free(tmp);
+    free(s);
+    free(reach);
+    free(queue);
+    free(succ);
+    free(nsucc);
+    free(eu);
+    free(ev);
+    du_pairs_free(&pairs);
+    du_bs_free(&blocks);
+    du_labs_free(&labs);
+}
+
+/* ---------------- POOL: duplicate literal-pool word dedup ---------------- */
+
+typedef struct {
+    char label[128];
+    int is_lp;
+    int line;
+    int wordline;
+    unsigned int val;
+} DuPoolEnt;
+
+static int du_pool_label(const char *trim, char *lab, size_t cap, int *is_lp) {
+    const char *p;
+    size_t n = 0;
+    if (strncmp(trim, ".Llit_ps_", 9) == 0) {
+        *is_lp = 0;
+        p = trim + 9;
+    } else if (strncmp(trim, ".Llit_lp_", 9) == 0) {
+        *is_lp = 1;
+        p = trim + 9;
+    } else {
+        return 0;
+    }
+    if (*p < '0' || *p > '9') return 0;
+    while (*p >= '0' && *p <= '9') p++;
+    if (*p != ':' || p[1] != 0) return 0;
+    n = (size_t)(p - trim);
+    if (n >= cap) return 0;
+    memcpy(lab, trim, n);
+    lab[n] = 0;
+    return 1;
+}
+
+static int du_pool_word(const char *trim, unsigned int *val) {
+    const char *p = trim;
+    unsigned long long v = 0;
+    int d = 0;
+    if (strncmp(p, ".word", 5) != 0) return 0;
+    p += 5;
+    if (!df_is_ws(*p)) return 0;
+    while (df_is_ws(*p)) p++;
+    if (p[0] != '0' || (p[1] != 'x' && p[1] != 'X')) return 0;
+    p += 2;
+    while (*p) {
+        int digit;
+        if (*p >= '0' && *p <= '9') digit = *p - '0';
+        else if (*p >= 'a' && *p <= 'f') digit = *p - 'a' + 10;
+        else if (*p >= 'A' && *p <= 'F') digit = *p - 'A' + 10;
+        else return 0;
+        v = v * 16 + (unsigned long long)digit;
+        d = 1;
+        p++;
+    }
+    if (!d) return 0;
+    *val = (unsigned int)(v & 0xffffffffu);
+    return 1;
+}
+
+static int du_is_ins_line(const char *line) {
+    char mn[32], raw[64];
+    return df_ins_match(line, mn, sizeof mn, raw, sizeof raw);
+}
+
+static char *du_replace_label(const char *line, const char *oldl,
+                              const char *newl) {
+    size_t ol = strlen(oldl);
+    size_t nl = strlen(newl);
+    const char *p = line;
+    size_t count = 0;
+    size_t extra;
+    char *out;
+    size_t oi = 0;
+    if (ol == 0 || !strstr(line, oldl)) return 0;
+    while ((p = strstr(p, oldl)) != 0) {
+        if (!(p[ol] >= '0' && p[ol] <= '9')) count++;
+        p += ol;
+    }
+    if (!count) return 0;
+    extra = (nl > ol) ? count * (nl - ol) : 0;
+    out = (char *)malloc(strlen(line) + extra + 1);
+    if (!out) return 0;
+    p = line;
+    while (*p) {
+        if (strncmp(p, oldl, ol) == 0 && !(p[ol] >= '0' && p[ol] <= '9')) {
+            memcpy(out + oi, newl, nl);
+            oi += nl;
+            p += ol;
+        } else {
+            out[oi++] = *p++;
+        }
+    }
+    out[oi] = 0;
+    return out;
+}
+
+static void du_stage_pool(DfLines *L) {
+    DuPoolEnt *ents = 0;
+    int nents = 0, cents = 0;
+    unsigned char *drop = 0;
+    char (*redir_old)[128] = 0;
+    char (*redir_new)[128] = 0;
+    int nredir = 0;
+    int i, j, k;
+    DfLines out;
+
+    for (i = 0; i < L->n; i++) {
+        char t[512], lab[128];
+        int is_lp = 0;
+        unsigned int val = 0;
+        char nextt[512], prevt[512];
+        df_trim_copy(L->v[i], t, sizeof t);
+        if (!du_pool_label(t, lab, sizeof lab, &is_lp)) continue;
+        /* `.Llit_lp_*` words back the inline PC-relative pool emitted by
+         * S193 P; a later pass cannot move/de-duplicate them without a
+         * layout-aware relocation of the 16-bit literal loads (and a far
+         * redirect turns them into 4-byte LDR.W). Only symbol-referenced
+         * `.Llit_ps_*` words are safe to de-duplicate here. */
+        if (is_lp) continue;
+        if (i + 1 >= L->n) continue;
+        df_trim_copy(L->v[i + 1], nextt, sizeof nextt);
+        if (!du_pool_word(nextt, &val)) continue;
+        prevt[0] = 0;
+        if (i > 0) df_trim_copy(L->v[i - 1], prevt, sizeof prevt);
+        if (strncmp(prevt, ".arkdata", 8) == 0) continue;
+        if (i + 2 < L->n) {
+            char after[512];
+            df_trim_copy(L->v[i + 2], after, sizeof after);
+            if (strncmp(after, ".arkdata", 8) == 0) continue;
+        }
+        if (nents >= cents) {
+            int nc = cents ? cents * 2 : 16;
+            DuPoolEnt *nv = (DuPoolEnt *)realloc(ents, (size_t)nc * sizeof(DuPoolEnt));
+            if (!nv) break;
+            ents = nv;
+            cents = nc;
+        }
+        memset(&ents[nents], 0, sizeof ents[nents]);
+        df_copy_n(ents[nents].label, sizeof ents[nents].label, lab);
+        ents[nents].is_lp = is_lp;
+        ents[nents].line = i;
+        ents[nents].wordline = i + 1;
+        ents[nents].val = val;
+        nents++;
+    }
+    if (nents < 2) {
+        free(ents);
+        return;
+    }
+    drop = (unsigned char *)calloc((size_t)L->n, 1);
+    redir_old = (char (*)[128])calloc((size_t)nents, 128);
+    redir_new = (char (*)[128])calloc((size_t)nents, 128);
+    if (!drop || !redir_old || !redir_new) {
+        free(drop);
+        free(redir_old);
+        free(redir_new);
+        free(ents);
+        return;
+    }
+    {
+        unsigned char *done = (unsigned char *)calloc((size_t)nents, 1);
+        if (!done) {
+            free(drop);
+            free(redir_old);
+            free(redir_new);
+            free(ents);
+            return;
+        }
+        for (i = 0; i < nents; i++) {
+            int keep;
+            int cnt = 0;
+            if (done[i]) continue;
+            for (j = 0; j < nents; j++) {
+                if (!done[j] && ents[j].val == ents[i].val) {
+                    cnt++;
+                    done[j] = 1;
+                }
+            }
+            if (cnt < 2) continue;
+            keep = i;
+            for (j = 0; j < nents; j++) {
+                if (ents[j].val != ents[i].val) continue;
+                if (ents[j].is_lp < ents[keep].is_lp ||
+                    (ents[j].is_lp == ents[keep].is_lp &&
+                     ents[j].line < ents[keep].line))
+                    keep = j;
+            }
+            for (j = 0; j < nents; j++) {
+                if (ents[j].val != ents[i].val || j == keep) continue;
+                df_copy_n(redir_old[nredir], sizeof redir_old[nredir],
+                          ents[j].label);
+                df_copy_n(redir_new[nredir], sizeof redir_new[nredir],
+                          ents[keep].label);
+                nredir++;
+                drop[ents[j].wordline] = 1;
+            }
+        }
+        free(done);
+    }
+    if (nredir == 0) {
+        free(drop);
+        free(redir_old);
+        free(redir_new);
+        free(ents);
+        return;
+    }
+    memset(&out, 0, sizeof out);
+    for (i = 0; i < L->n; i++) {
+        char *ln;
+        if (drop[i]) continue;
+        ln = df_strdup(L->v[i]);
+        if (!ln) break;
+        if (du_is_ins_line(ln)) {
+            for (k = 0; k < nredir; k++) {
+                char *nl = du_replace_label(ln, redir_old[k], redir_new[k]);
+                if (nl) {
+                    free(ln);
+                    ln = nl;
+                }
+            }
+        }
+        if (!df_lines_push(&out, ln)) { free(ln); break; }
+    }
+    if (out.n > 0 || L->n == 0) {
+        df_lines_free(L);
+        *L = out;
+    } else {
+        df_lines_free(&out);
+    }
+    free(drop);
+    free(redir_old);
+    free(redir_new);
+    free(ents);
+}
+
+/* ---------------- TM: strict-terminator tail merging ---------------- */
+
+typedef struct {
+    char *key;
+    int klen;
+    DuIV loc_bi;
+    DuIV loc_st;
+} DuGroup;
+
+typedef struct { int before; char *text; } DuIns;
+
+static int du_str_norm(const char *mn, const char *ops, char *out, size_t cap) {
+    size_t n = 0;
+    int last_ws = 0;
+    char raw[640];
+    const char *p = raw;
+    if (ops && ops[0]) {
+        size_t a = strlen(mn);
+        if (a > sizeof raw - 2) a = sizeof raw - 2;
+        memcpy(raw, mn, a);
+        raw[a] = ' ';
+        strncpy(raw + a + 1, ops, sizeof raw - a - 2);
+        raw[sizeof raw - 1] = 0;
+    } else {
+        strncpy(raw, mn, sizeof raw - 1);
+        raw[sizeof raw - 1] = 0;
+    }
+    while (*p && n + 1 < cap) {
+        if (df_is_ws(*p)) {
+            if (!last_ws && n > 0) out[n++] = ' ';
+            last_ws = 1;
+        } else {
+            out[n++] = *p;
+            last_ws = 0;
+        }
+        p++;
+    }
+    while (n > 0 && out[n - 1] == ' ') n--;
+    out[n] = 0;
+    return (int)n;
+}
+
+static int du_group_cmp(const void *pa, const void *pb) {
+    const DuGroup *a = (const DuGroup *)pa;
+    const DuGroup *b = (const DuGroup *)pb;
+    if (a->klen != b->klen) return (b->klen - a->klen);
+    if (a->loc_bi.n != b->loc_bi.n) return (b->loc_bi.n - a->loc_bi.n);
+    return strcmp(a->key, b->key);
+}
+
+static void du_groups_free(DuGroup *g, int n) {
+    int i;
+    if (!g) return;
+    for (i = 0; i < n; i++) {
+        free(g[i].key);
+        du_iv_free(&g[i].loc_bi);
+        du_iv_free(&g[i].loc_st);
+    }
+    free(g);
+}
+
+static int du_group_find(DuGroup *g, int n, const char *key) {
+    int i;
+    for (i = 0; i < n; i++)
+        if (strcmp(g[i].key, key) == 0) return i;
+    return -1;
+}
+
+typedef struct { DuIns *v; int n, cap; } DuInsV;
+
+static int du_ins_push(DuInsV *v, int before, const char *text) {
+    if (v->n >= v->cap) {
+        int nc = v->cap ? v->cap * 2 : 32;
+        DuIns *nv = (DuIns *)realloc(v->v, (size_t)nc * sizeof(DuIns));
+        if (!nv) return 0;
+        v->v = nv;
+        v->cap = nc;
+    }
+    v->v[v->n].before = before;
+    v->v[v->n].text = df_strdup(text);
+    if (!v->v[v->n].text) return 0;
+    v->n++;
+    return 1;
+}
+
+static int du_func_has_it(const DfLines *L, int lo, int hi) {
+    int i;
+    for (i = lo; i < hi; i++) {
+        char mn[32], ops[512];
+        if (du_parse_ins(L->v[i], mn, sizeof mn, ops, sizeof ops)) {
+            if (strncmp(mn, "IT", 2) == 0) return 1;
+        }
+    }
+    return 0;
+}
+
+static void du_tm_function(const DfLines *L, int lo, int hi,
+                           unsigned char *drop, DuInsV *insv,
+                           int *tail_counter) {
+    DuBs blocks;
+    DuIV cur;
+    int cur_nlabs = 0;
+    int i, bi, st, nb;
+    DuGroup *groups = 0;
+    int ngroups = 0, cgroups = 0;
+    unsigned char *used = 0;
+
+    if (du_func_has_it(L, lo, hi)) return;
+    memset(&blocks, 0, sizeof blocks);
+    memset(&cur, 0, sizeof cur);
+    for (i = lo; i < hi; i++) {
+        char lab[128], mn[32], ops[512], base[32];
+        if (df_lbl_match(L->v[i], lab, sizeof lab)) {
+            if (cur.n > 0 || cur_nlabs > 0) {
+                if (!du_bs_add(&blocks, &cur)) goto done;
+                cur_nlabs = 0;
+            }
+            cur_nlabs = 1;
+            continue;
+        }
+        if (du_parse_ins(L->v[i], mn, sizeof mn, ops, sizeof ops)) {
+            if (!du_iv_push(&cur, i)) goto done;
+            du_mn_base(mn, base, sizeof base);
+            if (du_flush_tm(base, ops)) {
+                if (!du_bs_add(&blocks, &cur)) goto done;
+                cur_nlabs = 0;
+            }
+        }
+    }
+    if (cur.n > 0 || cur_nlabs > 0) {
+        if (!du_bs_add(&blocks, &cur)) goto done;
+    }
+    nb = blocks.n;
+    for (bi = 0; bi < nb; bi++) {
+        DuB *b = &blocks.v[bi];
+        int m = b->ins.n;
+        char mn[32], ops[512], base[32];
+        int li;
+        if (m < 2) continue;
+        li = b->ins.v[m - 1];
+        if (!du_parse_ins(L->v[li], mn, sizeof mn, ops, sizeof ops)) continue;
+        du_mn_base(mn, base, sizeof base);
+        if (!du_is_term_uncond(base, ops)) continue;
+        for (st = 0; st <= m - 2; st++) {
+            char key[2048];
+            int klen = m - st;
+            int pos = 0;
+            int k, bad = 0;
+            for (k = st; k < m; k++) {
+                char imn[32], iops[512], norm[640], low[640];
+                int tli = b->ins.v[k];
+                int ni, j;
+                if (!du_parse_ins(L->v[tli], imn, sizeof imn, iops,
+                                  sizeof iops)) {
+                    bad = 1;
+                    break;
+                }
+                {
+                    char orig[640];
+                    size_t q = strlen(imn);
+                    int j;
+                    if (q > sizeof orig - 2) q = sizeof orig - 2;
+                    memcpy(orig, imn, q);
+                    orig[q] = 0;
+                    if (iops[0]) {
+                        orig[q++] = ' ';
+                        strncpy(orig + q, iops, sizeof orig - q - 1);
+                        orig[sizeof orig - 1] = 0;
+                    }
+                    /* exclusion checks: case-insensitive for [pc, exact for .Llit */
+                    if (strstr(orig, ".Llit")) { bad = 1; break; }
+                    for (j = 0; orig[j]; j++)
+                        if (orig[j] >= 'A' && orig[j] <= 'Z')
+                            orig[j] = (char)(orig[j] + 32);
+                    if (strstr(orig, "[pc")) { bad = 1; break; }
+                }
+                ni = du_str_norm(imn, iops, norm, sizeof norm);
+                if (pos + ni + 2 >= (int)sizeof key) { bad = 1; break; }
+                if (pos > 0) key[pos++] = '\n';
+                memcpy(key + pos, norm, (size_t)ni);
+                pos += ni;
+            }
+            if (bad) continue;
+            key[pos] = 0;
+            {
+                int gi = du_group_find(groups, ngroups, key);
+                if (gi < 0) {
+                    DuGroup *ng;
+                    if (ngroups >= cgroups) {
+                        int nc = cgroups ? cgroups * 2 : 16;
+                        ng = (DuGroup *)realloc(groups, (size_t)nc * sizeof(DuGroup));
+                        if (!ng) break;
+                        groups = ng;
+                        cgroups = nc;
+                    }
+                    memset(&groups[ngroups], 0, sizeof groups[ngroups]);
+                    groups[ngroups].key = df_strdup(key);
+                    if (!groups[ngroups].key) break;
+                    groups[ngroups].klen = klen;
+                    gi = ngroups++;
+                }
+                if (!du_iv_push(&groups[gi].loc_bi, bi) ||
+                    !du_iv_push(&groups[gi].loc_st, st)) break;
+            }
+        }
+    }
+    if (ngroups == 0) goto done;
+    qsort(groups, (size_t)ngroups, sizeof(DuGroup), du_group_cmp);
+    used = (unsigned char *)calloc((size_t)nb, 1);
+    if (!used) goto done;
+    for (i = 0; i < ngroups; i++) {
+        DuGroup *g = &groups[i];
+        int okcount = 0;
+        int host = -1;
+        for (bi = 0; bi < g->loc_bi.n; bi++) {
+            int b = g->loc_bi.v[bi];
+            if (b < nb && !used[b]) {
+                okcount++;
+                if (host < 0) host = bi;
+            }
+        }
+        if (okcount < 2) continue;
+        {
+            int lab = *tail_counter;
+            DuB *hb = &blocks.v[g->loc_bi.v[host]];
+            int hst = g->loc_st.v[host];
+            int hli = hb->ins.v[hst];
+            char txt[64];
+            sprintf(txt, ".Ltail_%d:", lab);
+            if (!du_ins_push(insv, hli, txt)) break;
+            for (bi = 0; bi < g->loc_bi.n; bi++) {
+                int b = g->loc_bi.v[bi];
+                int s2 = g->loc_st.v[bi];
+                DuB *bb;
+                int k;
+                if (b >= nb || used[b]) continue;
+                used[b] = 1;
+                if (bi == host) continue;
+                bb = &blocks.v[b];
+                sprintf(txt, "    B .Ltail_%d", lab);
+                if (!du_ins_push(insv, bb->ins.v[s2], txt)) break;
+                for (k = s2; k < bb->ins.n; k++)
+                    drop[bb->ins.v[k]] = 1;
+            }
+            (*tail_counter)++;
+        }
+    }
+    free(used);
+done:
+    du_iv_free(&cur);
+    du_groups_free(groups, ngroups);
+    du_bs_free(&blocks);
+}
+
+static void du_stage_tm(DfLines *L) {
+    unsigned char *drop;
+    DuInsV insv;
+    int tail_counter = 0;
+    int i, any = 0;
+    DfLines out;
+
+    drop = (unsigned char *)calloc((size_t)L->n, 1);
+    memset(&insv, 0, sizeof insv);
+    if (!drop) return;
+    for (i = 0; i < L->n; ) {
+        if (strstr(L->v[i], ".cfi_startproc")) {
+            int j = i + 1;
+            while (j < L->n && !strstr(L->v[j], ".cfi_endproc")) j++;
+            if (j < L->n)
+                du_tm_function(L, i + 1, j, drop, &insv, &tail_counter);
+            i = (j < L->n) ? j + 1 : L->n;
+        } else {
+            i++;
+        }
+    }
+    for (i = 0; i < insv.n; i++) any = 1;
+    if (!any && tail_counter == 0) {
+        free(drop);
+        free(insv.v);
+        return;
+    }
+    if (insv.n == 0) {
+        /* no insertion means no selected group (drop cannot be set alone) */
+        free(drop);
+        free(insv.v);
+        return;
+    }
+    memset(&out, 0, sizeof out);
+    for (i = 0; i < L->n; i++) {
+        int k;
+        for (k = 0; k < insv.n; k++) {
+            if (insv.v[k].before == i) {
+                char *cp = df_strdup(insv.v[k].text);
+                if (!cp || !df_lines_push(&out, cp)) break;
+            }
+        }
+        if (!drop[i]) {
+            char *cp = df_strdup(L->v[i]);
+            if (!cp || !df_lines_push(&out, cp)) break;
+        }
+    }
+    df_lines_free(L);
+    *L = out;
+    for (i = 0; i < insv.n; i++) free(insv.v[i].text);
+    free(insv.v);
+    free(drop);
+}
+
+static void du_stage_rle(DfLines *L) {
+    unsigned char *del;
+    int any = 0;
+    int i;
+    DfLines out;
+
+    del = (unsigned char *)calloc((size_t)L->n, 1);
+    if (!del) return;
+    for (i = 0; i < L->n; ) {
+        if (strstr(L->v[i], ".cfi_startproc")) {
+            int j = i + 1;
+            while (j < L->n && !strstr(L->v[j], ".cfi_endproc")) j++;
+            if (j < L->n) du_rle_function(L, i + 1, j, del);
+            i = (j < L->n) ? j + 1 : L->n;
+        } else {
+            i++;
+        }
+    }
+    for (i = 0; i < L->n; i++) if (del[i]) any = 1;
+    if (!any) {
+        free(del);
+        return;
+    }
+    memset(&out, 0, sizeof out);
+    for (i = 0; i < L->n; i++) {
+        char *cp;
+        if (del[i]) continue;
+        cp = df_strdup(L->v[i]);
+        if (!cp || !df_lines_push(&out, cp)) {
+            if (cp) free(cp);
+            break;
+        }
+    }
+    df_lines_free(L);
+    *L = out;
+    free(del);
+}
+
+static void ark_dupfold_text(AsmBuffer *b) {
+    DfLines L;
+    const char *src;
+    int srclen;
+    if (!b || !b->buf || b->len <= 0) return;
+    src = b->buf;
+    srclen = b->len;
+    if (!df_lines_split(src, srclen, &L)) return;
+    du_stage_rle(&L);
+    du_stage_pool(&L);
+    du_stage_tm(&L);
+    {
+        int olen = 0;
+        char *out = df_lines_join(&L, &olen);
+        if (out) {
+            if (olen != b->len || memcmp(out, b->buf, (size_t)olen) != 0) {
+                asmbuf_reserve(b, olen);
+                memcpy(b->buf, out, (size_t)olen);
+                b->len = olen;
+                b->buf[olen] = 0;
+            }
+            free(out);
+        }
+    }
+    df_lines_free(&L);
+}
+
+#endif /* ARKCC_FEATURE_OPT_DUPFOLD */
 #endif
 
 /* Reverse of the Thumb-2 ThumbExpandImm() function: split a 32-bit
@@ -48762,7 +50090,8 @@ static int arm_assemble(const char *asm_text, unsigned char *out, int cap) {
 #if ARKCC_FEATURE_OPT_LITNARROW
     a.lits = 0; a.lit_count = 0; a.lit_cap = 0;
     a.lit_decided = 0; a.lit_ord = 0;
-    a.plan_litnarrow = g_config.enable_opt_litnarrow ? 1 : 0;
+    a.plan_litnarrow = (g_config.enable_opt_litnarrow ||
+                        g_config.enable_opt_dupfold) ? 1 : 0;
 #endif
     /* --vector-table: hand the emitter a buffer whose first ARM_VT_SIZE bytes
      * are already claimed, zeroed.  The linker only fills the table in. */

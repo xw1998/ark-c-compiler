@@ -157,11 +157,87 @@ S193 `-fopt-deepfold` 之后，95 TU 代码字节为 **14,512 B**（5,856 指令
 
 ## 5. 实测结果（实现后回填，不改 §2 判据）
 
-- 待实现后回填：95 TU 三臂 OFF/`-fno-`/ON 的指令、代码字节、文本字节、逐单元
-  代码/文本 pin、形态计数（RLE/POOL/TM 站点与删除行数）、黄金模型逐行对比、夹具
-  正负例结果。
+95 TU 三臂（`-S` 文本与 `-c` 对象 `code_len`）：
+
+| 臂 | 指令 | 代码字节 | 文本字节 | 相对 OFF |
+|---|---:|---:|---:|---:|
+| OFF（S193 ON 旗标） | 5,856 | 14,512 | 241,721 | — |
+| `-fno-opt-dupfold` | 5,856 | 14,512 | 241,721 | 逐单元逐字节相同 |
+| ON（+`-fopt-dupfold`） | 5,762 | **14,268** | 239,803 | 指令 −94，代码 **−244 B（−1.68%）**，文本 −1,918 |
+
+- **门槛**：−244 B ≥ 200 B，过门槛（余量 44 B）；**仍未超过 armcc**：
+  14,268 / 13,920 = **1.0250×**，差 **348 B**。opt-in、默认关，不改既有 pin；
+  无单元代码字节增长、无单元指令数增长，95 单元 error 0。
+- 13 单元代码字节下降合计 −244 B；14 单元文本变化（`stm32f4xx_hal.c` 仅文本），
+  其余 81 单元文本与代码逐字节相同；95 单元函数集合不变、既有标签不删不改名
+  （仅新增连续 `.Ltail_0..N-1`，共 12 个）；`.word` 多重集不变。
+- 逐单元代码变化（OFF→ON）：`gpio.c` 84→80（−4）、`main.c` 188→184（−4）、
+  `stm32f4xx_hal_cortex.c` 860→852（−8）、`stm32f4xx_hal_dma.c` 1,996→1,988（−8）、
+  `stm32f4xx_hal_dma_ex.c` 2,392→2,288（−104）、`stm32f4xx_hal_exti.c` 580→576（−4）、
+  `stm32f4xx_hal_flash.c` 916→900（−16）、`stm32f4xx_hal_flash_ex.c` 1,052→1,048（−4）、
+  `stm32f4xx_hal_gpio.c` 944→940（−4）、`stm32f4xx_hal_pwr_ex.c` 356→352（−4）、
+  `stm32f4xx_hal_rcc.c` 2,052→1,992（−60）、`stm32f4xx_hal_rcc_ex.c` 1,016→996（−20）、
+  `stm32f4xx_ll_utils.c` 800→796（−4）。
+- 逐单元文本长度（OFF→ON）：`gpio.c` 1,075→1,054；`main.c` 2,280→2,259；
+  `stm32f4xx_hal.c` 9,901→9,894；`stm32f4xx_hal_cortex.c` 14,416→14,371；
+  `stm32f4xx_hal_dma.c` 28,733→28,632；`stm32f4xx_hal_dma_ex.c` 48,030→47,757；
+  `stm32f4xx_hal_exti.c` 8,692→8,650；`stm32f4xx_hal_flash.c` 13,737→13,562；
+  `stm32f4xx_hal_flash_ex.c` 15,085→15,040；`stm32f4xx_hal_gpio.c` 10,787→10,722；
+  `stm32f4xx_hal_pwr_ex.c` 7,172→7,094；`stm32f4xx_hal_rcc.c` 27,816→27,095；
+  `stm32f4xx_hal_rcc_ex.c` 13,560→13,299；`stm32f4xx_ll_utils.c` 12,826→12,763。
+- 行级多重集差（全 95 TU）：删除 `LDR rD,[rB,#off]` 60 行、其他后缀指令行 65 行
+  （合计 125 = RLE 60 + TM 65）、`LDR rD,[pc,#imm]` 111 行、`.byte 0, 0xbf` pad
+  3 行；新增符号装载 `LDR rD,.Llit_lp_N` 111 行、`.align 4` 19 行、`.Ltail_N:`
+  12 行、`B .Ltail_N` 31 行；`.word` 无删除；新 `B` 31 行 → 净 −94 指令。
+  `stm32f4xx_ll_utils.c` 两个含 `ITE` 的函数（`LL_SetFlashLatency`、
+  `UTILS_EnablePLLAndSwitchSystem`）两臂逐字节不变。
+- **与 §3 预注册模拟的偏差（如实记录，判据不变）**：
+  1. **POOL `.Llit_lp_*` 去重撤回**：S193 P 的池装载原本是固定偏移 `[pc,#imm]`，
+     POOL 删行后偏移错位（语义不安全）；改成符号引用后，对 lp 条目去重回指或把
+     站点重定向到远端 ps 会把 16 位 `LDR` 变成 4 字节 `LDR.W` 导致单元膨胀，因此
+     `du_stage_pool` 只处理 `.Llit_ps_*` 并 `if (is_lp) continue;`。语料中同值
+     `.Llit_ps` 只有 `.arkdatasymw` 符号占位零词，预注册规则本就跳过 → **POOL
+     命中 0**，预注册的 −36 B 未取得；实测 14,268 B 比预注册 14,232 B 多 36 B，
+     仍高于 200 B 门槛。
+  2. **P 站点符号化 + `.align 4`**：dupfold ON 时 `df_stage_p` 输出
+     `LDR rD, .Llit_lp_N` 符号装载、锚点插 `    .align 4`（替代原 `.byte 0, 0xbf`
+     pad）；`arm_decide_litnarrow` 在 dupfold 启用时对 `.Llit_lp_*` 一并做窄化
+     规划；非 dupfold 路径逐字节保持 S193 输出（OFF IS OFF）。
+  3. **跨 `.align` 分支允许保守收缩**：池前 `.align 4` 让分支跨对齐后，原
+     `arm_decide_branches` 对跨 `.align` 分支一律 `blocked=1` 不收缩，ON 下
+     `BNE`/`B` 退化为 4 字节 `BNE.W`/`B.W`；改为 `has_align` 判定：非 dupfold
+     维持旧行为，dupfold ON 时允许收缩且跨对齐不做乐观 `off -= 2`，用当前距离
+     保守判定。修复后 ON 由 14,404 B 降到 14,268 B。
+- 语义验证（unicorn 可执行夹具，OFF/ON 双臂返回值、512 B SRAM 快照、sp 一致且
+  ON 代码不增长）：RLE 正例删冗余 `LDR`（值 2 一致）、TM 正例插入 `.Ltail_0:`
+  并 92→88 B（值 7 一致）、P 符号重定位正例 `[pc,#imm]`→`LDR r0, .Llit_lp_0`
+  + `.align 4`（132→132 B，值 2097168 一致）；RLE 分支/base/store/间接调用
+  4 个负例、TM 不同返回常量负例、POOL 不同值负例均两臂逐字节相同且返回值一致。
+  语料编译 0 error；本批未做逐行黄金模型对比，改由 `-S` 行多重集形态分类 +
+  `.word`/标签不变量 + 夹具差分执行覆盖。
 
 ## 6. 门禁与回归（实现后回填）
 
-- 待实现后回填：`tests/run_dupfold_tests.py` 断言覆盖、裁剪构建、全量 `make test`
-  结果、汇编器改动（如有）。
+- `tests/run_dupfold_tests.py`（新增，`Makefile` 的 `test-dupfold` 目标并入
+  `test`）：**全部通过，3 项显式 skip**。断言覆盖：OFF IS OFF（`-fno-` 95 单元
+  `-c`/`-S` 逐字节同且等于 S193 pin 5,856 / 14,512 / 241,721）；ON pin
+  5,762 / 14,268 / 239,803；−244 B ≥ 200 B 门槛；1.0250× armcc 差 348 B；
+  无单元/指令数增长；13 单元代码 pin 与 14 单元文本 pin、81 单元逐字节同；
+  95 单元函数集合不变；行级形态分类与总计 pin（oldldr 60 / oldins 65 /
+  oldpc 111 / oldpad 3 / symldr 111 / align 19 / taillab 12 / tailb 31）、
+  `.word` 多重集不变、标签只增连续 `.Ltail_0..N-1`、`[pc]` 装载数与符号装载数
+  相等；语料 `ITE` 函数逐字节不变；夹具正负例执行一致；裁剪构建
+  `-DARKCC_FEATURE_OPT_DUPFOLD=0` 按名拒绝 `-fopt-dupfold` 报 `C3900U`、仍接受
+  `-fno-opt-dupfold`、无旗标文本与全量构建一致。
+- skip 项（如实记录）：POOL 正例（poolshare 在冻结旗标下已按值去重，自然 C 造
+  不出非占位重复 `.Llit_ps`；语料中重复 ps 词都是须跳过的 `.arkdatasymw` 占位，
+  已由“无 `.word` 删除”断言覆盖）；IT 函数负例（自然 C 夹具不生成 IT，改由语料
+  `LL_SetFlashLatency` / `UTILS_EnablePLLAndSwitchSystem` 两个 `ITE` 函数逐字节
+  不变覆盖）；含 `.Llit`/`[pc` 的 TM 后缀负例（自然 C 在字面量装载后保留 ≥2 条
+  指令或把装载提到后缀之外，合并的后缀均合法且无字面量；ON 文本中已无固定
+  `[pc,#imm]` 池装载）。
+- 汇编器侧改动：`src/backend/arm/backend_arm.c` 的 `arm_decide_branches`
+  （跨 `.align` 分支在 dupfold ON 下保守收缩；非 dupfold 保持旧行为）与
+  `arm_decide_litnarrow`（dupfold ON 时允许 `.Llit_lp_*` 参与窄化规划），均受
+  `g_config.enable_opt_dupfold` 门控，OFF 路径逐字节不变。
+- 全量 `make test`：`MAKE_EXIT=0`，全部测试脚本通过（含新增 `run_dupfold_tests.py`），日志无失败/异常。。

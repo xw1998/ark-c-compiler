@@ -205,12 +205,113 @@ In `src/backend/arm/backend_arm.c` add a block under `#if ARKCC_FEATURE_OPT_DUPF
 
 ## 5. Measured results (filled in after implementation; section 2 criteria unchanged)
 
-- To be filled in after implementation: 95 TU three-arm OFF/`-fno-`/ON instruction,
-  code-byte and text-byte pins, per-unit code/text pins, shape tally (RLE/POOL/TM
-  sites and deleted lines), line-by-line golden-model comparison, fixture
-  positive/negative results.
+95 TU three arms (`-S` text and `-c` object `code_len`):
+
+| Arm | insns | code B | text B | vs OFF |
+|---|---:|---:|---:|---:|
+| OFF (S193 ON flags) | 5,856 | 14,512 | 241,721 | -- |
+| `-fno-opt-dupfold` | 5,856 | 14,512 | 241,721 | byte-identical per unit |
+| ON (+`-fopt-dupfold`) | 5,762 | **14,268** | 239,803 | insns -94, code **-244 B (-1.68%)**, text -1,918 |
+
+- **Bar**: -244 B >= 200 B, bar cleared (44 B margin); **armcc still not
+  beaten**: 14,268 / 13,920 = **1.0250x**, **348 B** short. Opt-in, off by
+  default, existing pins unchanged; no unit grows code bytes or instruction
+  count, 0 errors across 95 units.
+- 13 units lose code bytes for -244 B total; 14 units change text
+  (`stm32f4xx_hal.c` text only), the other 81 units are byte-identical in text
+  and code; all 95 keep the function set, no existing label removed or renamed
+  (only contiguous `.Ltail_0..N-1` added, 12 total); the `.word` multiset is
+  unchanged.
+- Per-unit code change (OFF->ON): `gpio.c` 84->80 (-4), `main.c` 188->184 (-4),
+  `stm32f4xx_hal_cortex.c` 860->852 (-8), `stm32f4xx_hal_dma.c` 1,996->1,988
+  (-8), `stm32f4xx_hal_dma_ex.c` 2,392->2,288 (-104), `stm32f4xx_hal_exti.c`
+  580->576 (-4), `stm32f4xx_hal_flash.c` 916->900 (-16),
+  `stm32f4xx_hal_flash_ex.c` 1,052->1,048 (-4), `stm32f4xx_hal_gpio.c`
+  944->940 (-4), `stm32f4xx_hal_pwr_ex.c` 356->352 (-4),
+  `stm32f4xx_hal_rcc.c` 2,052->1,992 (-60), `stm32f4xx_hal_rcc_ex.c`
+  1,016->996 (-20), `stm32f4xx_ll_utils.c` 800->796 (-4).
+- Per-unit text length (OFF->ON): `gpio.c` 1,075->1,054; `main.c`
+  2,280->2,259; `stm32f4xx_hal.c` 9,901->9,894; `stm32f4xx_hal_cortex.c`
+  14,416->14,371; `stm32f4xx_hal_dma.c` 28,733->28,632;
+  `stm32f4xx_hal_dma_ex.c` 48,030->47,757; `stm32f4xx_hal_exti.c`
+  8,692->8,650; `stm32f4xx_hal_flash.c` 13,737->13,562;
+  `stm32f4xx_hal_flash_ex.c` 15,085->15,040; `stm32f4xx_hal_gpio.c`
+  10,787->10,722; `stm32f4xx_hal_pwr_ex.c` 7,172->7,094;
+  `stm32f4xx_hal_rcc.c` 27,816->27,095; `stm32f4xx_hal_rcc_ex.c`
+  13,560->13,299; `stm32f4xx_ll_utils.c` 12,826->12,763.
+- Line-multiset deltas over all 95 TUs: removed 60 `LDR rD,[rB,#off]` lines,
+  65 other suffix instruction lines (125 total = RLE 60 + TM 65), 111
+  `LDR rD,[pc,#imm]` lines, 3 `.byte 0, 0xbf` pad lines; added 111 symbolic
+  `LDR rD,.Llit_lp_N` lines, 19 `.align 4` lines, 12 `.Ltail_N:` lines, 31
+  `B .Ltail_N` lines; no `.word` deleted; 31 new `B` lines -> net -94 insns.
+  The two `ITE` functions of `stm32f4xx_ll_utils.c` (`LL_SetFlashLatency`,
+  `UTILS_EnablePLLAndSwitchSystem`) are byte-identical in both arms.
+- **Deviations from the section 3 pre-implementation simulation (recorded
+  honestly; criteria unchanged)**:
+  1. **POOL `.Llit_lp_*` deduplication withdrawn**: S193 P pool loads used a
+     fixed `[pc,#imm]` offset, which goes stale once POOL deletes a line
+     (unsound); with symbolic references, redirecting a deduped lp entry or a
+     site to a distant ps entry turns a 16-bit `LDR` into a 4-byte `LDR.W` and
+     grows a unit, so `du_stage_pool` handles only `.Llit_ps_*` and does
+     `if (is_lp) continue;`. The only equal-valued `.Llit_ps` entries in the
+     corpus are `.arkdatasymw` symbol-placeholder zero words, which the
+     pre-registered rule already skips -> **POOL hits 0**, the pre-registered
+     -36 B is not obtained; measured 14,268 B is 36 B above the pre-registered
+     14,232 B and still clears the 200 B bar.
+  2. **P sites made symbolic + `.align 4`**: with dupfold ON, `df_stage_p`
+     emits `LDR rD, .Llit_lp_N` symbolic loads and inserts `    .align 4` at
+     anchors instead of the old `.byte 0, 0xbf` pad; `arm_decide_litnarrow`
+     includes `.Llit_lp_*` in narrowing planning when dupfold is enabled; the
+     non-dupfold path keeps the S193 output byte for byte (OFF IS OFF).
+  3. **Branches across `.align` may shrink conservatively**: with `.align 4`
+     before each pool, branches cross alignment; the old
+     `arm_decide_branches` marked every branch across `.align` as
+     `blocked=1` (no shrink), degrading `BNE`/`B` into 4-byte `BNE.W`/`B.W`
+     under ON. Changed to a `has_align` test: non-dupfold keeps the old
+     behaviour, dupfold ON allows shrinking without the optimistic `off -= 2`
+     across alignment (current distance, conservative). After the fix ON
+     dropped from 14,404 B to 14,268 B.
+- Semantic verification (unicorn executable fixtures; both arms return the same
+  value, 512 B SRAM snapshot and sp, and ON code never grows): RLE positive
+  deletes the redundant `LDR` (value 2 matches), TM positive inserts
+  `.Ltail_0:` and 92->88 B (value 7 matches), P symbolic relocation positive
+  rewrites `[pc,#imm]` to `LDR r0, .Llit_lp_0` + `.align 4` (132->132 B,
+  value 2097168 matches); the four RLE negatives (branch/base/store/indirect
+  call), the TM different-return-constant negative and the POOL distinct-value
+  negative are byte-identical in both arms and return the same value. Corpus
+  compiles with 0 errors; this batch did not do a line-by-line golden-model
+  comparison, covering correctness instead by `-S` line-multiset shape
+  classification + `.word`/label invariants + fixture differential execution.
 
 ## 6. Gate and regression (filled in after implementation)
 
-- To be filled in after implementation: `tests/run_dupfold_tests.py` assertions,
-  cropped build, full `make test` result, assembler changes (if any).
+- `tests/run_dupfold_tests.py` (new; `Makefile` `test-dupfold` target added to
+  `test`): **all checks passed, 3 explicit skips**. Assertions cover: OFF IS
+  OFF (`-fno-` 95 units byte-identical in `-c`/`-S` and equal to the S193 pin
+  5,856 / 14,512 / 241,721); ON pin 5,762 / 14,268 / 239,803; -244 B >= 200 B
+  bar; 1.0250x armcc, 348 B short; no unit/instruction growth; 13-unit code pin
+  and 14-unit text pin, 81 units byte-identical; 95-unit function set
+  unchanged; line-shape classification and total pins (oldldr 60 / oldins 65 /
+  oldpc 111 / oldpad 3 / symldr 111 / align 19 / taillab 12 / tailb 31),
+  `.word` multiset unchanged, labels only add contiguous `.Ltail_0..N-1`,
+  `[pc]` load count equals symbolic load count; corpus `ITE` functions
+  byte-identical; positive/negative fixtures execute the same; cropped build
+  `-DARKCC_FEATURE_OPT_DUPFOLD=0` refuses `-fopt-dupfold` by name with
+  `C3900U`, still accepts `-fno-opt-dupfold`, and matches the full build text
+  when the flag is absent.
+- Skips (recorded honestly): POOL positive (poolshare already dedupes by value
+  under the frozen flags, so natural C cannot make a non-placeholder duplicate
+  `.Llit_ps`; the duplicate ps words in the corpus are `.arkdatasymw`
+  placeholders that the rule must skip, covered by the "no `.word` deleted"
+  assertion); IT-function negative (natural C fixtures do not emit IT; covered
+  by the corpus `ITE` functions `LL_SetFlashLatency` /
+  `UTILS_EnablePLLAndSwitchSystem` staying byte-identical); `.Llit`/`[pc` TM
+  suffix negatives (natural C keeps >=2 instructions after a literal load or
+  hoists the load out of the suffix, so every merged suffix was legal and
+  literal-free; ON text no longer has fixed `[pc,#imm]` pool loads).
+- Assembler-side change: in `src/backend/arm/backend_arm.c`,
+  `arm_decide_branches` (conservative shrink of branches across `.align` when
+  dupfold is ON; old behaviour otherwise) and `arm_decide_litnarrow`
+  (`.Llit_lp_*` allowed in narrowing planning when dupfold is ON), both gated
+  by `g_config.enable_opt_dupfold`, leaving the OFF path byte-identical.
+- Full `make test`: `MAKE_EXIT=0`, every test script passed (including the new `run_dupfold_tests.py`), no failure or exception in the log..
