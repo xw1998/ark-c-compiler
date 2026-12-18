@@ -1198,6 +1198,62 @@ implemented): chase the 0-hit D/G/H/M sites and add natural-C fixtures; widen F'
 stack-read shapes and E's cross-block shapes; add natural-C positives for WF-B/C/F/K/L;
 keep looking for text-level channels that stack and are not defeated by the 48 B gap.
 
+### S191: byte folding - ITE boolean-assignment folding / AND #255 -> UXTB / dead MUL / MOV copy elimination / logic S-form rename (`-fopt-bytefold`) - 95-TU code bytes 14,996 -> 14,900 B (-96 B, -0.64%), instructions 5,908 -> 5,878, still 1.0704x armcc's 13,920 B (not beaten; misses the 200 B bar)
+
+S191 adds a text-level pass `ark_bytefold_function` in `src/backend/arm/backend_arm.c`
+(after `ark_widthfold_function` and before `ark_cbz_prune_function`, user inline asm
+skipped), fixed order B1->B5: B1 folds `ITE <C>` boolean assignments (`ITE EQ/NE;
+MOV<C> rD,#1; MOV<!C> rD,#0` + optional `CMP rD,#1` + `BEQ/BNE`, or `CBZ/CBNZ rD,L`)
+into a direct `Bcc` on the original flags, with rD in r0..r12 and CBZ only r0..r7
+(6 sites, all in `stm32f4xx_ll_utils.c`); B2 `AND rD,rS,#255` -> `UXTB rD,rS` (flags
+dead; 3 sites: `cortex` `__NVIC_SetPriority` x2, `dma` `DMA_CalcBaseAndBitshift` x1);
+B3 deletes the dead 4 B `MUL rD,rA,rB` (rD dead; 1 site `system`
+`SystemCoreClockUpdate`'s `MUL r6,r2,r3`); B4 `MOV rD,rS` copy elimination plus CFG
+web rename (`bf_rename_ok` guard; 7 sites: `cortex` 2, `rcc` 4, `dma_ex` 1); B5 turns
+a three-operand logic instruction into its two-address S-form and renames (1 site
+`ll_utils` `LL_RCC_PLL_ConfigDomain_SYS` `ORR r0,r6,r5; STR r0,[r4]` -> `ORRS r6,r5;
+STR r6,[r4]`). Implementation deviations recorded honestly: **the first
+implementation had a soundness bug, now fixed** - the initial B4/B5 copied
+`rg16b_rename_ok` without merge-point and exit checks, measured -148 B but wrongly
+deleted a `MOV r0,r1; BX lr` return copy and rewrote a merge-point web; `bf_rename_ok`
+now checks the `npred` in-degree and `bi0` (rejecting multi-predecessor merge blocks)
+plus the terminal `POP {..,pc}`/`BX` `Dlive` check, while `rg16b_rename_ok` is
+untouched; after the fix -96 B, all fixture return values and SRAM snapshots match.
+Actual B4 sites differ from the pre-implementation simulation: the simulated `dma`
+2 sites and `gpio` 3 sites of B4 and `dma` 1 site of B5 are conservatively rejected
+because `rD` is live at a merge point / at exit; the real hits fall on `cortex` 2
+sites and `rcc` 4 sites (rule pins B1=6/B2=3/B3=1/B4=7/B5=1 unchanged); `gpio` code
+and text are both unchanged. B4 renaming leaves 5 residual 2 B self-copies (`cortex` 1
+`MOV r0,r0`; `rcc` 4: `MOV r0,r0` x2 / `MOV r1,r1` x2), legal and non-growing; not
+deleted under the frozen whitelist, recorded as a follow-up candidate. New
+`ARKCC_FEATURE_OPT_BYTEFOLD` (STM32_MIN/!SSA_EMIT cropped 0),
+`-fopt-bytefold`/`-fno-opt-bytefold`, cropped `C3900U`, `test-bytefold`; default off.
+
+95 TU three arms (OFF arm = S190 ON: 5,908 / 14,996 B / 241,805 text): `-fno-` is
+byte-identical to OFF (OFF IS OFF); ON **5,878 / 14,900 B / 241,325 text (-96 B,
+-0.64%)**, 5 units drop in code (`ll_utils` 908->836, `cortex` 884->876, `rcc`
+2,112->2,104, `dma` 2,004->2,000, `system` 252->248), 6 units change in text (also
+`dma_ex` text-only 47,340->47,325, inside an aligned function so code is unchanged),
+the other 89 units are byte-identical in text and code, 0 growth, function and label
+sets unchanged; shapes B1 6 / B2 3 / B3 1 / B4 7 / B5 1 / OTHER 0 (8 B short of the
+pre-implementation simulation's -104 B, reason above). `tests/run_bytefold_tests.py`
+all pass + 4 explicit skips (BF-B3 and BF-B5 not naturally triggerable, BF-B2
+flags-live and BF-B4 merge-point not naturally triggerable, recorded honestly);
+`tests/asm_cases/run_asm_cmp.py` `identical=12 differ=0`; full `make test`
+`MAKE_EXIT=0` (the only FAIL line is the pre-existing `selftest`, not introduced
+here). **Build environment note**: `arkcc.exe` must be built with the UCRT gcc
+(`ucrt64/bin` ahead of `usr/bin` in PATH); an MSYS-runtime gcc build links
+`msys-2.0.dll` and turns argv paths into UTF-8, which makes the pre-existing
+gvn/boolfold/chainfold/brclean/bittest/regbirth text pins falsely fail (instruction
+counts unchanged, text differs by 2 chars or 6 bytes per TU); not introduced here and
+the existing test pins were not touched. **-96 B misses the frozen 200 B bar (104 B
+short)**, so per pre-registration it stays **opt-in, off by default, not in the
+recommended list**; 14,900 / 13,920 = **1.0704x** (+980 B) - **armcc still not
+beaten**. See `docs/S191BYTEFOLD.en.md`. Future byte channels (not implemented):
+delete the 5 residual self-copies (`MOV rX,rX`); chase the conservatively rejected
+`dma`/`gpio` B4/B5 sites for a more precise CFG/liveness model; add natural-C
+fixtures for BF-B2/B3/B4/B5.
+
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |

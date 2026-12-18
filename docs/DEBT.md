@@ -981,6 +981,49 @@ WF-D/G/H/M 自然 C/语料不可触发，如实记录）；`tests/asm_cases/run_
 （本管线 0 命中）逐站追因并补自然 C 夹具；放宽 F 的栈读模式与 E 的跨块形态；
 补齐 WF-B/C/F/K/L 的自然 C 正例；继续寻找低于 48 B 单价、可叠加的文本层通道。
 
+### S191：字节折叠——ITE 布尔赋值折叠/AND #255→UXTB/死 MUL/MOV 拷贝消除/逻辑 S 形态重命名（`-fopt-bytefold`）——95 TU 代码字节 14,996 → 14,900 B（−96 B，−0.64%），指令 5,908 → 5,878，仍为 armcc 13,920 B 的 1.0704×（未超过；未达 200 B 门槛）
+
+S191 在 `src/backend/arm/backend_arm.c` 新增文本层 pass `ark_bytefold_function`
+（`ark_widthfold_function` 之后、`ark_cbz_prune_function` 之前，用户内联汇编函数跳过），
+固定顺序 B1→B5：B1 `ITE <C>` 布尔赋值折叠（`ITE EQ/NE; MOV<C> rD,#1; MOV<!C> rD,#0`
++ 可选 `CMP rD,#1` + `BEQ/BNE`，或 `CBZ/CBNZ rD,L`，折叠为原始标志上的直接 `Bcc`；
+rD 限 r0..r12，CBZ 仅 r0..r7；6 站全在 `stm32f4xx_ll_utils.c`）；B2
+`AND rD,rS,#255` → `UXTB rD,rS`（flags 死；3 站：`cortex` `__NVIC_SetPriority` ×2、
+`dma` `DMA_CalcBaseAndBitshift` ×1）；B3 删除死 4 B `MUL rD,rA,rB`（rD 不活跃；1 站
+`system` `SystemCoreClockUpdate` 的 `MUL r6,r2,r3`）；B4 `MOV rD,rS` 拷贝消除并沿 CFG
+改名 web（`bf_rename_ok` 守卫；7 站：`cortex` 2、`rcc` 4、`dma_ex` 1）；B5 三操作数
+逻辑指令→二地址 S 形态并改名（1 站 `ll_utils`
+`LL_RCC_PLL_ConfigDomain_SYS` 的 `ORR r0,r6,r5; STR r0,[r4]` → `ORRS r6,r5; STR r6,[r4]`）。
+实现偏差如实记录：**首实现语义缺陷已修复**——初版 B4/B5 拷贝自 `rg16b_rename_ok`
+缺合并点与出口校验，实测 −148 B 但错误删除 `MOV r0,r1; BX lr` 返回拷贝并改写 merge
+点 web；已为 `bf_rename_ok` 补 `npred` 入度与 `bi0` 检查（遇多前驱 merge 块拒绝）以及
+终端 `POP {..,pc}`/`BX` 的 `Dlive` 检查，`rg16b_rename_ok` 未动；修复后 −96 B，夹具
+返回值与 SRAM 快照全部一致。实际 B4 站点与实现前模拟不同：模拟的 `dma` 2 站、`gpio`
+3 站 B4 与 `dma` 1 站 B5 因 merge 点/出口 `rD` 活跃被保守拒绝，实际命中落在 `cortex`
+2 站与 `rcc` 4 站（规则计数 pin B1=6/B2=3/B3=1/B4=7/B5=1 不变）；
+`gpio` 代码与文本均不变。B4 改名后残留 2 B 自拷贝 5 条（`cortex` 1 条 `MOV r0,r0`、
+`rcc` 4 条 `MOV r0,r0` ×2 / `MOV r1,r1` ×2），合法且不增长，按冻结白名单不新增删除
+规则，记为后续候选。新增 `ARKCC_FEATURE_OPT_BYTEFOLD`（STM32_MIN/!SSA_EMIT 裁剪 0）、
+`-fopt-bytefold`/`-fno-opt-bytefold`、裁剪 `C3900U`、`test-bytefold`；默认关。
+
+95 TU 三臂（OFF 臂 = S190 ON：5,908 / 14,996 B / 241,805 文本）：`-fno-` 与 OFF 逐字节
+同（OFF IS OFF）；ON **5,878 条 / 14,900 B / 241,325 文本（−96 B、−0.64%）**，5 单元
+代码下降（`ll_utils` 908→836、`cortex` 884→876、`rcc` 2,112→2,104、`dma` 2,004→2,000、
+`system` 252→248），6 单元文本变化（另含 `dma_ex` 仅文本 47,340→47,325，落在对齐
+函数内 code 不变），其余 89 单元文本与代码逐字节不变，0 增长、函数与标签集合不变；
+形态 B1 6 / B2 3 / B3 1 / B4 7 / B5 1 / OTHER 0（与实现前模拟 −104 B 差 8 B，原因见上）。
+`tests/run_bytefold_tests.py` 全部通过+4 项显式 skip（BF-B3、BF-B5 自然 C/语料不可触发，
+BF-B2 flags-live、BF-B4 merge-point 不可自然触发，如实记录）；`tests/asm_cases/run_asm_cmp.py`
+`identical=12 differ=0`；全量 `make test` `MAKE_EXIT=0`（唯一 FAIL 行为既有 `selftest`，
+非本批引入）。**构建环境注意**：`arkcc.exe` 必须用 UCRT gcc（PATH 中 `ucrt64/bin` 在
+`usr/bin` 前）构建；MSYS 运行时 gcc 产物依赖 `msys-2.0.dll`，argv 路径变 UTF-8，会使
+既有 gvn/boolfold/chainfold/brclean/bittest/regbirth 文本 pin 假红（指令数不变、文本
+每 TU 差 2 字符或 6 字节），非本批引入，未改既有测试 pin。**−96 B 未达冻结的 200 B
+门槛（差 104 B）**，按预注册仍 **opt-in、默认关、不进推荐配置**；14,900 / 13,920 =
+**1.0704×**（+980 B），**仍未超过 armcc**。见 `docs/S191BYTEFOLD.md`。后续字节通道
+（未实现）：删 5 条残留自拷贝（`MOV rX,rX`）；追查被保守拒绝的 `dma`/`gpio` B4/B5 站点
+是否需要更精确的 CFG/活跃性模型；补 BF-B2/B3/B4/B5 的自然 C 夹具。
+
 ## 5. 板端欠账（`docs/BOARD_VALIDATION.md` §8，仍然成立）
 
 | 欠账 | 现状 |

@@ -152,9 +152,126 @@ stage：
 
 ## 5. 实测结果（实现后回填，不改 §2 判据）
 
-（待实现后回填三臂读数、逐单元代码/文本变化、规则命中形态、实现期偏差与夹具。）
+**结论**：ON 相对 OFF 95 TU 总代码字节省 **96 B（14,996 → 14,900 B，−0.64%）**，
+指令 5,908 → 5,878（−30），文本 241,805 → 241,325 B（−480 B）。**−96 B 低于冻结的
+≥200 B 门槛（差 104 B）**；按 §2.1 仍以 **opt-in、默认关**交付，并按预注册不放松
+判据、不凑门槛。14,900 / 13,920 = **1.0704×**（+980 B），**仍未超过 armcc**。无单元
+代码字节增长，95 单元全部编译通过（errs 0），函数集合不变，标签集合不变（改写只
+删行/改寄存器名/分支条件替换，不新增或改名标签）。
+
+### 5.1 三臂读数（95 TU；主口径 `-c` 功能对象 ARKOBJ2 偏移 8..12 的 LE u32 `code_len`）
+
+| 臂 | 指令 | 代码字节 | 文本字节 |
+|---|---:|---:|---:|
+| OFF（S190 ON：§2 67 旗标 + `-fopt-widthfold`） | 5,908 | 14,996 | 241,805 |
+| ON（OFF + `-fopt-bytefold`） | 5,878 | 14,900 | 241,325 |
+| NF（OFF + `-fno-opt-bytefold`） | 5,908 | 14,996 | 241,805 |
+
+OFF 与 NF 的 95 单元 `-c` 代码字节与 `-S` 文本逐单元逐字节相同（OFF IS OFF）；不带
+旗标即 OFF 臂，既有 pin 不变。
+
+### 5.2 逐单元代码字节变化（5 单元命中，合计 −96 B；其余 90 单元代码字节不变）
+
+| 单元 | OFF | ON | Δ |
+|---|---:|---:|---:|
+| `stm32f4xx_hal_cortex.c` | 884 | 876 | −8 |
+| `stm32f4xx_hal_dma.c` | 2,004 | 2,000 | −4 |
+| `stm32f4xx_hal_rcc.c` | 2,112 | 2,104 | −8 |
+| `stm32f4xx_ll_utils.c` | 908 | 836 | −72 |
+| `system_stm32f4xx.c` | 252 | 248 | −4 |
+| **合计** | **14,996** | **14,900** | **−96** |
+
+### 5.3 逐单元文本变化（6 单元；`-S` 文本字节）
+
+| 单元 | OFF | ON | Δ |
+|---|---:|---:|---:|
+| `stm32f4xx_hal_cortex.c` | 14,561 | 14,521 | −40 |
+| `stm32f4xx_hal_dma.c` | 28,767 | 28,762 | −5 |
+| `stm32f4xx_hal_dma_ex.c` | 47,340 | 47,325 | −15 |
+| `stm32f4xx_hal_rcc.c` | 27,961 | 27,901 | −60 |
+| `stm32f4xx_ll_utils.c` | 13,175 | 12,834 | −341 |
+| `system_stm32f4xx.c` | 2,847 | 2,828 | −19 |
+| **合计** | **241,805** | **241,325** | **−480** |
+
+其中 `stm32f4xx_hal_dma_ex.c` 只改 1 处 `MOV`（`HAL_DMAEx_MultiBufferStart_IT`
+r0,r5），落在对齐函数内，文本减少但代码字节不变；其余 89 单元文本与代码逐字节不变。
+
+### 5.4 规则命中形态（归一化函数 diff：标签集合不变；`OTHER=0`）
+
+| 规则 | 命中 | 站点 |
+|---|---:|---|
+| B1 ITE 布尔赋值折叠 | 6 | 全在 `stm32f4xx_ll_utils.c`：`LL_PLL_ConfigSystemClock_HSI` r8/r0、`LL_PLL_ConfigSystemClock_HSE` r1×2（4 站 `CMP rD,#1; BEQ/BNE`）、`UTILS_PLL_IsBusy` r1/r0（2 站 `CBZ`→`BNE`） |
+| B2 AND #255→UXTB | 3 | `stm32f4xx_hal_cortex.c` `__NVIC_SetPriority` ×2、`stm32f4xx_hal_dma.c` `DMA_CalcBaseAndBitshift` ×1 |
+| B3 死 MUL 删除 | 1 | `system_stm32f4xx.c` `SystemCoreClockUpdate` 删 `MUL r6, r2, r3`（4 B） |
+| B4 MOV 拷贝消除 | 7 | `cortex` 2（`NVIC_DecodePriority` `MOV r4,r1`→删并把 `AND r1,r4,#7` 改 `AND r1,r1,#7`；`HAL_NVIC_GetPriority` 删 `MOV r1,r0`，`MOV r0,r1`→`MOV r0,r0`）、`dma_ex` 1（`MOV r0,r5`）、`rcc` 4（`HAL_RCC_GetSysClockFreq` `MOV r5,r0` 与 `MOV r7,r1` 各 2 站；改名后留下 `MOV r0,r0`/`MOV r1,r1` 各 2） |
+| B5 逻辑三操作数 S 形态重命名 | 1 | `ll_utils` `LL_RCC_PLL_ConfigDomain_SYS` `ORR r0,r6,r5; STR r0,[r4]` → `ORRS r6,r5; STR r6,[r4]` |
+
+### 5.5 实现期偏差与决策（不放松语义与判据）
+
+- **首实现语义缺陷已修复**：初版 B4/B5 拷贝自 `rg16b_rename_ok` 缺少合并点与出口
+  校验，实测 −148 B 但错误删除 `MOV r0,r1; BX lr` 返回拷贝并改写 merge 点 web
+  （如 `HAL_FLASHEx_AdvOBProgram`、`HAL_DMA_Init` 返回值错误）。已为 `bf_rename_ok`
+  补 `npred` 入度与 `bi0` 检查（遇多前驱 merge 块拒绝）以及终端 `POP {..,pc}`/`BX`
+  的 `Dlive` 检查，`rg16b_rename_ok` 未动；修复后 −96 B，全部夹具返回值与 SRAM 快照
+  一致，95 TU 全过。
+- **与 §3 模拟（−104 B → 14,890–14,892）的差异**：实测 −96 B / 14,900 B。预注册
+  模拟表中的 `dma` 2 站 B4（`HAL_DMA_Init` r0,r2；`HAL_DMA_DeInit` r4,r0）、`gpio`
+  3 站 B4（`HAL_GPIO_DeInit` r5,r2×2、r4,r5）与 `dma` 1 站 B5（`HAL_DMA_Init`
+  `ORR r5,r0,r2`）在实际文本上因 merge 点/出口 `rD` 活跃被保守拒绝；实际命中的 B4
+  落在 `cortex` 2 站与 `rcc` 4 站。规则计数 pin 仍为 B1=6/B2=3/B3=1/B4=7/B5=1。
+  逐单元实测：`cortex` 884→876（−8）、`dma` 2,004→2,000（−4，含对齐）、
+  `rcc` 2,112→2,104（−8）、`ll_utils` 908→836（−72，含对齐）、`system` 252→248
+  （−4）；`gpio` 代码不变（文本不变，因模拟站全部被拒）。
+- **残留自拷贝**：B4 改名后产生 2 B 自拷贝共 5 条——`cortex` 1 条 `MOV r0,r0`、
+  `rcc` 4 条（`MOV r0,r0` ×2、`MOV r1,r1` ×2），合法且不增长；本批按冻结的规则
+  白名单不新增删除规则，记为后续批次的候选。
+
+### 5.6 夹具（`tests/run_bytefold_tests.py`，Unicorn 可执行：返回值、512 B SRAM 快照、sp 一致）
+
+- B1 正例：`for (i=0;i<4;i++){ u32 b=(p[i]&2u)==2u; if(b==1u) s+=p[i+8]; }`；ON 删除
+  `ITE/MOVEQ/MOVNE/CMP r0,#1`、保留 `BNE`，code 188→172 B，value 12。
+- B1 负例：`u32 b=(p[0]&2u)==2u; gv+=b; if(b==1u) return 11; return 22;`（ITE 与
+  CMP 之间有指令），函数逐字节不变，value 11。
+- B2 正例：`u32 x=p[0]&255u; if(x) return 1; return 2;`，`AND r0,r1,#255`→`UXTB r0,r1`，
+  code 96→92 B，value 2。
+- B4 正例：helper 调用两次 + `main(){ return b4h(ga); }`，删 `MOV r1,r0`、
+  `MOV r0,r1`→`MOV r0,r0`，code 120→116 B，value 172。
+- B4 负例：`u32 x=p[0]; u32 y=x; gv=x; return y;`（`MOV r0,r1; BX lr` 保留）与
+  `return p[0]&4095u;`（`MOVW r0,#4095; AND; MOV r0,r1` 保留），两函数逐字节不变，
+  value 14。
+- 显式 skip（4 项）：BF-B3 正例（自然 C 在本语料不产生死 4 B `MUL`，语料命中来自前序
+  pass）、BF-B5 正例（自然 C 只出二操作数 `ORR/AND`，语料三操作数站来自前序 pass）、
+  BF-B2 flags-live 负例（自然 C 在 `AND #255` 后出 `ANDS` 或 `CBZ`，不出非 S `AND`
+  后读标志）、BF-B4 merge-point 负例（当前夹具集未自然产生到达多前驱合并点的 `MOV`
+  拷贝）。
+- 裁剪构建（`-DARKCC_FEATURE_OPT_BYTEFOLD=0`）：`-fopt-bytefold` 报 `C3900U` 按名
+  拒绝、`-fno-opt-bytefold` 接受、无旗标 `-S` 文本与全量构建逐字节一致。
 
 ## 6. 门禁与回归（实现后回填）
 
-（待回填 `tests/run_bytefold_tests.py`、`run_asm_cmp.py`、全量 `make test` 结果与
-改动文件清单。）
+- `tests/run_bytefold_tests.py ./arkcc.exe`（`make test-bytefold`）：**全部通过 +
+  4 项显式 skip**；含 OFF/ON/NF 三臂 pin（OFF 5,908/14,996/241,805；ON
+  5,878/14,900/241,325；净省 96 B；1.0704× armcc；门槛不足如实记录）、逐单元代码/
+  文本变化 pin、OFF IS OFF、函数集合不变、6 个变化单元的文本形态分类
+  （B1/B2/B3/B4/B5 only，OTHER=0）、规则计数 pin B1=6/B2=3/B3=1/B4=7/B5=1、正负
+  夹具、裁剪构建 3 项。
+- `tests/asm_cases/run_asm_cmp.py --arkcc ./arkcc.exe --gnu-bin
+  /d/AItools/msys2/msys64/ucrt64/bin`：`identical=12 differ=0`（10 份用例逐指令解码
+  一致、`SWITCH_CASES` 20 ok、refusals 15 ok）。
+- 全量 `make ... -j8 test`：**`MAKE_EXIT=0`**，所有目标通过（含 `run_bytefold_tests.py`
+  全部通过+4 skip）；唯一既有 FAIL 为 `selftest` 既有反例（第 561 行），非本批引入。
+- **构建环境注意**：`arkcc.exe` 需用 UCRT gcc（`cc` 解析到 `msys64/ucrt64/bin/cc`）构建。
+  若 PATH 先命中 MSYS `/usr/bin/cc`（MSYS 运行时版 gcc），产物依赖 `msys-2.0.dll`，
+  传给编译器的中文路径 argv 变为 UTF-8，而既有测试 pin 是按原生 UCRT 构建（GBK
+  `argv` 路径字节口径，`tests/run_bytefold_tests.py` 的文本 pin 同口径）记录的，会
+  造成既有 gvn/boolfold/chainfold/brclean/bittest/regbirth 等文本总数假红（每 TU
+  差 2 字符 / 6 UTF-8 字节，指令数不变）。本批最终用 UCRT gcc 重建 `arkcc.exe` 后，
+  全量 `make test` 通过；`tests/run_bytefold_tests.py` 文本 pin 已按该原生口径回填
+  （OFF 241,805 / ON 241,325，逐单元 +2 字符）。
+- 改动文件清单：`include/arkcc_config.h`、`include/config.h`、`src/config.c`、
+  `src/main.c`、`Makefile`、`src/backend/arm/backend_arm.c`、
+  `tests/run_bytefold_tests.py`、`docs/S191BYTEFOLD.md`/`.en.md`、
+  `docs/PHICOAL.md`/`.en.md`、`docs/DEBT.md`/`.en.md`。11 个用户 WIP 测试与未跟踪
+  文件未动。
+- **结论重申**：−96 B < 200 B 门槛，按预注册以 opt-in、默认关交付，不放松正确性
+  去凑门槛；14,900 B / armcc 13,920 B = 1.0704×，**仍未超过 armcc**。
