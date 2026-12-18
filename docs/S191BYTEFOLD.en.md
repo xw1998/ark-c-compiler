@@ -11,9 +11,10 @@ self-contained text-layer pass `-fopt-bytefold` with a fixed stage order, runnin
 after `ark_widthfold_function` and before `ark_cbz_prune_function`, with five stages:
 
 - **B1 ITE boolean-assignment folding**: `ITE <cond>; MOV<cond> rD, #1; MOV<!cond> rD, #0`
-  (cond in {EQ, NE}, both MOVcc use low register rD=r0..r7, one writes #1 and the
-  other #0, the first MOVcc condition equals cond and the second is the opposite;
-  no other instruction inside the ITE block), followed by one of two consumer forms:
+  (cond in {EQ, NE}, both MOVcc target the same rD (r0..r12, not sp/lr/pc; low
+  register 2 B, high register 4 B), the first MOVcc condition equals cond and
+  writes #1, the second has the opposite condition and writes #0; no other
+  instruction inside the ITE block), followed by one of two consumer forms:
   - (a) `CMP rD, #1; BEQ/BNE .L` (only labels/pseudos allowed between CMP and the branch), or
   - (b) `CBZ/CBNZ rD, .L`.
   Requirements: the instruction immediately before the ITE (nothing but labels/pseudos
@@ -73,7 +74,7 @@ of the `-c` function object.
    classes (in B1->B5 order); unmatched lines are preserved byte-for-byte; no
    functions or labels are added or renamed:
    - **B1**: a three-line ITE boolean-assignment block (`ITE EQ|NE` + two
-     opposite-condition `MOVEQ/MOVNE` low-register writes of #1/#0 to the same rD)
+     opposite-condition `MOVEQ/MOVNE` writes of #1/#0 to the same rD (r0..r12))
      plus its consumer branch, meeting the §1 preconditions (previous instruction
      writes flags, no label between, rD not live at the consumer branch, flags dead
      at the branch, not inside an existing IT block), replaced by a single
