@@ -69,8 +69,9 @@ CASES = [
 # --asm-extra switch contract.  Each entry is (mnemonic, source line that must
 # assemble when the switch is on).  The target label `tgt` and the trailing nop
 # keep every operand form reachable.
-# Ten mnemonics that used to live in this table are deliberately absent:
-# ADDS, SUBS, ANDS, ORRS, EORS, BICS, MRS, MSR, CBZ and CBNZ.  ADDS/SUBS/MRS/MSR became *unconditional*
+# Fourteen mnemonics that used to live in this table are deliberately absent:
+# ADDS, SUBS, ANDS, ORRS, EORS, BICS, LSLS, LSRS, ASRS, MULS, MRS, MSR, CBZ and
+# CBNZ.  ADDS/SUBS/MRS/MSR became *unconditional*
 # when the backend started emitting flag-setting ALU forms and the PRIMASK
 # critical sections behind <stdatomic.h> (commits 18cd442 / 0e097ca).  CBZ/CBNZ
 # followed for a different reason: `-fopt-cbz` makes the compiler emit them, and
@@ -81,16 +82,15 @@ CASES = [
 # ANDS of its own.  ORRS/EORS/BICS followed in S190 for the same reason:
 # `-fopt-widthfold` rewrites a three-operand low-register logic instruction
 # whose destination is dead into the 16-bit two-address S form.  The contract
-# this table checks is "off means unknown mnemonic", and for these ten the off
-# state no longer exists -- listing them here would assert the opposite
+# LSLS/LSRS/ASRS/MULS followed in S193 for the same reason: `-fopt-deepfold`
+# rewrites a three-operand shift/multiply into the 16-bit two-address S form.
+# The contract this table checks is "off means unknown mnemonic", and for these
+# fourteen the off state no longer exists -- listing them here would assert the
+# opposite
 # of the design.  They stay covered by the byte-for-byte comparison table above,
 # which is the part that matters for them.
 SWITCH_CASES = [
     ("MVNS",   "mvns r0, r1"),
-    ("MULS",   "muls r0, r1"),
-    ("LSLS",   "lsls r0, r1, #3"),
-    ("LSRS",   "lsrs r0, r1, r2"),
-    ("ASRS",   "asrs r0, r1, #3"),
     ("ADR",    "adr r0, tgt"),
     ("LDM",    "ldm r0!, {r1, r2}"),
     ("LDMIA",  "ldmia r0!, {r1}"),

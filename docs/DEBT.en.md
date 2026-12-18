@@ -1300,6 +1300,43 @@ Future byte channels (not implemented): a more precise symbol-pool/path/liveness
 model for the refused R3/R4/R2 sites; natural-C negative fixtures for the
 unreachable negatives; evaluate remaining high-register / verbose text forms.
 
+### S193: deep folding - high-register web downgrade / PUSH-POP trimming / strict two-address S form / small MOVW constants and ADD address folding / cross-function local constant pool (`-fopt-deepfold`) - 95-TU code bytes 14,732 -> 14,512 B (-220 B, -1.49%), instructions 5,861 -> 5,856, still 1.0425x armcc's 13,920 B (not beaten; clears the 200 B bar by 20 B)
+
+S193 adds a whole-TU text pass `ark_deepfold_text` in
+`src/backend/arm/backend_arm.c` (at the end of the `codegen_arm` text chain after
+`ark_slimfold_pool_text`, under `enable_opt_deepfold && buf.len > 0`), running
+four stages in fixed order: `df_stage_h` (H1 high-register reaching-def web
+downgrade + H2 PUSH/POP trimming), `df_stage_t` (strict two-address S form),
+`df_stage_f` (F1 small MOVW->MOVS + F2 ADD address folding), `df_stage_p`
+(TU-level local constant pool); before and after each stage the text is
+re-laid out and re-measured with the assembler's own `pass1_a` width recorder
+(`df_layout_text`). P runs up to 6 parity-aware greedy rounds (anchors in text
+order, values ascending) and abandons all P rewrites if the final layout has an
+out-of-range site imm or a missing pool word. Adds
+`ARKCC_FEATURE_OPT_DEEPFOLD` (0 when STM32_MIN/!SSA_EMIT),
+`-fopt-deepfold`/`-fno-opt-deepfold`, cropped `C3900U`, `test-deepfold`;
+default off. Assembler: `ark_asm_extra_name` lets through the four core Thumb-1
+two-address S-form mnemonics `LSLS/LSRS/ASRS/MULS`, and `SWITCH_CASES` in
+`tests/asm_cases/run_asm_cmp.py` drops those 4 entries in sync.
+
+95 TU three arms (OFF arm = S192 ON: 5,861 / 14,732 B / 241,058 text): `-fno-`
+byte-identical to OFF; ON **5,856 instructions / 14,512 B / 241,721 text
+(-220 B, -1.49%)**, instructions -5 (all F2 deleting `ADD`), 10 units drop in
+code (`hal` -8, `dma` -4, `dma_ex` -96, `flash` -8, `flash_ex` -12, `gpio` -36,
+`rcc` -36, `rcc_ex` -12, `ll_utils` -4, `system` -4), 11 units change text
+(plus `stm32f4xx_hal_exti.c`, H1-only r12->r4 rename with unchanged code), the
+other 84 units byte-identical, 0 growth, function set unchanged, only new
+labels `.Llit_lp_*`; shapes H1=60 / H2=22 (36 items) / T=9 / Tweb=11 / F1=9 /
+F2=5 / P=111 (19 anchors, 26 labels/words, 3 pads); 0 differences from the
+offline golden model. `tests/run_deepfold_tests.py` all pass + 5 explicit
+skips; `run_asm_cmp.py` identical=12 differ=0; full `make test` `MAKE_EXIT=0`.
+**-220 B clears the 200 B bar (20 B margin)**, but 14,512 / 13,920 = **1.0425x**
+(+592 B), **armcc still not beaten**; per the pre-registration it remains
+**opt-in, off by default, not in the recommended list**. See
+`docs/S193DEEPFOLD.en.md`. A pre-existing `-fopt-reg16` miscompile on the
+loop-shaped multi-live-high-register form was found during implementation (not
+introduced here, left unchanged) and needs a separate follow-up.
+
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |

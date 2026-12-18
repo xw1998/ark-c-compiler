@@ -36192,6 +36192,10 @@ static void ark_vemit_report(void)
 }
 #endif /* ARKCC_FEATURE_OPT_VEMIT */
 
+#if ARKCC_FEATURE_OPT_DEEPFOLD
+static void ark_deepfold_text(AsmBuffer *b);
+#endif
+
 static char *codegen_arm(IrProgram *prog) {
     AsmBuffer buf;
     int fi;
@@ -40674,6 +40678,9 @@ arm_skip_frame_opts:
 #if ARKCC_FEATURE_OPT_SLIMFOLD
     if (g_config.enable_opt_slimfold && buf.len > 0) ark_slimfold_pool_text(&buf);
 #endif
+#if ARKCC_FEATURE_OPT_DEEPFOLD
+    if (g_config.enable_opt_deepfold && buf.len > 0) ark_deepfold_text(&buf);
+#endif
     return buf.buf;
 }
 
@@ -41390,8 +41397,11 @@ static int ark_asm_extra_name(const char *op) {
         /* ORRS/EORS/BICS joined ANDS in S190: -fopt-widthfold emits the
          * two-address S-forms, so the assembler has to accept them ungated
          * (same reason as ANDS/ADDS/SUBS/CBZ/CBNZ).  MVNS stays gated. */
-        "MVNS", "MULS",
-        "LSLS", "LSRS", "ASRS", "ADR",
+        /* LSLS/LSRS/ASRS/MULS joined them in S193: -fopt-deepfold emits the
+         * two-address S-form of shifts and multiply, and the compiler has to
+         * be able to assemble its own output.  MVNS stays gated. */
+        "MVNS",
+        "ADR",
         "LDM", "LDMIA", "LDMDB", "STM", "STMIA", "STMDB",
         "TBB", "TBH", "LDRD", "STRD",
         "MLA", "MLS", "SMULL", "SMLAL"
@@ -41890,6 +41900,20 @@ static int parse_reglist_a(ArmAsm *a, const char **p, int *has_lr, int *has_pc);
 /* Forward declaration: pass 1 records branch targets for -fopt-branch. */
 static int read_label_name_a(const char **p, char *buf, int cap);
 
+#if ARKCC_FEATURE_OPT_DEEPFOLD
+/* Per-source-line width record filled by pass1_a while the text-layer
+ * S193 pass re-measures a candidate TU after each rewrite. */
+static int *g_df_p1rec = 0;
+static int g_df_p1rec_n = 0;
+#define DF_P1_FLUSH() do { \
+    if (g_df_p1rec && df_stmt_line >= 0 && df_stmt_line < g_df_p1rec_n) \
+        g_df_p1rec[df_stmt_line] += pc - df_pc0; \
+    while (df_scan < p) { if (*df_scan == '\n') df_ln++; df_scan++; } \
+} while (0)
+#else
+#define DF_P1_FLUSH() do { } while (0)
+#endif
+
 static void pass1_a(ArmAsm *a) {
     a->pass2 = 0;
     const char *p = a->src;
@@ -41897,6 +41921,10 @@ static void pass1_a(ArmAsm *a) {
      * inside it (there are none) and after it keep the addresses the final
      * image will really have. */
     int pc = g_arm_vt_reserve ? ARM_VT_SIZE : 0;
+#if ARKCC_FEATURE_OPT_DEEPFOLD
+    const char *df_scan = p;
+    int df_ln = 0;
+#endif
     a->label_count = 0;
     a->set_count = 0;
     a->literal_count = 0;
@@ -41910,24 +41938,28 @@ static void pass1_a(ArmAsm *a) {
     a->lit_count = 0;
 #endif
     while (*p) {
+#if ARKCC_FEATURE_OPT_DEEPFOLD
+        int df_stmt_line = df_ln;
+        int df_pc0 = pc;
+#endif
         char first[64];
         int n;
         skip_space_a(&p);
-        if (*p == '\n') { p++; continue; }
-        if (*p == ';') { skip_to_eol_a(&p); continue; }
+        if (*p == '\n') { p++; DF_P1_FLUSH(); continue; }
+        if (*p == ';') { skip_to_eol_a(&p); DF_P1_FLUSH(); continue; }
         if (*p == '\0') break;
         n = read_word_a(&p, first, (int)sizeof(first));
         canon_alias_a(first);
-        if (n == 0) { skip_to_eol_a(&p); continue; }
+        if (n == 0) { skip_to_eol_a(&p); DF_P1_FLUSH(); continue; }
         skip_space_a(&p);
         if (*p == ':') {
             add_label_a(a, first, pc);
             p++;
             skip_space_a(&p);
-            if (*p == '\n' || *p == ';' || *p == '\0') { if (*p == ';') skip_to_eol_a(&p); if (*p == '\n') p++; continue; }
+            if (*p == '\n' || *p == ';' || *p == '\0') { if (*p == ';') skip_to_eol_a(&p); if (*p == '\n') p++; DF_P1_FLUSH(); continue; }
             n = read_word_a(&p, first, (int)sizeof(first));
             canon_alias_a(first);
-            if (n == 0) { skip_to_eol_a(&p); continue; }
+            if (n == 0) { skip_to_eol_a(&p); DF_P1_FLUSH(); continue; }
         }
         if (first[0] == '.') {
             /* Pseudo-directives: some affect pc, others are metadata-only */
@@ -42415,6 +42447,7 @@ static void pass1_a(ArmAsm *a) {
         }
         skip_to_eol_a(&p);
         if (*p == '\n') p++;
+        DF_P1_FLUSH();
     }
     /* LDR =label uses MOVW+MOVT (8 bytes), no literal pool needed */
     a->literal_pool_start = -1;
@@ -42589,6 +42622,3132 @@ static int read_label_name_a(const char **p, char *buf, int cap) {
     buf[n] = 0;
     return n;
 }
+
+
+#if ARKCC_FEATURE_OPT_DEEPFOLD
+
+typedef unsigned int DfMask;
+
+/* ================= S193 -fopt-deepfold: text-layer deep folding ==========
+ *
+ * Operates on the finished Thumb-2 assembly text of one translation unit,
+ * in the fixed order H -> T -> F -> P:
+ *   H  high-register reaching-def web downgrade + PUSH/POP trimming
+ *   T  strict two-address S-form folding
+ *   F  MOVW small-constant and ADD address folding
+ *   P  TU-wide local constant pool
+ * Every stage re-measures the text by re-running pass1_a with a per-line
+ * width recorder, so the sizes it sees are the assembler's own.
+ * Whole pass is off unless g_config.enable_opt_deepfold is set.
+ */
+
+typedef struct {
+    char **v;
+    int n, cap;
+} DfLines;
+
+static int df_is_ws(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+           c == '\f' || c == '\v';
+}
+
+static int df_wordch(char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+
+static char *df_strdup(const char *s) {
+    size_t n = strlen(s);
+    char *p = (char *)malloc(n + 1);
+    if (!p) return 0;
+    memcpy(p, s, n + 1);
+    return p;
+}
+
+static void df_copy_n(char *dst, size_t cap, const char *src) {
+    size_t n = src ? strlen(src) : 0;
+    if (cap == 0) return;
+    if (n >= cap) n = cap - 1;
+    if (n) memcpy(dst, src, n);
+    dst[n] = 0;
+}
+
+static void df_lines_free(DfLines *L) {
+    int i;
+    if (!L) return;
+    for (i = 0; i < L->n; i++) free(L->v[i]);
+    free(L->v);
+    memset(L, 0, sizeof *L);
+}
+
+static int df_lines_push(DfLines *L, char *s) {
+    if (L->n >= L->cap) {
+        int nc = L->cap ? L->cap * 2 : 64;
+        char **nv = (char **)realloc(L->v, (size_t)nc * sizeof(char *));
+        if (!nv) return 0;
+        L->v = nv;
+        L->cap = nc;
+    }
+    L->v[L->n++] = s;
+    return 1;
+}
+
+static int df_lines_clone(DfLines *dst, const DfLines *src) {
+    int i;
+    memset(dst, 0, sizeof *dst);
+    for (i = 0; i < src->n; i++) {
+        char *s = df_strdup(src->v[i]);
+        if (!s) { df_lines_free(dst); return 0; }
+        if (!df_lines_push(dst, s)) { free(s); df_lines_free(dst); return 0; }
+    }
+    return 1;
+}
+
+static char *df_lines_join(const DfLines *L, int *out_len) {
+    size_t total = 0;
+    int i;
+    char *p;
+    for (i = 0; i < L->n; i++) total += strlen(L->v[i]) + 1;
+    p = (char *)malloc(total + 1);
+    if (!p) return 0;
+    total = 0;
+    for (i = 0; i < L->n; i++) {
+        size_t n = strlen(L->v[i]);
+        if (n) memcpy(p + total, L->v[i], n);
+        total += n;
+        if (i + 1 < L->n) p[total++] = '\n';
+    }
+    p[total] = 0;
+    if (out_len) *out_len = (int)total;
+    return p;
+}
+
+static int df_lines_split(const char *text, int len, DfLines *L) {
+    int pos = 0;
+    memset(L, 0, sizeof *L);
+    for (;;) {
+        int start = pos;
+        size_t n;
+        char *s;
+        while (pos < len && text[pos] != '\n') pos++;
+        n = (size_t)(pos - start);
+        s = (char *)malloc(n + 1);
+        if (!s) { df_lines_free(L); return 0; }
+        if (n) memcpy(s, text + start, n);
+        s[n] = 0;
+        if (!df_lines_push(L, s)) { free(s); df_lines_free(L); return 0; }
+        if (pos >= len) break;
+        pos++;
+    }
+    return 1;
+}
+
+/* trim copy (dst gets at most cap-1 chars) */
+static void df_trim_copy(const char *s, char *dst, size_t cap) {
+    const char *b = s;
+    size_t n;
+    if (!cap) return;
+    while (df_is_ws(*b)) b++;
+    n = strlen(b);
+    while (n > 0 && df_is_ws(b[n - 1])) n--;
+    if (n >= cap) n = cap - 1;
+    memcpy(dst, b, n);
+    dst[n] = 0;
+}
+
+static int df_contains_word(const char *s, const char *w) {
+    size_t wl = strlen(w);
+    const char *p = s;
+    while (*p) {
+        if (strncmp(p, w, wl) == 0 &&
+            (p == s || !df_wordch(p[-1])) &&
+            !df_wordch(p[wl])) return 1;
+        p++;
+    }
+    return 0;
+}
+
+static char *df_replace_reg_in_line(const char *line, const char *H, const char *L) {
+    const char *at = strchr(line, '@');
+    size_t codelen = at ? (size_t)(at - line) : strlen(line);
+    size_t hlen = strlen(H), llen = strlen(L);
+    size_t i = 0, n = 0;
+    char *out = (char *)malloc(strlen(line) + 64);
+    if (!out) return 0;
+    while (i < codelen) {
+        if (i + hlen <= codelen && strncmp(line + i, H, hlen) == 0 &&
+            (i == 0 || !df_wordch(line[i - 1])) &&
+            (i + hlen == codelen || !df_wordch(line[i + hlen]))) {
+            memcpy(out + n, L, llen);
+            n += llen;
+            i += hlen;
+        } else {
+            out[n++] = line[i++];
+        }
+    }
+    if (at) {
+        size_t rn = strlen(at);
+        memcpy(out + n, at, rn);
+        n += rn;
+    }
+    out[n] = 0;
+    return out;
+}
+
+static char *df_filter_pushpop(const char *line, const char *H) {
+    const char *at = strchr(line, '@');
+    size_t codelen = at ? (size_t)(at - line) : strlen(line);
+    size_t i, j, k;
+    char regs[64][16];
+    int nregs = 0, found = 0, m = 0;
+    char *out;
+    size_t oc;
+    for (i = 0; i < codelen; i++) if (line[i] == '{') break;
+    if (i >= codelen) return 0;
+    j = i + 1;
+    while (j < codelen && line[j] != '}') j++;
+    if (j >= codelen) return 0;
+    k = i + 1;
+    while (k <= j) {
+        size_t a = k, b;
+        while (a < j && df_is_ws(line[a])) a++;
+        b = a;
+        while (b < j && line[b] != ',') b++;
+        {
+            size_t e = b;
+            while (e > a && df_is_ws(line[e - 1])) e--;
+            if (e > a) {
+                size_t n = e - a;
+                if (n > 15) n = 15;
+                if (nregs < 64) {
+                    memcpy(regs[nregs], line + a, n);
+                    regs[nregs][n] = 0;
+                    if (strcmp(regs[nregs], H) == 0) found = 1;
+                    nregs++;
+                }
+            }
+        }
+        if (b >= j) break;
+        k = b + 1;
+    }
+    if (!found) return 0;
+    out = (char *)malloc(strlen(line) + 64);
+    if (!out) return 0;
+    oc = 0;
+    memcpy(out, line, i);
+    oc = i;
+    out[oc++] = '{';
+    for (k = 0; k < (size_t)nregs; k++) {
+        if (strcmp(regs[k], H) == 0) continue;
+        if (m++) { out[oc++] = ','; out[oc++] = ' '; }
+        {
+            size_t n = strlen(regs[k]);
+            memcpy(out + oc, regs[k], n);
+            oc += n;
+        }
+    }
+    if (m == 0) { free(out); return 0; }
+    out[oc++] = '}';
+    memcpy(out + oc, line + j + 1, codelen - (j + 1));
+    oc += codelen - (j + 1);
+    if (at) {
+        size_t rn = strlen(at);
+        memcpy(out + oc, at, rn);
+        oc += rn;
+    }
+    out[oc] = 0;
+    return out;
+}
+
+/* ---------------- token / operand helpers ---------------- */
+
+static int df_reg_bit(const char *name) {
+    /* exact lowercase register token */
+    if (name[0] == 'r') {
+        int v = 0, d = 0;
+        const char *p = name + 1;
+        if (!*p) return -1;
+        while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; d = 1; }
+        if (!d || *p) return -1;
+        if (v >= 0 && v <= 12) return v;
+        return -1;
+    }
+    if (strcmp(name, "sp") == 0) return 13;
+    if (strcmp(name, "lr") == 0) return 14;
+    if (strcmp(name, "pc") == 0) return 15;
+    return -1;
+}
+
+static DfMask df_tok_bit(const char *name) {
+    int b = df_reg_bit(name);
+    if (b < 0) return 0;
+    return (DfMask)1u << b;
+}
+
+static int df_is_reg_full(const char *x) {
+    return df_reg_bit(x) >= 0;
+}
+
+static DfMask df_regs_of(const char *s) {
+    DfMask m = 0;
+    size_t i = 0, n = s ? strlen(s) : 0;
+    while (i < n) {
+        int matched = 0;
+        if (i == 0 || !df_wordch(s[i - 1])) {
+            /* r1[0-2] */
+            if (s[i] == 'r' && i + 2 < n &&
+                (s[i + 1] == '1' || s[i + 1] == '0') && s[i + 1] == '1' &&
+                s[i + 2] >= '0' && s[i + 2] <= '2' &&
+                (i + 3 >= n || !df_wordch(s[i + 3]))) {
+                m |= (DfMask)1u << (10 + (s[i + 2] - '0'));
+                i += 3; matched = 1;
+            } else if (s[i] == 'r' && i + 1 < n &&
+                       s[i + 1] >= '0' && s[i + 1] <= '9' &&
+                       (i + 2 >= n || !df_wordch(s[i + 2]))) {
+                m |= (DfMask)1u << (s[i + 1] - '0');
+                i += 2; matched = 1;
+            } else if ((s[i] == 's' && s[i + 1] == 'p') ||
+                       (s[i] == 'l' && s[i + 1] == 'r') ||
+                       (s[i] == 'p' && s[i + 1] == 'c')) {
+                if (i + 2 >= n || !df_wordch(s[i + 2])) {
+                    m |= (DfMask)1u << (s[i] == 's' ? 13 : (s[i] == 'l' ? 14 : 15));
+                    i += 2; matched = 1;
+                }
+            }
+        }
+        if (!matched) i++;
+    }
+    return m;
+}
+
+typedef struct {
+    int n;
+    char v[10][256];
+} DfOps;
+
+static void df_split_ops(const char *s, DfOps *o) {
+    int depth = 0;
+    const char *p = s;
+    const char *start;
+    o->n = 0;
+    if (!s || !*s) return;
+    start = s;
+    for (;;) {
+        char c = *p;
+        if (c == 0 || (c == ',' && depth == 0)) {
+            size_t n = (size_t)(p - start);
+            if (o->n < 10) {
+                const char *a = start;
+                size_t e = n;
+                while (e > 0 && df_is_ws(a[0])) { a++; e--; }
+                while (e > 0 && df_is_ws(a[e - 1])) e--;
+                if (e > 255) e = 255;
+                memcpy(o->v[o->n], a, e);
+                o->v[o->n][e] = 0;
+                o->n++;
+            }
+            if (c == 0) break;
+            start = p + 1;
+        } else if (c == '[') {
+            depth++;
+        } else if (c == ']') {
+            if (depth > 0) depth--;
+        }
+        p++;
+    }
+}
+
+static DfMask df_parse_list_mask(const char *ops) {
+    /* first {...}: split by ',', strip, drop empty */
+    const char *b = strchr(ops, '{');
+    const char *e;
+    DfMask m = 0;
+    if (!b) return 0;
+    e = strchr(b + 1, '}');
+    if (!e) return 0;
+    {
+        const char *p = b + 1;
+        while (p <= e) {
+            const char *a = p;
+            size_t n;
+            char tok[64];
+            while (a < e && df_is_ws(*a)) a++;
+            n = (size_t)(e - a);
+            while (n > 0 && df_is_ws(a[n - 1])) n--;
+            if (n > 0) {
+                if (n > 63) n = 63;
+                memcpy(tok, a, n);
+                tok[n] = 0;
+                m |= df_tok_bit(tok);
+            }
+            if (a + n >= e && *a == 0) break;
+            {
+                const char *c = b + 1;
+                while (c < e && *c != ',') c++;
+                (void)c;
+            }
+            break;
+        }
+    }
+    /* do it with explicit comma walk (the block above handled the first tok) */
+    {
+        const char *p = b + 1;
+        m = 0;
+        while (p < e) {
+            const char *q = p;
+            const char *a;
+            size_t n;
+            char tok[64];
+            while (q < e && *q != ',') q++;
+            a = p;
+            n = (size_t)(q - a);
+            while (n > 0 && df_is_ws(*a)) { a++; n--; }
+            while (n > 0 && df_is_ws(a[n - 1])) n--;
+            if (n > 0) {
+                if (n > 63) n = 63;
+                memcpy(tok, a, n);
+                tok[n] = 0;
+                m |= df_tok_bit(tok);
+            }
+            p = (q < e) ? q + 1 : e;
+        }
+    }
+    return m;
+}
+
+/* Python int(s, 0) for the token shapes the passes see. */
+static int df_py_int0(const char *s, long long *out) {
+    int neg = 0;
+    long long v = 0;
+    const char *p = s;
+    if (!p || !*p) return 0;
+    if (*p == '+' || *p == '-') { neg = (*p == '-'); p++; }
+    if (!*p) return 0;
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X') && p[2]) {
+        const char *q = p + 2;
+        while (*q) {
+            int d;
+            if (*q >= '0' && *q <= '9') d = *q - '0';
+            else if (*q >= 'a' && *q <= 'f') d = *q - 'a' + 10;
+            else if (*q >= 'A' && *q <= 'F') d = *q - 'A' + 10;
+            else return 0;
+            v = v * 16 + d;
+            q++;
+        }
+    } else if (p[0] == '0' && (p[1] == 'o' || p[1] == 'O') && p[2]) {
+        const char *q = p + 2;
+        while (*q) {
+            if (*q < '0' || *q > '7') return 0;
+            v = v * 8 + (*q - '0');
+            q++;
+        }
+    } else if (p[0] == '0' && (p[1] == 'b' || p[1] == 'B') && p[2]) {
+        const char *q = p + 2;
+        while (*q) {
+            if (*q != '0' && *q != '1') return 0;
+            v = v * 2 + (*q - '0');
+            q++;
+        }
+    } else {
+        const char *q = p;
+        int allzero = 1, len = 0;
+        while (*q) {
+            if (*q < '0' || *q > '9') return 0;
+            if (*q != '0') allzero = 0;
+            len++;
+            if (v < 100000000000000000LL) v = v * 10 + (*q - '0');
+            q++;
+        }
+        if (len == 0) return 0;
+        if (p[0] == '0' && len > 1 && !allzero) return 0;
+    }
+    *out = neg ? -v : v;
+    return 1;
+}
+
+static int df_parse_hash_imm(const char *s, long long *out) {
+    if (!s || s[0] != '#') return 0;
+    return df_py_int0(s + 1, out);
+}
+
+/* VAL_RE = #(-?(?:0x[0-9a-fA-F]+|\d+)) searched anywhere, & 0xffffffff */
+static int df_parse_imm_lp(const char *s, unsigned int *out) {
+    const char *p = s ? s : "";
+    while (*p) {
+        if (*p == '#') {
+            const char *q = p + 1;
+            const char *dstart = q;
+            char buf[80];
+            size_t n;
+            long long v;
+            int neg = 0;
+            if (*q == '-') { neg = 1; q++; }
+            (void)neg;
+            if (q[0] == '0' && q[1] == 'x' && q[2] &&
+                ((q[2] >= '0' && q[2] <= '9') ||
+                 (q[2] >= 'a' && q[2] <= 'f') ||
+                 (q[2] >= 'A' && q[2] <= 'F'))) {
+                q += 2;
+                while ((*q >= '0' && *q <= '9') ||
+                       (*q >= 'a' && *q <= 'f') ||
+                       (*q >= 'A' && *q <= 'F')) q++;
+            } else if (q[0] >= '0' && q[0] <= '9') {
+                while (*q >= '0' && *q <= '9') q++;
+            } else {
+                p++;
+                continue;
+            }
+            n = (size_t)(q - dstart);
+            if (n >= sizeof buf) n = sizeof buf - 1;
+            memcpy(buf, dstart, n);
+            buf[n] = 0;
+            if (df_py_int0(buf, &v)) {
+                *out = (unsigned int)((unsigned long long)v & 0xffffffffu);
+                return 1;
+            }
+        }
+        p++;
+    }
+    return 0;
+}
+
+static int df_ins_match(const char *line, char *mn, size_t mncap,
+                        char *ops, size_t opscap) {
+    size_t i = 0, ms, me, gs, e;
+    while (df_is_ws(line[i])) i++;
+    if (i == 0) return 0;
+    if (!(line[i] >= 'A' && line[i] <= 'Z')) return 0;
+    ms = i++;
+    while ((line[i] >= 'A' && line[i] <= 'Z') ||
+           (line[i] >= '0' && line[i] <= '9') || line[i] == '.') i++;
+    me = i;
+    while (df_is_ws(line[i])) i++;
+    gs = i;
+    e = strlen(line);
+    while (e > gs && df_is_ws(line[e - 1])) e--;
+    if (me - ms >= mncap) return 0;
+    memcpy(mn, line + ms, me - ms);
+    mn[me - ms] = 0;
+    {
+        size_t n = e - gs;
+        if (n >= opscap) n = opscap - 1;
+        memcpy(ops, line + gs, n);
+        ops[n] = 0;
+    }
+    return 1;
+}
+
+static void df_strip_ops(const char *raw, char *out, size_t cap) {
+    const char *at = strchr(raw, '@');
+    size_t n = at ? (size_t)(at - raw) : strlen(raw);
+    const char *a = raw;
+    while (n > 0 && df_is_ws(*a)) { a++; n--; }
+    while (n > 0 && df_is_ws(a[n - 1])) n--;
+    if (n >= cap) n = cap - 1;
+    memcpy(out, a, n);
+    out[n] = 0;
+}
+
+static int df_lbl_match(const char *line, char *lab, size_t cap) {
+    size_t i = 0;
+    char c = line[0];
+    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+          c == '_' || c == '.' || c == '$')) return 0;
+    i = 1;
+    while ((line[i] >= 'A' && line[i] <= 'Z') ||
+           (line[i] >= 'a' && line[i] <= 'z') ||
+           (line[i] >= '0' && line[i] <= '9') ||
+           line[i] == '_' || line[i] == '.' || line[i] == '$') i++;
+    if (line[i] != ':') return 0;
+    {
+        size_t k = i + 1;
+        while (df_is_ws(line[k])) k++;
+        if (line[k] != 0) return 0;
+    }
+    if (i >= cap) i = cap - 1;
+    memcpy(lab, line, i);
+    lab[i] = 0;
+    return 1;
+}
+
+static int df_is_stop_meta(const char *line) {
+    const char *p = line;
+    static const char *names[] = {"word", "align", "byte", "short", "long", "p2align", 0};
+    int i;
+    while (df_is_ws(*p)) p++;
+    if (*p != '.') return 0;
+    p++;
+    for (i = 0; names[i]; i++) {
+        if (strncmp(p, names[i], strlen(names[i])) == 0) return 1;
+    }
+    return 0;
+}
+
+/* ---------------- rows / functions / items ---------------- */
+
+typedef struct {
+    int kind;           /* 0 lab, 1 ins */
+    int ri;
+    int line;
+    char lab[128];
+    char mn[32];
+    char ops[512];
+    int size;
+    int addr;
+} DfItem;
+
+typedef struct {
+    int kind;           /* 0 lab, 1 ins */
+    char lab[128];
+    char mn[32];
+    char ops[512];
+    int size;
+    int line;
+    int addr;
+} DfRow;
+
+typedef struct {
+    DfRow *v;
+    int n, cap;
+} DfRows;
+
+static void df_rows_free(DfRows *R) {
+    free(R->v);
+    memset(R, 0, sizeof *R);
+}
+
+static int df_rows_push(DfRows *R, DfRow *r) {
+    if (R->n >= R->cap) {
+        int nc = R->cap ? R->cap * 2 : 128;
+        DfRow *nv = (DfRow *)realloc(R->v, (size_t)nc * sizeof(DfRow));
+        if (!nv) return 0;
+        R->v = nv;
+        R->cap = nc;
+    }
+    R->v[R->n++] = *r;
+    return 1;
+}
+
+static int df_rows_annot2(const DfLines *L, const int *rec, DfRows *R) {
+    int li;
+    memset(R, 0, sizeof *R);
+    for (li = 0; li < L->n; li++) {
+        const char *st = L->v[li];
+        DfRow r;
+        memset(&r, 0, sizeof r);
+        if (df_is_stop_meta(st)) break;
+        if (df_lbl_match(st, r.lab, sizeof r.lab)) {
+            r.kind = 0; r.line = li;
+            if (!df_rows_push(R, &r)) return 0;
+            continue;
+        }
+        if (strstr(st, ".type ") && strstr(st, "%function")) continue;
+        if (strstr(st, ".cfi_endproc")) continue;
+        {
+            char mn[32], raw[512];
+            if (df_ins_match(st, mn, sizeof mn, raw, sizeof raw)) {
+                r.kind = 1; r.line = li;
+                strcpy(r.mn, mn);
+                df_strip_ops(raw, r.ops, sizeof r.ops);
+                r.size = rec ? rec[li] : 0;
+                if (!df_rows_push(R, &r)) return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+typedef struct {
+    DfItem *items;
+    int n, cap;
+    int *fstart;
+    int *fend;
+    int nfn, fcap;
+} DfFuncs;
+
+static void df_funcs_free(DfFuncs *F) {
+    free(F->items);
+    free(F->fstart);
+    free(F->fend);
+    memset(F, 0, sizeof *F);
+}
+
+static int df_funcs_push_item(DfFuncs *F, const DfItem *it) {
+    if (F->n >= F->cap) {
+        int nc = F->cap ? F->cap * 2 : 128;
+        DfItem *nv = (DfItem *)realloc(F->items, (size_t)nc * sizeof(DfItem));
+        if (!nv) return 0;
+        F->items = nv;
+        F->cap = nc;
+    }
+    F->items[F->n++] = *it;
+    return 1;
+}
+
+static int df_funcs_push_fn(DfFuncs *F, int start, int end) {
+    if (F->nfn >= F->fcap) {
+        int nc = F->fcap ? F->fcap * 2 : 32;
+        int *ns = (int *)realloc(F->fstart, (size_t)nc * sizeof(int));
+        int *ne;
+        if (!ns) return 0;
+        F->fstart = ns;
+        ne = (int *)realloc(F->fend, (size_t)nc * sizeof(int));
+        if (!ne) return 0;
+        F->fend = ne;
+        F->fcap = nc;
+    }
+    F->fstart[F->nfn] = start;
+    F->fend[F->nfn] = end;
+    F->nfn++;
+    return 1;
+}
+
+static int df_build_funcs(const DfRows *R, DfFuncs *F) {
+    int i, active = 0, start = 0;
+    memset(F, 0, sizeof *F);
+    for (i = 0; i < R->n; i++) {
+        const DfRow *r = &R->v[i];
+        if (r->kind == 0 && strncmp(r->lab, ".L", 2) != 0) {
+            if (active) { if (!df_funcs_push_fn(F, start, F->n)) return 0; }
+            active = 1;
+            start = F->n;
+            continue;
+        }
+        if (!active) continue;
+        {
+            DfItem it;
+            memset(&it, 0, sizeof it);
+            it.kind = r->kind;
+            it.ri = i;
+            it.line = r->line;
+            it.size = r->size;
+            it.addr = r->addr;
+            if (r->kind == 0) strcpy(it.lab, r->lab);
+            else { strcpy(it.mn, r->mn); strcpy(it.ops, r->ops); }
+            if (!df_funcs_push_item(F, &it)) return 0;
+        }
+    }
+    if (active) { if (!df_funcs_push_fn(F, start, F->n)) return 0; }
+    return 1;
+}
+
+/* ---------------- dataflow analysis (hian.analyse) ---------------- */
+
+static int df_in_list(const char *s, const char *const *list) {
+    int i;
+    for (i = 0; list[i]; i++) if (strcmp(s, list[i]) == 0) return 1;
+    return 0;
+}
+
+static int df_is_condbr_h(const char *mn) {
+    static const char *const t[] = {"B","BEQ","BNE","BHS","BLO","BLS","BHI","BLT",
+                                    "BGE","BGT","BLE","BCC","BCS","BMI","BPL",
+                                    "BVS","BVC",0};
+    return df_in_list(mn, t);
+}
+
+static int df_is_condbr_comb(const char *mn) {
+    static const char *const t[] = {"BEQ","BNE","BHS","BLS","BLT","BMI","BPL",
+                                    "BHI","BCC","BCS","BGT","BGE","BLE","BAL",
+                                    "BVS","BVC",0};
+    return df_in_list(mn, t);
+}
+
+static int df_is_flag_write(const char *mn) {
+    static const char *const t[] = {"CMP","CMN","TST","TEQ","ADDS","SUBS","ANDS",
+                                    "ORRS","BICS","EORS","ADCS","SBCS","RSBS",
+                                    "MOVS","MULS","LSLS","LSRS","ASRS","NEGS",0};
+    return df_in_list(mn, t);
+}
+
+static int df_is_terminal_h(const char *mn, const char *ops) {
+    if (strcmp(mn, "B") == 0) return 1;
+    if (df_is_condbr_h(mn)) return 1;
+    if (strcmp(mn, "BX") == 0) return 1;
+    if (strcmp(mn, "CBZ") == 0 || strcmp(mn, "CBNZ") == 0) return 1;
+    if (strcmp(mn, "POP") == 0 && (df_regs_of(ops) & ((DfMask)1u << 15))) return 1;
+    return 0;
+}
+
+static int df_ins_terminal_an(const char *mn, const char *ops) {
+    /* hian.analyse terminal test: B, CONDBR (incl B), BX, CBZ, CBNZ,
+     * POP with pc. */
+    if (strcmp(mn, "B") == 0) return 1;
+    if (df_is_condbr_h(mn)) return 1;
+    if (strcmp(mn, "BX") == 0) return 1;
+    if (strcmp(mn, "CBZ") == 0 || strcmp(mn, "CBNZ") == 0) return 1;
+    if (strcmp(mn, "POP") == 0 && (df_regs_of(ops) & ((DfMask)1u << 15))) return 1;
+    return 0;
+}
+
+static void df_def_use(const char *mn, const char *ops, DfMask *d, DfMask *u) {
+    DfOps o;
+    DfMask rs = df_regs_of(ops);
+    DfMask b0, b1, b2, b3, b12, blr;
+    *d = 0;
+    *u = 0;
+    df_split_ops(ops, &o);
+    b0 = (DfMask)1u << 0; b1 = (DfMask)1u << 1;
+    b2 = (DfMask)1u << 2; b3 = (DfMask)1u << 3;
+    b12 = (DfMask)1u << 12; blr = (DfMask)1u << 14;
+    if (df_is_condbr_h(mn) || strcmp(mn, "B") == 0) return;
+    if (strcmp(mn, "BL") == 0) {
+        *d = b0 | b1 | b2 | b3 | b12 | blr;
+        *u = b0 | b1 | b2 | b3;
+        return;
+    }
+    if (strcmp(mn, "BLX") == 0) {
+        *d = b0 | b1 | b2 | b3 | b12 | blr;
+        *u = rs | b0 | b1 | b2 | b3;
+        return;
+    }
+    if (strcmp(mn, "BX") == 0) { *u = rs; return; }
+    if (strcmp(mn, "CBZ") == 0 || strcmp(mn, "CBNZ") == 0) { *u = rs; return; }
+    if (strcmp(mn, "PUSH") == 0) { *u = rs; return; }
+    if (strcmp(mn, "POP") == 0) { *d = rs & ~((DfMask)1u << 15); return; }
+    if (strcmp(mn, "CMP") == 0 || strcmp(mn, "CMN") == 0 ||
+        strcmp(mn, "TST") == 0 || strcmp(mn, "TEQ") == 0) { *u = rs; return; }
+    if (strncmp(mn, "IT", 2) == 0) return;
+    if (strcmp(mn, "DSB") == 0 || strcmp(mn, "ISB") == 0 ||
+        strcmp(mn, "DMB") == 0 || strcmp(mn, "NOP") == 0 ||
+        strcmp(mn, "SEV") == 0 || strcmp(mn, "WFE") == 0 ||
+        strcmp(mn, "WFI") == 0 || strcmp(mn, "YIELD") == 0 ||
+        strcmp(mn, "CPSID") == 0 || strcmp(mn, "CPSIE") == 0) return;
+    if (strcmp(mn, "MOV") == 0 || strcmp(mn, "MOVW") == 0 ||
+        strcmp(mn, "MOVT") == 0) {
+        if (o.n > 0) *d |= df_tok_bit(o.v[0]);
+        if (o.n > 1) {
+            if (df_is_reg_full(o.v[1])) *u |= df_tok_bit(o.v[1]);
+            else *u |= df_regs_of(o.v[1]);
+        }
+        if (strcmp(mn, "MOVT") == 0) *u |= df_tok_bit(o.v[0]);
+        return;
+    }
+    if (strcmp(mn, "MOVEQ") == 0 || strcmp(mn, "MOVNE") == 0) {
+        if (o.n > 0) { *d |= df_tok_bit(o.v[0]); *u |= df_tok_bit(o.v[0]); }
+        if (o.n > 1) *u |= df_regs_of(o.v[1]);
+        return;
+    }
+    if (strcmp(mn, "MVN") == 0 || strcmp(mn, "UXTB") == 0 ||
+        strcmp(mn, "UXTH") == 0 || strcmp(mn, "SXTB") == 0 ||
+        strcmp(mn, "SXTH") == 0) {
+        if (o.n > 0) *d |= df_tok_bit(o.v[0]);
+        if (o.n > 1) *u |= df_regs_of(o.v[1]);
+        return;
+    }
+    if (strcmp(mn, "AND") == 0 || strcmp(mn, "ORR") == 0 ||
+        strcmp(mn, "BIC") == 0 || strcmp(mn, "EOR") == 0 ||
+        strcmp(mn, "ANDS") == 0 || strcmp(mn, "ORRS") == 0 ||
+        strcmp(mn, "BICS") == 0 || strcmp(mn, "EORS") == 0 ||
+        strcmp(mn, "ADD") == 0 || strcmp(mn, "SUB") == 0 ||
+        strcmp(mn, "ADDS") == 0 || strcmp(mn, "SUBS") == 0 ||
+        strcmp(mn, "LSL") == 0 || strcmp(mn, "LSR") == 0 ||
+        strcmp(mn, "ASR") == 0 || strcmp(mn, "LSLS") == 0 ||
+        strcmp(mn, "LSRS") == 0 || strcmp(mn, "ASRS") == 0 ||
+        strcmp(mn, "MUL") == 0 || strcmp(mn, "MULS") == 0) {
+        if (o.n > 0) *d |= df_tok_bit(o.v[0]);
+        if (o.n == 2) *u |= df_regs_of(o.v[0]) | df_regs_of(o.v[1]);
+        else if (o.n >= 3) *u |= df_regs_of(o.v[1]) | df_regs_of(o.v[2]);
+        return;
+    }
+    if (strcmp(mn, "UDIV") == 0) {
+        if (o.n >= 3) { *d = df_tok_bit(o.v[0]); *u = df_regs_of(o.v[1]) | df_regs_of(o.v[2]); }
+        else *u = rs;
+        return;
+    }
+    if (strcmp(mn, "UBFX") == 0) {
+        if (o.n >= 2) { *d = df_tok_bit(o.v[0]); *u = df_regs_of(o.v[1]); }
+        else *u = rs;
+        return;
+    }
+    if (strcmp(mn, "LDR") == 0 || strcmp(mn, "LDRB") == 0 ||
+        strcmp(mn, "LDRH") == 0 || strcmp(mn, "LDRSH") == 0) {
+        if (o.n >= 2) { *d = df_tok_bit(o.v[0]); *u = df_regs_of(o.v[1]); }
+        else *u = rs;
+        return;
+    }
+    if (strcmp(mn, "STR") == 0 || strcmp(mn, "STRB") == 0 ||
+        strcmp(mn, "STRH") == 0) { *u = rs; return; }
+    *u = rs;
+}
+
+typedef struct {
+    int m;
+    DfItem *items;
+    int nB;
+    int *blk_off;
+    int *blk_len;
+    int *blk_items;
+    int (*succ)[2];
+    int *nsucc;
+    int *idx2blk;
+    int *pos_in_blk;
+    DfMask *pin, *pout, *dlist, *ulist;
+    DfMask *buse, *bdef, *bin_, *bout;
+    int *lab_pos;
+    int *lab_blk;
+    int nlab;
+    int *flive;
+} DfAn;
+
+static void df_an_free(DfAn *an) {
+    free(an->blk_off); free(an->blk_len); free(an->blk_items);
+    free(an->succ); free(an->nsucc);
+    free(an->idx2blk); free(an->pos_in_blk);
+    free(an->pin); free(an->pout); free(an->dlist); free(an->ulist);
+    free(an->buse); free(an->bdef); free(an->bin_); free(an->bout);
+    free(an->lab_pos); free(an->lab_blk);
+    free(an->flive);
+    memset(an, 0, sizeof *an);
+}
+
+static int df_label_blk(DfAn *an, const char *name) {
+    int i;
+    for (i = 0; i < an->nlab; i++) {
+        if (strcmp(an->items[an->lab_pos[i]].lab, name) == 0)
+            return an->lab_blk[i];
+    }
+    return -1;
+}
+
+static int df_analyse(DfItem *items, int m, DfAn *an) {
+    int i, x, bi, k;
+    int bitems_n = 0, cur_len = 0, nB = 0, nlab = 0;
+    memset(an, 0, sizeof *an);
+    an->m = m;
+    an->items = items;
+    an->blk_off = (int *)calloc((size_t)m + 2, sizeof(int));
+    an->blk_len = (int *)calloc((size_t)m + 2, sizeof(int));
+    an->blk_items = (int *)calloc((size_t)m + 2, sizeof(int));
+    an->lab_pos = (int *)calloc((size_t)m + 2, sizeof(int));
+    an->lab_blk = (int *)calloc((size_t)m + 2, sizeof(int));
+    if (!an->blk_off || !an->blk_len || !an->blk_items ||
+        !an->lab_pos || !an->lab_blk) return 0;
+    for (x = 0; x < m; x++) {
+        DfItem *it = &items[x];
+        if (it->kind == 0) {
+            if (cur_len > 0) {
+                an->blk_off[nB] = bitems_n;
+                an->blk_len[nB] = cur_len;
+                bitems_n += cur_len;
+                nB++;
+                cur_len = 0;
+            }
+            an->lab_pos[nlab] = x;
+            an->lab_blk[nlab] = nB;
+            nlab++;
+        } else {
+            an->blk_items[bitems_n + cur_len] = x;
+            cur_len++;
+            if (df_ins_terminal_an(it->mn, it->ops)) {
+                an->blk_off[nB] = bitems_n;
+                an->blk_len[nB] = cur_len;
+                bitems_n += cur_len;
+                nB++;
+                cur_len = 0;
+            }
+        }
+    }
+    if (cur_len > 0) {
+        an->blk_off[nB] = bitems_n;
+        an->blk_len[nB] = cur_len;
+        bitems_n += cur_len;
+        nB++;
+        cur_len = 0;
+    }
+    an->nB = nB;
+    an->nlab = nlab;
+    an->idx2blk = (int *)calloc((size_t)m + 2, sizeof(int));
+    an->pos_in_blk = (int *)calloc((size_t)m + 2, sizeof(int));
+    an->succ = (int (*)[2])calloc((size_t)nB + 2, sizeof(int[2]));
+    an->nsucc = (int *)calloc((size_t)nB + 2, sizeof(int));
+    an->dlist = (DfMask *)calloc((size_t)m + 2, sizeof(DfMask));
+    an->ulist = (DfMask *)calloc((size_t)m + 2, sizeof(DfMask));
+    an->buse = (DfMask *)calloc((size_t)nB + 2, sizeof(DfMask));
+    an->bdef = (DfMask *)calloc((size_t)nB + 2, sizeof(DfMask));
+    an->bin_ = (DfMask *)calloc((size_t)nB + 2, sizeof(DfMask));
+    an->bout = (DfMask *)calloc((size_t)nB + 2, sizeof(DfMask));
+    an->pin = (DfMask *)calloc((size_t)m + 2, sizeof(DfMask));
+    an->pout = (DfMask *)calloc((size_t)m + 2, sizeof(DfMask));
+    if (!an->idx2blk || !an->pos_in_blk || !an->succ || !an->nsucc ||
+        !an->dlist || !an->ulist || !an->buse || !an->bdef ||
+        !an->bin_ || !an->bout || !an->pin || !an->pout) return 0;
+    for (bi = 0; bi < nB; bi++) {
+        int off = an->blk_off[bi], len = an->blk_len[bi];
+        for (k = 0; k < len; k++) {
+            x = an->blk_items[off + k];
+            an->idx2blk[x] = bi;
+            an->pos_in_blk[x] = k;
+        }
+    }
+    /* successors */
+    for (bi = 0; bi < nB; bi++) {
+        int off = an->blk_off[bi], len = an->blk_len[bi];
+        int last = an->blk_items[off + len - 1];
+        const char *mn = items[last].mn;
+        const char *ops = items[last].ops;
+        int ns = 0;
+        int nxt = (bi + 1 < nB) ? bi + 1 : -1;
+        if (strcmp(mn, "B") == 0) {
+            char t[128];
+            int b;
+            df_trim_copy(ops, t, sizeof t);
+            b = df_label_blk(an, t);
+            if (b >= 0 && b < nB) an->succ[bi][ns++] = b;
+        } else if (df_is_condbr_h(mn)) {
+            char t[128];
+            int b;
+            df_trim_copy(ops, t, sizeof t);
+            b = df_label_blk(an, t);
+            if (b >= 0 && b < nB) an->succ[bi][ns++] = b;
+            if (nxt >= 0) an->succ[bi][ns++] = nxt;
+        } else if (strcmp(mn, "CBZ") == 0 || strcmp(mn, "CBNZ") == 0) {
+            DfOps o;
+            df_split_ops(ops, &o);
+            if (o.n > 1) {
+                int b = df_label_blk(an, o.v[1]);
+                if (b >= 0 && b < nB) an->succ[bi][ns++] = b;
+            }
+            if (nxt >= 0) an->succ[bi][ns++] = nxt;
+        } else if (strcmp(mn, "BX") == 0 ||
+                   (strcmp(mn, "POP") == 0 &&
+                    (df_regs_of(ops) & ((DfMask)1u << 15)))) {
+            /* no successors */
+        } else {
+            if (nxt >= 0) an->succ[bi][ns++] = nxt;
+        }
+        an->nsucc[bi] = ns;
+    }
+    for (bi = 0; bi < nB; bi++) {
+        int off = an->blk_off[bi], len = an->blk_len[bi];
+        for (k = 0; k < len; k++) {
+            DfMask d = 0, u = 0;
+            x = an->blk_items[off + k];
+            df_def_use(items[x].mn, items[x].ops, &d, &u);
+            an->dlist[x] = d;
+            an->ulist[x] = u;
+        }
+    }
+    for (bi = 0; bi < nB; bi++) {
+        int off = an->blk_off[bi], len = an->blk_len[bi];
+        DfMask u = 0, d = 0;
+        for (k = 0; k < len; k++) {
+            x = an->blk_items[off + k];
+            u |= an->ulist[x] & ~d;
+            d |= an->dlist[x];
+        }
+        an->buse[bi] = u;
+        an->bdef[bi] = d;
+    }
+    for (;;) {
+        int changed = 0;
+        for (bi = nB - 1; bi >= 0; bi--) {
+            DfMask out = 0, inn;
+            if (an->nsucc[bi]) {
+                int s;
+                for (s = 0; s < an->nsucc[bi]; s++) out |= an->bin_[an->succ[bi][s]];
+            } else {
+                out = (DfMask)1u << 0;
+            }
+            inn = an->buse[bi] | (out & ~an->bdef[bi]);
+            if (out != an->bout[bi] || inn != an->bin_[bi]) {
+                an->bout[bi] = out;
+                an->bin_[bi] = inn;
+                changed = 1;
+            }
+        }
+        if (!changed) break;
+    }
+    for (bi = 0; bi < nB; bi++) {
+        int off = an->blk_off[bi], len = an->blk_len[bi];
+        DfMask live = an->bout[bi];
+        for (k = len - 1; k >= 0; k--) {
+            x = an->blk_items[off + k];
+            an->pout[x] = live;
+            live = (live & ~an->dlist[x]) | an->ulist[x];
+            an->pin[x] = live;
+        }
+    }
+    (void)i;
+    return 1;
+}
+
+/* ---------------- flags-dead analysis (comb.flag_dead_set) ---------------- */
+
+static int df_is_fullw(const char *mn) {
+    static const char *const t[] = {"CMP","CMN","TST","TEQ","ANDS","ORRS","EORS",
+        "BICS","ADDS","SUBS","ADCS","SBCS","RSBS","MOVS","MVNS","LSLS","LSRS",
+        "ASRS","RORS","MULS","MLS","MUL","UDIV",0};
+    return df_in_list(mn, t);
+}
+
+static int df_is_flag_read_comb(const char *mn) {
+    if (df_is_condbr_comb(mn)) return 1;
+    if (strcmp(mn, "MOVEQ") == 0 || strcmp(mn, "MOVNE") == 0) return 1;
+    if (strcmp(mn, "ADC") == 0 || strcmp(mn, "SBC") == 0) return 1;
+    if (strncmp(mn, "IT", 2) == 0) return 1;
+    return 0;
+}
+
+static int df_fkill(const char *mn, const char *ops, int size) {
+    if (df_is_flag_write(mn)) return 1;
+    if (strcmp(mn, "MOV") == 0) {
+        if (size == 2) {
+            DfOps o;
+            int i, alllow = 1;
+            df_split_ops(ops, &o);
+            if (o.n == 2) {
+                if (o.v[1][0] == '#') return 1;
+                for (i = 0; i < o.n; i++) {
+                    const char *x = o.v[i];
+                    if (!(x[0] == 'r' && x[1] >= '0' && x[1] <= '7' && x[2] == 0)) {
+                        alllow = 0; break;
+                    }
+                }
+                if (alllow) return 1;
+            }
+        }
+        return 0;
+    }
+    {
+        static const char *const t[] = {"ADD","SUB","LSL","LSR","ASR","AND","ORR",
+            "BIC","EOR","MUL","MVN","UXTB","UXTH","SXTB","SXTH",0};
+        if (df_in_list(mn, t) && size == 2) return 1;
+    }
+    return 0;
+}
+
+static void df_flag_dead_set(DfAn *an) {
+    int nB = an->nB, m = an->m, bi, k;
+    unsigned char *bfl = (unsigned char *)calloc((size_t)nB + 2, 1);
+    unsigned char *blk_use = (unsigned char *)calloc((size_t)nB + 2, 1);
+    unsigned char *blk_kill = (unsigned char *)calloc((size_t)nB + 2, 1);
+    int changed = 1;
+    an->flive = (int *)calloc((size_t)m + 2, sizeof(int));
+    if (!bfl || !blk_use || !blk_kill || !an->flive) {
+        free(bfl); free(blk_use); free(blk_kill);
+        return;
+    }
+    for (bi = 0; bi < nB; bi++) {
+        int off = an->blk_off[bi], len = an->blk_len[bi];
+        int read = 0, kill = 0;
+        for (k = 0; k < len; k++) {
+            int x = an->blk_items[off + k];
+            DfItem *it = &an->items[x];
+            if (df_is_flag_read_comb(it->mn)) read = 1;
+            if (df_fkill(it->mn, it->ops, it->size)) kill = 1;
+        }
+        blk_use[bi] = (unsigned char)read;
+        blk_kill[bi] = (unsigned char)kill;
+    }
+    while (changed) {
+        changed = 0;
+        for (bi = nB - 1; bi >= 0; bi--) {
+            int upto = 0, s;
+            int live;
+            for (s = 0; s < an->nsucc[bi]; s++)
+                if (bfl[an->succ[bi][s]]) upto = 1;
+            live = blk_use[bi] || (upto && !blk_kill[bi]);
+            if (live != (int)bfl[bi]) {
+                bfl[bi] = (unsigned char)live;
+                changed = 1;
+            }
+        }
+    }
+    for (bi = 0; bi < nB; bi++) {
+        int off = an->blk_off[bi], len = an->blk_len[bi];
+        int live = 0, s;
+        for (s = 0; s < an->nsucc[bi]; s++)
+            if (bfl[an->succ[bi][s]]) live = 1;
+        for (k = len - 1; k >= 0; k--) {
+            int x = an->blk_items[off + k];
+            DfItem *it = &an->items[x];
+            an->flive[x] = live;
+            if (df_is_flag_read_comb(it->mn)) live = 1;
+            else if (df_fkill(it->mn, it->ops, it->size)) live = 0;
+        }
+    }
+    free(bfl); free(blk_use); free(blk_kill);
+}
+
+/* ---------------- register webs (union-find) ---------------- */
+
+typedef struct {
+    int *parent;
+    int m;
+} DfDsu;
+
+static int df_dsu_find(DfDsu *d, int x) {
+    int r = x;
+    while (d->parent[r] != r) r = d->parent[r];
+    while (d->parent[x] != x) {
+        int nx = d->parent[x];
+        d->parent[x] = r;
+        x = nx;
+    }
+    return r;
+}
+
+static void df_dsu_union(DfDsu *d, int a, int b) {
+    int ra = df_dsu_find(d, a), rb = df_dsu_find(d, b);
+    if (ra != rb) d->parent[rb] = ra;
+}
+
+static void df_dsu_build(DfDsu *d, const DfAn *an, DfMask bit) {
+    int m = an->m, x, bi, k;
+    d->m = m;
+    d->parent = (int *)malloc(((size_t)m + 2) * sizeof(int));
+    if (!d->parent) { d->m = 0; return; }
+    for (x = 0; x <= m; x++) d->parent[x] = -1;
+    for (x = 0; x < m; x++) {
+        const DfItem *it = &an->items[x];
+        if (it->kind != 1) continue;
+        if ((an->pin[x] | an->pout[x] | an->dlist[x] | an->ulist[x]) & bit)
+            d->parent[x] = x;
+    }
+    for (bi = 0; bi < an->nB; bi++) {
+        int off = an->blk_off[bi], len = an->blk_len[bi];
+        int last;
+        for (k = 0; k + 1 < len; k++) {
+            int p = an->blk_items[off + k], q = an->blk_items[off + k + 1];
+            if (d->parent[p] >= 0 && d->parent[q] >= 0 &&
+                (an->pout[p] & bit) && (an->pin[q] & bit))
+                df_dsu_union(d, p, q);
+        }
+        last = an->blk_items[off + len - 1];
+        for (k = 0; k < an->nsucc[bi]; k++) {
+            int s = an->succ[bi][k];
+            if (an->blk_len[s] > 0) {
+                int q = an->blk_items[an->blk_off[s]];
+                if (d->parent[last] >= 0 && d->parent[q] >= 0 &&
+                    (an->pout[last] & bit) && (an->pin[q] & bit))
+                    df_dsu_union(d, last, q);
+            }
+        }
+    }
+}
+
+static void df_dsu_free(DfDsu *d) {
+    free(d->parent);
+    d->parent = 0;
+    d->m = 0;
+}
+
+static int df_int_in(const int *a, int n, int v) {
+    int i;
+    for (i = 0; i < n; i++) if (a[i] == v) return 1;
+    return 0;
+}
+
+typedef struct {
+    int *xs;
+    int n;
+} DfGroup;
+
+static void df_groups_free(DfGroup *g, int ng) {
+    int i;
+    if (!g) return;
+    for (i = 0; i < ng; i++) free(g[i].xs);
+    free(g);
+}
+
+static DfGroup *df_groups_build(DfDsu *d, const DfAn *an, int *out_ng) {
+    int m = an->m, x, ng = 0, gc = 0;
+    int *rootmap = (int *)malloc(((size_t)m + 2) * sizeof(int));
+    int *cap = 0;
+    DfGroup *gs = 0;
+    *out_ng = 0;
+    if (!rootmap) return 0;
+    for (x = 0; x <= m; x++) rootmap[x] = -1;
+    for (x = 0; x < m; x++) {
+        int r, gid;
+        if (d->parent[x] < 0) continue;
+        r = df_dsu_find(d, x);
+        gid = rootmap[r];
+        if (gid < 0) {
+            if (ng >= gc) {
+                int nc = gc ? gc * 2 : 8;
+                DfGroup *ngs = (DfGroup *)realloc(gs, (size_t)nc * sizeof(DfGroup));
+                int *ncap = (int *)realloc(cap, (size_t)nc * sizeof(int));
+                if (!ngs || !ncap) {
+                    if (ngs) gs = ngs;
+                    if (ncap) cap = ncap;
+                    free(cap); free(rootmap); df_groups_free(gs, ng); return 0;
+                }
+                gs = ngs; cap = ncap; gc = nc;
+            }
+            gid = ng++;
+            gs[gid].xs = 0; gs[gid].n = 0; cap[gid] = 0;
+            rootmap[r] = gid;
+        }
+        if (gs[gid].n >= cap[gid]) {
+            int nc = cap[gid] ? cap[gid] * 2 : 4;
+            int *nx = (int *)realloc(gs[gid].xs, (size_t)nc * sizeof(int));
+            if (!nx) { free(cap); free(rootmap); df_groups_free(gs, ng); return 0; }
+            gs[gid].xs = nx; cap[gid] = nc;
+        }
+        gs[gid].xs[gs[gid].n++] = x;
+    }
+    free(cap);
+    free(rootmap);
+    *out_ng = ng;
+    return gs;
+}
+
+static int *df_web_of(const DfAn *an, DfDsu *d, int x0, int *out_n) {
+    int m = an->m, x, r, n = 0, *xs;
+    *out_n = 0;
+    if (x0 < 0 || x0 >= m || d->parent[x0] < 0) return 0;
+    r = df_dsu_find(d, x0);
+    for (x = 0; x < m; x++)
+        if (d->parent[x] >= 0 && df_dsu_find(d, x) == r) n++;
+    if (n == 0) return 0;
+    xs = (int *)malloc((size_t)n * sizeof(int));
+    if (!xs) return 0;
+    n = 0;
+    for (x = 0; x < m; x++)
+        if (d->parent[x] >= 0 && df_dsu_find(d, x) == r) xs[n++] = x;
+    *out_n = n;
+    return xs;
+}
+
+static int df_in_list_int(const char *s, const char *const *list) {
+    int i;
+    for (i = 0; list[i]; i++) if (strcmp(s, list[i]) == 0) return 1;
+    return 0;
+}
+
+static int df_is_low(const char *s) {
+    return s && s[0] == 'r' && s[1] >= '0' && s[1] <= '7' && s[2] == 0;
+}
+
+static int df_web_check_ext(const DfAn *an, DfMask bit, const int *xs, int nxs) {
+    int i, pb;
+    for (i = 0; i < nxs; i++) {
+        int y = xs[i], bi, k, off;
+        if (!(an->pin[y] & bit)) continue;
+        bi = an->idx2blk[y];
+        k = an->pos_in_blk[y];
+        off = an->blk_off[bi];
+        if (k > 0) {
+            if (!df_int_in(xs, nxs, an->blk_items[off + k - 1])) return 0;
+        } else {
+            if (bi == 0) return 0;
+            for (pb = 0; pb < an->nB; pb++) {
+                int s, has = 0;
+                for (s = 0; s < an->nsucc[pb]; s++)
+                    if (an->succ[pb][s] == bi) has = 1;
+                if (!has) continue;
+                {
+                    int len = an->blk_len[pb];
+                    int last;
+                    if (len <= 0) continue;
+                    last = an->blk_items[an->blk_off[pb] + len - 1];
+                    if (!df_int_in(xs, nxs, last)) return 0;
+                }
+            }
+        }
+    }
+    return 1;
+}
+
+static int df_web_check_ext_h(const DfAn *an, DfMask bit, const int *xs, int nxs) {
+    int i, pb;
+    for (i = 0; i < nxs; i++) {
+        int x = xs[i], bi, k, off;
+        if (!(an->pin[x] & bit)) continue;
+        bi = an->idx2blk[x];
+        k = an->pos_in_blk[x];
+        off = an->blk_off[bi];
+        if (k > 0) {
+            if (!df_int_in(xs, nxs, an->blk_items[off + k - 1])) return 0;
+        } else {
+            if (bi == 0) return 0;
+            for (pb = 0; pb < an->nB; pb++) {
+                int s, has = 0;
+                for (s = 0; s < an->nsucc[pb]; s++)
+                    if (an->succ[pb][s] == bi) has = 1;
+                if (!has) continue;
+                {
+                    int len = an->blk_len[pb];
+                    int last;
+                    if (len <= 0) continue;
+                    last = an->blk_items[an->blk_off[pb] + len - 1];
+                    if (!df_int_in(xs, nxs, last)) return 0;
+                }
+            }
+        }
+    }
+    return 1;
+}
+
+static const char *df_reg_name(int bit) {
+    static const char *const names[16] = {
+        "r0","r1","r2","r3","r4","r5","r6","r7",
+        "r8","r9","r10","r11","r12","sp","lr","pc"
+    };
+    if (bit < 0 || bit > 15) return "r0";
+    return names[bit];
+}
+
+static int df_bit_of(const char *s) {
+    int b = df_reg_bit(s);
+    return b < 0 ? 0 : (int)((DfMask)1u << b);
+}
+
+/* ---------------- stage H: high-register web downgrade + PUSH/POP trim ------ */
+
+typedef struct {
+    int shr;
+    DfMask hbit;
+    int *xs;
+    int n;
+    int order;
+} DfHWeb;
+
+typedef struct {
+    int x;
+    DfMask hbit;
+    DfMask lbit;
+} DfHAssign;
+
+static char *df_leading_indent_plus(const char *raw, const char *expr, const char *cmt) {
+    size_t i = 0, n = strlen(raw);
+    while (i < n && df_is_ws(raw[i])) i++;
+    {
+        const char *at = strchr(raw, '@');
+        size_t cn = at ? strlen(at) : 0;
+        size_t el = strlen(expr);
+        char *out = (char *)malloc(i + el + cn + 1);
+        if (!out) return 0;
+        memcpy(out, raw, i);
+        memcpy(out + i, expr, el);
+        if (at) memcpy(out + i + el, at, cn);
+        out[i + el + cn] = 0;
+        return out;
+    }
+    (void)cmt;
+}
+
+static int df_stage_h(DfLines *L, const int *rec) {
+    DfRows R;
+    DfFuncs F;
+    DfLines NL;
+    int fi;
+    if (!df_rows_annot2(L, rec, &R)) return 0;
+    if (!df_build_funcs(&R, &F)) { df_rows_free(&R); return 0; }
+    if (!df_lines_clone(&NL, L)) { df_funcs_free(&F); df_rows_free(&R); return 0; }
+    for (fi = 0; fi < F.nfn; fi++) {
+        DfItem *items = F.items + F.fstart[fi];
+        int m = F.fend[fi] - F.fstart[fi];
+        DfAn an;
+        DfMask pushes = 0, pops = 0, body_used = 0;
+        int x, hi;
+        DfHWeb *webs = 0;
+        int nwebs = 0, cwebs = 0;
+        DfMask *touched = 0;
+        int *ord = 0, nord = 0;
+        DfMask *assign_h = 0, *assign_l = 0;
+        unsigned char *assigned = 0;
+        if (!df_analyse(items, m, &an)) continue;
+        df_flag_dead_set(&an);
+        for (x = 0; x < m; x++) {
+            DfItem *it = &items[x];
+            if (it->kind != 1) continue;
+            if (strcmp(it->mn, "PUSH") == 0) {
+                pushes |= df_parse_list_mask(it->ops);
+            } else if (strcmp(it->mn, "POP") == 0) {
+                DfMask pl = df_parse_list_mask(it->ops);
+                if (pl & ((DfMask)1u << 15)) pops |= pl;
+            } else {
+                body_used |= df_regs_of(it->ops);
+            }
+        }
+        for (hi = 8; hi <= 12; hi++) {
+            DfMask hbit = (DfMask)1u << hi;
+            DfDsu dsu;
+            DfGroup *gs;
+            int ng, gi;
+            if (!(body_used & hbit) && !(pushes & hbit)) continue;
+            df_dsu_build(&dsu, &an, hbit);
+            gs = df_groups_build(&dsu, &an, &ng);
+            if (!gs) { df_dsu_free(&dsu); continue; }
+            for (gi = 0; gi < ng; gi++) {
+                const int *xs = gs[gi].xs;
+                int nxs = gs[gi].n, ok = 1, shr = 0, i;
+                for (i = 0; i < nxs; i++) {
+                    DfItem *it = &items[xs[i]];
+                    if (strcmp(it->mn, "PUSH") == 0 || strcmp(it->mn, "POP") == 0) { ok = 0; break; }
+                }
+                if (!ok) continue;
+                ok = 0;
+                for (i = 0; i < nxs; i++)
+                    if (df_regs_of(items[xs[i]].ops) & hbit) { ok = 1; break; }
+                if (!ok) continue;
+                if (!df_web_check_ext_h(&an, hbit, xs, nxs)) continue;
+                {
+                    static const char *const shrink_mns[] = {"LDR","LDRB","LDRH","LDRSH",
+                        "STR","STRB","STRH","CMP","UXTB","UXTH","SXTB","SXTH","MOVW",0};
+                    static const char *const flag_mns[] = {"MOV","ADD","SUB","LSL","LSR",
+                        "ASR","AND","ORR","BIC","EOR","MVN",0};
+                    for (i = 0; i < nxs; i++) {
+                        int xx = xs[i];
+                        DfItem *it = &items[xx];
+                        if (!(df_regs_of(it->ops) & hbit)) continue;
+                        if (df_in_list_int(it->mn, shrink_mns)) shr++;
+                        else if (df_in_list_int(it->mn, flag_mns)) {
+                            if (!an.flive[xx]) shr++;
+                        }
+                    }
+                }
+                if (shr == 0) continue;
+                if (nwebs >= cwebs) {
+                    int nc = cwebs ? cwebs * 2 : 8;
+                    DfHWeb *nw = (DfHWeb *)realloc(webs, (size_t)nc * sizeof(DfHWeb));
+                    if (!nw) break;
+                    webs = nw; cwebs = nc;
+                }
+                webs[nwebs].shr = shr;
+                webs[nwebs].hbit = hbit;
+                webs[nwebs].n = nxs;
+                webs[nwebs].xs = (int *)malloc((size_t)nxs * sizeof(int));
+                webs[nwebs].order = nwebs;
+                if (webs[nwebs].xs) memcpy(webs[nwebs].xs, xs, (size_t)nxs * sizeof(int));
+                else webs[nwebs].n = 0;
+                nwebs++;
+            }
+            df_groups_free(gs, ng);
+            df_dsu_free(&dsu);
+        }
+        /* stable sort by -shr */
+        {
+            int i, j;
+            for (i = 1; i < nwebs; i++) {
+                DfHWeb key = webs[i];
+                j = i - 1;
+                while (j >= 0 && webs[j].shr < key.shr) {
+                    webs[j + 1] = webs[j];
+                    j--;
+                }
+                webs[j + 1] = key;
+            }
+        }
+        touched = (DfMask *)calloc((size_t)m + 2, sizeof(DfMask));
+        assign_h = (DfMask *)calloc((size_t)m + 2, sizeof(DfMask));
+        assign_l = (DfMask *)calloc((size_t)m + 2, sizeof(DfMask));
+        assigned = (unsigned char *)calloc((size_t)m + 2, 1);
+        ord = (int *)malloc(((size_t)m + 2) * sizeof(int));
+        if (!touched || !assign_h || !assign_l || !assigned || !ord) {
+            free(touched); free(assign_h); free(assign_l); free(assigned); free(ord);
+            for (x = 0; x < nwebs; x++) free(webs[x].xs);
+            free(webs);
+            df_an_free(&an);
+            continue;
+        }
+        for (x = 0; x < nwebs; x++) {
+            DfHWeb *w = &webs[x];
+            DfMask cand_bits[8];
+            int ncand = 0, ci, ci2;
+            DfMask chosen = 0;
+            int i;
+            for (ci2 = 4; ci2 <= 7; ci2++) {
+                DfMask lb = (DfMask)1u << ci2;
+                if ((pushes & lb) && (pops & lb)) cand_bits[ncand++] = lb;
+            }
+            for (ci2 = 0; ci2 <= 3; ci2++) cand_bits[ncand++] = (DfMask)1u << ci2;
+            for (ci = 0; ci < ncand; ci++) {
+                DfMask lb = cand_bits[ci];
+                int ok = 1;
+                for (i = 0; i < w->n; i++) {
+                    int xx = w->xs[i];
+                    if ((an.pin[xx] | an.pout[xx] | an.dlist[xx] | an.ulist[xx] | touched[xx]) & lb) {
+                        ok = 0; break;
+                    }
+                }
+                if (ok) { chosen = lb; break; }
+            }
+            if (!chosen) continue;
+            for (i = 0; i < w->n; i++) touched[w->xs[i]] |= chosen;
+            for (i = 0; i < w->n; i++) {
+                int xx = w->xs[i];
+                if (df_regs_of(items[xx].ops) & w->hbit) {
+                    if (!assigned[xx]) { assigned[xx] = 1; ord[nord++] = xx; }
+                    assign_h[xx] = w->hbit;
+                    assign_l[xx] = chosen;
+                }
+            }
+        }
+        for (x = 0; x < nord; x++) {
+            int xx = ord[x];
+            int li = items[xx].line;
+            int hb = 0, lb = 0, k;
+            for (k = 8; k <= 12; k++) if (assign_h[xx] & ((DfMask)1u << k)) hb = k;
+            for (k = 0; k <= 7; k++) if (assign_l[xx] & ((DfMask)1u << k)) lb = k;
+            {
+                char *nl = df_replace_reg_in_line(NL.v[li], df_reg_name(hb), df_reg_name(lb));
+                if (nl) { free(NL.v[li]); NL.v[li] = nl; }
+            }
+        }
+        for (hi = 8; hi <= 12; hi++) {
+            DfMask hbit = (DfMask)1u << hi;
+            const char *H = df_reg_name(hi);
+            int rem = 0;
+            if (!(pushes & hbit)) continue;
+            for (x = 0; x < m; x++) {
+                DfItem *it = &items[x];
+                if (it->kind != 1) continue;
+                if (strcmp(it->mn, "PUSH") == 0 || strcmp(it->mn, "POP") == 0) continue;
+                {
+                    char mn2[32], raw[512], ops2[512];
+                    if (df_ins_match(NL.v[it->line], mn2, sizeof mn2, raw, sizeof raw)) {
+                        df_strip_ops(raw, ops2, sizeof ops2);
+                        if (df_contains_word(ops2, H)) { rem = 1; break; }
+                    }
+                }
+            }
+            if (!rem) {
+                for (x = 0; x < m; x++) {
+                    DfItem *it = &items[x];
+                    if (it->kind != 1) continue;
+                    if (strcmp(it->mn, "PUSH") == 0 || strcmp(it->mn, "POP") == 0) {
+                        int li = it->line;
+                        char *nl = df_filter_pushpop(NL.v[li], H);
+                        if (nl) { free(NL.v[li]); NL.v[li] = nl; }
+                    }
+                }
+            }
+        }
+        for (x = 0; x < nwebs; x++) free(webs[x].xs);
+        free(webs);
+        free(touched); free(assign_h); free(assign_l); free(assigned); free(ord);
+        df_an_free(&an);
+    }
+    df_funcs_free(&F);
+    df_rows_free(&R);
+    df_lines_free(L);
+    *L = NL;
+    return 1;
+}
+
+/* ---------------- stage T: strict two-address S-form folding --------------- */
+
+typedef struct {
+    char S[16];
+    char other[64];
+    int is_s;
+    char newmn[40];
+} DfCand;
+
+typedef struct {
+    int x;
+    DfMask dbit;
+    DfMask sbit;
+    char *newexpr;
+    int *web;
+    int nweb;
+    int has_web;
+} DfTAssign;
+
+static int df_parse_imm_twoaddr(const char *s, long long *out) {
+    if (!s || s[0] != '#') return 0;
+    return df_py_int0(s + 1, out);
+}
+
+static int df_cand_strict(const DfAn *an, int x, DfCand *out, int maxout) {
+    const DfItem *it = &an->items[x];
+    DfOps o;
+    const char *mn = it->mn, *base;
+    int is_s, n = 0;
+    static const char *const smn[] = {"ANDS","ORRS","EORS","BICS","ADDS","SUBS","LSLS","LSRS","ASRS","MULS",0};
+    if (it->size != 4) return 0;
+    df_split_ops(it->ops, &o);
+    if (o.n != 3) return 0;
+    if (!df_is_low(o.v[0])) return 0;
+    is_s = df_in_list_int(mn, smn);
+    if (is_s) {
+        char tmp[40];
+        size_t l = strlen(mn);
+        if (l >= sizeof tmp) return 0;
+        memcpy(tmp, mn, l);
+        tmp[l - 1] = 0;
+        base = tmp;
+    } else {
+        base = mn;
+        if (an->flive && an->flive[x]) return 0;
+    }
+    {
+        int is_base_a = strcmp(base, "AND") == 0 || strcmp(base, "ORR") == 0 ||
+                        strcmp(base, "EOR") == 0 || strcmp(base, "ADD") == 0;
+        int is_base_m = strcmp(base, "MUL") == 0;
+        const char *Aa = o.v[1], *B = o.v[2];
+        char newmn[40];
+        df_copy_n(newmn, sizeof newmn, mn);
+        if (!is_s) {
+            size_t l = strlen(newmn);
+            if (l + 1 < sizeof newmn) { newmn[l] = 'S'; newmn[l + 1] = 0; }
+        }
+        if (is_base_a || is_base_m) {
+            int okA = df_is_low(Aa), okB;
+            if (is_base_m) {
+                okB = df_is_low(B);
+            } else {
+                long long iv;
+                int ib_ok = df_parse_imm_twoaddr(B, &iv);
+                okB = df_is_low(B) || ((strcmp(base, "ADD") == 0) && ib_ok && iv >= 0 && iv <= 255);
+            }
+            if (okA && okB && n < maxout) {
+                memset(&out[n], 0, sizeof out[n]);
+                df_copy_n(out[n].S, sizeof out[n].S, Aa);
+                df_copy_n(out[n].other, sizeof out[n].other, B);
+                out[n].is_s = is_s;
+                df_copy_n(out[n].newmn, sizeof out[n].newmn, newmn);
+                n++;
+            }
+            if (df_is_low(B) && okA && n < maxout) {
+                memset(&out[n], 0, sizeof out[n]);
+                df_copy_n(out[n].S, sizeof out[n].S, B);
+                df_copy_n(out[n].other, sizeof out[n].other, Aa);
+                out[n].is_s = is_s;
+                df_copy_n(out[n].newmn, sizeof out[n].newmn, newmn);
+                n++;
+            }
+            return n;
+        }
+        if (strcmp(base, "BIC") == 0 || strcmp(base, "SUB") == 0 ||
+            strcmp(base, "LSL") == 0 || strcmp(base, "LSR") == 0 ||
+            strcmp(base, "ASR") == 0) {
+            int ok;
+            if (!df_is_low(Aa)) return 0;
+            if (strcmp(base, "SUB") == 0) {
+                long long iv;
+                int ib_ok = df_parse_imm_twoaddr(B, &iv);
+                ok = df_is_low(B) || (ib_ok && iv >= 0 && iv <= 255);
+            } else {
+                ok = df_is_low(B);
+            }
+            if (!ok) return 0;
+            if (n < maxout) {
+                memset(&out[n], 0, sizeof out[n]);
+                df_copy_n(out[n].S, sizeof out[n].S, Aa);
+                df_copy_n(out[n].other, sizeof out[n].other, B);
+                out[n].is_s = is_s;
+                df_copy_n(out[n].newmn, sizeof out[n].newmn, newmn);
+                n++;
+            }
+            return n;
+        }
+    }
+    return 0;
+}
+
+static int df_stage_t(DfLines *L, const int *rec) {
+    DfRows R;
+    DfFuncs F;
+    DfLines NL;
+    int fi;
+    if (!df_rows_annot2(L, rec, &R)) return 0;
+    if (!df_build_funcs(&R, &F)) { df_rows_free(&R); return 0; }
+    if (!df_lines_clone(&NL, L)) { df_funcs_free(&F); df_rows_free(&R); return 0; }
+    for (fi = 0; fi < F.nfn; fi++) {
+        DfItem *items = F.items + F.fstart[fi];
+        int m = F.fend[fi] - F.fstart[fi];
+        DfAn an;
+        unsigned char *claimed = 0;
+        DfTAssign *assigns = 0;
+        int nassign = 0, cassign = 0, x;
+        if (!df_analyse(items, m, &an)) continue;
+        df_flag_dead_set(&an);
+        claimed = (unsigned char *)calloc((size_t)m + 2, 1);
+        if (!claimed) { df_an_free(&an); continue; }
+        for (x = 0; x < m; x++) {
+            DfItem *it = &items[x];
+            DfCand cs[4];
+            int ncs, ci, done = 0;
+            DfMask dbit;
+            if (it->kind != 1 || claimed[x]) continue;
+            ncs = df_cand_strict(&an, x, cs, 4);
+            if (!ncs) continue;
+            {
+                DfOps o;
+                df_split_ops(it->ops, &o);
+                dbit = (DfMask)df_bit_of(o.n > 0 ? o.v[0] : "");
+            }
+            for (ci = 0; ci < ncs; ci++) {
+                if (strcmp(cs[ci].S, df_reg_name(0)) == 0 && 0) { }
+                {
+                    DfOps o;
+                    df_split_ops(it->ops, &o);
+                    if (o.n > 0 && strcmp(cs[ci].S, o.v[0]) == 0) {
+                        char *ne = (char *)malloc(strlen(cs[ci].newmn) + strlen(cs[ci].S) + strlen(cs[ci].other) + 8);
+                        if (ne) {
+                            sprintf(ne, "%s %s, %s", cs[ci].newmn, cs[ci].S, cs[ci].other);
+                            if (nassign >= cassign) {
+                                int nc = cassign ? cassign * 2 : 8;
+                                DfTAssign *na = (DfTAssign *)realloc(assigns, (size_t)nc * sizeof(DfTAssign));
+                                if (na) { assigns = na; cassign = nc; }
+                            }
+                            if (nassign < cassign) {
+                                memset(&assigns[nassign], 0, sizeof assigns[nassign]);
+                                assigns[nassign].x = x;
+                                assigns[nassign].dbit = dbit;
+                                assigns[nassign].sbit = (DfMask)df_bit_of(cs[ci].S);
+                                assigns[nassign].newexpr = ne;
+                                assigns[nassign].has_web = 0;
+                                nassign++;
+                            } else free(ne);
+                        }
+                        claimed[x] = 1;
+                        done = 1;
+                        break;
+                    }
+                }
+            }
+            if (done) continue;
+            for (ci = 0; ci < ncs; ci++) {
+                DfMask sbit = (DfMask)df_bit_of(cs[ci].S);
+                DfDsu dsu;
+                int *web, nweb, i, ok = 1;
+                if (an.pout[x] & sbit) continue;
+                df_dsu_build(&dsu, &an, dbit);
+                web = df_web_of(&an, &dsu, x, &nweb);
+                df_dsu_free(&dsu);
+                if (!web || nweb == 0) { free(web); continue; }
+                if (!df_int_in(web, nweb, x)) { free(web); continue; }
+                for (i = 0; i < nweb; i++)
+                    if (claimed[web[i]]) { ok = 0; break; }
+                if (ok && !df_web_check_ext(&an, dbit, web, nweb)) ok = 0;
+                if (ok) {
+                    for (i = 0; i < nweb; i++) {
+                        int y = web[i];
+                        if (y == x) continue;
+                        if ((an.pin[y] | an.pout[y] | an.dlist[y] | an.ulist[y]) & sbit) {
+                            ok = 0; break;
+                        }
+                    }
+                }
+                if (!ok) { free(web); continue; }
+                {
+                    char *ne = (char *)malloc(strlen(cs[ci].newmn) + strlen(cs[ci].S) + strlen(cs[ci].other) + 8);
+                    if (ne) {
+                        sprintf(ne, "%s %s, %s", cs[ci].newmn, cs[ci].S, cs[ci].other);
+                        if (nassign >= cassign) {
+                            int nc = cassign ? cassign * 2 : 8;
+                            DfTAssign *na = (DfTAssign *)realloc(assigns, (size_t)nc * sizeof(DfTAssign));
+                            if (na) { assigns = na; cassign = nc; }
+                        }
+                        if (nassign < cassign) {
+                            memset(&assigns[nassign], 0, sizeof assigns[nassign]);
+                            assigns[nassign].x = x;
+                            assigns[nassign].dbit = dbit;
+                            assigns[nassign].sbit = sbit;
+                            assigns[nassign].newexpr = ne;
+                            assigns[nassign].web = web;
+                            assigns[nassign].nweb = nweb;
+                            assigns[nassign].has_web = 1;
+                            nassign++;
+                            web = 0;
+                        } else free(ne);
+                    }
+                }
+                if (web) free(web);
+                for (i = 0; i < nweb; i++) claimed[web ? 0 : 0] = 0;
+                if (nassign > 0 && assigns[nassign - 1].x == x &&
+                    assigns[nassign - 1].has_web) {
+                    int ai;
+                    for (ai = 0; ai < assigns[nassign - 1].nweb; ai++)
+                        claimed[assigns[nassign - 1].web[ai]] = 1;
+                }
+                break;
+            }
+        }
+        {
+            int ai;
+            for (ai = 0; ai < nassign; ai++) {
+                DfTAssign *a = &assigns[ai];
+                int li = items[a->x].line;
+                char *nl = df_leading_indent_plus(NL.v[li], a->newexpr, 0);
+                if (nl) { free(NL.v[li]); NL.v[li] = nl; }
+                if (a->has_web && a->dbit != a->sbit) {
+                    int i, db = -1, sb = -1, k;
+                    for (k = 0; k < 16; k++) {
+                        if (a->dbit & ((DfMask)1u << k)) db = k;
+                        if (a->sbit & ((DfMask)1u << k)) sb = k;
+                    }
+                    for (i = 0; i < a->nweb; i++) {
+                        int y = a->web[i];
+                        int li2;
+                        if (y == a->x) continue;
+                        li2 = items[y].line;
+                        {
+                            char *nl2 = df_replace_reg_in_line(NL.v[li2], df_reg_name(db), df_reg_name(sb));
+                            if (nl2) { free(NL.v[li2]); NL.v[li2] = nl2; }
+                        }
+                    }
+                }
+            }
+            for (ai = 0; ai < nassign; ai++) {
+                free(assigns[ai].newexpr);
+                free(assigns[ai].web);
+            }
+            free(assigns);
+        }
+        free(claimed);
+        df_an_free(&an);
+    }
+    df_funcs_free(&F);
+    df_rows_free(&R);
+    df_lines_free(L);
+    *L = NL;
+    return 1;
+}
+
+/* ---------------- stage F: MOVW small-imm and ADD address folding ---------- */
+
+typedef struct {
+    int line;
+    char *newt;
+} DfEdit;
+
+static int df_flags_dead_after(const DfAn *an, int pos) {
+    int bi = an->idx2blk[pos];
+    int off = an->blk_off[bi], len = an->blk_len[bi];
+    int k = an->pos_in_blk[pos], k2;
+    for (k2 = k + 1; k2 < len; k2++) {
+        int w = an->blk_items[off + k2];
+        const char *mn = an->items[w].mn;
+        if (df_is_flag_read_comb(mn)) return 0;
+        if (df_is_fullw(mn)) return 1;
+    }
+    {
+        const char *last = an->items[an->blk_items[off + len - 1]].mn;
+        if (strcmp(last, "B") == 0 || strcmp(last, "BL") == 0 ||
+            strcmp(last, "BX") == 0 || strcmp(last, "POP") == 0) return 1;
+    }
+    return 0;
+}
+
+static int df_parse_movw_fold(const char *mn, const char *ops,
+                              char *D, size_t dcap, long long *imm) {
+    const char *p = ops;
+    char buf[80];
+    size_t n;
+    if (strcmp(mn, "MOVW") != 0) return 0;
+    if (!(p && p[0] == 'r' && p[1] >= '0' && p[1] <= '7' && p[2] == ',')) return 0;
+    if (dcap > 2) { D[0] = p[0]; D[1] = p[1]; D[2] = 0; }
+    p += 3;
+    while (df_is_ws(*p)) p++;
+    if (*p != '#') return 0;
+    p++;
+    n = strlen(p);
+    if (n == 0 || n >= sizeof buf) return 0;
+    {
+        size_t i;
+        for (i = 0; i < n; i++) if (df_is_ws(p[i])) return 0;
+    }
+    memcpy(buf, p, n + 1);
+    return df_py_int0(buf, imm);
+}
+
+static int df_parse_add_fold(const char *mn, const char *ops,
+                             char *rT, size_t tcap, char *rB, size_t bcap,
+                             long long *imm) {
+    const char *p = ops;
+    char buf[80];
+    size_t n;
+    if (strcmp(mn, "ADD") != 0) return 0;
+    if (!(p && p[0] == 'r' && p[1] >= '0' && p[1] <= '7' && p[2] == ',')) return 0;
+    if (tcap > 2) { rT[0] = p[0]; rT[1] = p[1]; rT[2] = 0; }
+    p += 3;
+    while (df_is_ws(*p)) p++;
+    if (!(p[0] == 'r' && p[1] >= '0' && p[1] <= '7' && p[2] == ',')) return 0;
+    if (bcap > 2) { rB[0] = p[0]; rB[1] = p[1]; rB[2] = 0; }
+    p += 3;
+    while (df_is_ws(*p)) p++;
+    if (*p != '#') return 0;
+    p++;
+    n = strlen(p);
+    if (n == 0 || n >= sizeof buf) return 0;
+    {
+        size_t i;
+        for (i = 0; i < n; i++) if (df_is_ws(p[i])) return 0;
+    }
+    memcpy(buf, p, n + 1);
+    return df_py_int0(buf, imm);
+}
+
+static const char *df_mn_of(const DfItem *it) {
+    return it->kind == 0 ? it->lab : it->mn;
+}
+
+static int df_parse_mem_fold(const char *mn, const char *ops,
+                             char *mn2, size_t mn2cap,
+                             char *rd, size_t rdcap, char *rb, size_t rbcap,
+                             int *offout) {
+    const char *p = mn;
+    char suf[4];
+    int sl = 0;
+    suf[0] = 0;
+    if (strncmp(p, "LDR", 3) == 0) p += 3;
+    else if (strncmp(p, "STR", 3) == 0) p += 3;
+    else return 0;
+    if (p[0] == 'B') { suf[0] = 'B'; suf[1] = 0; p += 1; sl = 1; }
+    else if (p[0] == 'H') { suf[0] = 'H'; suf[1] = 0; p += 1; sl = 1; }
+    else if (p[0] == 'S' && p[1] == 'H') { suf[0] = 'S'; suf[1] = 'H'; suf[2] = 0; p += 2; sl = 2; }
+    else if (p[0] == 'S' && p[1] == 'B') { suf[0] = 'S'; suf[1] = 'B'; suf[2] = 0; p += 2; sl = 2; }
+    (void)sl;
+    if (p[0] == '.' && (p[1] == 'W' || p[1] == 'w')) p += 2;
+    if (*p != 0) return 0;
+    {
+        const char *q = ops;
+        const char *base = mn;
+        size_t bl = (size_t)(p - mn);
+        /* drop .W/.w from emitted base */
+        if (bl >= 2 && base[bl - 2] == '.' && (base[bl - 1] == 'W' || base[bl - 1] == 'w'))
+            bl -= 2;
+        if (bl > 3 && (base[3] == 'B' || base[3] == 'H' ||
+                       (base[3] == 'S' && (base[4] == 'H' || base[4] == 'B'))) && 0) { }
+        if (bl >= 32) return 0;
+        if (bl > 3) bl = 3 + (size_t)strlen(suf);
+        if (bl >= mn2cap) return 0;
+        memcpy(mn2, base, bl);
+        mn2[bl] = 0;
+        /* rd */
+        if (q[0] == 'r' && q[1] >= '0' && q[1] <= '9') {
+            const char *e = q + 1;
+            size_t n;
+            while (*e >= '0' && *e <= '9') e++;
+            n = (size_t)(e - q);
+            if (n >= rdcap) return 0;
+            memcpy(rd, q, n); rd[n] = 0;
+            q = e;
+        } else if (q[0] == 'l' && q[1] == 'r') {
+            if (rdcap < 3) return 0;
+            strcpy(rd, "lr"); q += 2;
+        } else return 0;
+        if (*q != ',') return 0;
+        q++;
+        while (df_is_ws(*q)) q++;
+        if (*q != '[') return 0;
+        q++;
+        if (q[0] == 'r' && q[1] >= '0' && q[1] <= '7') {
+            if (rbcap < 3) return 0;
+            rb[0] = q[0]; rb[1] = q[1]; rb[2] = 0;
+            q += 2;
+        } else return 0;
+        *offout = 0;
+        if (*q == ',') {
+            long long v = 0;
+            q++;
+            while (df_is_ws(*q)) q++;
+            if (*q != '#') return 0;
+            q++;
+            if (!(*q >= '0' && *q <= '9')) return 0;
+            while (*q >= '0' && *q <= '9') { v = v * 10 + (*q - '0'); q++; }
+            *offout = (int)v;
+        }
+        if (*q != ']') return 0;
+        q++;
+        if (*q != 0) return 0;
+    }
+    return 1;
+}
+
+static int df_target_in(char **t, int nt, const char *s) {
+    int i;
+    for (i = 0; i < nt; i++) if (strcmp(t[i], s) == 0) return 1;
+    return 0;
+}
+
+static int df_collect_targets(const char *s, char ***pt, int *pnt, int *pcap) {
+    const char *p = s;
+    while (*p) {
+        if (p[0] == '.' && p[1] == 'L' && p[2] &&
+            (df_wordch(p[2]) || p[2] == '.' || p[2] == '$')) {
+            const char *q = p + 2;
+            char buf[128];
+            size_t n;
+            while (*q && (df_wordch(*q) || *q == '.' || *q == '$')) q++;
+            n = (size_t)(q - p);
+            if (n >= sizeof buf) n = sizeof buf - 1;
+            memcpy(buf, p, n); buf[n] = 0;
+            if (!df_target_in(*pt, *pnt, buf)) {
+                if (*pnt >= *pcap) {
+                    int nc = *pcap ? *pcap * 2 : 16;
+                    char **nv = (char **)realloc(*pt, (size_t)nc * sizeof(char *));
+                    if (!nv) return 0;
+                    *pt = nv; *pcap = nc;
+                }
+                (*pt)[*pnt] = df_strdup(buf);
+                if (!(*pt)[*pnt]) return 0;
+                (*pnt)++;
+            }
+            p = q;
+            continue;
+        }
+        p++;
+    }
+    return 1;
+}
+
+static int df_next_ins(const DfItem *items, int n, int i,
+                       char **targets, int nt) {
+    int j = i + 1;
+    while (j < n && items[j].kind != 1) {
+        const char *lab = items[j].lab;
+        if (df_target_in(targets, nt, lab) && strcmp(lab, ".L") != 0) return -1;
+        j++;
+    }
+    return j < n ? j : -1;
+}
+
+static int df_edit_push(DfEdit **e, int *n, int *cap, int line, char *newt) {
+    if (*n >= *cap) {
+        int nc = *cap ? *cap * 2 : 16;
+        DfEdit *ne = (DfEdit *)realloc(*e, (size_t)nc * sizeof(DfEdit));
+        if (!ne) return 0;
+        *e = ne; *cap = nc;
+    }
+    (*e)[*n].line = line;
+    (*e)[*n].newt = newt;
+    (*n)++;
+    return 1;
+}
+
+static int df_stage_f(DfLines *L, const int *rec) {
+    DfRows R;
+    DfFuncs F;
+    DfEdit *edits = 0;
+    int nedits = 0, cedits = 0;
+    int fi;
+    if (!df_rows_annot2(L, rec, &R)) return 0;
+    if (!df_build_funcs(&R, &F)) { df_rows_free(&R); return 0; }
+    for (fi = 0; fi < F.nfn; fi++) {
+        DfItem *items = F.items + F.fstart[fi];
+        int m = F.fend[fi] - F.fstart[fi];
+        DfAn an;
+        char **targets = 0;
+        int nt = 0, tcap = 0, idx;
+        if (!df_analyse(items, m, &an)) continue;
+        for (idx = 0; idx < m; idx++) {
+            if (items[idx].kind != 1) continue;
+            if (!df_collect_targets(items[idx].ops, &targets, &nt, &tcap)) break;
+        }
+        for (idx = 0; idx < m; idx++) {
+            DfItem *it = &items[idx];
+            char rT[8], rB[8], D[8];
+            long long imm;
+            if (it->kind != 1) continue;
+            if (df_parse_movw_fold(it->mn, it->ops, D, sizeof D, &imm)) {
+                if (imm >= 0 && imm <= 255) {
+                    if (df_flags_dead_after(&an, idx)) {
+                        int prev = idx - 1;
+                        while (prev >= 0 && items[prev].kind != 1) prev--;
+                        if (prev < 0 || strncmp(items[prev].mn, "IT", 2) != 0) {
+                            char *ne = (char *)malloc(64);
+                            if (ne) {
+                                sprintf(ne, "MOVS %s, #%lld", D, imm);
+                                df_edit_push(&edits, &nedits, &cedits, it->line, ne);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if (df_parse_add_fold(it->mn, it->ops, rT, sizeof rT,
+                                  rB, sizeof rB, &imm)) {
+                if (strcmp(rT, rB) != 0 && imm > 0) {
+                    int nx = df_next_ins(items, m, idx, targets, nt);
+                    if (nx >= 0) {
+                        char mn2[32], rd[16], rb[8], rB2[8];
+                        int off = 0;
+                        if (df_parse_mem_fold(items[nx].mn, items[nx].ops,
+                                              mn2, sizeof mn2, rd, sizeof rd,
+                                              rb, sizeof rb, &off)) {
+                            int rTbit = df_bit_of(rT);
+                            if (strcmp(rb, rT) == 0 && strcmp(rd, rT) != 0 &&
+                                !(an.pout[nx] & (DfMask)rTbit)) {
+                                long long tot = imm + off;
+                                int okb = 0;
+                                (void)strcpy(rB2, rB);
+                                if (strcmp(mn2, "LDR") == 0 || strcmp(mn2, "STR") == 0)
+                                    okb = ((tot % 4) == 0 && tot <= 124);
+                                else if (strcmp(mn2, "LDRB") == 0 || strcmp(mn2, "STRB") == 0)
+                                    okb = (tot <= 31);
+                                else if (strcmp(mn2, "LDRH") == 0 || strcmp(mn2, "STRH") == 0)
+                                    okb = ((tot % 2) == 0 && tot <= 62);
+                                if (okb) {
+                                    char *ne = (char *)malloc(128);
+                                    if (ne) {
+                                        if (tot == 0)
+                                            sprintf(ne, "%s %s, [%s]", mn2, rd, rB2);
+                                        else
+                                            sprintf(ne, "%s %s, [%s, #%lld]", mn2, rd, rB2, tot);
+                                        df_edit_push(&edits, &nedits, &cedits, items[nx].line, ne);
+                                        df_edit_push(&edits, &nedits, &cedits, it->line, 0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        {
+            int i;
+            for (i = 0; i < nt; i++) free(targets[i]);
+            free(targets);
+        }
+        df_an_free(&an);
+    }
+    df_funcs_free(&F);
+    df_rows_free(&R);
+    if (nedits > 0) {
+        unsigned char *drops = (unsigned char *)calloc((size_t)L->n + 2, 1);
+        char **reps = (char **)calloc((size_t)L->n + 2, sizeof(char *));
+        if (drops && reps) {
+            int i;
+            for (i = 0; i < nedits; i++) {
+                int li = edits[i].line;
+                if (li < 0 || li >= L->n) { free(edits[i].newt); continue; }
+                if (!edits[i].newt) {
+                    drops[li] = 1;
+                } else {
+                    const char *orig = L->v[li];
+                    size_t k = 0;
+                    size_t el = strlen(edits[i].newt);
+                    while (orig[k] && df_is_ws(orig[k])) k++;
+                    {
+                        char *nv = (char *)malloc(k + el + 1);
+                        if (nv) {
+                            memset(nv, ' ', k);
+                            memcpy(nv + k, edits[i].newt, el + 1);
+                            free(reps[li]);
+                            reps[li] = nv;
+                        }
+                    }
+                    free(edits[i].newt);
+                }
+            }
+            {
+                DfLines NL;
+                int ok = 1;
+                int f_old_n = L->n;
+                memset(&NL, 0, sizeof NL);
+                for (i = 0; i < f_old_n && ok; i++) {
+                    char *s;
+                    if (drops[i]) continue;
+                    if (reps[i]) { s = reps[i]; reps[i] = 0; }
+                    else s = df_strdup(L->v[i]);
+                    if (!s || !df_lines_push(&NL, s)) { free(s); ok = 0; break; }
+                }
+                if (ok) {
+                    df_lines_free(L);
+                    *L = NL;
+                } else df_lines_free(&NL);
+                for (i = 0; i < f_old_n; i++) free(reps[i]);
+            }
+        }
+        free(drops);
+        free(reps);
+    }
+    free(edits);
+    return 1;
+}
+
+
+/* ---------------- stage P: TU-wide local constant pool ---------- */
+
+typedef struct {
+    int kind;           /* 0 lab, 1 ins */
+    char lab[128];
+    char mn[32];
+    char ops[512];
+    int size;
+    int addr;
+    int line;
+} DfARow;
+
+typedef struct {
+    DfARow *v;
+    int n, cap;
+} DfARows;
+
+static void df_arows_free(DfARows *R) {
+    free(R->v);
+    memset(R, 0, sizeof *R);
+}
+
+static int df_arows_push(DfARows *R, const DfARow *r) {
+    if (R->n >= R->cap) {
+        int nc = R->cap ? R->cap * 2 : 128;
+        DfARow *nv = (DfARow *)realloc(R->v, (size_t)nc * sizeof(DfARow));
+        if (!nv) return 0;
+        R->v = nv;
+        R->cap = nc;
+    }
+    R->v[R->n++] = *r;
+    return 1;
+}
+
+static int df_meta_skip_a3(const char *st) {
+    static const char *names[] = {
+        "cfi_startproc", "cfi_endproc", "syntax", "thumb", "text", "file",
+        "global", "weak", "size", "thumb_func", "section", "data", "bss",
+        "comm", "local", "hidden", "ident", "eabi_attribute", "option", 0
+    };
+    const char *p = st;
+    char id[32];
+    size_t n = 0;
+    int i;
+    while (df_is_ws(*p)) p++;
+    if (*p != '.') return 0;
+    p++;
+    while (df_wordch(*p)) {
+        if (n + 1 < sizeof id) id[n++] = *p;
+        p++;
+    }
+    id[n] = 0;
+    for (i = 0; names[i]; i++)
+        if (strcmp(id, names[i]) == 0) return 1;
+    return 0;
+}
+
+static int df_data_match(const char *st, char *name, size_t ncap,
+                         char *arg, size_t acap) {
+    const char *p = st;
+    size_t n = 0;
+    while (df_is_ws(*p)) p++;
+    if (*p != '.') return 0;
+    p++;
+    while (df_wordch(*p)) {
+        if (n + 1 < ncap) name[n++] = *p;
+        p++;
+    }
+    name[n] = 0;
+    if (n == 0) return 0;
+    if (!(strcmp(name, "word") == 0 || strcmp(name, "align") == 0 ||
+          strcmp(name, "byte") == 0 || strcmp(name, "short") == 0 ||
+          strcmp(name, "long") == 0 || strcmp(name, "p2align") == 0 ||
+          strncmp(name, "arkdata", 7) == 0)) return 0;
+    if (*p) {
+        size_t al, e;
+        if (!df_is_ws(*p)) return 0;
+        while (df_is_ws(*p)) p++;
+        al = strlen(p);
+        e = al;
+        while (e > 0 && df_is_ws(p[e - 1])) e--;
+        if (e >= acap) e = acap - 1;
+        memcpy(arg, p, e);
+        arg[e] = 0;
+    } else {
+        arg[0] = 0;
+    }
+    return 1;
+}
+
+static int df_align_up_p(int x, int a) {
+    if (a < 0) a = 1;
+    if (a <= 0) return x;
+    return (x + a - 1) / a * a;
+}
+
+static int df_rows_annot3(const DfLines *L, const int *rec, DfARows *R) {
+    int li, addr = 0;
+    memset(R, 0, sizeof *R);
+    for (li = 0; li < L->n; li++) {
+        const char *st = L->v[li];
+        char lab[128], name[32], arg[256];
+        DfARow r;
+        memset(&r, 0, sizeof r);
+        if (df_lbl_match(st, lab, sizeof lab)) {
+            r.kind = 0;
+            strcpy(r.lab, lab);
+            r.addr = addr;
+            r.line = li;
+            if (!df_arows_push(R, &r)) return 0;
+            continue;
+        }
+        if (strstr(st, ".type ") && strstr(st, "%function")) continue;
+        if (df_meta_skip_a3(st)) continue;
+        if (df_data_match(st, name, sizeof name, arg, sizeof arg)) {
+            if (strcmp(name, "word") == 0 || strcmp(name, "long") == 0) {
+                addr += 4;
+            } else if (strcmp(name, "short") == 0) {
+                addr += 2;
+            } else if (strcmp(name, "byte") == 0) {
+                int cnt = 1, k;
+                for (k = 0; arg[k]; k++) if (arg[k] == ',') cnt++;
+                addr += cnt;
+            } else if (strcmp(name, "align") == 0) {
+                long long v = 4;
+                int a = 4;
+                if (arg[0]) {
+                    if (df_py_int0(arg, &v)) a = (int)v;
+                    else a = 4;
+                }
+                if (!(a >= 2 && (a & (a - 1)) == 0)) a = 4;
+                addr = df_align_up_p(addr, a);
+            } else if (strcmp(name, "p2align") == 0) {
+                int p = 2;
+                if (arg[0]) {
+                    char tok[64];
+                    const char *c = strchr(arg, ',');
+                    size_t n = c ? (size_t)(c - arg) : strlen(arg);
+                    char *endp;
+                    long pv;
+                    while (n > 0 && df_is_ws(arg[n - 1])) n--;
+                    if (n >= sizeof tok) n = sizeof tok - 1;
+                    memcpy(tok, arg, n);
+                    tok[n] = 0;
+                    pv = strtol(tok, &endp, 10);
+                    if (endp != tok && *endp == 0) p = (int)pv;
+                }
+                if (p < 0) p = 0;
+                if (p > 20) p = 20;
+                addr = df_align_up_p(addr, 1 << p);
+            }
+            continue;
+        }
+        {
+            char mn[32], raw[512];
+            if (df_ins_match(st, mn, sizeof mn, raw, sizeof raw)) {
+                r.kind = 1;
+                r.line = li;
+                strcpy(r.mn, mn);
+                df_strip_ops(raw, r.ops, sizeof r.ops);
+                r.size = rec ? rec[li] : 0;
+                r.addr = addr;
+                if (!df_arows_push(R, &r)) return 0;
+                addr += r.size;
+            }
+        }
+    }
+    return 1;
+}
+
+typedef struct {
+    char name[64];
+    unsigned int val;
+} DfPoolEnt;
+
+typedef struct {
+    DfPoolEnt *v;
+    int n, cap;
+} DfPool;
+
+static void df_pool_free(DfPool *p) {
+    free(p->v);
+    memset(p, 0, sizeof *p);
+}
+
+static int df_pool_add(DfPool *p, const char *name, unsigned int val) {
+    int i;
+    for (i = 0; i < p->n; i++) {
+        if (strcmp(p->v[i].name, name) == 0) { p->v[i].val = val; return 1; }
+    }
+    if (p->n >= p->cap) {
+        int nc = p->cap ? p->cap * 2 : 16;
+        DfPoolEnt *nv = (DfPoolEnt *)realloc(p->v, (size_t)nc * sizeof(DfPoolEnt));
+        if (!nv) return 0;
+        p->v = nv;
+        p->cap = nc;
+    }
+    memset(&p->v[p->n], 0, sizeof p->v[p->n]);
+    df_copy_n(p->v[p->n].name, sizeof p->v[p->n].name, name);
+    p->v[p->n].val = val;
+    p->n++;
+    return 1;
+}
+
+static int df_pool_find(const DfPool *p, const char *name, unsigned int *val) {
+    int i;
+    for (i = 0; i < p->n; i++) {
+        if (strcmp(p->v[i].name, name) == 0) { *val = p->v[i].val; return 1; }
+    }
+    return 0;
+}
+
+static int df_lit_label_line(const char *line, char *out, size_t cap) {
+    const char *p = line;
+    size_t n = 0;
+    while (df_is_ws(*p)) p++;
+    if (strncmp(p, ".Llit", 5) != 0) return 0;
+    p += 5;
+    memcpy(out, ".Llit", 5);
+    n = 5;
+    while (df_wordch(*p)) {
+        if (n + 1 < cap) out[n++] = *p;
+        p++;
+    }
+    out[n] = 0;
+    if (*p != ':') return 0;
+    p++;
+    while (df_is_ws(*p)) p++;
+    return *p == 0;
+}
+
+static int df_lit_word_line(const char *line, char *tok, size_t tcap) {
+    const char *p = line;
+    size_t n = 0;
+    while (df_is_ws(*p)) p++;
+    if (strncmp(p, ".word", 5) != 0) return 0;
+    p += 5;
+    if (!df_is_ws(*p)) return 0;
+    while (df_is_ws(*p)) p++;
+    while (*p && !df_is_ws(*p)) {
+        if (n + 1 < tcap) tok[n++] = *p;
+        p++;
+    }
+    tok[n] = 0;
+    while (df_is_ws(*p)) p++;
+    if (*p != 0 || n == 0) return 0;
+    return 1;
+}
+
+static int df_starts_arkdata(const char *line) {
+    const char *p = line;
+    while (df_is_ws(*p)) p++;
+    return strncmp(p, ".arkdata", 8) == 0;
+}
+
+static int df_pool_scan(const DfLines *L, DfPool *pool) {
+    int li;
+    memset(pool, 0, sizeof *pool);
+    for (li = 0; li < L->n; li++) {
+        char lbl[64], tok[128];
+        long long v;
+        if (!df_lit_label_line(L->v[li], lbl, sizeof lbl)) continue;
+        if (li + 1 >= L->n) continue;
+        if (!df_lit_word_line(L->v[li + 1], tok, sizeof tok)) continue;
+        if (li > 0 && df_starts_arkdata(L->v[li - 1])) continue;
+        if (!df_py_int0(tok, &v)) continue;
+        if (!df_pool_add(pool, lbl, (unsigned int)((unsigned long long)v & 0xffffffffu)))
+            return 0;
+    }
+    return 1;
+}
+
+typedef struct {
+    int ri;
+    int addr;
+    int size;
+    int line;
+} DfAnchor;
+
+typedef struct {
+    int ri;
+    int addr;
+    int size;
+    int line;
+    unsigned int val;
+    char reg[8];
+} DfSite;
+
+static int df_it_count(const char *mn) {
+    size_t n = strlen(mn), i;
+    if (n < 2 || mn[0] != 'I' || mn[1] != 'T') return 0;
+    for (i = 2; i < n; i++)
+        if (mn[i] != 'E' && mn[i] != 'T') return 0;
+    return (n > 2) ? (int)(n - 2) : 1;
+}
+
+static int df_is_terminal_p(const char *mn, const char *ops) {
+    if (strcmp(mn, "B") == 0) return 1;
+    if (strcmp(mn, "BX") == 0) return 1;
+    if (strcmp(mn, "POP") == 0 && df_contains_word(ops, "pc")) return 1;
+    return 0;
+}
+
+static int df_find_site_label(const char *ops, char *lbl, size_t cap) {
+    const char *p = ops;
+    while (*p) {
+        if (*p == '.' && strncmp(p + 1, "Llit", 4) == 0) {
+            const char *q = p + 1;
+            size_t n = 0;
+            if (n + 1 < cap) lbl[n++] = '.';
+            while (df_wordch(*q)) {
+                if (n + 1 < cap) lbl[n++] = *q;
+                q++;
+            }
+            lbl[n] = 0;
+            return 1;
+        }
+        p++;
+    }
+    return 0;
+}
+
+static int df_collect_sites(const DfARows *R, const DfPool *pool,
+                            DfSite **outs, int *ns, int *cs,
+                            DfAnchor **outa, int *na, int *ca) {
+    int ri, in_fn = 0, it = 0;
+    for (ri = 0; ri < R->n; ri++) {
+        const DfARow *r = &R->v[ri];
+        if (r->kind == 0) {
+            if (r->lab[0] != '.') { in_fn = 1; it = 0; }
+            continue;
+        }
+        if (!in_fn) continue;
+        {
+            int itn = df_it_count(r->mn);
+            int in_it;
+            if (itn > 0) { it = itn; continue; }
+            in_it = it > 0;
+            if (in_it) it--;
+            if (!in_it && df_is_terminal_p(r->mn, r->ops)) {
+                if (*na >= *ca) {
+                    int nc = *ca ? *ca * 2 : 16;
+                    DfAnchor *nv = (DfAnchor *)realloc(*outa, (size_t)nc * sizeof(DfAnchor));
+                    if (!nv) return 0;
+                    *outa = nv;
+                    *ca = nc;
+                }
+                (*outa)[*na].ri = ri;
+                (*outa)[*na].addr = r->addr;
+                (*outa)[*na].size = r->size;
+                (*outa)[*na].line = r->line;
+                (*na)++;
+            }
+            if (r->size != 4) continue;
+            {
+                DfOps o;
+                int have = 0;
+                unsigned int val = 0;
+                df_split_ops(r->ops, &o);
+                if (o.n != 2 || !df_is_low(o.v[0])) continue;
+                if (strcmp(r->mn, "MOVW") == 0) {
+                    if (df_parse_imm_lp(o.v[1], &val) && val <= 0xffffu) have = 1;
+                } else if (strcmp(r->mn, "MOV") == 0) {
+                    if (o.v[1][0] == '#' && df_parse_imm_lp(o.v[1], &val)) have = 1;
+                } else if (strcmp(r->mn, "LDR") == 0) {
+                    char lbl[64];
+                    if (df_find_site_label(o.v[1], lbl, sizeof lbl)) {
+                        unsigned int pv;
+                        if (df_pool_find(pool, lbl, &pv)) { val = pv; have = 1; }
+                    }
+                }
+                if (have) {
+                    DfSite *s;
+                    if (*ns >= *cs) {
+                        int nc = *cs ? *cs * 2 : 32;
+                        DfSite *nv = (DfSite *)realloc(*outs, (size_t)nc * sizeof(DfSite));
+                        if (!nv) return 0;
+                        *outs = nv;
+                        *cs = nc;
+                    }
+                    s = &(*outs)[*ns];
+                    s->ri = ri;
+                    s->addr = r->addr;
+                    s->size = r->size;
+                    s->line = r->line;
+                    s->val = val;
+                    df_copy_n(s->reg, sizeof s->reg, o.v[0]);
+                    (*ns)++;
+                }
+            }
+        }
+    }
+    return 1;
+}
+
+typedef struct {
+    int ari;
+    int vi;
+    int *sites;
+    int n;
+} DfCov;
+
+typedef struct {
+    int pad;
+    unsigned int *vals;
+    int *waddr;
+    int *lbl;
+    int n;
+} DfAncIns;
+
+static int df_layout_p(const DfARows *R, int Ln, const int *site_by_line,
+                       const unsigned char *covered, int nanchors,
+                       const int *anc_of_row, const unsigned char *chosen_mask,
+                       int nvals, const unsigned int *vals, int *new_addr,
+                       DfAncIns *ins, int *out_label_id) {
+    int ri, ai, delta = 0, label_id = 0;
+    for (ai = 0; ai < nanchors; ai++) {
+        free(ins[ai].vals);
+        free(ins[ai].waddr);
+        free(ins[ai].lbl);
+        ins[ai].vals = 0;
+        ins[ai].waddr = 0;
+        ins[ai].lbl = 0;
+        ins[ai].n = 0;
+        ins[ai].pad = 0;
+    }
+    for (ri = 0; ri < R->n; ri++) {
+        const DfARow *r = &R->v[ri];
+        int a, sz, cover = 0, sid;
+        if (r->kind != 1) continue;
+        a = r->addr + delta;
+        if (r->line >= 0 && r->line < Ln) new_addr[r->line] = a;
+        sid = (r->line >= 0 && r->line < Ln) ? site_by_line[r->line] : -1;
+        if (sid >= 0 && covered[sid]) cover = 1;
+        sz = cover ? 2 : r->size;
+        delta += sz - r->size;
+        ai = anc_of_row[ri];
+        if (ai >= 0) {
+            int cnt = 0, vi, j = 0;
+            for (vi = 0; vi < nvals; vi++)
+                if (chosen_mask[ai * nvals + vi]) cnt++;
+            if (cnt > 0) {
+                int end = a + sz;
+                int pad = (4 - (end % 4)) % 4;
+                int pa = end + pad;
+                ins[ai].n = cnt;
+                ins[ai].pad = pad;
+                ins[ai].vals = (unsigned int *)malloc((size_t)cnt * sizeof(unsigned int));
+                ins[ai].waddr = (int *)malloc((size_t)cnt * sizeof(int));
+                ins[ai].lbl = (int *)malloc((size_t)cnt * sizeof(int));
+                if (!ins[ai].vals || !ins[ai].waddr || !ins[ai].lbl) return 0;
+                for (vi = 0; vi < nvals; vi++) {
+                    if (!chosen_mask[ai * nvals + vi]) continue;
+                    ins[ai].vals[j] = vals[vi];
+                    ins[ai].waddr[j] = pa + 4 * j;
+                    ins[ai].lbl[j] = label_id++;
+                    j++;
+                }
+                delta += pad + 4 * cnt;
+            }
+        }
+    }
+    *out_label_id = label_id;
+    return 1;
+}
+
+static void df_greedy_p(const DfCov *cov, int ncov, int nanchors, int nvals,
+                        const int *padcost, int nsites,
+                        unsigned char *covered, unsigned char *chosen_mask,
+                        int *order, int *nord) {
+    memset(covered, 0, (size_t)nsites);
+    memset(chosen_mask, 0, (size_t)nanchors * (size_t)(nvals ? nvals : 1));
+    *nord = 0;
+    for (;;) {
+        int best_ci = -1, best_gain = 0, ci;
+        for (ci = 0; ci < ncov; ci++) {
+            int newer = 0, k, in_ch = 0, g;
+            for (k = 0; k < cov[ci].n; k++)
+                if (!covered[cov[ci].sites[k]]) newer++;
+            if (!newer) continue;
+            for (k = 0; k < *nord; k++)
+                if (order[k] == cov[ci].ari) { in_ch = 1; break; }
+            g = 2 * newer - 4 - (in_ch ? 0 : padcost[cov[ci].ari]);
+            if (g > best_gain) {
+                best_gain = g;
+                best_ci = ci;
+            }
+        }
+        if (best_ci < 0) break;
+        chosen_mask[cov[best_ci].ari * nvals + cov[best_ci].vi] = 1;
+        {
+            int k, found = 0;
+            for (k = 0; k < *nord; k++)
+                if (order[k] == cov[best_ci].ari) { found = 1; break; }
+            if (!found) order[(*nord)++] = cov[best_ci].ari;
+        }
+        {
+            int k;
+            for (k = 0; k < cov[best_ci].n; k++)
+                covered[cov[best_ci].sites[k]] = 1;
+        }
+    }
+}
+
+static int df_cmp_uint(const void *a, const void *b);
+
+static int df_stage_p(DfLines *L, const int *rec) {
+    DfARows R;
+    DfPool pool;
+    DfSite *sites = 0;
+    DfAnchor *anchors = 0;
+    int nsites = 0, csites = 0, nanchors = 0, canchors = 0;
+    unsigned int *vals = 0;
+    int nvals = 0;
+    DfCov *cov = 0;
+    int ncov = 0;
+    int *site_by_line = 0;
+    int *anc_of_row = 0;
+    int *padcost = 0, *npc = 0, *db = 0;
+    unsigned char *covered = 0, *chosen_mask = 0;
+    int *order = 0, *assigned_ari = 0, *assigned_vi = 0;
+    int *new_addr = 0;
+    DfAncIns *ins = 0;
+    char **repl = 0;
+    DfLines *insblk = 0;
+    int i, ok = 0, nord = 0, label_id = 0;
+    int old_n = L->n;
+    if (!df_rows_annot3(L, rec, &R)) return 1;
+    if (!df_pool_scan(L, &pool)) { df_arows_free(&R); return 1; }
+    if (!df_collect_sites(&R, &pool, &sites, &nsites, &csites,
+                          &anchors, &nanchors, &canchors)) goto done;
+    if (nsites == 0 || nanchors == 0) { ok = 1; goto done; }
+
+    vals = (unsigned int *)malloc((size_t)nsites * sizeof(unsigned int));
+    if (!vals) goto done;
+    for (i = 0; i < nsites; i++) vals[i] = sites[i].val;
+    qsort(vals, (size_t)nsites, sizeof(unsigned int), df_cmp_uint);
+    nvals = 0;
+    for (i = 0; i < nsites; i++) {
+        if (nvals == 0 || vals[i] != vals[nvals - 1]) vals[nvals++] = vals[i];
+    }
+
+    site_by_line = (int *)malloc((size_t)(old_n > 0 ? old_n : 1) * sizeof(int));
+    anc_of_row = (int *)malloc((size_t)(R.n > 0 ? R.n : 1) * sizeof(int));
+    if (!site_by_line || !anc_of_row) goto done;
+    for (i = 0; i < (old_n > 0 ? old_n : 1); i++) site_by_line[i] = -1;
+    for (i = 0; i < (R.n > 0 ? R.n : 1); i++) anc_of_row[i] = -1;
+    for (i = 0; i < nsites; i++) {
+        if (sites[i].line >= 0 && sites[i].line < old_n)
+            site_by_line[sites[i].line] = i;
+    }
+    for (i = 0; i < nanchors; i++) anc_of_row[anchors[i].ri] = i;
+
+    cov = (DfCov *)calloc((size_t)nanchors * (size_t)nvals, sizeof(DfCov));
+    if (!cov) goto done;
+    for (i = 0; i < nanchors; i++) {
+        int vi;
+        for (vi = 0; vi < nvals; vi++) {
+            int cnt = 0, si;
+            for (si = 0; si < nsites; si++) {
+                if (sites[si].val == vals[vi] &&
+                    anchors[i].addr > sites[si].addr &&
+                    anchors[i].addr - sites[si].addr <= 1012) cnt++;
+            }
+            if (cnt > 0) {
+                DfCov *c = &cov[ncov];
+                int k = 0;
+                c->ari = i;
+                c->vi = vi;
+                c->n = cnt;
+                c->sites = (int *)malloc((size_t)cnt * sizeof(int));
+                if (!c->sites) goto done;
+                for (si = 0; si < nsites; si++) {
+                    if (sites[si].val == vals[vi] &&
+                        anchors[i].addr > sites[si].addr &&
+                        anchors[i].addr - sites[si].addr <= 1012)
+                        c->sites[k++] = si;
+                }
+                ncov++;
+            }
+        }
+    }
+
+    padcost = (int *)malloc((size_t)nanchors * sizeof(int));
+    npc = (int *)malloc((size_t)nanchors * sizeof(int));
+    db = (int *)malloc((size_t)(R.n > 0 ? R.n : 1) * sizeof(int));
+    covered = (unsigned char *)malloc((size_t)nsites);
+    chosen_mask = (unsigned char *)malloc((size_t)nanchors * (size_t)nvals);
+    order = (int *)malloc((size_t)nanchors * sizeof(int));
+    assigned_ari = (int *)malloc((size_t)nsites * sizeof(int));
+    assigned_vi = (int *)malloc((size_t)nsites * sizeof(int));
+    new_addr = (int *)malloc((size_t)(old_n > 0 ? old_n : 1) * sizeof(int));
+    ins = (DfAncIns *)calloc((size_t)nanchors, sizeof(DfAncIns));
+    if (!padcost || !npc || !db || !covered || !chosen_mask || !order ||
+        !assigned_ari || !assigned_vi || !new_addr || !ins) goto done;
+    for (i = 0; i < nanchors; i++)
+        padcost[i] = (anchors[i].addr + anchors[i].size) % 4;
+
+    {
+    int it_i, ii;
+    for (it_i = 0; it_i < 6; it_i++) {
+        int ri, delta, same = 1;
+        df_greedy_p(cov, ncov, nanchors, nvals, padcost, nsites,
+                    covered, chosen_mask, order, &nord);
+        if (!df_layout_p(&R, old_n, site_by_line, covered, nanchors, anc_of_row,
+                         chosen_mask, nvals, vals, new_addr, ins, &label_id))
+            goto done;
+        delta = 0;
+        for (ri = 0; ri < R.n; ri++) {
+            const DfARow *r = &R.v[ri];
+            int li, sid, cover, sz, ai, cnt, vi;
+            if (r->kind != 1) continue;
+            db[ri] = delta;
+            li = r->line;
+            sid = (li >= 0 && li < old_n) ? site_by_line[li] : -1;
+            cover = (sid >= 0 && covered[sid]);
+            sz = cover ? 2 : r->size;
+            delta += sz - r->size;
+            ai = anc_of_row[ri];
+            if (ai >= 0) {
+                cnt = 0;
+                for (vi = 0; vi < nvals; vi++)
+                    if (chosen_mask[ai * nvals + vi]) cnt++;
+                if (cnt > 0) {
+                    int end = r->addr + db[ri] + sz;
+                    int pad = (4 - (end % 4)) % 4;
+                    delta += pad + 4 * cnt;
+                }
+            }
+        }
+        for (ii = 0; ii < nanchors; ii++) {
+            int ri2 = anchors[ii].ri;
+            npc[ii] = (anchors[ii].addr + anchors[ii].size + db[ri2]) % 4;
+        }
+        for (ii = 0; ii < nanchors; ii++) if (npc[ii] != padcost[ii]) same = 0;
+        if (same) break;
+        for (ii = 0; ii < nanchors; ii++) padcost[ii] = npc[ii];
+    }
+    }
+    if (!df_layout_p(&R, old_n, site_by_line, covered, nanchors, anc_of_row,
+                     chosen_mask, nvals, vals, new_addr, ins, &label_id))
+        goto done;
+
+    for (i = 0; i < nsites; i++) { assigned_ari[i] = -1; assigned_vi[i] = -1; }
+    {
+        int oi;
+        for (oi = 0; oi < nord; oi++) {
+            int ai = order[oi], vi, ci;
+            for (vi = 0; vi < nvals; vi++) {
+                const DfCov *c = 0;
+                int k;
+                if (!chosen_mask[ai * nvals + vi]) continue;
+                for (ci = 0; ci < ncov; ci++)
+                    if (cov[ci].ari == ai && cov[ci].vi == vi) { c = &cov[ci]; break; }
+                if (!c) continue;
+                for (k = 0; k < c->n; k++) {
+                    int si = c->sites[k];
+                    if (covered[si] && assigned_ari[si] < 0) {
+                        assigned_ari[si] = ai;
+                        assigned_vi[si] = vi;
+                    }
+                }
+            }
+        }
+    }
+
+    repl = (char **)calloc((size_t)(old_n > 0 ? old_n : 1), sizeof(char *));
+    if (!repl) goto done;
+    {
+        int bad = 0, si;
+        for (si = 0; si < nsites; si++) {
+            int ai, vi, li, a, base, imm, j, ent = -1;
+            char ind[128];
+            size_t indn = 0;
+            if (assigned_ari[si] < 0) continue;
+            ai = assigned_ari[si];
+            vi = assigned_vi[si];
+            li = sites[si].line;
+            if (li < 0 || li >= old_n) { bad++; continue; }
+            for (j = 0; j < ins[ai].n; j++)
+                if (ins[ai].vals[j] == vals[vi]) { ent = j; break; }
+            if (ent < 0) { bad++; continue; }
+            a = new_addr[li];
+            base = (a + 4) & ~3;
+            imm = ins[ai].waddr[ent] - base;
+            if (imm < 0 || imm > 1020 || (imm % 4) != 0) { bad++; continue; }
+            {
+                const char *ln = L->v[li];
+                while (ln[indn] && df_is_ws(ln[indn]) && indn + 1 < sizeof ind) {
+                    ind[indn] = ln[indn];
+                    indn++;
+                }
+                ind[indn] = 0;
+            }
+            repl[li] = (char *)malloc(indn + 80);
+            if (!repl[li]) { bad++; continue; }
+            sprintf(repl[li], "%sLDR %s, [pc, #%d]", ind, sites[si].reg, imm);
+        }
+        if (bad > 0) { ok = 1; goto done; }
+    }
+
+    insblk = (DfLines *)calloc((size_t)(old_n > 0 ? old_n : 1), sizeof(DfLines));
+    if (!insblk) goto done;
+    {
+        int ai;
+        for (ai = 0; ai < nanchors; ai++) {
+            int li = anchors[ai].line, j;
+            DfLines *B;
+            if (ins[ai].n <= 0) continue;
+            if (li < 0 || li >= old_n) continue;
+            B = &insblk[li];
+            if (ins[ai].pad == 2) {
+                if (!df_lines_push(B, df_strdup("    .byte 0, 0xbf"))) goto done;
+            } else if (ins[ai].pad != 0) {
+                char buf[64];
+                int p, pos = 0;
+                pos += sprintf(buf + pos, "    .byte 0");
+                for (p = 1; p < ins[ai].pad; p++)
+                    pos += sprintf(buf + pos, ", 0");
+                if (!df_lines_push(B, df_strdup(buf))) goto done;
+            }
+            for (j = 0; j < ins[ai].n; j++) {
+                char buf[96];
+                sprintf(buf, ".Llit_lp_%d:", ins[ai].lbl[j]);
+                if (!df_lines_push(B, df_strdup(buf))) goto done;
+                sprintf(buf, "    .word 0x%08x", ins[ai].vals[j]);
+                if (!df_lines_push(B, df_strdup(buf))) goto done;
+            }
+        }
+    }
+    {
+        DfLines NL;
+        int li;
+        memset(&NL, 0, sizeof NL);
+        for (li = 0; li < old_n; li++) {
+            const char *src = repl[li] ? repl[li] : L->v[li];
+            int k;
+            if (!df_lines_push(&NL, df_strdup(src))) { df_lines_free(&NL); goto done; }
+            for (k = 0; k < insblk[li].n; k++) {
+                if (!df_lines_push(&NL, df_strdup(insblk[li].v[k]))) {
+                    df_lines_free(&NL);
+                    goto done;
+                }
+            }
+        }
+        df_lines_free(L);
+        *L = NL;
+        ok = 1;
+    }
+
+done:
+    if (repl) {
+        for (i = 0; i < old_n; i++) free(repl[i]);
+        free(repl);
+    }
+    if (insblk) {
+        for (i = 0; i < old_n; i++) free(insblk[i].v);
+        free(insblk);
+    }
+    if (ins) {
+        for (i = 0; i < nanchors; i++) {
+            free(ins[i].vals);
+            free(ins[i].waddr);
+            free(ins[i].lbl);
+        }
+        free(ins);
+    }
+    free(new_addr);
+    free(assigned_ari);
+    free(assigned_vi);
+    free(order);
+    free(chosen_mask);
+    free(covered);
+    free(db);
+    free(npc);
+    free(padcost);
+    if (cov) {
+        for (i = 0; i < ncov; i++) free(cov[i].sites);
+        free(cov);
+    }
+    free(anc_of_row);
+    free(site_by_line);
+    free(vals);
+    free(sites);
+    free(anchors);
+    df_pool_free(&pool);
+    df_arows_free(&R);
+    return ok;
+}
+
+/* ---------------- TU text driver ---------------- */
+
+static int df_cmp_uint(const void *a, const void *b) {
+    unsigned int x = *(const unsigned int *)a;
+    unsigned int y = *(const unsigned int *)b;
+    return (x < y) ? -1 : (x > y) ? 1 : 0;
+}
+
+static int df_layout_text(const char *text, int *rec, int nrec) {
+#if ARKCC_FEATURE_OPT_BRANCH || ARKCC_FEATURE_OPT_LITNARROW || ARKCC_FEATURE_OPT_DEEPFOLD
+    ArmAsm a;
+    int planning = 0;
+    memset(&a, 0, sizeof a);
+    a.src = text;
+    a.literal_pool_start = -1;
+#if ARKCC_FEATURE_OPT_BRANCH
+    a.plan_branches = g_config.enable_opt_branch ? 1 : 0;
+    if (a.plan_branches) planning = 1;
+#endif
+#if ARKCC_FEATURE_OPT_LITNARROW
+    a.plan_litnarrow = g_config.enable_opt_litnarrow ? 1 : 0;
+    if (a.plan_litnarrow) planning = 1;
+#endif
+    if (rec && nrec > 0) memset(rec, 0, (size_t)nrec * sizeof(int));
+    g_df_p1rec = rec;
+    g_df_p1rec_n = rec ? nrec : 0;
+    pass1_a(&a);
+    if (planning) {
+        int round, changed = 1;
+        for (round = 0; round < 32 && changed; round++) {
+            changed = 0;
+#if ARKCC_FEATURE_OPT_BRANCH
+            if (a.plan_branches) changed += arm_decide_branches(&a);
+#endif
+#if ARKCC_FEATURE_OPT_LITNARROW
+            if (a.plan_litnarrow) changed += arm_decide_litnarrow(&a);
+#endif
+            if (changed) {
+                if (rec && nrec > 0) memset(rec, 0, (size_t)nrec * sizeof(int));
+                pass1_a(&a);
+            }
+        }
+    }
+    g_df_p1rec = 0;
+    g_df_p1rec_n = 0;
+    return a.pass1_size;
+#else
+    (void)text;
+    (void)rec;
+    (void)nrec;
+    return 0;
+#endif
+}
+
+static void ark_deepfold_text(AsmBuffer *b) {
+    DfLines L;
+    int *rec = 0;
+    int recn = 0;
+    int *recnew;
+    const char *src;
+    int srclen;
+    int stage;
+    if (!b || !b->buf || b->len <= 0) return;
+    src = b->buf;
+    srclen = b->len;
+    if (!df_lines_split(src, srclen, &L)) return;
+    for (stage = 0; stage < 4; stage++) {
+        int jlen = 0;
+        char *joined;
+        if (L.n > recn) {
+            recnew = (int *)realloc(rec, (size_t)L.n * sizeof(int));
+            if (!recnew) break;
+            rec = recnew;
+            recn = L.n;
+        }
+        joined = df_lines_join(&L, &jlen);
+        if (!joined) break;
+        df_layout_text(joined, rec, L.n);
+        free(joined);
+        switch (stage) {
+        case 0: df_stage_h(&L, rec); break;
+        case 1: df_stage_t(&L, rec); break;
+        case 2: df_stage_f(&L, rec); break;
+        default: df_stage_p(&L, rec); break;
+        }
+    }
+    free(rec);
+    {
+        int olen = 0;
+        char *out = df_lines_join(&L, &olen);
+        if (out) {
+            if (olen != b->len || memcmp(out, b->buf, (size_t)olen) != 0) {
+                asmbuf_reserve(b, olen);
+                memcpy(b->buf, out, (size_t)olen);
+                b->len = olen;
+                b->buf[olen] = 0;
+            }
+            free(out);
+        }
+    }
+    df_lines_free(&L);
+}
+#endif
 
 /* Reverse of the Thumb-2 ThumbExpandImm() function: split a 32-bit
  * constant into the (i, imm3, imm8) fields of a modified immediate.

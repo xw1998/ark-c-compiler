@@ -1307,6 +1307,18 @@
 #   define ARKCC_FEATURE_OPT_SLIMFOLD 1
 # endif
 #endif
+/* ARKCC_FEATURE_OPT_DEEPFOLD: -fopt-deepfold, S193 deep folding (high-register
+ * reaching-def web downgrade, PUSH/POP trimming, strict two-address S-form
+ * folding, MOVW small-constant and ADD address folding, TU-wide local
+ * constant pool).  Cropped in the STM32 profile like the other text-pass
+ * features. */
+#ifndef ARKCC_FEATURE_OPT_DEEPFOLD
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_SSA_EMIT
+#   define ARKCC_FEATURE_OPT_DEEPFOLD 0
+# else
+#   define ARKCC_FEATURE_OPT_DEEPFOLD 1
+# endif
+#endif
 /* ARKCC_FEATURE_OPT_POOLSHARE: -fopt-poolshare, S181 TU-wide literal pool
  * sharing.  One pass over the finished TU text merges every function's
  * literal pool into one shared pool at the end of the unit, one word per

@@ -245,8 +245,83 @@ In `src/backend/arm/backend_arm.c` add two blocks under
 
 ## 5. Measured results (filled in after implementation; section 2 criteria unchanged)
 
-(to be filled in after implementation)
+- 95 TU three arms (OFF arm = S192 ON: `LF.BASE_ARGS + latefold + widthfold +
+  bytefold + slimfold`):
+  - OFF = **5,861 instructions / 14,732 code bytes / 241,058 text bytes** (same
+    as the S192 pin).
+  - `-fno-opt-deepfold` is byte-identical to OFF (code and text, all 95 units):
+    OFF IS OFF.
+  - ON = **5,856 instructions / 14,512 code bytes / 241,721 text bytes**: net
+    saving **-220 B (-1.49%)**, instructions **-5** (all from F2 deleting
+    `ADD`; the other rules do not change the instruction count).
+  - **-220 B clears the frozen 200 B bar (20 B margin)**; but 14,512 / 13,920 =
+    **1.0425x**, still **592 B behind**, **armcc still not beaten**; per the
+    pre-registration it remains **opt-in, off by default, not in the recommended
+    list**.
+  - Per-unit code bytes (10 units drop, total -220 B, 0 growth, the other 85
+    units byte-identical): `hal` 576->568 (-8), `dma` 2,000->1,996 (-4),
+    `dma_ex` 2,488->2,392 (-96), `flash` 924->916 (-8), `flash_ex`
+    1,064->1,052 (-12), `gpio` 980->944 (-36), `rcc` 2,088->2,052 (-36),
+    `rcc_ex` 1,028->1,016 (-12), `ll_utils` 804->800 (-4), `system_stm32f4xx`
+    240->236 (-4). Every unit matches the section 3 pre-implementation
+    quantification (total -220 B).
+  - Text changes in 11 units (the 10 code-dropping units plus
+    `stm32f4xx_hal_exti.c` 8,694->8,692 bytes, where H1 alone renames
+    `ORR r12,r1,#1; BLX r12` to r4 with unchanged code bytes); the other 84
+    units are byte-identical in text and code; the function set is unchanged in
+    all 95 units; the only new labels are `.Llit_lp_*`; OFF pool words are a
+    subset of ON pool words.
+  - Line-by-line comparison against the pre-implementation offline golden model
+    (an independent simulation of the section 1 rules): **0 differences**
+    (ignoring `.file` lines).
+- Shape tally (per-hunk classification, 0 unclassified): H1=60, H2=22 (36
+  PUSH/POP list items deleted), T=9, Tweb=11, F1=9, F2=5, P=111 sites (19 anchor
+  blocks, 26 `.Llit_lp_*` labels/words, 3 `.byte 0, 0xbf` pads). Per-unit pins
+  live in `tests/run_deepfold_tests.py`.
+- Semantic fixtures (emit-and-run, comparing return value, 512-byte SRAM
+  snapshot and sp): all six positive fixtures H1/H2/T/F1/F2/P fire and return
+  the same answer in both arms; the seven negative fixtures (T source S live,
+  T used before CMP, F1 >255, F2 rT live, F2 combined offset >124, P single-use,
+  P unequal) are byte-identical in both arms and return the same answer.
 
 ## 6. Gate and regression (filled in after implementation)
 
-(to be filled in after implementation)
+- Gate: `tests/run_deepfold_tests.py ./arkcc.exe` passes every check (5 explicit
+  skips, all because natural C could not produce the corresponding decline
+  shape; recorded honestly in the test docstring). Assertions cover OFF IS OFF,
+  baseline and ON total pins, the -220 B / 200 B bar / 1.0425x ratio, per-unit
+  code and text pins, shape classification and pins, function/label sets,
+  `-S`/`-c` code-byte agreement, assembled positive/negative semantic fixtures,
+  and the cropped build (`-DARKCC_FEATURE_OPT_DEEPFOLD=0` refuses
+  `-fopt-deepfold` by name with `C3900U`, accepts `-fno-opt-deepfold`, and
+  writes the same text as the full build without the flag).
+- Assembler: `ark_asm_extra_name` now lets through the four core Thumb-1
+  two-address S-form mnemonics `LSLS/LSRS/ASRS/MULS` (previously rejected
+  because they were missing from the switch list); `SWITCH_CASES` in
+  `tests/asm_cases/run_asm_cmp.py` drops those 4 entries in sync (switch list
+  now 16 mnemonics, assembled on / rejected off); measured with
+  `run_asm_cmp.py --arkcc ./arkcc.exe --gnu-bin ...`: identical=12 differ=0.
+- Full `make test`: `MAKE_EXIT=0` (the new `test-deepfold` is wired into the
+  `test` list).
+- Structural differences from the section 4 plan (rule semantics match sections
+  1/2): the implementation is a whole-TU line array `ark_deepfold_text` called
+  once at the end of the `codegen_arm` text chain after
+  `ark_slimfold_pool_text`, running four stages in order `df_stage_h` (H1+H2),
+  `df_stage_t`, `df_stage_f` (F1+F2), `df_stage_p`; before and after each stage
+  the current text is re-laid out and re-measured with the assembler's own
+  `pass1_a` width recorder (`df_layout_text`), instead of the section 4 plan of
+  two entries `ark_deepfold_function` (function level) plus
+  `ark_deepfold_pool_text` (TU level); P runs up to 6 parity-aware greedy
+  rounds, anchors in text order and values ascending, and if the final layout
+  finds any out-of-range site imm or missing pool word (`bad>0`) it abandons
+  all P rewrites for that unit; the F/T rules follow the actual section 1
+  wording (T allows 0..255 immediates on ADD/SUB; candidate set and S choice as
+  in section 1).
+- Pre-existing defect (not introduced or changed by this batch): during
+  implementation `-fopt-reg16` was found to miscompile the loop-shaped candidate
+  H2 fixture (8 u32 values live across a loop): even with `-fopt-deepfold`
+  removed from the OFF arm, `LDR r2,[r2,#4]` reads an uninitialised register and
+  faults. The H2 positive fixture therefore uses a straight-line fixture
+  (PUSH/POP trimmed from `{r4..r10,lr}` to `{r4..r9,lr}`, code 156->152 B, same
+  return value). That pre-existing defect is left untouched and recorded for a
+  separate follow-up.

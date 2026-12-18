@@ -1060,6 +1060,34 @@ differ=0；全量 `make test` `MAKE_EXIT=0`（唯一既有 `selftest` FAIL 行�
 `docs/S192SLIMFOLD.md`。后续字节通道（未实现）：为 R3/R4/R2 拒绝站点补更精确的
 符号池/路径/活跃性模型；补齐无法自然触发的负例夹具；评估剩余高寄存器/冗长文本形态。
 
+### S193：深折叠——高寄存器 web 降级/PUSH·POP 裁剪/严格二地址 S 形态/MOVW 小常量与 ADD 地址折叠/跨函数局部常量池（`-fopt-deepfold`）——95 TU 代码字节 14,732 → 14,512 B（−220 B，−1.49%），指令 5,861 → 5,856，仍为 armcc 13,920 B 的 1.0425×（未超过；达 200 B 门槛，余量 20 B）
+
+S193 在 `src/backend/arm/backend_arm.c` 新增整 TU 文本层 pass `ark_deepfold_text`
+（`codegen_arm` 文本链末尾 `ark_slimfold_pool_text` 之后，`enable_opt_deepfold &&
+buf.len > 0`），按固定顺序四个 stage：`df_stage_h`（H1 高寄存器 reaching-def web
+降级 + H2 PUSH/POP 裁剪）、`df_stage_t`（严格二地址 S 形态）、`df_stage_f`（F1
+MOVW 小常量→MOVS + F2 ADD 地址折叠）、`df_stage_p`（TU 级局部常量池）；每 stage 前后
+用汇编器自身 `pass1_a` 宽度记录器重新排版测址（`df_layout_text`）。P 为最多 6 轮
+parity-aware 贪心（锚点文本顺序、值升序），最终布局任一站点 imm 越界/池词缺失则
+整体放弃 P 改写。新增 `ARKCC_FEATURE_OPT_DEEPFOLD`（STM32_MIN/!SSA_EMIT 裁剪 0）、
+`-fopt-deepfold`/`-fno-opt-deepfold`、裁剪 `C3900U`、`test-deepfold`；默认关。汇编器
+`ark_asm_extra_name` 放开 `LSLS/LSRS/ASRS/MULS` 四个核心 Thumb-1 二地址 S 形态助记符，
+`tests/asm_cases/run_asm_cmp.py` 的 `SWITCH_CASES` 同步移除这 4 项。
+
+95 TU 三臂（OFF 臂 = S192 ON：5,861 / 14,732 B / 241,058 文本）：`-fno-` 与 OFF
+逐字节同；ON **5,856 条 / 14,512 B / 241,721 文本（−220 B、−1.49%）**，指令 −5
+（全为 F2 删 `ADD`），10 单元代码下降（`hal` −8、`dma` −4、`dma_ex` −96、`flash`
+−8、`flash_ex` −12、`gpio` −36、`rcc` −36、`rcc_ex` −12、`ll_utils` −4、`system`
+−4），文本变化 11 单元（另加 `stm32f4xx_hal_exti.c` 仅 H1 改名 r12→r4，代码不变），
+其余 84 单元逐字节不变，0 增长、函数集合不变、标签只新增 `.Llit_lp_*`；形态 H1=60 /
+H2=22（36 项）/ T=9 / Tweb=11 / F1=9 / F2=5 / P=111（19 锚点、26 标签/池词、3 pad），
+与离线黄金模型 0 差异。`tests/run_deepfold_tests.py` 全部通过 +5 项显式 skip；
+`run_asm_cmp.py` identical=12 differ=0；全量 `make test` `MAKE_EXIT=0`。**−220 B 达
+200 B 门槛（余量 20 B）**，但 14,512 / 13,920 = **1.0425×**（+592 B），**仍未超过
+armcc**；按预注册仍 **opt-in、默认关、不进推荐配置**。见 `docs/S193DEEPFOLD.md`。
+实现期发现既有 `-fopt-reg16` 对循环型多活跃高寄存器形态错编（非本批引入，未修改），
+后续需单独立项定位。
+
 ## 5. 板端欠账（`docs/BOARD_VALIDATION.md` §8，仍然成立）
 
 | 欠账 | 现状 |

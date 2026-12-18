@@ -190,8 +190,58 @@ S192 `-fopt-slimfold` 之后，95 TU 代码字节为 **14,732 B**（5,861 指令
 
 ## 5. 实测结果（实现后回填，不改 §2 判据）
 
-（实现后回填）
+- 95 TU 三臂（OFF 臂 = S192 ON：`LF.BASE_ARGS + latefold + widthfold + bytefold +
+  slimfold`）：
+  - OFF = **5,861 指令 / 14,732 B 代码 / 241,058 B 文本**（与 S192 pin 相同）。
+  - `-fno-opt-deepfold` 与 OFF 逐字节相同（95 单元代码与文本均同），OFF IS OFF。
+  - ON = **5,856 指令 / 14,512 B 代码 / 241,721 B 文本**：净省 **−220 B（−1.49%）**，
+    指令 **−5**（全部来自 F2 删除 `ADD`，其余规则不改条数）。
+  - **−220 B 达到冻结的 200 B 门槛（余量 20 B）**；但 14,512 / 13,920 = **1.0425×**，
+    仍差 **592 B**，**仍未超过 armcc**；按预注册仍 **opt-in、默认关、不进推荐配置**。
+  - 逐单元代码字节（10 单元下降，合计 −220 B，0 增长，其余 85 单元逐字节不变）：
+    `hal` 576→568（−8）、`dma` 2,000→1,996（−4）、`dma_ex` 2,488→2,392（−96）、
+    `flash` 924→916（−8）、`flash_ex` 1,064→1,052（−12）、`gpio` 980→944（−36）、
+    `rcc` 2,088→2,052（−36）、`rcc_ex` 1,028→1,016（−12）、`ll_utils` 804→800（−4）、
+    `system_stm32f4xx` 240→236（−4）。与 §3 实现前量化逐项一致（合计 −220 B）。
+  - 文本变化 11 单元（10 个降代码单元 + `stm32f4xx_hal_exti.c` 8,694→8,692 字节，仅
+    H1 把 `ORR r12,r1,#1; BLX r12` 改名为 r4，代码字节不变）；其余 84 单元文本与
+    代码逐字节相同；95 单元函数集合不变，标签集合只新增 `.Llit_lp_*`，OFF 池词
+    是 ON 池词子集。
+  - 与实现前离线黄金模型（§1 规则的独立模拟输出）逐行对比 **0 差异**（忽略 `.file`
+    行）。
+- 形态计数（逐 hunk 分类，0 未分类）：H1=60、H2=22（共删 36 个 PUSH/POP 列表项）、
+  T=9、Tweb=11、F1=9、F2=5、P=111 站点（19 锚点块、26 个 `.Llit_lp_*` 标签/池词、
+  3 个 `.byte 0, 0xbf` pad）。逐单元 pin 见 `tests/run_deepfold_tests.py`。
+- 语义夹具（emit-and-run，比较返回值、512 B SRAM 快照与 sp）：H1/H2/T/F1/F2/P 六个
+  正例全部命中且 OFF/ON 答案一致；T（源 S 仍活跃）、T（CMP 前使用）、F1（>255）、
+  F2（rT 仍活跃）、F2（合并偏移 >124）、P（单次使用）、P（不等值）七个负例在两个臂
+  逐字节相同且答案一致。
 
 ## 6. 门禁与回归（实现后回填）
 
-（实现后回填）
+- 门禁：`tests/run_deepfold_tests.py ./arkcc.exe` 全部检查通过（5 项显式 skip，均因
+  自然 C 无法构造对应拒绝形态，测试 docstring 如实记录）；断言覆盖 OFF IS OFF、
+  基线与 ON 总量 pin、−220 B/200 B 门槛/1.0425× 比值、逐单元代码与文本 pin、
+  形态分类与 pin、函数/标签集合、`-S`/`-c` 代码字节一致、汇编后语义夹具正负例、
+  裁剪构建（`-DARKCC_FEATURE_OPT_DEEPFOLD=0` 按名拒绝 `C3900U`、接受
+  `-fno-opt-deepfold`、不带旗标文本与全量构建一致）。
+- 汇编器：`ark_asm_extra_name` 放开 `LSLS/LSRS/ASRS/MULS` 四个核心 Thumb-1 二地址
+  S 形态助记符（此前仅在 `-fopt-branch` 开关列表缺项被拒）；`tests/asm_cases/
+  run_asm_cmp.py` 的 `SWITCH_CASES` 同步移除这 4 项（switch 列表 16 助记符，on
+  汇编/off 拒绝）；实测 `run_asm_cmp.py --arkcc ./arkcc.exe --gnu-bin ...`：
+  identical=12 differ=0。
+- 全量 `make test`：`MAKE_EXIT=0`（新增 `test-deepfold` 已并入 `test` 列表）。
+- 实现与 §4 方案的结构差异（规则语义与 §1/§2 一致）：实际实现为整 TU 行数组
+  `ark_deepfold_text`（`codegen_arm` 文本链末尾 `ark_slimfold_pool_text` 之后单点
+  调用），内部按 4 个 stage 顺序调用 `df_stage_h`（H1+H2）、`df_stage_t`、
+  `df_stage_f`（F1+F2）、`df_stage_p`；每个 stage 前后用汇编器自身 `pass1_a`
+  宽度记录器对当前文本重新排版测址（`df_layout_text`），而不是 §4 写的函数级
+  `ark_deepfold_function` + TU 级 `ark_deepfold_pool_text` 两个入口；P 为最多 6 轮
+  parity-aware 贪心，锚点按文本顺序、值升序，最终布局若任一站点 imm 越界或池词
+  缺失（`bad>0`）则整体放弃本次 P 改写；F/T 规则按 §1 实际口径实现（T 的
+  ADD/SUB 允许 0..255 立即数，候选集合与 S 选取同 §1）。
+- 既有缺陷（非本批引入，未修改）：实现期发现 `-fopt-reg16` 在候选循环型 H2 夹具
+  （8 个跨循环活跃 u32）上错编（OFF 臂去掉 `-fopt-deepfold` 同样触发，
+  `LDR r2,[r2,#4]` 使用未初始化寄存器并 fault），故 H2 正例改用直线型夹具
+  （PUSH/POP 由 `{r4..r10,lr}` 裁到 `{r4..r9,lr}`，代码 156→152 B，返回值一致）；
+  该既有缺陷未在本批修改，留待后续单独立项定位。

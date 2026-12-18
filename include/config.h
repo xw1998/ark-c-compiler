@@ -66,6 +66,7 @@ typedef struct {
     int enable_opt_widthfold;       /* -fopt-widthfold: 宽度折叠（UBFX/BIC/二地址S形态/双分支反转/死栈读/迟到MOVW·CBZ/隐式S/空分支）（S190） */
     int enable_opt_bytefold;        /* -fopt-bytefold: 字节折叠（ITE布尔赋值/AND255→UXTB/死MUL/MOV拷贝消除/逻辑S形态重命名）（S191） */
     int enable_opt_slimfold;        /* -fopt-slimfold: 瘦身折叠（自拷贝删除/CMP#0→CBZ/零池消除/高寄存器改名/PUSH-POP裁剪/死栈帧删除）（S192） */
+    int enable_opt_deepfold;        /* -fopt-deepfold: 深折叠（高寄存web降级/PUSH-POP裁剪/严格二地址S形态/MOVW小常量与ADD地址折叠/跨函数局部常量池）（S193） */
     int enable_opt_spill;           /* -fopt-spill: 删跨块的栈往返（各臂 PUSH、汇合点 POP 的同一寄存器） */
     int enable_opt_ldhoist;         /* -fopt-ldhoist: 同一地址的重复装载提升到专用寄存器（S12-1） */
     int enable_opt_stackframe;      /* -fopt-stackframe: 删帧基址 MOV r6,sp/MOV sp,r6，改走 sp（S13） */
