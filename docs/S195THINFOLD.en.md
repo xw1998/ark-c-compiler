@@ -338,8 +338,96 @@ Add a `#if ARKCC_FEATURE_OPT_THINFOLD` section in
 
 ## 5. Measured results (filled in after implementation; section 2 criteria unchanged)
 
-(to be filled in after implementation)
+- Implementation and wiring: `src/backend/arm/backend_arm.c` adds
+  `ark_thinfold_text` and the 14 rules (per-function fixed point, order as in
+  section 1), invoked once after `ark_dupfold_text` only when
+  `g_config.enable_opt_thinfold` is on; `ARKCC_FEATURE_OPT_THINFOLD` defaults
+  to 0, `-fopt-thinfold` enables it and `-fno-opt-thinfold` disables it.
+  Implementation-time fixes: `TfItem` gained the `pin` field; six compiler
+  warnings were removed with bounded format precision / `strlen+memcpy`; the
+  new S195 code region has 0 warnings under GCC `-Wall -Wextra`. The C
+  implementation and the Python prototype are byte-for-byte identical across
+  all 95 TU `-S` texts (`ndiff 0`), with 222 total rule hits.
+- Three-arm measurement (95 TU, S194 ON full flag chain):
+
+  | Arm | Instructions | Code bytes | Text chars |
+  |---|---:|---:|---:|
+  | OFF (no flag) | 5,762 | 14,268 | 239,803 |
+  | `-fno-opt-thinfold` | 5,762 | 14,268 | 239,803 |
+  | `-fopt-thinfold` | 5,613 | **13,912** | 236,712 |
+
+- OFF IS OFF: with no flag and with `-fno-opt-thinfold`, all 95 units are
+  byte-identical in `-c` code bytes and `-S` text (0 differences). 0 compile
+  errors; 0 units grow in code bytes; 0 units grow in instruction count;
+  instructions 5,762 -> 5,613 (-149).
+- Bar and position: saves **356 B (-2.495%) >= the 200 B bar** (156 B margin);
+  13,912 / 13,920 = **0.99943x**, **8 B below armcc's 13,920 B** (a very thin
+  margin, recorded honestly). The switch remains opt-in, off by default, and
+  existing test pins and the recommended configuration are unchanged.
+- Per-unit code bytes (OFF->ON; 13 units drop, 5 non-empty units unchanged, 0
+  grow): `stm32f4xx_hal.c` 568->556 (-12), `stm32f4xx_hal_cortex.c` 852->840
+  (-12), `stm32f4xx_hal_dma.c` 1,988->1,924 (-64),
+  `stm32f4xx_hal_dma_ex.c` 2,288->2,200 (-88), `stm32f4xx_hal_exti.c`
+  576->572 (-4), `stm32f4xx_hal_flash.c` 900->888 (-12),
+  `stm32f4xx_hal_flash_ex.c` 1,048->1,040 (-8), `stm32f4xx_hal_gpio.c`
+  940->900 (-40), `stm32f4xx_hal_pwr_ex.c` 352->340 (-12),
+  `stm32f4xx_hal_rcc.c` 1,992->1,940 (-52), `stm32f4xx_hal_rcc_ex.c` 996->968
+  (-28), `stm32f4xx_ll_utils.c` 796->780 (-16), `system_stm32f4xx.c` 236->228
+  (-8); `gpio.c` 80, `main.c` 184, `stm32f4xx_hal_msp.c` 36,
+  `stm32f4xx_hal_pwr.c` 416 and `stm32f4xx_it.c` 20 are unchanged.
+- 14 units change text (character counts, matching the existing measure):
+  `gpio.c` 1054->1039, `stm32f4xx_hal.c` 9894->9810,
+  `stm32f4xx_hal_cortex.c` 14371->14291, `stm32f4xx_hal_dma.c` 28632->28189,
+  `stm32f4xx_hal_dma_ex.c` 47757->47047, `stm32f4xx_hal_exti.c` 8650->8635,
+  `stm32f4xx_hal_flash.c` 13562->13433, `stm32f4xx_hal_flash_ex.c`
+  15040->15010, `stm32f4xx_hal_gpio.c` 10722->10518, `stm32f4xx_hal_pwr_ex.c`
+  7094->6847, `stm32f4xx_hal_rcc.c` 27095->26522, `stm32f4xx_hal_rcc_ex.c`
+  13299->12864, `stm32f4xx_ll_utils.c` 12763->12676, `system_stm32f4xx.c`
+  2788->2749; the other 81 units are byte-identical in text and code; all 95
+  units keep their function set and existing label set, with no added,
+  removed or renamed label.
+- Rule hits (C and prototype identical; total 222): deadblock 39, dead 32,
+  const0 3, constpair 1, pushpop 11, copyfold 8, addfold 12, movmerge 16,
+  cmp0fuse 9, itmovs 2, cseadj 3, bittest 3, thread 77, cmpcbz 6. Final text
+  line-shape tallies (rewrite pairs plus remaining deleted lines): thread 75,
+  destrewrite 16, memrewrite 25, sadd 8, cmpcbz 6, bittest 6, itmovs 2,
+  pushpop 1; deleted lines del:MOV 40, del:B 39, del:ADD 12, del:POP 11,
+  del:PUSH 10, del:CMP 9, del:LSL 7, del:AND 6, del:ORR 4, del:BEQ 3, del:BNE
+  3, del:MOVW 2, del:MOVT 1, del:BIC 1, del:UBFX 1 (2 of the 77 thread hits
+  later had their successor lines deleted by other rules, so they land in the
+  deleted-line tallies).
+- Crop condition recorded honestly: in `include/arkcc_config.h`,
+  `ARKCC_FEATURE_OPT_THINFOLD` is 0 when
+  `ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_SSA_EMIT || !ARKCC_FEATURE_OPT_DEEPFOLD`
+  (one extra `!ARKCC_FEATURE_OPT_DEEPFOLD` beyond the section 2 draft because
+  it reuses the S193 text-pass helpers).
+- Executable fixtures (unicorn; both arms return the same value, 512-byte SRAM
+  snapshot and sp, and ON code never grows): movmerge positive `uid()` deletes
+  the result `MOV r0, r1` (code 68->64 B); movmerge negative keeps its
+  function byte-identical; constpair positive reduces the duplicate
+  `MOVW/MOVT` pair in `__arkcc_init_globals` from 2 to 1 (code 108->100 B);
+  constpair negative keeps distinct constants byte-identical. Natural-C
+  fixtures for the other 12 rules did not trigger because of the earlier flag
+  chain / codegen shapes and are explicitly skipped by name per section 2.4;
+  the 95 TU corpus exercises all 14 rule hit classes and shapes.
 
 ## 6. Gate and regression (filled in after implementation)
 
-(to be filled in after implementation)
+- `tests/run_thinfold_tests.py` added, modeled on `run_dupfold_tests.py`: 95
+  TU three-arm compiles and OFF IS OFF, OFF/ON pins, 200 B bar and armcc
+  ratio, 13-unit per-unit code pins, 14-unit text chars and SHA256 pins, 81
+  units byte-identical, function set and instruction count not growing,
+  per-unit and total line-shape pins, 95-unit label sets unchanged, four
+  positive/negative fixtures executed under unicorn in both arms, 12 explicit
+  natural-C fixture skips, cropped-build `C3900U` and no-flag `-S`/`-c`
+  byte-identity.
+- Measured: `env -u PYTHONHOME -u PYTHONPATH <python> tests/run_thinfold_tests.py
+  ./arkcc.exe` passes every check (12 explicit skips, all natural-C fixture
+  coverage gaps with reasons recorded in section 5).
+- Cropped build `-DARKCC_FEATURE_OPT_THINFOLD=0`: `-fopt-thinfold` is refused by
+  name with `C3900U`; `-fno-opt-thinfold` is still accepted; no-flag `-S` and
+  `-c` outputs are byte-identical to the full build.
+- Full regression `make test`: `MAKE_EXIT=0`, every test script passed
+  (including the new `run_thinfold_tests.py`, 70 `all checks passed` lines in
+  the log), with no failure and no exception; `test-thinfold` is the last test
+  target and passed.

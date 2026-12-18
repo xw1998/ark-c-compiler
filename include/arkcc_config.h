@@ -1330,6 +1330,18 @@
 #   define ARKCC_FEATURE_OPT_DUPFOLD 1
 # endif
 #endif
+/* ARKCC_FEATURE_OPT_THINFOLD: -fopt-thinfold, S195 thin folding (14-rule
+ * conservative fixed-point text pass: dead blocks/dead writes/constant and
+ * address folding/compare-zero fusion/IT MOVS/CSE/bittest/branch threading/
+ * CBZ conversion).  Reuses the S193 text-pass helpers, so it is cropped
+ * together with S193 in the STM32 profile. */
+#ifndef ARKCC_FEATURE_OPT_THINFOLD
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_SSA_EMIT || !ARKCC_FEATURE_OPT_DEEPFOLD
+#   define ARKCC_FEATURE_OPT_THINFOLD 0
+# else
+#   define ARKCC_FEATURE_OPT_THINFOLD 1
+# endif
+#endif
 /* ARKCC_FEATURE_OPT_POOLSHARE: -fopt-poolshare, S181 TU-wide literal pool
  * sharing.  One pass over the finished TU text merges every function's
  * literal pool into one shared pool at the end of the unit, one word per

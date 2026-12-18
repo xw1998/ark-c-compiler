@@ -259,8 +259,74 @@ LE u32 `code_len`。
 
 ## 5. 实测结果（实现后回填，不改 §2 判据）
 
-（待实现后回填）
+- 实现与接线：`src/backend/arm/backend_arm.c` 新增 `ark_thinfold_text` 与 14 条规则
+  （函数内固定点、顺序同 §1），在 `ark_dupfold_text` 之后单点调用，仅在
+  `g_config.enable_opt_thinfold` 打开时执行；`ARKCC_FEATURE_OPT_THINFOLD` 默认 0，
+  `-fopt-thinfold` 打开、`-fno-opt-thinfold` 关闭。实现期修正：`TfItem` 补 `pin`
+  字段；6 处编译告警改为有界格式精度/`strlen+memcpy`；S195 新代码区 GCC
+  `-Wall -Wextra` 0 Warning。C 实现与 Python 原型在 95 TU 的 `-S` 文本逐单元逐字节
+  零差异（`ndiff 0`），规则命中总计 222。
+- 三臂实测（95 TU，S194 ON 完整旗标）：
+
+  | 臂 | 指令 | 代码字节 | 文本字符数 |
+  |---|---:|---:|---:|
+  | OFF（不加旗标） | 5,762 | 14,268 | 239,803 |
+  | `-fno-opt-thinfold` | 5,762 | 14,268 | 239,803 |
+  | `-fopt-thinfold` | 5,613 | **13,912** | 236,712 |
+
+- OFF IS OFF：不带旗标与 `-fno-opt-thinfold` 的 95 单元 `-c` 代码字节与 `-S` 文本
+  逐单元逐字节一致（差异 0）。0 编译错误；0 单元代码字节增长；0 单元指令数增长；
+  指令 5,762 → 5,613（−149）。
+- 门槛与定位：净省 **356 B（−2.495%）≥ 200 B 门槛**（余量 156 B）；
+  13,912 / 13,920 = **0.99943×**，**低于 armcc 13,920 B 8 B**（余量极小，如实记录）。
+  本批仍 opt-in、默认关，未改既有测试 pin 与推荐配置列表。
+- 逐单元代码字节（OFF→ON；13 单元下降、5 个非空单元不变、0 增长）：
+  `stm32f4xx_hal.c` 568→556（−12）、`stm32f4xx_hal_cortex.c` 852→840（−12）、
+  `stm32f4xx_hal_dma.c` 1,988→1,924（−64）、`stm32f4xx_hal_dma_ex.c` 2,288→2,200
+  （−88）、`stm32f4xx_hal_exti.c` 576→572（−4）、`stm32f4xx_hal_flash.c` 900→888
+  （−12）、`stm32f4xx_hal_flash_ex.c` 1,048→1,040（−8）、`stm32f4xx_hal_gpio.c`
+  940→900（−40）、`stm32f4xx_hal_pwr_ex.c` 352→340（−12）、`stm32f4xx_hal_rcc.c`
+  1,992→1,940（−52）、`stm32f4xx_hal_rcc_ex.c` 996→968（−28）、
+  `stm32f4xx_ll_utils.c` 796→780（−16）、`system_stm32f4xx.c` 236→228（−8）；
+  其余 `gpio.c` 80、`main.c` 184、`stm32f4xx_hal_msp.c` 36、`stm32f4xx_hal_pwr.c`
+  416、`stm32f4xx_it.c` 20 不变。
+- 文本变化 14 单元（字符数，同既有口径）：`gpio.c` 1054→1039、`stm32f4xx_hal.c`
+  9894→9810、`stm32f4xx_hal_cortex.c` 14371→14291、`stm32f4xx_hal_dma.c`
+  28632→28189、`stm32f4xx_hal_dma_ex.c` 47757→47047、`stm32f4xx_hal_exti.c`
+  8650→8635、`stm32f4xx_hal_flash.c` 13562→13433、`stm32f4xx_hal_flash_ex.c`
+  15040→15010、`stm32f4xx_hal_gpio.c` 10722→10518、`stm32f4xx_hal_pwr_ex.c`
+  7094→6847、`stm32f4xx_hal_rcc.c` 27095→26522、`stm32f4xx_hal_rcc_ex.c`
+  13299→12864、`stm32f4xx_ll_utils.c` 12763→12676、`system_stm32f4xx.c`
+  2788→2749；另外 81 单元文本与代码逐字节不变；95 单元函数集合、既有标签集合均不变，
+  无新增/删除/改名标签。
+- 规则命中（C 实现与原型一致；总计 222）：deadblock 39、dead 32、const0 3、
+  constpair 1、pushpop 11、copyfold 8、addfold 12、movmerge 16、cmp0fuse 9、
+  itmovs 2、cseadj 3、bittest 3、thread 77、cmpcbz 6。最终文本行形态统计（规则改写
+  配对 + 剩余删行）：thread 75、destrewrite 16、memrewrite 25、sadd 8、cmpcbz 6、
+  bittest 6、itmovs 2、pushpop 1；删行 del:MOV 40、del:B 39、del:ADD 12、del:POP 11、
+  del:PUSH 10、del:CMP 9、del:LSL 7、del:AND 6、del:ORR 4、del:BEQ 3、del:BNE 3、
+  del:MOVW 2、del:MOVT 1、del:BIC 1、del:UBFX 1（`thread` 命中 77 次中 2 次的
+  后继行后来被其他规则删除，故最终归入删行）。
+- 裁剪条件如实说明：`include/arkcc_config.h` 中 `ARKCC_FEATURE_OPT_THINFOLD` 在
+  `ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_SSA_EMIT || !ARKCC_FEATURE_OPT_DEEPFOLD`
+  时为 0（比 §2 起草时多一项 `!ARKCC_FEATURE_OPT_DEEPFOLD`，因为复用 S193 的文本层
+  辅助函数）。
+- 可执行夹具（unicorn，两臂返回值/512 字节 SRAM 快照/sp 一致且 ON 代码不增长）：
+  movmerge 正例 `uid()` 删除结果 `MOV r0, r1`（代码 68→64 B）；movmerge 负例函数
+  逐字节不变；constpair 正例 `__arkcc_init_globals` 的重复 `MOVW/MOVT` 对 2→1
+  （代码 108→100 B）；constpair 负例的不同常量保持逐字节不变。其余 12 条规则的自然 C
+  夹具因前置旗标链/代码生成形态未触发，按 §2.4 允许的惯例显式 skip 并如实记录；
+  95 TU 语料已覆盖全部 14 条规则的命中与形态。
 
 ## 6. 门禁与回归（实现后回填）
 
-（待实现后回填）
+- `tests/run_thinfold_tests.py` 已加入，仿 `run_dupfold_tests.py`：95 TU 三臂编译
+  与 OFF IS OFF、OFF/ON pin、200 B 门槛与 armcc 比值、13 单元代码逐单元 pin、14
+  单元文本字符数与 SHA256 pin、81 单元逐字节一致、函数集合与指令数不增长、行级形态
+  分类逐单元与总计 pin、95 单元标签集合不变、4 个正负夹具两臂 unicorn 执行、12 条
+  规则夹具显式 skip、裁剪构建 `C3900U` 与无旗标 `-S`/`-c` 逐字节一致。
+- 实测：`env -u PYTHONHOME -u PYTHONPATH <python> tests/run_thinfold_tests.py
+  ./arkcc.exe` 全部检查通过（12 项显式 skip，均为自然 C 夹具覆盖缺口，理由与 §5 一致）。
+- 裁剪构建 `-DARKCC_FEATURE_OPT_THINFOLD=0`：`-fopt-thinfold` 按名拒绝并报
+  `C3900U`；`-fno-opt-thinfold` 仍被接受；无旗标 `-S` 与 `-c` 产物与全量构建逐字节一致。
+- 全量回归 `make test`：`MAKE_EXIT=0`，全部测试脚本通过（含新增 `run_thinfold_tests.py`，日志 70 处 `all checks passed`），无失败、无异常，`test-thinfold` 位于最后一个测试目标并已通过。
