@@ -26519,7 +26519,7 @@ static void ark_boolbr_function(AsmBuffer *b, int from)
 }
 #endif /* ARKCC_FEATURE_OPT_BOOLBR */
 
-#if ARKCC_FEATURE_OPT_REG16 || ARKCC_FEATURE_OPT_REG16B || ARKCC_FEATURE_OPT_CMPHOIST || ARKCC_FEATURE_OPT_EPIMERGE || ARKCC_FEATURE_OPT_LATEFOLD || ARKCC_FEATURE_OPT_WIDTHFOLD || ARKCC_FEATURE_OPT_BYTEFOLD
+#if ARKCC_FEATURE_OPT_REG16 || ARKCC_FEATURE_OPT_REG16B || ARKCC_FEATURE_OPT_CMPHOIST || ARKCC_FEATURE_OPT_EPIMERGE || ARKCC_FEATURE_OPT_LATEFOLD || ARKCC_FEATURE_OPT_WIDTHFOLD || ARKCC_FEATURE_OPT_BYTEFOLD || ARKCC_FEATURE_OPT_SLIMFOLD
 /* ---------------------------------------------------------------------------
  * S185: 16-bit register forms and two-address logic rewrite (-fopt-reg16).
  *
@@ -27566,7 +27566,7 @@ static int rg_flags_dead_after(RFunc *f, int idx)
     return rc;
 }
 
-#endif /* ARKCC_FEATURE_OPT_REG16 || ARKCC_FEATURE_OPT_REG16B || ARKCC_FEATURE_OPT_CMPHOIST || ARKCC_FEATURE_OPT_EPIMERGE || ARKCC_FEATURE_OPT_LATEFOLD || ARKCC_FEATURE_OPT_WIDTHFOLD || ARKCC_FEATURE_OPT_BYTEFOLD: shared analysis tools */
+#endif /* ARKCC_FEATURE_OPT_REG16 || ARKCC_FEATURE_OPT_REG16B || ARKCC_FEATURE_OPT_CMPHOIST || ARKCC_FEATURE_OPT_EPIMERGE || ARKCC_FEATURE_OPT_LATEFOLD || ARKCC_FEATURE_OPT_WIDTHFOLD || ARKCC_FEATURE_OPT_BYTEFOLD || ARKCC_FEATURE_OPT_SLIMFOLD: shared analysis tools */
 
 #if ARKCC_FEATURE_OPT_REG16
 
@@ -30134,7 +30134,7 @@ static void ark_epimerge_function(AsmBuffer *b, int from)
 }
 #endif /* ARKCC_FEATURE_OPT_EPIMERGE */
 
-#if ARKCC_FEATURE_OPT_LATEFOLD || ARKCC_FEATURE_OPT_WIDTHFOLD || ARKCC_FEATURE_OPT_BYTEFOLD
+#if ARKCC_FEATURE_OPT_LATEFOLD || ARKCC_FEATURE_OPT_WIDTHFOLD || ARKCC_FEATURE_OPT_BYTEFOLD || ARKCC_FEATURE_OPT_SLIMFOLD
 /* ---------------------------------------------------------------------------
  * S189: late folding (-fopt-latefold).
  *
@@ -32726,7 +32726,814 @@ static void ark_bytefold_function(AsmBuffer *b, int from, unsigned retmask)
 #endif /* ARKCC_FEATURE_OPT_BYTEFOLD */
 
 
-#endif /* ARKCC_FEATURE_OPT_LATEFOLD || ARKCC_FEATURE_OPT_WIDTHFOLD || ARKCC_FEATURE_OPT_BYTEFOLD */
+#if ARKCC_FEATURE_OPT_SLIMFOLD
+/* ---------------------------------------------------------------------------
+ * S192: slim folding (-fopt-slimfold).
+ *
+ * A self-contained text-layer pass over one function's finished assembly,
+ * running five conservative rules in a fixed order R1 -> R2 -> R4 -> R5 -> R6
+ * (rule R3, zero literal-pool word elimination, is a separate TU-level text
+ * pass run after -fopt-poolshare; see ark_slimfold_pool_text below):
+ *   R1  self-copy MOV rX, rX deletion;
+ *   R2  CMP rX, #0 + BEQ/BNE -> CBZ/CBNZ (dead flags on both paths, 0..62 B);
+ *   R4  whole-function high-register rename H -> free low register L;
+ *   R5  PUSH/POP unused high-register trim with low placeholder (4 B -> 2 B);
+ *   R6  dead stack-frame deletion / alignment padding (SUB/ADD sp, #N).
+ * Untouched lines stay byte-identical; off by default; see docs/S192SLIMFOLD.md.
+ * ------------------------------------------------------------------------- */
+
+static int sf_is_it_mn(const char *mn)
+{
+    int i;
+    if (strncmp(mn, "IT", 2) != 0) return 0;
+    for (i = 2; mn[i]; i++)
+        if (mn[i] != 'E' && mn[i] != 'T') return 0;
+    return 1;
+}
+
+/* Mark instructions covered by an IT block (the IT itself is not marked). */
+static void sf_it_cover(RFunc *f, unsigned char *in_it)
+{
+    int i, cover = 0;
+    for (i = 0; i < f->n; i++) {
+        if (cover > 0) { in_it[i] = 1; cover--; continue; }
+        if (sf_is_it_mn(f->ins[i].mn)) {
+            int n = (int)strlen(f->ins[i].mn) - 2;
+            if (n < 1) n = 1;
+            cover = n;
+        }
+    }
+}
+
+typedef struct {
+    int r[16];
+    int n;
+} SfList;
+
+static int sf_parse_list(const char *ops, SfList *out)
+{
+    char t[256];
+    int n, i, cnt = 0;
+    out->n = 0;
+    rg_trim_copy(ops, t, sizeof t);
+    n = (int)strlen(t);
+    if (n < 2 || t[0] != '{' || t[n-1] != '}') return 0;
+    t[n-1] = 0;
+    i = 1;
+    while (t[i]) {
+        char tok[32];
+        int j = 0, r;
+        while (t[i] == ' ' || t[i] == '\t') i++;
+        while (t[i] && t[i] != ',' && j < 31) tok[j++] = t[i++];
+        tok[j] = 0;
+        rg_trim_copy(tok, tok, sizeof tok);
+        if (j) {
+            r = rg_rn(tok);
+            if (r < 0 || cnt >= 16) return 0;
+            out->r[cnt++] = r;
+        }
+        if (t[i] == ',') i++;
+    }
+    out->n = cnt;
+    return cnt > 0;
+}
+
+static void sf_reg_name(int r, char *out, int outsz)
+{
+    if (r == 14) snprintf(out, (size_t)outsz, "lr");
+    else if (r == 15) snprintf(out, (size_t)outsz, "pc");
+    else snprintf(out, (size_t)outsz, "r%d", r);
+}
+
+/* Low registers r0..r7 sorted ascending first, remaining tokens in order. */
+static void sf_fmt_list(const SfList *L, char *out, int outsz)
+{
+    unsigned bits = 0;
+    int i, o = 0, first = 1;
+    for (i = 0; i < L->n; i++)
+        if (L->r[i] >= 0 && L->r[i] <= 15) bits |= 1u << L->r[i];
+    out[0] = 0;
+    o += snprintf(out + o, (size_t)(outsz - o), "{");
+    for (i = 0; i <= 7; i++) {
+        if (!(bits & (1u << i))) continue;
+        o += snprintf(out + o, (size_t)(outsz - o), "%sr%d", first ? "" : ", ", i);
+        first = 0;
+    }
+    for (i = 0; i < L->n; i++) {
+        char nm[8];
+        int r = L->r[i];
+        if (r <= 7 || r < 0 || r > 15) continue;
+        if (!(bits & (1u << r))) continue;
+        bits &= ~(1u << r);
+        sf_reg_name(r, nm, sizeof nm);
+        o += snprintf(out + o, (size_t)(outsz - o), "%s%s", first ? "" : ", ", nm);
+        first = 0;
+    }
+    snprintf(out + o, (size_t)(outsz - o), "}");
+}
+
+static int sf_list_has(const SfList *L, int r)
+{
+    int i;
+    for (i = 0; i < L->n; i++) if (L->r[i] == r) return 1;
+    return 0;
+}
+
+static void sf_sort_ints(int *v, int n)
+{
+    int i, j;
+    for (i = 1; i < n; i++) {
+        int k = v[i];
+        j = i - 1;
+        while (j >= 0 && v[j] > k) { v[j+1] = v[j]; j--; }
+        v[j+1] = k;
+    }
+}
+
+static int sf_ops_has_sp(const char *s)
+{
+    int i;
+    for (i = 0; s[i]; i++) {
+        char prev = i ? s[i-1] : 0;
+        if ((prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') ||
+            (prev >= '0' && prev <= '9') || prev == '_') continue;
+        if (s[i] == 's' && s[i+1] == 'p') {
+            char nx = s[i+2];
+            if (!((nx >= 'a' && nx <= 'z') || (nx >= 'A' && nx <= 'Z') ||
+                  (nx >= '0' && nx <= '9') || nx == '_')) return 1;
+        }
+    }
+    return 0;
+}
+
+/* ---------------- stage R1: self-copy MOV deletion ---------------- */
+
+static int sf_rewrite_R1(LfLines *in, int a, int b, LfLines *out)
+{
+    LfFunc lf;
+    int len = b - a, j, rc = 0, changed = 0;
+    char **rep = 0;
+    int *drop = 0;
+    unsigned char *in_it = 0;
+    if (!lf_prepare(in, a, b, &lf)) return -1;
+    rep = (char **)calloc((size_t)(len + 1), sizeof(char *));
+    drop = (int *)calloc((size_t)(len + 1), sizeof(int));
+    in_it = (unsigned char *)calloc((size_t)(lf.f.n + 1), 1);
+    if (!rep || !drop || !in_it) { rc = -1; goto done; }
+    sf_it_cover(&lf.f, in_it);
+    for (j = 0; j < lf.f.n; j++) {
+        RgIns *o = &lf.f.ins[j];
+        char op[8][96];
+        int n, r;
+        if (drop[o->line] || rep[o->line]) continue;
+        if (strcmp(o->mn, "MOV") != 0) continue;
+        if (in_it[j]) continue;
+        n = rg_split_ops(o->ops, op, 8);
+        if (n != 2) continue;
+        r = rg_reg_exact(op[0]);
+        if (r < 0 || r > 12) continue;
+        if (rg_reg_exact(op[1]) != r) continue;
+        drop[o->line] = 1;
+    }
+    if (lf_finish(in, a, b, out, rep, drop, &changed) < 0) rc = -1;
+    else rc = changed;
+done:
+    lf_free_rep(rep, len);
+    free(drop);
+    free(in_it);
+    lf_done(&lf);
+    return rc;
+}
+
+/* ---------------- stage R2: CMP #0 -> CBZ/CBNZ ---------------- */
+
+static int sf_rewrite_R2(LfLines *in, int a, int b, LfLines *out)
+{
+    LfFunc lf;
+    int len = b - a, j, rc = 0, changed = 0;
+    char **rep = 0;
+    int *drop = 0;
+    unsigned char *in_it = 0;
+    if (!lf_prepare(in, a, b, &lf)) return -1;
+    rep = (char **)calloc((size_t)(len + 1), sizeof(char *));
+    drop = (int *)calloc((size_t)(len + 1), sizeof(int));
+    in_it = (unsigned char *)calloc((size_t)(lf.f.n + 1), 1);
+    if (!rep || !drop || !in_it) { rc = -1; goto done; }
+    sf_it_cover(&lf.f, in_it);
+    for (j = 0; j + 1 < lf.f.n; j++) {
+        RgIns *i1 = &lf.f.ins[j], *i2 = &lf.f.ins[j+1];
+        char o1[8][96], o2[8][96], newops[256];
+        int n1, n2, rX, tgt, idx, dist = 0, ok = 1;
+        unsigned imm;
+        if (drop[i1->line] || drop[i2->line] ||
+            rep[i1->line] || rep[i2->line]) continue;
+        if (strcmp(i1->mn, "CMP") != 0) continue;
+        if (strcmp(i2->mn, "BEQ") != 0 && strcmp(i2->mn, "BNE") != 0) continue;
+        if (in_it[j] || in_it[j+1]) continue;
+        n1 = rg_split_ops(i1->ops, o1, 8);
+        if (n1 != 2) continue;
+        rX = rg_reg_exact(o1[0]);
+        if (rX < 0 || rX > 7) continue;
+        if (!lf_parse_imm_u(o1[1], &imm) || imm != 0) continue;
+        if (!lf_only_pseudo(in, a + i1->line, a + i2->line)) continue;
+        n2 = rg_split_ops(i2->ops, o2, 8);
+        if (n2 != 1 || o2[0][0] != '.') continue;
+        tgt = lf_find_label(&lf.f, o2[0]);
+        if (tgt < 0 || tgt > lf.f.n) continue;
+        if (tgt <= j + 1) continue;
+        for (idx = j + 2; idx < tgt && idx < lf.f.n; idx++) {
+            int w = rg_width(lf.f.ins[idx].mn, lf.f.ins[idx].ops);
+            if (w <= 0) { ok = 0; break; }
+            dist += w;
+            if (dist > 62) break;
+        }
+        if (!ok || dist <= 0 || dist > 62 || (dist & 1)) continue;
+        if (!lf_g_path_safe(&lf.f, j + 2)) continue;
+        if (!lf_g_path_safe(&lf.f, tgt)) continue;
+        snprintf(newops, sizeof newops, "%s, %s", o1[0], o2[0]);
+        rep[i2->line] = lf_retext(in->v[a + i2->line],
+                                  !strcmp(i2->mn, "BEQ") ? "CBZ" : "CBNZ",
+                                  newops);
+        if (!rep[i2->line]) { rc = -1; goto done; }
+        drop[i1->line] = 1;
+    }
+    if (lf_finish(in, a, b, out, rep, drop, &changed) < 0) rc = -1;
+    else rc = changed;
+done:
+    lf_free_rep(rep, len);
+    free(drop);
+    free(in_it);
+    lf_done(&lf);
+    return rc;
+}
+
+/* ---------------- stage R4: whole-function high-register rename ------------ */
+
+static int sf_rewrite_R4(LfLines *in, int a, int b, LfLines *out)
+{
+    LfFunc lf;
+    int len = b - a, j, rc = 0, changed = 0;
+    char **rep = 0;
+    int *drop = 0;
+    unsigned pushes = 0, pops = 0, used = 0;
+    int calleeL = -1, callerL = -1, r;
+    int bestH = -1, bestL = -1, bestBytes = -1;
+    if (!lf_prepare(in, a, b, &lf)) return -1;
+    rep = (char **)calloc((size_t)(len + 1), sizeof(char *));
+    drop = (int *)calloc((size_t)(len + 1), sizeof(int));
+    if (!rep || !drop) { rc = -1; goto done; }
+    for (j = 0; j < lf.f.n; j++) {
+        RgIns *o = &lf.f.ins[j];
+        int bits = 0;
+        if (!strcmp(o->mn, "PUSH")) {
+            if (rg_reglist_bits(o->ops, &bits)) pushes |= (unsigned)bits;
+        } else if (!strcmp(o->mn, "POP")) {
+            if (rg_reglist_bits(o->ops, &bits)) pops |= (unsigned)bits;
+        } else {
+            rg_scan_reg_tokens(o->ops, &bits);
+            used |= (unsigned)bits;
+        }
+    }
+    for (r = 4; r <= 7; r++)
+        if (!(used & (1u << r))) { calleeL = r; break; }
+    for (r = 2; r <= 3; r++)
+        if (!(used & (1u << r))) { callerL = r; break; }
+    if (calleeL < 0 && callerL < 0) goto apply;
+    for (r = 8; r <= 12; r++) {
+        int L, H = r, hb = 0, k, bl_live = 0;
+        if (!(used & (1u << H))) continue;
+        if (!(pushes & (1u << H)) || !(pops & (1u << H))) continue;
+        if (calleeL >= 0) L = calleeL;
+        else {
+            L = callerL;
+            for (k = 0; k < lf.f.n; k++) {
+                RgIns *c = &lf.f.ins[k];
+                if (strcmp(c->mn, "BL") && strcmp(c->mn, "BLX")) continue;
+                if ((c->la >> H) & 1) { bl_live = 1; break; }
+            }
+            if (bl_live) continue;
+        }
+        for (k = 0; k < lf.f.n; k++) {
+            int bits = 0;
+            rg_scan_reg_tokens(lf.f.ins[k].ops, &bits);
+            if (bits & (1 << H)) hb += (int)strlen(in->v[a + lf.f.ins[k].line]);
+        }
+        if (hb > bestBytes) { bestBytes = hb; bestH = H; bestL = L; }
+    }
+apply:
+    if (bestH >= 0) {
+        for (j = 0; j < lf.f.n; j++) {
+            RgIns *o = &lf.f.ins[j];
+            const char *rw = in->v[a + o->line];
+            if (!strcmp(o->mn, "PUSH") || !strcmp(o->mn, "POP")) {
+                SfList L;
+                if (!sf_parse_list(o->ops, &L)) continue;
+                if (sf_list_has(&L, bestH) && !sf_list_has(&L, bestL)) {
+                    char newops[256];
+                    int k;
+                    for (k = 0; k < L.n; k++) if (L.r[k] == bestH) L.r[k] = bestL;
+                    sf_fmt_list(&L, newops, sizeof newops);
+                    rep[o->line] = lf_retext(rw, o->mn, newops);
+                    if (!rep[o->line]) { rc = -1; goto done; }
+                }
+            } else {
+                int bits = 0;
+                char *rb;
+                rg_scan_reg_tokens(o->ops, &bits);
+                if (!(bits & (1 << bestH))) continue;
+                rb = (char *)malloc(strlen(rw) + 16);
+                if (!rb) { rc = -1; goto done; }
+                rg_replace_reg(rw, rb, (int)strlen(rw) + 16, bestH, bestL);
+                rep[o->line] = rb;
+            }
+        }
+    }
+    if (lf_finish(in, a, b, out, rep, drop, &changed) < 0) rc = -1;
+    else rc = changed;
+done:
+    lf_free_rep(rep, len);
+    free(drop);
+    lf_done(&lf);
+    return rc;
+}
+
+/* ---------------- stage R5: PUSH/POP high-register trim ---------------- */
+
+static int sf_rewrite_R5(LfLines *in, int a, int b, LfLines *out)
+{
+    LfFunc lf;
+    int len = b - a, j, rc = 0, changed = 0;
+    char **rep = 0;
+    int *drop = 0;
+    int npush = 0, npop = 0, push_j = -1, pop_j = -1;
+    unsigned used = 0;
+    SfList pl, ql;
+    int ok_list;
+    if (!lf_prepare(in, a, b, &lf)) return -1;
+    rep = (char **)calloc((size_t)(len + 1), sizeof(char *));
+    drop = (int *)calloc((size_t)(len + 1), sizeof(int));
+    if (!rep || !drop) { rc = -1; goto done; }
+    for (j = 0; j < lf.f.n; j++) {
+        RgIns *o = &lf.f.ins[j];
+        int bits = 0;
+        if (!strcmp(o->mn, "PUSH")) {
+            npush++;
+            if (npush == 1) push_j = j;
+        } else if (!strcmp(o->mn, "POP")) {
+            if (rg_reglist_bits(o->ops, &bits) && (bits & (1 << 15))) {
+                npop++;
+                if (npop == 1) pop_j = j;
+            }
+        } else {
+            rg_scan_reg_tokens(o->ops, &bits);
+            used |= (unsigned)bits;
+        }
+    }
+    if (npush != 1 || npop != 1 || push_j != 0 || pop_j != lf.f.n - 1)
+        goto apply;
+    if (!sf_parse_list(lf.f.ins[push_j].ops, &pl)) goto apply;
+    if (!sf_parse_list(lf.f.ins[pop_j].ops, &ql)) goto apply;
+    {
+        int a1[16], a2[16], k;
+        for (k = 0; k < pl.n; k++) a1[k] = pl.r[k] == 14 ? 15 : pl.r[k];
+        for (k = 0; k < ql.n; k++) a2[k] = ql.r[k];
+        if (pl.n != ql.n) goto apply;
+        sf_sort_ints(a1, pl.n);
+        sf_sort_ints(a2, ql.n);
+        ok_list = 1;
+        for (k = 0; k < pl.n; k++) if (a1[k] != a2[k]) { ok_list = 0; break; }
+        if (!ok_list) goto apply;
+    }
+    {
+        int dropreg[16], ndrop = 0, k, nc = 0, cand[16];
+        int slot[16];
+        SfList npl, nql;
+        char newops1[256], newops2[256];
+        memset(slot, 0, sizeof slot);
+        for (k = 0; k < pl.n; k++) if (pl.r[k] >= 0 && pl.r[k] < 16) slot[pl.r[k]] = 1;
+        for (k = 0; k < pl.n; k++) {
+            int r = pl.r[k];
+            if (r >= 8 && r <= 12 && !(used & (1u << r)))
+                dropreg[ndrop++] = r;
+        }
+        if (ndrop == 0) goto apply;
+        for (k = 4; k <= 7; k++) if (!slot[k]) cand[nc++] = k;
+        for (k = 2; k <= 3; k++) if (!slot[k]) cand[nc++] = k;
+        if (nc < ndrop) goto apply;
+        npl = pl;
+        nql = ql;
+        {
+            int map[16], m, ci = 0;
+            for (m = 0; m < 16; m++) map[m] = -1;
+            for (k = 0; k < pl.n; k++) {
+                int r = pl.r[k], m2;
+                int isdrop = 0;
+                for (m2 = 0; m2 < ndrop; m2++)
+                    if (dropreg[m2] == r) { isdrop = 1; break; }
+                if (isdrop) {
+                    int nr = cand[ci++];
+                    npl.r[k] = nr;
+                    map[r] = nr;
+                }
+            }
+            for (k = 0; k < ql.n; k++) {
+                int r = ql.r[k];
+                if (r >= 0 && r < 16 && map[r] >= 0) nql.r[k] = map[r];
+            }
+        }
+        sf_fmt_list(&npl, newops1, sizeof newops1);
+        sf_fmt_list(&nql, newops2, sizeof newops2);
+        if (rg_width("PUSH", newops1) >= rg_width("PUSH", lf.f.ins[push_j].ops))
+            goto apply;
+        if (rg_width("POP", newops2) >= rg_width("POP", lf.f.ins[pop_j].ops))
+            goto apply;
+        rep[lf.f.ins[push_j].line] =
+            lf_retext(in->v[a + lf.f.ins[push_j].line], "PUSH", newops1);
+        if (!rep[lf.f.ins[push_j].line]) { rc = -1; goto done; }
+        rep[lf.f.ins[pop_j].line] =
+            lf_retext(in->v[a + lf.f.ins[pop_j].line], "POP", newops2);
+        if (!rep[lf.f.ins[pop_j].line]) { rc = -1; goto done; }
+    }
+apply:
+    if (lf_finish(in, a, b, out, rep, drop, &changed) < 0) rc = -1;
+    else rc = changed;
+done:
+    lf_free_rep(rep, len);
+    free(drop);
+    lf_done(&lf);
+    return rc;
+}
+
+/* ---------------- stage R6: dead stack frame deletion ---------------- */
+
+static int sf_rewrite_R6(LfLines *in, int a, int b, LfLines *out)
+{
+    LfFunc lf;
+    int len = b - a, j, rc = 0, changed = 0;
+    char **rep = 0;
+    int *drop = 0;
+    int nsub = 0, nadd = 0, sub_j = -1, add_j = -1, k;
+    unsigned N = 0, NN = 0;
+    unsigned char *in_it = 0;
+    if (!lf_prepare(in, a, b, &lf)) return -1;
+    rep = (char **)calloc((size_t)(len + 1), sizeof(char *));
+    drop = (int *)calloc((size_t)(len + 1), sizeof(int));
+    in_it = (unsigned char *)calloc((size_t)(lf.f.n + 1), 1);
+    if (!rep || !drop || !in_it) { rc = -1; goto done; }
+    sf_it_cover(&lf.f, in_it);
+    for (j = 0; j < lf.f.n; j++) {
+        RgIns *o = &lf.f.ins[j];
+        char oo[8][96];
+        int n;
+        unsigned imm;
+        if (strcmp(o->mn, "SUB") && strcmp(o->mn, "ADD")) continue;
+        n = rg_split_ops(o->ops, oo, 8);
+        if (n != 3) continue;
+        if (strcmp(oo[0], "sp") || strcmp(oo[1], "sp")) continue;
+        if (!lf_parse_imm_u(oo[2], &imm)) continue;
+        if (!strcmp(o->mn, "SUB")) { nsub++; sub_j = j; N = imm; }
+        else { nadd++; add_j = j; NN = imm; }
+    }
+    if (nsub != 1 || nadd != 1 || N != NN) goto apply;
+    if (in_it[sub_j] || in_it[add_j]) goto apply;
+    if (sub_j != 0 && sub_j != 1) goto apply;
+    if (sub_j == 1 && strcmp(lf.f.ins[0].mn, "PUSH") != 0) goto apply;
+    if (add_j != lf.f.n - 2) goto apply;
+    if (strcmp(lf.f.ins[lf.f.n - 1].mn, "POP") != 0) goto apply;
+    {
+        int bits = 0;
+        if (!rg_reglist_bits(lf.f.ins[lf.f.n - 1].ops, &bits) ||
+            !(bits & (1 << 15))) goto apply;
+    }
+    for (k = 0; k < lf.f.n; k++) {
+        RgIns *o = &lf.f.ins[k];
+        if (k == sub_j || k == add_j) continue;
+        if (!strcmp(o->mn, "PUSH") || !strcmp(o->mn, "POP")) continue;
+        if (sf_ops_has_sp(o->ops)) goto apply;
+    }
+    {
+        SfList pl, ql;
+        int haspush = (sub_j == 1);
+        if (haspush) {
+            int a1[16], a2[16], m;
+            if (!sf_parse_list(lf.f.ins[0].ops, &pl)) goto apply;
+            if (!sf_parse_list(lf.f.ins[lf.f.n - 1].ops, &ql)) goto apply;
+            if (pl.n != ql.n) goto apply;
+            for (m = 0; m < pl.n; m++) a1[m] = pl.r[m] == 14 ? 15 : pl.r[m];
+            for (m = 0; m < ql.n; m++) a2[m] = ql.r[m];
+            sf_sort_ints(a1, pl.n);
+            sf_sort_ints(a2, ql.n);
+            for (m = 0; m < pl.n; m++) if (a1[m] != a2[m]) goto apply;
+        }
+        if (N % 8 == 0) {
+            /* drop SUB and ADD only */
+        } else if (N % 8 == 4) {
+            int need, freec[8], nfree = 0, m;
+            SfList npl, nql;
+            char newops1[256], newops2[256];
+            if (!haspush) goto apply;
+            need = (int)(N / 4);
+            if (need <= 0 || need > 4) goto apply;
+            for (m = 4; m <= 7; m++)
+                if (!sf_list_has(&pl, m)) freec[nfree++] = m;
+            if (nfree < need) goto apply;
+            npl = pl;
+            for (m = 0; m < need; m++) npl.r[npl.n++] = freec[m];
+            nql.n = 0;
+            for (m = 0; m < npl.n; m++)
+                if (npl.r[m] != 14) nql.r[nql.n++] = npl.r[m];
+            nql.r[nql.n++] = 15;
+            sf_fmt_list(&npl, newops1, sizeof newops1);
+            sf_fmt_list(&nql, newops2, sizeof newops2);
+            rep[lf.f.ins[0].line] =
+                lf_retext(in->v[a + lf.f.ins[0].line], "PUSH", newops1);
+            if (!rep[lf.f.ins[0].line]) { rc = -1; goto done; }
+            rep[lf.f.ins[lf.f.n - 1].line] =
+                lf_retext(in->v[a + lf.f.ins[lf.f.n - 1].line], "POP", newops2);
+            if (!rep[lf.f.ins[lf.f.n - 1].line]) { rc = -1; goto done; }
+        } else goto apply;
+        drop[lf.f.ins[sub_j].line] = 1;
+        drop[lf.f.ins[add_j].line] = 1;
+    }
+apply:
+    if (lf_finish(in, a, b, out, rep, drop, &changed) < 0) rc = -1;
+    else rc = changed;
+done:
+    lf_free_rep(rep, len);
+    free(drop);
+    free(in_it);
+    lf_done(&lf);
+    return rc;
+}
+
+/* ---------------- stage driver ---------------- */
+
+static void ark_slimfold_function(AsmBuffer *b, int from, unsigned retmask)
+{
+    LfLines cur, out;
+    int pos = from, cap = 128, changed = 0;
+    int last_nl = (b->len > from && b->buf[b->len - 1] == '\n');
+    int i;
+    lf_retmask = retmask;
+
+    cur.v = (char **)malloc((size_t)cap * sizeof(char *));
+    cur.n = 0;
+    cur.cap = cap;
+    if (!cur.v) return;
+    while (pos < b->len) {
+        int len = 0, k;
+        char *s;
+        while (pos + len < b->len && b->buf[pos + len] != '\n') len++;
+        if (cur.n >= cur.cap) {
+            char **grown = (char **)realloc(cur.v, (size_t)cur.cap * 2 * sizeof(char *));
+            if (!grown) { lf_free(&cur); return; }
+            cur.v = grown;
+            cur.cap *= 2;
+        }
+        s = (char *)malloc((size_t)len + 1);
+        if (!s) { lf_free(&cur); return; }
+        for (k = 0; k < len; k++) s[k] = b->buf[pos + k];
+        s[len] = 0;
+        cur.v[cur.n++] = s;
+        pos += len + 1;
+    }
+
+#define SF_RUN_STAGE(FN) do { \
+        int r; \
+        memset(&out, 0, sizeof out); \
+        r = lf_apply_stage(&cur, &out, FN); \
+        if (r >= 0) { \
+            changed |= r; \
+            lf_free(&cur); \
+            cur = out; \
+        } else { \
+            lf_free(&out); \
+        } \
+    } while (0)
+
+    SF_RUN_STAGE(sf_rewrite_R1);
+    SF_RUN_STAGE(sf_rewrite_R2);
+    SF_RUN_STAGE(sf_rewrite_R4);
+    SF_RUN_STAGE(sf_rewrite_R5);
+    SF_RUN_STAGE(sf_rewrite_R6);
+#undef SF_RUN_STAGE
+
+    if (changed) {
+        AsmBuffer nb;
+        int diff;
+        asmbuf_init(&nb);
+        for (i = 0; i < cur.n; i++) {
+            asmbuf_puts(&nb, cur.v[i]);
+            if (i + 1 < cur.n || last_nl) asmbuf_putc(&nb, '\n');
+        }
+        diff = (nb.len != b->len - from) ||
+               (nb.len && memcmp(nb.buf, b->buf + from, (size_t)nb.len) != 0);
+        if (diff) {
+            asmbuf_reserve(b, from + nb.len + 1);
+            if (from + nb.len + 1 <= b->cap) {
+                for (i = 0; i < nb.len; i++) b->buf[from + i] = nb.buf[i];
+                b->buf[from + nb.len] = 0;
+                b->len = from + nb.len;
+            }
+        }
+    }
+    lf_free(&cur);
+}
+
+/* ---------------- R3: zero literal-pool word elimination (TU level) ------- */
+
+static int sf_word_zero(const char *line)
+{
+    char t[256];
+    char *end = 0;
+    const char *q;
+    unsigned long v;
+    rg_trim_copy(line, t, sizeof t);
+    if (strncmp(t, ".word", 5) != 0) return 0;
+    if (t[5] != ' ' && t[5] != '\t') return 0;
+    q = t + 5;
+    while (*q == ' ' || *q == '\t') q++;
+    v = strtoul(q, &end, 0);
+    if (end == q) return 0;
+    while (*end == ' ' || *end == '\t' || *end == '\r') end++;
+    if (*end) return 0;
+    return v == 0;
+}
+
+static int sf_contains_label(const char *line, const char *lab)
+{
+    int ll = (int)strlen(lab);
+    const char *p = line;
+    while ((p = strstr(p, lab)) != 0) {
+        char prev = (p == line) ? 0 : p[-1];
+        char nx = p[ll];
+        int pbad = ((prev >= 'a' && prev <= 'z') ||
+                    (prev >= 'A' && prev <= 'Z') ||
+                    (prev >= '0' && prev <= '9') || prev == '_' || prev == '.');
+        int nbad = ((nx >= 'a' && nx <= 'z') || (nx >= 'A' && nx <= 'Z') ||
+                    (nx >= '0' && nx <= '9') || nx == '_' || nx == '.');
+        if (!pbad && !nbad) return 1;
+        p++;
+    }
+    return 0;
+}
+
+static int sf_ldr_site(const char *line, const char *lab, int *rd)
+{
+    char mn[24], ops[400], o[8][96];
+    int n;
+    if (!lf_is_ins(line, mn, sizeof mn, ops, sizeof ops)) return 0;
+    if (strcmp(mn, "LDR") != 0 && strcmp(mn, "LDR.W") != 0) return 0;
+    n = rg_split_ops(ops, o, 8);
+    if (n != 2) return 0;
+    if (rg_reg_exact(o[0]) < 0) return 0;
+    if (strcmp(o[1], lab) != 0) return 0;
+    *rd = rg_reg_exact(o[0]);
+    return 1;
+}
+
+static void ark_slimfold_pool_text(AsmBuffer *b)
+{
+    LfLines lines;
+    int pos = 0, i, j, last_nl, any = 0;
+    char **rep = 0;
+    int *drop = 0;
+    unsigned char *dead = 0;
+
+    memset(&lines, 0, sizeof lines);
+    while (pos < b->len) {
+        int len = 0, k;
+        char *s;
+        while (pos + len < b->len && b->buf[pos + len] != '\n') len++;
+        if (!lf_push(&lines, "")) { lf_free(&lines); return; }
+        free(lines.v[lines.n - 1]);
+        s = (char *)malloc((size_t)len + 1);
+        if (!s) { lf_free(&lines); return; }
+        for (k = 0; k < len; k++) s[k] = b->buf[pos + k];
+        s[len] = 0;
+        s = (char *)s;
+        lines.v[lines.n - 1] = s;
+        pos += len + 1;
+    }
+    last_nl = (b->len > 0 && b->buf[b->len - 1] == '\n');
+    rep = (char **)calloc((size_t)(lines.n + 1), sizeof(char *));
+    drop = (int *)calloc((size_t)(lines.n + 1), sizeof(int));
+    dead = (unsigned char *)calloc((size_t)(lines.n + 1), 1);
+    if (!rep || !drop || !dead) goto done;
+
+    /* Per-line flags-dead map from the enclosing function context. */
+    i = 0;
+    while (i < lines.n) {
+        char fn[128];
+        if (lf_func_label(lines.v[i], fn, sizeof fn)) {
+            int e = i + 1;
+            while (e < lines.n && !lf_func_label(lines.v[e], fn, sizeof fn) &&
+                   !lf_seg_stop(lines.v[e])) e++;
+            {
+                LfLines in;
+                LfFunc lf;
+                in.v = lines.v + i;
+                in.n = e - i;
+                in.cap = e - i;
+                if (lf_prepare(&in, 0, e - i, &lf)) {
+                    for (j = 0; j < lf.f.n; j++)
+                        dead[i + lf.f.ins[j].line] =
+                            (unsigned char)(rg_flags_dead_after(&lf.f, j) ? 1 : 0);
+                    lf_done(&lf);
+                }
+            }
+            i = e;
+        } else i++;
+    }
+
+    for (i = 0; i + 1 < lines.n; i++) {
+        char t[256], lab[128];
+        int p, prev, sites[64], srd[64], nsites = 0, ok = 1, delta = 0;
+        if (drop[i] || rep[i]) continue;
+        rg_trim_copy(lines.v[i], t, sizeof t);
+        if (strncmp(t, ".Llit_ps_", 9) != 0) continue;
+        p = 9;
+        if (!(t[p] >= '0' && t[p] <= '9')) continue;
+        while (t[p] >= '0' && t[p] <= '9') p++;
+        if (t[p] != ':' || t[p+1] != 0) continue;
+        snprintf(lab, sizeof lab, "%.*s", p, t);
+        if (!sf_word_zero(lines.v[i + 1])) continue;
+        prev = i - 1;
+        while (prev >= 0) {
+            char pt[256];
+            rg_trim_copy(lines.v[prev], pt, sizeof pt);
+            if (pt[0]) {
+                if (!strncmp(pt, ".arkdata", 8)) ok = 0;
+                break;
+            }
+            prev--;
+        }
+        if (!ok) continue;
+        for (j = 0; j < lines.n && ok; j++) {
+            if (j == i || j == i + 1) continue;
+            if (!sf_contains_label(lines.v[j], lab)) continue;
+            {
+                int rd;
+                if (!sf_ldr_site(lines.v[j], lab, &rd)) { ok = 0; break; }
+                if (nsites >= 64) { ok = 0; break; }
+                sites[nsites] = j;
+                srd[nsites] = rd;
+                nsites++;
+            }
+        }
+        if (!ok || nsites == 0) continue;
+        for (j = 0; j < nsites; j++) {
+            int rd = srd[j], low = (rd <= 7), neww;
+            if (rd == 13 || rd == 14 || rd == 15) { ok = 0; break; }
+            if (low) neww = dead[sites[j]] ? 2 : 4;
+            else neww = 4;
+            delta += neww - (low ? 2 : 4);
+        }
+        if (!ok || delta - 4 > 0) continue;
+        for (j = 0; j < nsites; j++) {
+            int rd = srd[j], low = (rd <= 7);
+            char ops[64];
+            const char *mn;
+            char rdb[8];
+            snprintf(rdb, sizeof rdb, "r%d", rd);
+            snprintf(ops, sizeof ops, "%s, #0", rdb);
+            if (low && dead[sites[j]]) mn = "MOV";
+            else if (low) mn = "MOV.W";
+            else mn = "MOVW";
+            rep[sites[j]] = lf_retext(lines.v[sites[j]], mn, ops);
+            if (!rep[sites[j]]) { ok = 0; break; }
+        }
+        if (!ok) continue;
+        drop[i] = 1;
+        drop[i + 1] = 1;
+        any = 1;
+    }
+
+    if (any) {
+        AsmBuffer nb;
+        asmbuf_init(&nb);
+        for (i = 0; i < lines.n; i++) {
+            if (drop[i]) continue;
+            asmbuf_puts(&nb, rep[i] ? rep[i] : lines.v[i]);
+            if (i + 1 < lines.n || last_nl) asmbuf_putc(&nb, '\n');
+        }
+        asmbuf_reserve(b, nb.len + 1);
+        if (nb.len + 1 <= b->cap) {
+            memcpy(b->buf, nb.buf, (size_t)nb.len);
+            b->buf[nb.len] = 0;
+            b->len = nb.len;
+        }
+    }
+done:
+    lf_free_rep(rep, lines.n);
+    free(drop);
+    free(dead);
+    lf_free(&lines);
+}
+#endif /* ARKCC_FEATURE_OPT_SLIMFOLD */
+
+
+#endif /* ARKCC_FEATURE_OPT_LATEFOLD || ARKCC_FEATURE_OPT_WIDTHFOLD || ARKCC_FEATURE_OPT_BYTEFOLD || ARKCC_FEATURE_OPT_SLIMFOLD */
 
 
 
@@ -39144,6 +39951,10 @@ arm_skip_text_opts:
         if (g_config.enable_opt_bytefold && !fn_user_asm)
             ark_bytefold_function(&buf, fstart, ark_ret_mask(f->ret_type));
 #endif
+#if ARKCC_FEATURE_OPT_SLIMFOLD
+        if (g_config.enable_opt_slimfold && !fn_user_asm)
+            ark_slimfold_function(&buf, fstart, ark_ret_mask(f->ret_type));
+#endif
 #if ARKCC_FEATURE_OPT_CBZ
         /* S180: a late pass (brclean, deadblk, coal2, keep, ...) may delete
          * the last instruction between a CBZ/CBNZ and its target, turning it
@@ -39859,6 +40670,9 @@ arm_skip_frame_opts:
     }
 #if ARKCC_FEATURE_OPT_POOLSHARE
     if (g_config.enable_opt_poolshare && buf.len > 0) ark_poolshare_text(&buf);
+#endif
+#if ARKCC_FEATURE_OPT_SLIMFOLD
+    if (g_config.enable_opt_slimfold && buf.len > 0) ark_slimfold_pool_text(&buf);
 #endif
     return buf.buf;
 }

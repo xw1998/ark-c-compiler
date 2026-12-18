@@ -189,8 +189,84 @@ S191 `-fopt-bytefold` 之后，95 TU 代码字节为 **14,900 B**（5,878 指令
 
 ## 5. 实测结果（实现后回填，不改 §2 判据）
 
-（实现后回填）
+95 TU 三臂实测（OFF 臂 = S191 ON 完整旗标）：
+
+| 臂 | 指令 | 代码字节 | -S 文本字节 |
+|---|---:|---:|---:|
+| OFF（不加 `-fopt-slimfold`） | 5,878 | 14,900 | 241,325 |
+| `-fno-opt-slimfold` | 5,878 | 14,900 | 241,325 |
+| ON（`-fopt-slimfold`） | **5,861** | **14,732** | **241,058** |
+| 差值 | −17 | **−168 B（−1.13%）** | −267 |
+
+- **OFF IS OFF**：`-fno-opt-slimfold` 的 95 单元 `-c` 代码字节与 `-S` 文本与 OFF 逐单元
+  逐字节相同，且 OFF 与 S191 ON 的 pin（5,878 / 14,900 / 241,325）一致。
+- 指令数校验：5,878 − 5（R1 删 MOV）− 2（R2 删 CMP）− 10（R6 删 SUB/ADD）= 5,861；
+  R4/R5 只改寄存器宽度不改指令条数。
+- **门槛**：净省 **168 B < 200 B**，**未达冻结门槛（差 32 B）**；不追加规则、不放宽判据
+  凑数，按预注册仍 **opt-in、默认关、不进推荐配置**。
+- **相对 armcc**：14,732 / 13,920 = **1.0583×**（+812 B），**仍未超过 armcc 13,920 B**。
+
+逐单元代码字节变化（10 单元下降，合计 −168 B；其余 85 单元逐字节不变；无单元增长）：
+
+| 单元 | OFF | ON | Δ |
+|---|---:|---:|---:|
+| `stm32f4xx_hal_cortex.c` | 876 | 860 | −16 |
+| `stm32f4xx_hal_dma_ex.c` | 2,492 | 2,488 | −4 |
+| `stm32f4xx_hal_exti.c` | 588 | 580 | −8 |
+| `stm32f4xx_hal_flash.c` | 936 | 924 | −12 |
+| `stm32f4xx_hal_flash_ex.c` | 1,072 | 1,064 | −8 |
+| `stm32f4xx_hal_gpio.c` | 1,036 | 980 | −56 |
+| `stm32f4xx_hal_pwr_ex.c` | 364 | 356 | −8 |
+| `stm32f4xx_hal_rcc.c` | 2,104 | 2,088 | −16 |
+| `stm32f4xx_ll_utils.c` | 836 | 804 | −32 |
+| `system_stm32f4xx.c` | 248 | 240 | −8 |
+
+文本变化 10 单元（内容变化；其中 `dma_ex`/`exti`/`flash_ex`/`gpio`/`pwr_ex`/`ll_utils`
+为 2 B 级替换被函数对齐吸收，文本长度不变）：`cortex` 14,521→14,416、`flash`
+13,772→13,732、`rcc` 27,901→27,819、`system` 2,828→2,788，其余 6 单元长度不变。
+函数集合与标签集合不变（仅 `.Lcf_` 等编号位置平移，按归一校验）。
+
+形态计数（R1→R6 重放逐行匹配，OTHER 0）：**R1=5 / R2=2 / R3=0 / R4=6 / R5=11 /
+R6=5**，合计 29 个改写站，逐单元：`cortex` R1 1 + R5 1 + R6 3、`dma_ex` R5 1、
+`exti` R5 2、`flash` R4 1 + R5 1 + R6 1、`flash_ex` R5 2、`gpio` R4 1、`pwr_ex`
+R4 1、`rcc` R1 4 + R2 2 + R4 1、`ll_utils` R4 2 + R5 3、`system` R5 1 + R6 1。
+
+与 §3 实现前模拟（−216 B）的差异（按实测回填，不放松冻结判据）：
+
+1. **R3 0 命中**（模拟 9 词 / 16 引用 −36 B）：模拟中的零值池词全是前一行 `.arkdatasymw`
+   的符号地址占位（池里是重定位符号而非常量 0），实现按冻结语义检查池词前一行
+   `.arkdata*` 标记后拒绝改写，语料命中 0；自然 C 的零常量走 `MOV/MOVW`，不落字面池。
+2. **R4 命中 6 函数**（模拟 7）：`dma` `HAL_DMA_IRQHandler` 的 r8→r3 因 r8 在
+   `BLX r12`/`BLX r5` 处仍活跃、仅有 caller-saved r3 空闲，被冻结 save-live 检查拒绝；
+   实际命中：`flash` `HAL_FLASH_IRQHandler` r8→r7、`gpio` `HAL_GPIO_Init` r8→r5、
+   `pwr_ex` `HAL_PWREx_ControlVoltageScaling` r8→r3、`rcc` `HAL_RCC_OscConfig` r9→r3、
+   `ll_utils` `LL_mDelay` r8→r4、`ll_utils` `UTILS_EnablePLLAndSwitchSystem` r8→r6。
+3. **R2 仅 2 站**（模拟 5）：两站均在 `rcc` `HAL_RCC_OscConfig`（两处 `CMP r0,#0; BEQ`
+   → `CBZ`）；`dma` 两站因路径含 BLX 被 `lf_g_path_safe` 保守拒绝，`rcc` `MCOConfig`
+   及另一 `OscConfig` 站未命中。
+4. **R5 命中 11 函数**（模拟 10）：`ll_utils` `UTILS_EnablePLLAndSwitchSystem` 在 R4
+   改名后仍留一个未用高寄存器，随后被 R5 命中（R4+R5 组合）；明细：`cortex` 1、
+   `dma_ex` 1、`exti` 2、`flash` 1、`flash_ex` 2、`ll_utils` 3、`system` 1。
+5. 其余个别单元与模拟差 4 B，以实测为准；总差 48 B 主要来自 R3（−36 B）与 `dma` R4
+   被拒及其对齐连带，**未放松任何判据**。
 
 ## 6. 门禁与回归（实现后回填）
 
-（实现后回填）
+- `tests/run_slimfold_tests.py`：**全部检查通过（5 项显式 skip）**，覆盖：
+  OFF IS OFF（95 单元 `-c`/`-S` 逐字节同）、三臂 pin（5,878/14,900/241,325 →
+  5,861/14,732/241,058）、净省 168 B 且如实报告低于 200 B 门槛、1.0583× armcc 未超过、
+  10 单元逐项代码/文本变化与无增长、其余 85 单元逐字节不变、函数集合不变、10 改动单元
+  双臂 `-c` 一致、冻结形态重放（R1/R2/R4/R5/R6 计数与逐行白名单）、可执行夹具
+  （R1/R2/R3/R4/R5/R6 正/负例两臂返回值、512 B SRAM 快照与 sp 一致）、裁剪构建按名
+  拒绝 `-fopt-slimfold`（`C3900U`）并接受 `-fno-opt-slimfold`、裁剪关闭时 `-S`
+  与全量一致。
+- 显式 skip（自然 C 无法构造或语料无站点，如实记录不伪造）：R3 正例（自然 C 零常量不
+  落池）、R1 `MOVS` 自拷贝负例、R2 flags-live/CMP #1/高寄存器负例、R4 仅 caller-saved
+  且跨 BL 活跃负例（`r12` 跨 BLX 已由 neg4b 覆盖）、R5 不配对 PUSH/POP 负例（已用
+  高寄存器拒绝由 r4pos 覆盖）。
+- 汇编器：本批无汇编器改动；`tests/asm_cases/run_asm_cmp.py` 回归 identical=12
+  differ=0。
+- 构建：`arkcc.exe` 使用 UCRT gcc 重建，无新增编译警告。
+- 全量 `make test`：`MAKE_EXIT=0`（含新增 `test-slimfold`；唯一既有 `selftest` FAIL
+  行为非本批引入）。
+- 未提交/未触碰用户既有 WIP；仅提交本批修改/新增文件。

@@ -244,8 +244,104 @@ text stays byte-for-byte identical.
 
 ## 5. Measured results (filled in after implementation; section 2 criteria unchanged)
 
-(to be filled in after implementation)
+95-TU three-arm measurement (OFF arm = S191 ON full flags):
+
+| Arm | Instructions | Code bytes | -S text bytes |
+|---|---:|---:|---:|
+| OFF (no `-fopt-slimfold`) | 5,878 | 14,900 | 241,325 |
+| `-fno-opt-slimfold` | 5,878 | 14,900 | 241,325 |
+| ON (`-fopt-slimfold`) | **5,861** | **14,732** | **241,058** |
+| Delta | -17 | **-168 B (-1.13%)** | -267 |
+
+- **OFF IS OFF**: `-fno-opt-slimfold` matches OFF byte-for-byte on all 95 units in
+  `-c` code bytes and `-S` text; OFF matches the S191 ON pin (5,878 / 14,900 /
+  241,325).
+- Instruction check: 5,878 - 5 (R1 removed MOV) - 2 (R2 removed CMP) - 10 (R6
+  removed SUB/ADD) = 5,861; R4/R5 only change register widths, not instruction count.
+- **Bar**: net saving **168 B < 200 B**, **below the frozen bar by 32 B**; no extra
+  rules were added and no criterion was relaxed; per the pre-registration it stays
+  **opt-in, off by default, not in the recommended list**.
+- **Against armcc**: 14,732 / 13,920 = **1.0583x** (+812 B), **armcc's 13,920 B is
+  still not beaten**.
+
+Per-unit code-byte changes (10 units drop, total -168 B; the other 85 units are
+byte-identical; no unit grows):
+
+| Unit | OFF | ON | Delta |
+|---|---:|---:|---:|
+| `stm32f4xx_hal_cortex.c` | 876 | 860 | -16 |
+| `stm32f4xx_hal_dma_ex.c` | 2,492 | 2,488 | -4 |
+| `stm32f4xx_hal_exti.c` | 588 | 580 | -8 |
+| `stm32f4xx_hal_flash.c` | 936 | 924 | -12 |
+| `stm32f4xx_hal_flash_ex.c` | 1,072 | 1,064 | -8 |
+| `stm32f4xx_hal_gpio.c` | 1,036 | 980 | -56 |
+| `stm32f4xx_hal_pwr_ex.c` | 364 | 356 | -8 |
+| `stm32f4xx_hal_rcc.c` | 2,104 | 2,088 | -16 |
+| `stm32f4xx_ll_utils.c` | 836 | 804 | -32 |
+| `system_stm32f4xx.c` | 248 | 240 | -8 |
+
+Ten units change text (content change; `dma_ex`/`exti`/`flash_ex`/`gpio`/`pwr_ex`/
+`ll_utils` are 2 B replacements absorbed by function alignment, so text length is
+unchanged): `cortex` 14,521->14,416, `flash` 13,772->13,732, `rcc`
+27,901->27,819, `system` 2,828->2,788; the other 6 lengths are unchanged. Function
+and label sets are unchanged (only `.Lcf_` numbering shifts, checked by the usual
+normalisation).
+
+Shape counts (replayed R1->R6 line by line, OTHER 0): **R1=5 / R2=2 / R3=0 / R4=6 /
+R5=11 / R6=5**, 29 rewrite sites total; per unit: `cortex` R1 1 + R5 1 + R6 3,
+`dma_ex` R5 1, `exti` R5 2, `flash` R4 1 + R5 1 + R6 1, `flash_ex` R5 2, `gpio`
+R4 1, `pwr_ex` R4 1, `rcc` R1 4 + R2 2 + R4 1, `ll_utils` R4 2 + R5 3, `system`
+R5 1 + R6 1.
+
+Differences from the section 3 simulation (-216 B), filled in from the real
+measurement without relaxing any frozen criterion:
+
+1. **R3 fires 0 times** (simulated 9 words / 16 refs, -36 B): every simulated zero
+   pool word was in fact a `.arkdatasymw` linker-symbol address placeholder (the
+   previous line is `.arkdata*`), not the constant zero; the implementation checks
+   the previous `.arkdata*` marker and refuses it, so the corpus hit is 0. Natural C
+   emits zero constants as `MOV/MOVW`, never as a pool word.
+2. **R4 fires 6 functions** (simulated 7): `dma` `HAL_DMA_IRQHandler` r8->r3 was
+   rejected by the frozen save-live check because r8 is live across `BLX r12` /
+   `BLX r5` and only caller-saved r3 is free. Actual hits: `flash`
+   `HAL_FLASH_IRQHandler` r8->r7, `gpio` `HAL_GPIO_Init` r8->r5, `pwr_ex`
+   `HAL_PWREx_ControlVoltageScaling` r8->r3, `rcc` `HAL_RCC_OscConfig` r9->r3,
+   `ll_utils` `LL_mDelay` r8->r4, `ll_utils` `UTILS_EnablePLLAndSwitchSystem`
+   r8->r6.
+3. **R2 fires only 2 sites** (simulated 5): both in `rcc` `HAL_RCC_OscConfig` (two
+   `CMP r0,#0; BEQ` -> `CBZ`); the two `dma` sites were conservatively rejected by
+   `lf_g_path_safe` because the path contains a BLX, and `rcc` `MCOConfig` and the
+   other `OscConfig` site did not match.
+4. **R5 fires 11 functions** (simulated 10): `ll_utils`
+   `UTILS_EnablePLLAndSwitchSystem` keeps one unused high register after R4's rename
+   and is then hit by R5 (an R4+R5 combination); breakdown: `cortex` 1, `dma_ex` 1,
+   `exti` 2, `flash` 1, `flash_ex` 2, `ll_utils` 3, `system` 1.
+5. Other individual units differ from the simulation by 4 B; the measured numbers
+   stand. The 48 B shortfall is mainly R3 (-36 B) plus the rejected `dma` R4 and its
+   alignment knock-on; **no criterion was relaxed**.
 
 ## 6. Gate and regression (filled in after implementation)
 
-(to be filled in after implementation)
+- `tests/run_slimfold_tests.py`: **all checks passed (5 explicit skips)**. Covers
+  OFF IS OFF (95 units byte-identical in `-c`/`-S`), three-arm pins
+  (5,878/14,900/241,325 -> 5,861/14,732/241,058), the 168 B saving with the missed
+  200 B bar reported honestly, 1.0583x armcc not beaten, the 10 per-unit code/text
+  changes and zero growth, the other 85 units byte-identical, unchanged function
+  sets, matching `-c` bytes for the 10 changed units in both arms, frozen shape
+  replay (R1/R2/R4/R5/R6 counts and per-line whitelist), executable fixtures (R1-R6
+  positive/negative cases with matching return values, 512 B SRAM snapshot and sp),
+  cropped build rejecting `-fopt-slimfold` by name (`C3900U`) while accepting
+  `-fno-opt-slimfold`, and identical `-S` output when the switch is off.
+- Explicit skips (natural C cannot construct them or the corpus has no site;
+  recorded rather than faked): R3 positive fixture (natural C zero constants do not
+  use the pool), R1 `MOVS` self-copy negative, R2 flags-live / CMP #1 / high-reg
+  negatives, R4 caller-saved-only BL-live negative (`r12` across BLX is covered by
+  neg4b), R5 unmatched PUSH/POP negative (used-high-register decline is covered by
+  r4pos).
+- Assembler: no change in this batch; `tests/asm_cases/run_asm_cmp.py` regression
+  reports identical=12 differ=0.
+- Build: `arkcc.exe` rebuilt with UCRT gcc, no new compiler warnings.
+- Full `make test`: `MAKE_EXIT=0` (including the new `test-slimfold`; the one
+  pre-existing `selftest` FAIL line is not introduced by this batch).
+- Existing user WIP was neither touched nor committed; only this batch's modified /
+  new files are committed.

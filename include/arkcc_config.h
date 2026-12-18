@@ -1295,6 +1295,18 @@
 #   define ARKCC_FEATURE_OPT_BYTEFOLD 1
 # endif
 #endif
+/* ARKCC_FEATURE_OPT_SLIMFOLD: -fopt-slimfold, S192 slim folding (self-copy
+ * MOV deletion, CMP #0 -> CBZ/CBNZ, zero literal-pool word elimination,
+ * whole-function high-register rename, PUSH/POP high-register trimming,
+ * dead stack frame deletion).  Cropped in the STM32 profile like the other
+ * text-pass features. */
+#ifndef ARKCC_FEATURE_OPT_SLIMFOLD
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_SSA_EMIT
+#   define ARKCC_FEATURE_OPT_SLIMFOLD 0
+# else
+#   define ARKCC_FEATURE_OPT_SLIMFOLD 1
+# endif
+#endif
 /* ARKCC_FEATURE_OPT_POOLSHARE: -fopt-poolshare, S181 TU-wide literal pool
  * sharing.  One pass over the finished TU text merges every function's
  * literal pool into one shared pool at the end of the unit, one word per

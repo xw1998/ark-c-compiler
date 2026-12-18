@@ -1024,6 +1024,42 @@ BF-B2 flags-live、BF-B4 merge-point 不可自然触发，如实记录）；`tes
 （未实现）：删 5 条残留自拷贝（`MOV rX,rX`）；追查被保守拒绝的 `dma`/`gpio` B4/B5 站点
 是否需要更精确的 CFG/活跃性模型；补 BF-B2/B3/B4/B5 的自然 C 夹具。
 
+### S192：瘦身折叠——自拷贝删除/CMP #0→CBZ·CBNZ/零值字面池消除/整函数高寄存器改名/PUSH·POP 裁剪/死栈帧删除（`-fopt-slimfold`）——95 TU 代码字节 14,900 → 14,732 B（−168 B，−1.13%），指令 5,878 → 5,861，仍为 armcc 13,920 B 的 1.0583×（未超过；未达 200 B 门槛）
+
+S192 在 `src/backend/arm/backend_arm.c` 新增文本层 pass `ark_slimfold_function`
+（`ark_bytefold_function` 之后、`ark_cbz_prune_function` 之前，用户内联汇编跳过），
+固定顺序 R1→R6：R1 删除 `MOV rX,rX`（无条件、无 S、r0..r12；5 站，R1 清理 S191
+残留自拷贝）；R2 把相邻 `CMP rX,#0; BEQ/BNE .L` 折为 `CBZ/CBNZ`（rX r0..r7、双路径
+flags 死、实际宽度后向偏移 0..62 B、非 IT；2 站均在 `rcc` `HAL_RCC_OscConfig`）；
+R3 零值字面池词消除（检查池词前一行 `.arkdata*` 符号占位并拒绝，语料 0 命中）；
+R4 整函数高寄存器 H→未引用低寄存器 L（H 在 PUSH/POP、L∈r2..r7、L 为 r2/r3 时 H 在
+所有 BL/BLX 处不活跃；6 函数：`flash` r8→r7、`gpio` r8→r5、`pwr_ex` r8→r3、`rcc`
+r9→r3、`ll_utils` r8→r4 与 r8→r6）；R5 PUSH/POP 未用高寄存器原位替换为低占位
+（仅 4→2 B 宽度下降时；11 函数）；R6 唯一 `SUB sp,#N`/`ADD sp,#N` 死栈帧删除
+（N%8==0）或补 `N/4` 个 r4..r7 占位并删除（N%4==0；5 函数）。实现与预注册模拟
+（−216 B）的差异如实记录：R3 模拟 9 词/16 引用 −36 B 全是 `.arkdatasymw` 符号地址
+占位被拒；`dma` `HAL_DMA_IRQHandler` R4 因 r8 跨 BLX 活跃被 save-live 检查拒绝；
+R2 `dma` 两站因路径含 BLX 被保守拒绝；R5 实际 11 函数（`ll_utils`
+`UTILS_EnablePLLAndSwitchSystem` 在 R4 后仍留未用高寄存器并被 R5 命中，R4+R5 组合）。
+新增 `ARKCC_FEATURE_OPT_SLIMFOLD`（STM32_MIN/!SSA_EMIT 裁剪 0）、`-fopt-slimfold`/
+`-fno-opt-slimfold`、裁剪 `C3900U`、`test-slimfold`；默认关。
+
+95 TU 三臂（OFF 臂 = S191 ON：5,878 / 14,900 B / 241,325 文本）：`-fno-` 与 OFF
+逐字节同；ON **5,861 条 / 14,732 B / 241,058 文本（−168 B、−1.13%）**，指令 −17
+（R1 5 + R2 2 + R6 10；R4/R5 不改条数），10 单元代码下降（`gpio` 1,036→980、
+`ll_utils` 836→804、`cortex` 876→860、`rcc` 2,104→2,088、`flash` 936→924、`exti`
+588→580、`flash_ex` 1,072→1,064、`pwr_ex` 364→356、`system` 248→240、`dma_ex`
+2,492→2,488），10 单元文本变化，其余 85 单元逐字节不变，0 增长、函数与标签集合
+不变；形态 R1 5 / R2 2 / R3 0 / R4 6 / R5 11 / R6 5 / OTHER 0。
+`tests/run_slimfold_tests.py` 全部通过+5 项显式 skip（R3 正例、R1 MOVS 负例、
+R2 flags-live/CMP#1/高寄存器负例、R4 caller-saved-only BL-live 负例、R5 不配对
+PUSH/POP 负例，如实记录不伪造）；汇编器无改动，`run_asm_cmp.py` identical=12
+differ=0；全量 `make test` `MAKE_EXIT=0`（唯一既有 `selftest` FAIL 行为非本批引入）。
+**−168 B 未达冻结的 200 B 门槛（差 32 B）**，按预注册仍 **opt-in、默认关、不进推荐
+配置**；14,732 / 13,920 = **1.0583×**（+812 B），**仍未超过 armcc**。见
+`docs/S192SLIMFOLD.md`。后续字节通道（未实现）：为 R3/R4/R2 拒绝站点补更精确的
+符号池/路径/活跃性模型；补齐无法自然触发的负例夹具；评估剩余高寄存器/冗长文本形态。
+
 ## 5. 板端欠账（`docs/BOARD_VALIDATION.md` §8，仍然成立）
 
 | 欠账 | 现状 |

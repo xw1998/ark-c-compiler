@@ -1254,6 +1254,52 @@ delete the 5 residual self-copies (`MOV rX,rX`); chase the conservatively reject
 `dma`/`gpio` B4/B5 sites for a more precise CFG/liveness model; add natural-C
 fixtures for BF-B2/B3/B4/B5.
 
+### S192: slim folding - self-copy deletion / CMP #0 -> CBZ-CBNZ / zero literal-pool word elimination / whole-function high-register rename / PUSH-POP trimming / dead stack-frame deletion (`-fopt-slimfold`) - 95-TU code bytes 14,900 -> 14,732 B (-168 B, -1.13%), instructions 5,878 -> 5,861, still 1.0583x armcc's 13,920 B (not beaten; misses the 200 B bar)
+
+S192 adds a text-level pass `ark_slimfold_function` in `src/backend/arm/backend_arm.c`
+(after `ark_bytefold_function` and before `ark_cbz_prune_function`, user inline asm
+skipped), fixed order R1->R6: R1 deletes `MOV rX,rX` (unconditional, no S, r0..r12;
+5 sites, cleaning up S191's residual self-copies); R2 folds adjacent
+`CMP rX,#0; BEQ/BNE .L` into `CBZ/CBNZ` (rX r0..r7, both paths flags dead, real
+forward offset 0..62 B, not in IT; 2 sites, both in `rcc` `HAL_RCC_OscConfig`); R3
+zero literal-pool word elimination (checks the previous `.arkdata*` symbol
+placeholder marker and refuses it; 0 corpus hits); R4 whole-function high register
+H -> unreferenced low register L (H in PUSH/POP, L in r2..r7, H not live at any
+BL/BLX when L is r2/r3; 6 functions: `flash` r8->r7, `gpio` r8->r5, `pwr_ex`
+r8->r3, `rcc` r9->r3, `ll_utils` r8->r4 and r8->r6); R5 replaces unused high
+registers in a matched PUSH/POP pair with low placeholders (only when width drops
+4->2 B; 11 functions); R6 deletes a dead unique `SUB sp,#N`/`ADD sp,#N` frame
+(N%8==0) or pads `N/4` r4..r7 placeholders and deletes (N%8==4; 5 functions).
+Deviations from the pre-registration simulation (-216 B) recorded honestly: R3's
+simulated 9 words / 16 refs / -36 B were all `.arkdatasymw` symbol address
+placeholders and are refused; `dma` `HAL_DMA_IRQHandler` R4 is rejected by the
+save-live check because r8 is live across BLX; the two `dma` R2 sites are
+conservatively rejected because the path contains BLX; R5 actually fires 11
+functions (`ll_utils` `UTILS_EnablePLLAndSwitchSystem` keeps an unused high
+register after R4 and is then hit by R5, an R4+R5 combination). New
+`ARKCC_FEATURE_OPT_SLIMFOLD` (STM32_MIN/!SSA_EMIT cropped 0), `-fopt-slimfold`/
+`-fno-opt-slimfold`, cropped `C3900U`, `test-slimfold`; default off.
+
+95 TU three arms (OFF arm = S191 ON: 5,878 / 14,900 B / 241,325 text): `-fno-` is
+byte-identical to OFF; ON **5,861 / 14,732 B / 241,058 text (-168 B, -1.13%)**,
+instructions -17 (R1 5 + R2 2 + R6 10; R4/R5 do not change instruction count), 10
+units drop in code (`gpio` 1,036->980, `ll_utils` 836->804, `cortex` 876->860,
+`rcc` 2,104->2,088, `flash` 936->924, `exti` 588->580, `flash_ex` 1,072->1,064,
+`pwr_ex` 364->356, `system` 248->240, `dma_ex` 2,492->2,488), 10 units change in
+text, the other 85 units are byte-identical, 0 growth, function and label sets
+unchanged; shapes R1 5 / R2 2 / R3 0 / R4 6 / R5 11 / R6 5 / OTHER 0.
+`tests/run_slimfold_tests.py` all pass + 5 explicit skips (R3 positive, R1 MOVS
+negative, R2 flags-live/CMP#1/high-reg negatives, R4 caller-saved-only BL-live
+negative, R5 unmatched PUSH/POP negative; recorded honestly, not faked); no
+assembler change, `run_asm_cmp.py` identical=12 differ=0; full `make test`
+`MAKE_EXIT=0` (the one pre-existing `selftest` FAIL line is not introduced here).
+**-168 B misses the frozen 200 B bar (32 B short)**, so per pre-registration it
+stays **opt-in, off by default, not in the recommended list**; 14,732 / 13,920 =
+**1.0583x** (+812 B) - **armcc still not beaten**. See `docs/S192SLIMFOLD.en.md`.
+Future byte channels (not implemented): a more precise symbol-pool/path/liveness
+model for the refused R3/R4/R2 sites; natural-C negative fixtures for the
+unreachable negatives; evaluate remaining high-register / verbose text forms.
+
 ## 5. Board debt(`docs/BOARD_VALIDATION.md` §8, still open)
 
 | Debt | Status |
