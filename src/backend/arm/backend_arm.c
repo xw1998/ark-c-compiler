@@ -36204,6 +36204,9 @@ static void ark_thinfold_text(AsmBuffer *b);
 #if ARKCC_FEATURE_OPT_MICROFOLD
 static void ark_microfold_text(AsmBuffer *b);
 #endif
+#if ARKCC_FEATURE_OPT_GUARDFOLD
+static void ark_guardfold_text(AsmBuffer *b);
+#endif
 
 static char *codegen_arm(IrProgram *prog) {
     AsmBuffer buf;
@@ -40698,6 +40701,9 @@ arm_skip_frame_opts:
 #endif
 #if ARKCC_FEATURE_OPT_MICROFOLD
     if (g_config.enable_opt_microfold && buf.len > 0) ark_microfold_text(&buf);
+#endif
+#if ARKCC_FEATURE_OPT_GUARDFOLD
+    if (g_config.enable_opt_guardfold && buf.len > 0) ark_guardfold_text(&buf);
 #endif
     return buf.buf;
 }
@@ -47088,7 +47094,7 @@ static void ark_dupfold_text(AsmBuffer *b) {
 
 #endif /* ARKCC_FEATURE_OPT_DUPFOLD */
 
-#if ARKCC_FEATURE_OPT_THINFOLD || ARKCC_FEATURE_OPT_MICROFOLD
+#if ARKCC_FEATURE_OPT_THINFOLD || ARKCC_FEATURE_OPT_MICROFOLD || ARKCC_FEATURE_OPT_GUARDFOLD
 
 /* ================= S195 -fopt-thinfold: thin folding ======================
  *
@@ -50817,7 +50823,1067 @@ static void ark_microfold_text(AsmBuffer *b) {
 
 #endif /* ARKCC_FEATURE_OPT_MICROFOLD */
 
-#endif /* ARKCC_FEATURE_OPT_THINFOLD || ARKCC_FEATURE_OPT_MICROFOLD */
+#if ARKCC_FEATURE_OPT_GUARDFOLD
+/* ================= S197 -fopt-guardfold: range-guarded equality pruning ===
+ *
+ * TU-level text pass over the finished Thumb-2 assembly of one translation
+ * unit, run after ark_microfold_text.  It runs a forward must-constant +
+ * unsigned-bounds (guard) + affine dataflow over each function's CFG and
+ * deletes BEQ / CBZ branches whose equality target is excluded by the
+ * bounds; a dead BEQ fed by a pure CMP in the same block also drops the CMP.
+ * Single scan, no fixpoint: only existing instruction lines are deleted, no
+ * line is added or rewritten, labels / directives / functions stay intact.
+ * Any unsupported line, IT block or conditional mnemonic leaves the whole
+ * function untouched.  Off unless g_config.enable_opt_guardfold.
+ */
+
+typedef struct { char lab[160]; unsigned val; } GfPoolEnt;
+typedef struct { GfPoolEnt *v; int n, cap; } GfPool;
+
+typedef struct { int *v; int n, cap; } GfIVec;
+typedef struct { GfIVec *v; int n, cap; } GfBlocks;
+
+typedef struct {
+    char (*lab)[128];
+    int *blk;
+    int n, cap;
+} GfLabs;
+
+typedef struct {
+    TfItems *T;
+    GfBlocks blk;
+    GfLabs labs;
+} GfCfg;
+
+/* const[16], bounds[16], aff[16] (root + signed delta), flags. */
+typedef struct {
+    unsigned char hc[16];
+    unsigned cval[16];
+    unsigned char hb[16];
+    unsigned blo[16], bhi[16];
+    unsigned char ha[16];
+    unsigned char aroot[16];
+    long long adelta[16];
+    int fl_kind;        /* 0 none, 1 cmp, 2 zero */
+    int fl_reg;         /* 0..15, -1 invalid */
+    unsigned fl_val;
+} GfState;
+
+typedef struct {
+    int br_beq, br_cbz, cmp;
+} GfStats;
+
+typedef struct { int b; int kind; } GfEdge; /* 0 none, 1 not-taken, 2 taken */
+
+static int gf_parse_word_val(const char *s, unsigned *out) {
+    const char *p = s;
+    int neg = 0, nd = 0;
+    unsigned long long v = 0;
+    if (*p == '-') { neg = 1; p++; }
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+        p += 2;
+        while ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') ||
+               (*p >= 'A' && *p <= 'F')) {
+            int d = (*p <= '9') ? (*p - '0') : ((*p | 32) - 'a' + 10);
+            if (v < 0x1000000000ULL) v = v * 16 + (unsigned long long)d;
+            p++; nd++;
+        }
+    } else {
+        while (*p >= '0' && *p <= '9') {
+            if (v < 0x1000000000ULL) v = v * 10 + (unsigned long long)(*p - '0');
+            p++; nd++;
+        }
+    }
+    if (!nd || *p) return 0;
+    if (neg) v = (unsigned long long)(-(long long)v);
+    *out = (unsigned)(v & 0xffffffffULL);
+    return 1;
+}
+
+static void gf_build_pool(DfLines *L, GfPool *P) {
+    int i;
+    for (i = 0; i + 1 < L->n; i++) {
+        char t[1024], w[1024], lab[160];
+        size_t sl, wl, ll, k;
+        const char *wp;
+        unsigned val;
+        tf_trim(L->v[i], t, sizeof t);
+        sl = strlen(t);
+        if (sl < 2 || t[sl - 1] != ':') continue;
+        for (k = 0; k + 1 < sl; k++) {
+            char ch = t[k];
+            if (!(df_wordch(ch) || ch == '.' || ch == '$')) break;
+        }
+        if (k + 1 != sl) continue;
+        ll = sl - 1;
+        if (ll >= sizeof lab) continue;
+        memcpy(lab, t, ll); lab[ll] = 0;
+        tf_trim(L->v[i + 1], w, sizeof w);
+        wl = strlen(w);
+        if (wl <= 5 || strncmp(w, ".word", 5) != 0 || !df_is_ws(w[5])) continue;
+        wp = w + 5;
+        while (df_is_ws(*wp)) wp++;
+        if (!*wp || strchr(wp, ' ') || strchr(wp, '\t')) continue;
+        if (!gf_parse_word_val(wp, &val)) continue;
+        if (P->n >= P->cap) {
+            int nc = P->cap ? P->cap * 2 : 64;
+            GfPoolEnt *nv = (GfPoolEnt *)realloc(P->v, (size_t)nc * sizeof(GfPoolEnt));
+            if (!nv) return;
+            P->v = nv; P->cap = nc;
+        }
+        {
+            int j, found = 0;
+            for (j = 0; j < P->n; j++) {
+                if (strcmp(P->v[j].lab, lab) == 0) {
+                    P->v[j].val = val; found = 1; break;
+                }
+            }
+            if (!found) {
+                size_t ll2 = strlen(lab);
+                if (ll2 >= sizeof P->v[0].lab) ll2 = sizeof P->v[0].lab - 1;
+                memcpy(P->v[P->n].lab, lab, ll2);
+                P->v[P->n].lab[ll2] = 0;
+                P->v[P->n].val = val;
+                P->n++;
+            }
+        }
+    }
+}
+
+static void gf_pool_free(GfPool *P) {
+    free(P->v);
+    memset(P, 0, sizeof *P);
+}
+
+static int gf_pool_find(const GfPool *P, const char *lab, unsigned *out) {
+    int i;
+    for (i = 0; i < P->n; i++) {
+        if (strcmp(P->v[i].lab, lab) == 0) { *out = P->v[i].val; return 1; }
+    }
+    return 0;
+}
+
+static int gf_reg(const char *t) {
+    char buf[32];
+    size_t i;
+    long v = 0;
+    tf_trim(t, buf, sizeof buf);
+    if (buf[0] != 'r' || buf[1] == 0) return -1;
+    for (i = 1; buf[i]; i++) {
+        if (buf[i] < '0' || buf[i] > '9') return -1;
+        if (v < 1000) v = v * 10 + (buf[i] - '0');
+    }
+    return (v >= 0 && v < 16) ? (int)v : -1;
+}
+
+/* optional '#', optional '-', then 0xHEX or decimal; full token match. */
+static int gf_parse_imm_full(const char *t, unsigned *out) {
+    char buf[64];
+    const char *p = buf;
+    int neg = 0, nd = 0;
+    unsigned long long v = 0;
+    tf_trim(t, buf, sizeof buf);
+    if (*p == '#') p++;
+    if (*p == '-') { neg = 1; p++; }
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+        p += 2;
+        while ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') ||
+               (*p >= 'A' && *p <= 'F')) {
+            int d = (*p <= '9') ? (*p - '0') : ((*p | 32) - 'a' + 10);
+            if (v < 0x1000000000ULL) v = v * 16 + (unsigned long long)d;
+            p++; nd++;
+        }
+    } else {
+        while (*p >= '0' && *p <= '9') {
+            if (v < 0x1000000000ULL) v = v * 10 + (unsigned long long)(*p - '0');
+            p++; nd++;
+        }
+    }
+    if (!nd || *p) return 0;
+    if (neg) v = (unsigned long long)(-(long long)v);
+    *out = (unsigned)(v & 0xffffffffULL);
+    return 1;
+}
+
+/* Python split_ops: split on top-level commas, drop '!', trim each. */
+static void gf_split_ops(const char *ops, TfOps *o) {
+    const char *p = ops ? ops : "";
+    char cur[512];
+    int cl = 0, depth = 0;
+    o->n = 0;
+    for (;;) {
+        char ch = *p;
+        if (ch == 0 || (ch == ',' && depth == 0)) {
+            char tmp[512];
+            cur[cl] = 0;
+            tf_trim(cur, tmp, sizeof tmp);
+            if (tmp[0] && o->n < 16) {
+                size_t tl = strlen(tmp);
+                if (tl > 255) tl = 255;
+                memcpy(o->v[o->n], tmp, tl);
+                o->v[o->n][tl] = 0;
+                o->n++;
+            }
+            cl = 0;
+            if (ch == 0) break;
+            p++;
+            continue;
+        }
+        if (ch == '[') depth++;
+        else if (ch == ']') { if (depth > 0) depth--; }
+        if (ch != '!' && cl < (int)sizeof cur - 1) cur[cl++] = ch;
+        p++;
+    }
+}
+
+static void gf_last_tok(const char *ops, char *out, size_t cap) {
+    const char *p = ops ? ops : "";
+    const char *last = 0;
+    size_t len = 0;
+    if (!cap) return;
+    out[0] = 0;
+    while (*p) {
+        while (*p && (df_is_ws(*p) || *p == ',')) p++;
+        if (!*p) break;
+        last = p;
+        while (*p && !df_is_ws(*p) && *p != ',') p++;
+        len = (size_t)(p - last);
+    }
+    if (!last) return;
+    if (len >= cap) len = cap - 1;
+    memcpy(out, last, len);
+    out[len] = 0;
+}
+
+static const char *const gf_brcond_list[] = {
+    "BEQ", "BNE", "BCS", "BCC", "BHI", "BLS", "BGE", "BLT", "BGT", "BLE",
+    "BHS", "BLO", 0
+};
+static const char *const gf_cmp_pure_list[] = { "CMP", "CMN", "TST", "TEQ", 0 };
+static const char *const gf_noop_list[] = {
+    "DSB", "ISB", "DMB", "NOP", "SEV", "WFE", "WFI", "YIELD", "CPSID",
+    "CPSIE", "PUSH", "STR", "STRB", "STRH", "STRD", "STMDB", "STMIA", 0
+};
+static const char *const gf_flagw_list[] = {
+    "CMP", "CMN", "TST", "TEQ", "SUBS", "ADDS", "MOVS", "ANDS", "ORRS",
+    "BICS", "EORS", "LSLS", "LSRS", "ASRS", "MULS", "MVNS", "NEGS", "RORS",
+    "ADCS", "SBCS", 0
+};
+static const char *const gf_logic_list[] = {
+    "AND", "ANDS", "ORR", "ORRS", "BIC", "BICS", "EOR", "EORS",
+    "LSL", "LSLS", "LSR", "LSRS", "ASR", "ASRS", "ROR", "RORS",
+    "MUL", "MULS", "UDIV", "RSB", "SBC", "ADC", "NEG", "NEGS", "MVN", "MVNS",
+    "UXTB", "UXTH", "SXTB", "SXTH", "UBFX", "SBFX", "REV", "REV16", "REVSH",
+    "SXTAH", "UXTAH", "MOVT", 0
+};
+static const char *const gf_add_list[] = {
+    "ADD", "ADDS", "ADDW", "SUB", "SUBS", "SUBW", 0
+};
+static const char *const gf_ldr_list[] = {
+    "LDR", "LDRB", "LDRH", "LDRSH", "LDRSB", "LDRD", 0
+};
+
+static int gf_is_brcond(const char *mn) {
+    return tf_in_list(mn, gf_brcond_list);
+}
+
+static int gf_flags_clear(GfState *s) {
+    s->fl_kind = 0;
+    s->fl_reg = -1;
+    s->fl_val = 0;
+    return 0;
+}
+
+static void gf_kwrite(GfState *s, int r) {
+    int i;
+    if (r < 0) return;
+    s->hc[r] = 0;
+    s->hb[r] = 0;
+    s->ha[r] = 0;
+    for (i = 0; i < 16; i++) {
+        if (s->ha[i] && s->aroot[i] == r) s->ha[i] = 0;
+    }
+}
+
+static void gf_set_const(GfState *s, int r, unsigned v) {
+    gf_kwrite(s, r);
+    if (r < 0) return;
+    s->hc[r] = 1;
+    s->cval[r] = v;
+    s->hb[r] = 1;
+    s->blo[r] = v;
+    s->bhi[r] = v;
+}
+
+static void gf_shift_bounds(GfState *s, int d, int src, long long k) {
+    long long nlo, nhi;
+    if (d < 0 || src < 0) return;
+    if (!s->hb[src]) return;
+    if (s->blo[src] > s->bhi[src]) return;
+    nlo = (long long)s->blo[src] + k;
+    nhi = (long long)s->bhi[src] + k;
+    if (nlo >= 0 && nlo <= nhi && nhi <= 0xFFFFFFFFLL) {
+        s->hb[d] = 1;
+        s->blo[d] = (unsigned)nlo;
+        s->bhi[d] = (unsigned)nhi;
+    }
+}
+
+static int gf_resolve_const(const GfState *s, const char *tok, unsigned *out) {
+    char buf[64];
+    int r;
+    tf_trim(tok, buf, sizeof buf);
+    if (buf[0] == '#') return gf_parse_imm_full(buf, out);
+    r = gf_reg(buf);
+    if (r >= 0 && s->hc[r]) { *out = s->cval[r]; return 1; }
+    return 0;
+}
+
+static void gf_transfer(GfState *s, const TfItem *it, const GfPool *pool) {
+    const char *mn = it->mn;
+    TfOps o;
+    int d, a, r;
+    unsigned v, kb;
+    long long k;
+    if (it->kind != 1) return;
+    gf_split_ops(it->ops, &o);
+
+    if (tf_in_list(mn, gf_cmp_pure_list)) {
+        gf_flags_clear(s);
+        if (strcmp(mn, "CMP") == 0 && o.n == 2) {
+            if (gf_resolve_const(s, o.v[1], &v)) {
+                s->fl_kind = 1;
+                s->fl_reg = gf_reg(o.v[0]);
+                s->fl_val = v;
+            }
+        }
+        return;
+    }
+    if (gf_is_brcond(mn) || strcmp(mn, "B") == 0 || strcmp(mn, "BX") == 0 ||
+        strcmp(mn, "CBZ") == 0 || strcmp(mn, "CBNZ") == 0) {
+        return;
+    }
+    if (strcmp(mn, "BL") == 0 || strcmp(mn, "BLX") == 0) {
+        gf_kwrite(s, 0); gf_kwrite(s, 1); gf_kwrite(s, 2);
+        gf_kwrite(s, 3); gf_kwrite(s, 12); gf_kwrite(s, 14);
+        gf_flags_clear(s);
+        return;
+    }
+    if (tf_in_list(mn, gf_noop_list)) return;
+    if (strcmp(mn, "POP") == 0 || strcmp(mn, "LDMIA") == 0) {
+        unsigned m = tf_regs_of(it->ops);
+        for (r = 0; r < 13; r++) {
+            if (m & (1u << r)) gf_kwrite(s, r);
+        }
+        return;
+    }
+    if (tf_in_list(mn, gf_ldr_list)) {
+        if (o.n == 0) return;
+        d = gf_reg(o.v[0]);
+        if (strcmp(mn, "LDR") == 0 && o.n == 2 && o.v[1][0] != '[') {
+            unsigned pv;
+            if (gf_pool_find(pool, o.v[1], &pv)) {
+                gf_set_const(s, d, pv);
+                return;
+            }
+        }
+        if (strcmp(mn, "LDRD") == 0) {
+            gf_kwrite(s, d);
+            if (o.n > 2 && o.v[2][0] == 'r') gf_kwrite(s, gf_reg(o.v[2]));
+            return;
+        }
+        gf_kwrite(s, d);
+        return;
+    }
+    if (strcmp(mn, "MOV") == 0 || strcmp(mn, "MOVS") == 0 ||
+        strcmp(mn, "MOVW") == 0) {
+        int havev = 0;
+        d = o.n > 0 ? gf_reg(o.v[0]) : -1;
+        v = 0;
+        if (o.n > 1 && o.v[1][0] == '#') {
+            if (gf_parse_imm_full(o.v[1], &v)) havev = 1;
+        } else if (o.n == 2 && gf_reg(o.v[1]) >= 0 &&
+                   s->hc[gf_reg(o.v[1])]) {
+            v = s->cval[gf_reg(o.v[1])];
+            havev = 1;
+        } else if (o.n == 2 && gf_reg(o.v[1]) >= 0 &&
+                   s->ha[gf_reg(o.v[1])]) {
+            int sr = gf_reg(o.v[1]);
+            int root = s->aroot[sr];
+            long long delta = s->adelta[sr];
+            gf_kwrite(s, d);
+            if (d >= 0) {
+                s->ha[d] = 1;
+                s->aroot[d] = (unsigned char)root;
+                s->adelta[d] = delta;
+            }
+            gf_shift_bounds(s, d, sr, 0);
+            if (strcmp(mn, "MOVS") == 0) {
+                s->fl_kind = 2; s->fl_reg = d; s->fl_val = 0;
+            }
+            return;
+        }
+        if (havev) gf_set_const(s, d, v);
+        else gf_kwrite(s, d);
+        if (strcmp(mn, "MOVS") == 0) {
+            s->fl_kind = 2; s->fl_reg = d; s->fl_val = 0;
+        }
+        return;
+    }
+    if (tf_in_list(mn, gf_add_list)) {
+        d = o.n > 0 ? gf_reg(o.v[0]) : -1;
+        if (o.n == 3 && o.v[1][0] == 'r' && gf_reg(o.v[1]) >= 0 &&
+            d >= 0) {
+            a = gf_reg(o.v[1]);
+            if (gf_resolve_const(s, o.v[2], &kb)) {
+                k = (strncmp(mn, "SUB", 3) == 0) ? -(long long)kb
+                                                  : (long long)kb;
+                if (s->hc[a]) {
+                    unsigned long long nv =
+                        ((unsigned long long)s->cval[a] + (unsigned long long)k) &
+                        0xFFFFFFFFULL;
+                    gf_set_const(s, d, (unsigned)nv);
+                } else {
+                    int ra_has = s->ha[a];
+                    int root = s->aroot[a];
+                    long long da = s->adelta[a];
+                    gf_kwrite(s, d);
+                    if (ra_has) {
+                        s->ha[d] = 1;
+                        s->aroot[d] = (unsigned char)root;
+                        s->adelta[d] = da + k;
+                        if (s->hb[root]) {
+                            long long nlo = (long long)s->blo[root] + da + k;
+                            long long nhi = (long long)s->bhi[root] + da + k;
+                            if (nlo >= 0 && nlo <= nhi &&
+                                nhi <= 0xFFFFFFFFLL) {
+                                s->hb[d] = 1;
+                                s->blo[d] = (unsigned)nlo;
+                                s->bhi[d] = (unsigned)nhi;
+                            }
+                        }
+                    } else {
+                        s->ha[d] = 1;
+                        s->aroot[d] = (unsigned char)a;
+                        s->adelta[d] = k;
+                        gf_shift_bounds(s, d, a, k);
+                    }
+                }
+            } else {
+                gf_kwrite(s, d);
+            }
+        } else {
+            gf_kwrite(s, d);
+        }
+        if (strcmp(mn, "SUBS") == 0 || strcmp(mn, "ADDS") == 0) {
+            s->fl_kind = 2; s->fl_reg = d; s->fl_val = 0;
+        }
+        return;
+    }
+    if (tf_in_list(mn, gf_logic_list)) {
+        d = o.n > 0 ? gf_reg(o.v[0]) : -1;
+        if (d >= 0) gf_kwrite(s, d);
+        if (tf_in_list(mn, gf_flagw_list)) {
+            if (d >= 0) {
+                s->fl_kind = 2; s->fl_reg = d; s->fl_val = 0;
+            } else {
+                gf_flags_clear(s);
+            }
+        }
+        return;
+    }
+    if (o.n > 0) {
+        d = gf_reg(o.v[0]);
+        if (d >= 0) gf_kwrite(s, d);
+    }
+    gf_flags_clear(s);
+}
+
+static void gf_tight(GfState *s, int reg, long long a, long long b,
+                     long long lo, long long hi) {
+    long long nlo = (lo > a) ? lo : a;
+    long long nhi = (hi < b) ? hi : b;
+    if (nlo <= nhi) {
+        s->hb[reg] = 1;
+        s->blo[reg] = (unsigned)nlo;
+        s->bhi[reg] = (unsigned)nhi;
+    } else {
+        s->hb[reg] = 0;
+    }
+}
+
+static void gf_edge_constrain(GfState *s, int reg, unsigned k,
+                              const char *mn, int taken) {
+    long long lo, hi;
+    if (reg < 0) return;
+    if (s->hb[reg]) { lo = s->blo[reg]; hi = s->bhi[reg]; }
+    else { lo = 0; hi = 0xFFFFFFFFLL; }
+    if (strcmp(mn, "BEQ") == 0) {
+        if (taken) gf_tight(s, reg, k, k, lo, hi);
+    } else if (strcmp(mn, "BNE") == 0) {
+        if (!taken) gf_tight(s, reg, k, k, lo, hi);
+    } else if (strcmp(mn, "BLS") == 0) {
+        if (taken) gf_tight(s, reg, 0, k, lo, hi);
+        else gf_tight(s, reg, (long long)k + 1, 0xFFFFFFFFLL, lo, hi);
+    } else if (strcmp(mn, "BHI") == 0) {
+        if (taken) gf_tight(s, reg, (long long)k + 1, 0xFFFFFFFFLL, lo, hi);
+        else gf_tight(s, reg, 0, k, lo, hi);
+    } else if (strcmp(mn, "BCS") == 0 || strcmp(mn, "BHS") == 0) {
+        if (taken) gf_tight(s, reg, k, 0xFFFFFFFFLL, lo, hi);
+        else gf_tight(s, reg, 0, (long long)k - 1, lo, hi);
+    } else if (strcmp(mn, "BCC") == 0 || strcmp(mn, "BLO") == 0) {
+        if (taken) gf_tight(s, reg, 0, (long long)k - 1, lo, hi);
+        else gf_tight(s, reg, k, 0xFFFFFFFFLL, lo, hi);
+    }
+}
+
+static void gf_edge_state(const GfState *st, const char *mn, int kind,
+                          GfState *out) {
+    *out = *st;
+    if (!gf_is_brcond(mn)) return;
+    if (st->fl_kind == 1)
+        gf_edge_constrain(out, st->fl_reg, st->fl_val, mn, kind == 2);
+    else if (st->fl_kind == 2)
+        gf_edge_constrain(out, st->fl_reg, 0, mn, kind == 2);
+}
+
+static void gf_join(const GfState *a, const GfState *b, GfState *out) {
+    int r;
+    memset(out, 0, sizeof *out);
+    out->fl_reg = -1;
+    for (r = 0; r < 16; r++) {
+        if (a->hc[r] && b->hc[r] && a->cval[r] == b->cval[r]) {
+            out->hc[r] = 1;
+            out->cval[r] = a->cval[r];
+        }
+    }
+    for (r = 0; r < 16; r++) {
+        if (!out->hc[r] && a->ha[r] && b->ha[r] &&
+            a->aroot[r] == b->aroot[r] && a->adelta[r] == b->adelta[r]) {
+            out->ha[r] = 1;
+            out->aroot[r] = a->aroot[r];
+            out->adelta[r] = a->adelta[r];
+        }
+    }
+    for (r = 0; r < 16; r++) {
+        if (a->hb[r] && b->hb[r]) {
+            unsigned lo = a->blo[r] > b->blo[r] ? a->blo[r] : b->blo[r];
+            unsigned hi = a->bhi[r] < b->bhi[r] ? a->bhi[r] : b->bhi[r];
+            if (lo <= hi) {
+                out->hb[r] = 1;
+                out->blo[r] = lo;
+                out->bhi[r] = hi;
+            }
+        }
+    }
+    for (r = 0; r < 16; r++) {
+        if (out->hc[r]) {
+            out->hb[r] = 1;
+            out->blo[r] = out->cval[r];
+            out->bhi[r] = out->cval[r];
+        }
+    }
+    if (a->fl_kind == b->fl_kind &&
+        (a->fl_kind == 0 ||
+         (a->fl_reg == b->fl_reg &&
+          (a->fl_kind == 2 || a->fl_val == b->fl_val)))) {
+        out->fl_kind = a->fl_kind;
+        out->fl_reg = a->fl_reg;
+        out->fl_val = a->fl_val;
+    }
+}
+
+static int gf_state_eq(const GfState *a, const GfState *b) {
+    int r;
+    for (r = 0; r < 16; r++) {
+        if (a->hc[r] != b->hc[r]) return 0;
+        if (a->hc[r] && a->cval[r] != b->cval[r]) return 0;
+        if (a->hb[r] != b->hb[r]) return 0;
+        if (a->hb[r] && (a->blo[r] != b->blo[r] ||
+                         a->bhi[r] != b->bhi[r])) return 0;
+        if (a->ha[r] != b->ha[r]) return 0;
+        if (a->ha[r] && (a->aroot[r] != b->aroot[r] ||
+                         a->adelta[r] != b->adelta[r])) return 0;
+    }
+    if (a->fl_kind != b->fl_kind) return 0;
+    if (a->fl_kind) {
+        if (a->fl_reg != b->fl_reg) return 0;
+        if (a->fl_kind == 1 && a->fl_val != b->fl_val) return 0;
+    }
+    return 1;
+}
+
+static int gf_eq_possible(const GfState *s, int reg, unsigned target) {
+    int root;
+    long long delta;
+    if (reg < 0) return 1;
+    if (s->hc[reg]) return s->cval[reg] == target;
+    if (s->hb[reg]) {
+        if (!(s->blo[reg] <= target && target <= s->bhi[reg])) return 0;
+    }
+    if (s->ha[reg]) {
+        root = s->aroot[reg];
+        delta = s->adelta[reg];
+        if (s->hc[root]) {
+            unsigned v = (unsigned)(((unsigned long long)
+                ((long long)s->cval[root] + delta)) & 0xFFFFFFFFULL);
+            return v == target;
+        }
+        if (s->hb[root]) {
+            unsigned cand = (unsigned)(((unsigned long long)
+                ((long long)target - delta)) & 0xFFFFFFFFULL);
+            if (!(s->blo[root] <= cand && cand <= s->bhi[root])) return 0;
+        }
+    }
+    return 1;
+}
+
+static int gf_ivec_push(GfIVec *v, int x) {
+    if (v->n >= v->cap) {
+        int nc = v->cap ? v->cap * 2 : 8;
+        int *nv = (int *)realloc(v->v, (size_t)nc * sizeof(int));
+        if (!nv) return 0;
+        v->v = nv;
+        v->cap = nc;
+    }
+    v->v[v->n++] = x;
+    return 1;
+}
+
+static int gf_cfg_addblock(GfCfg *G, GfIVec *cur) {
+    if (G->blk.n >= G->blk.cap) {
+        int nc = G->blk.cap ? G->blk.cap * 2 : 16;
+        GfIVec *nv = (GfIVec *)realloc(G->blk.v, (size_t)nc * sizeof(GfIVec));
+        if (!nv) return 0;
+        G->blk.v = nv;
+        G->blk.cap = nc;
+    }
+    G->blk.v[G->blk.n++] = *cur;
+    memset(cur, 0, sizeof *cur);
+    return 1;
+}
+
+static int gf_cfg_findlab(const GfCfg *G, const char *name) {
+    int i;
+    for (i = 0; i < G->labs.n; i++) {
+        if (strcmp(G->labs.lab[i], name) == 0) return G->labs.blk[i];
+    }
+    return -1;
+}
+
+static int gf_cfg_addlab(GfCfg *G, const char *name, int blk) {
+    int i;
+    for (i = 0; i < G->labs.n; i++) {
+        if (strcmp(G->labs.lab[i], name) == 0) return 1;
+    }
+    if (G->labs.n >= G->labs.cap) {
+        int nc = G->labs.cap ? G->labs.cap * 2 : 16;
+        char (*nl)[128] = (char (*)[128])realloc(G->labs.lab,
+                               (size_t)nc * sizeof(*G->labs.lab));
+        int *nb;
+        if (!nl) return 0;
+        G->labs.lab = nl;
+        nb = (int *)realloc(G->labs.blk, (size_t)nc * sizeof(int));
+        if (!nb) return 0;
+        G->labs.blk = nb;
+        G->labs.cap = nc;
+    }
+    {
+        size_t ll = strlen(name);
+        if (ll > 127) ll = 127;
+        memcpy(G->labs.lab[G->labs.n], name, ll);
+        G->labs.lab[G->labs.n][ll] = 0;
+    }
+    G->labs.blk[G->labs.n] = blk;
+    G->labs.n++;
+    return 1;
+}
+
+static int gf_is_term(const TfItem *it) {
+    const char *mn = it->mn;
+    if (it->kind != 1) return 0;
+    if (strcmp(mn, "B") == 0 || strcmp(mn, "BX") == 0) return 1;
+    if (gf_is_brcond(mn)) return 1;
+    if (strcmp(mn, "CBZ") == 0 || strcmp(mn, "CBNZ") == 0) return 1;
+    if (strcmp(mn, "POP") == 0 && (tf_regs_of(it->ops) & (1u << 15)))
+        return 1;
+    return 0;
+}
+
+static int gf_cfg_build(TfItems *T, GfCfg *G) {
+    TfStrs targets;
+    GfIVec cur;
+    int i, bi, k;
+    memset(G, 0, sizeof *G);
+    memset(&targets, 0, sizeof targets);
+    memset(&cur, 0, sizeof cur);
+    G->T = T;
+    for (i = 0; i < T->n; i++) {
+        TfItem *it = &T->v[i];
+        if (it->kind != 1) continue;
+        if (gf_is_brcond(it->mn) || strcmp(it->mn, "B") == 0 ||
+            strcmp(it->mn, "CBZ") == 0 || strcmp(it->mn, "CBNZ") == 0) {
+            char tok[128];
+            gf_last_tok(it->ops, tok, sizeof tok);
+            if (tok[0]) tf_strs_add(&targets, tok);
+        }
+    }
+    for (i = 0; i < T->n; i++) {
+        TfItem *it = &T->v[i];
+        if (it->kind == 0 && tf_strs_has(&targets, it->lab)) {
+            if (cur.n && !gf_cfg_addblock(G, &cur)) goto fail;
+            if (!gf_ivec_push(&cur, i)) goto fail;
+            continue;
+        }
+        if (!gf_ivec_push(&cur, i)) goto fail;
+        if (gf_is_term(it)) {
+            if (!gf_cfg_addblock(G, &cur)) goto fail;
+        }
+    }
+    if (cur.n && !gf_cfg_addblock(G, &cur)) goto fail;
+    free(cur.v);
+    cur.v = 0;
+    tf_strs_free(&targets);
+    for (bi = 0; bi < G->blk.n; bi++) {
+        GfIVec *b = &G->blk.v[bi];
+        for (k = 0; k < b->n; k++) {
+            TfItem *it = &T->v[b->v[k]];
+            if (it->kind == 0) {
+                if (!gf_cfg_addlab(G, it->lab, bi)) return 0;
+            }
+        }
+    }
+    return 1;
+fail:
+    free(cur.v);
+    tf_strs_free(&targets);
+    return 0;
+}
+
+static void gf_cfg_free(GfCfg *G) {
+    int i;
+    for (i = 0; i < G->blk.n; i++) free(G->blk.v[i].v);
+    free(G->blk.v);
+    free(G->labs.lab);
+    free(G->labs.blk);
+    memset(G, 0, sizeof *G);
+}
+
+static int gf_blk_first_ins(const GfCfg *G, int bi) {
+    GfIVec *b = &G->blk.v[bi];
+    int k;
+    for (k = 0; k < b->n; k++) {
+        if (G->T->v[b->v[k]].kind == 1) return b->v[k];
+    }
+    return -1;
+}
+
+static int gf_blk_last_ins(const GfCfg *G, int bi) {
+    GfIVec *b = &G->blk.v[bi];
+    int k;
+    for (k = b->n - 1; k >= 0; k--) {
+        if (G->T->v[b->v[k]].kind == 1) return b->v[k];
+    }
+    return -1;
+}
+
+static int gf_blk_has_ins(const GfCfg *G, int bi) {
+    return gf_blk_first_ins(G, bi) >= 0;
+}
+
+static int gf_block_succ(const GfCfg *G, int bi, GfEdge out[2]) {
+    int li = gf_blk_last_ins(G, bi);
+    int n = 0, ft = -1, tb;
+    TfItem *last;
+    const char *mn;
+    char tgt[256];
+    if (li < 0) return 0;
+    last = &G->T->v[li];
+    mn = last->mn;
+    if (bi + 1 < G->blk.n && gf_blk_has_ins(G, bi + 1)) ft = bi + 1;
+    if (strcmp(mn, "B") == 0) {
+        gf_last_tok(last->ops, tgt, sizeof tgt);
+        if (tgt[0]) {
+            tb = gf_cfg_findlab(G, tgt);
+            if (tb >= 0) { out[n].b = tb; out[n].kind = 2; n++; }
+        }
+        return n;
+    }
+    if (strcmp(mn, "BX") == 0 ||
+        (strcmp(mn, "POP") == 0 && (tf_regs_of(last->ops) & (1u << 15))))
+        return 0;
+    if (gf_is_brcond(mn) || strcmp(mn, "CBZ") == 0 ||
+        strcmp(mn, "CBNZ") == 0) {
+        if (ft >= 0) { out[n].b = ft; out[n].kind = 1; n++; }
+        gf_last_tok(last->ops, tgt, sizeof tgt);
+        if (tgt[0]) {
+            tb = gf_cfg_findlab(G, tgt);
+            if (tb >= 0) {
+                if (n > 0 && out[0].b == tb) out[0].kind = 0;
+                else { out[n].b = tb; out[n].kind = 2; n++; }
+            }
+        }
+        return n;
+    }
+    if (ft >= 0) { out[n].b = ft; out[n].kind = 0; n++; }
+    return n;
+}
+
+static void gf_qpush(int *q, int qcap, int *qt, int *qnb,
+                     unsigned char *inq, int b) {
+    q[*qt] = b;
+    *qt = (*qt + 1) % qcap;
+    (*qnb)++;
+    inq[b] = 1;
+}
+
+static void gf_run_func(TfItems *T, const GfPool *pool, int start,
+                        unsigned char *dead, GfStats *gs) {
+    GfCfg G;
+    GfState *IN = 0;
+    unsigned char *has = 0, *inq = 0;
+    int *q = 0;
+    int nb, bi, qh = 0, qt = 0, qnb = 0, qcap = 0, guard = 0, k;
+    if (!gf_cfg_build(T, &G)) { gf_cfg_free(&G); return; }
+    nb = G.blk.n;
+    if (nb <= 0) { gf_cfg_free(&G); return; }
+    IN = (GfState *)calloc((size_t)nb, sizeof(GfState));
+    has = (unsigned char *)calloc((size_t)nb, 1);
+    inq = (unsigned char *)calloc((size_t)nb, 1);
+    q = (int *)calloc((size_t)nb + 1, sizeof(int));
+    if (!IN || !has || !inq || !q) goto done;
+    qcap = nb + 1;
+    memset(&IN[0], 0, sizeof(GfState));
+    IN[0].fl_reg = -1;
+    has[0] = 1;
+    gf_qpush(q, qcap, &qt, &qnb, inq, 0);
+    while (qnb > 0 && guard < 20000) {
+        GfState st;
+        GfEdge ed[2];
+        int li, ne, ei;
+        guard++;
+        bi = q[qh];
+        qh = (qh + 1) % qcap;
+        qnb--;
+        inq[bi] = 0;
+        st = IN[bi];
+        {
+            GfIVec *b = &G.blk.v[bi];
+            for (k = 0; k < b->n; k++) {
+                int ii = b->v[k];
+                if (T->v[ii].kind == 1) gf_transfer(&st, &T->v[ii], pool);
+            }
+        }
+        li = gf_blk_last_ins(&G, bi);
+        ne = gf_block_succ(&G, bi, ed);
+        for (ei = 0; ei < ne; ei++) {
+            GfState es, nj;
+            int sb = ed[ei].b;
+            if (ed[ei].kind == 0 || li < 0) es = st;
+            else gf_edge_state(&st, T->v[li].mn, ed[ei].kind, &es);
+            if (!has[sb]) {
+                IN[sb] = es;
+                has[sb] = 1;
+                if (!inq[sb]) gf_qpush(q, qcap, &qt, &qnb, inq, sb);
+            } else {
+                gf_join(&IN[sb], &es, &nj);
+                if (!gf_state_eq(&IN[sb], &nj)) {
+                    IN[sb] = nj;
+                    if (!inq[sb]) gf_qpush(q, qcap, &qt, &qnb, inq, sb);
+                }
+            }
+        }
+    }
+    for (bi = 0; bi < nb; bi++) {
+        GfState st;
+        GfIVec *b;
+        int last_flag_li = -1, last_pure = 0;
+        if (!has[bi]) continue;
+        st = IN[bi];
+        b = &G.blk.v[bi];
+        for (k = 0; k < b->n; k++) {
+            int ii = b->v[k];
+            TfItem *it = &T->v[ii];
+            const char *mn;
+            if (it->kind != 1) continue;
+            mn = it->mn;
+            if (strcmp(mn, "BEQ") == 0 || strcmp(mn, "BNE") == 0 ||
+                strcmp(mn, "CBZ") == 0 || strcmp(mn, "CBNZ") == 0) {
+                int do_prune = 0, pure_cmp = 0;
+                if (strcmp(mn, "BEQ") == 0 || strcmp(mn, "BNE") == 0) {
+                    int poss = 1;
+                    if (st.fl_kind == 1)
+                        poss = gf_eq_possible(&st, st.fl_reg, st.fl_val);
+                    else if (st.fl_kind == 2)
+                        poss = gf_eq_possible(&st, st.fl_reg, 0);
+                    if (strcmp(mn, "BEQ") == 0 && !poss) {
+                        do_prune = 1;
+                        pure_cmp = (last_flag_li >= 0 && last_pure &&
+                                    tf_in_list(T->v[last_flag_li].mn,
+                                               gf_cmp_pure_list));
+                    }
+                } else {
+                    TfOps oo;
+                    int rg;
+                    gf_split_ops(it->ops, &oo);
+                    rg = oo.n > 0 ? gf_reg(oo.v[0]) : -1;
+                    if (strcmp(mn, "CBZ") == 0 &&
+                        !gf_eq_possible(&st, rg, 0))
+                        do_prune = 1;
+                }
+                if (do_prune) {
+                    int ft = (bi + 1 < nb && gf_blk_has_ins(&G, bi + 1))
+                             ? bi + 1 : -1;
+                    int safe = 0;
+                    if (ft >= 0) {
+                        int fi = gf_blk_first_ins(&G, ft);
+                        if (fi >= 0) {
+                            TfItem *fit = &T->v[fi];
+                            const char *fmn = fit->mn;
+                            if (tf_in_list(fmn, gf_flagw_list) ||
+                                tf_in_list(fmn, gf_cmp_pure_list) ||
+                                strcmp(fmn, "B") == 0 ||
+                                strcmp(fmn, "BX") == 0 ||
+                                strcmp(fmn, "BL") == 0 ||
+                                strcmp(fmn, "BLX") == 0 ||
+                                (strcmp(fmn, "POP") == 0 &&
+                                 (tf_regs_of(fit->ops) & (1u << 15)))) {
+                                safe = 1;
+                            }
+                        }
+                    }
+                    if (safe) {
+                        dead[start + it->line] = 1;
+                        if (strcmp(mn, "BEQ") == 0) gs->br_beq++;
+                        else gs->br_cbz++;
+                        if (pure_cmp) {
+                            dead[start + T->v[last_flag_li].line] = 1;
+                            gs->cmp++;
+                        }
+                    }
+                }
+            }
+            if (tf_in_list(mn, gf_cmp_pure_list) ||
+                tf_in_list(mn, gf_flagw_list)) {
+                last_flag_li = ii;
+                last_pure = tf_in_list(mn, gf_cmp_pure_list);
+            }
+            gf_transfer(&st, it, pool);
+        }
+    }
+done:
+    free(IN);
+    free(has);
+    free(inq);
+    free(q);
+    gf_cfg_free(&G);
+}
+
+static void gf_func_starts(char **lines, int n, int **out_p, int *out_n) {
+    int *starts = 0;
+    int ns = 0, scap = 0, i;
+    for (i = 0; i < n; i++) {
+        char buf[1024];
+        size_t sl;
+        tf_trim(lines[i], buf, sizeof buf);
+        sl = strlen(buf);
+        if (sl == 0 || buf[sl - 1] != ':' || buf[0] == '.') continue;
+        if (ns >= scap) {
+            int nc = scap ? scap * 2 : 32;
+            int *nv = (int *)realloc(starts, (size_t)nc * sizeof(int));
+            if (!nv) break;
+            starts = nv;
+            scap = nc;
+        }
+        starts[ns++] = i;
+    }
+    *out_p = starts;
+    *out_n = ns;
+}
+
+static void gf_pass(char **lines, int n, const GfPool *pool,
+                    unsigned char *dead, GfStats *gs) {
+    int *starts = 0, ns = 0, f, i;
+    gf_func_starts(lines, n, &starts, &ns);
+    for (f = 0; f < ns; f++) {
+        int stt = starts[f];
+        int en = (f + 1 < ns) ? starts[f + 1] : n;
+        int fn = en - stt;
+        TfItems T;
+        int bad = 0;
+        if (fn <= 0) continue;
+        if (!tf_parse_func(lines + stt, fn, &T)) continue;
+        for (i = 0; i < T.n; i++) {
+            TfItem *it = &T.v[i];
+            if (it->kind != 1) continue;
+            if (strcmp(it->mn, "ITBLOCK") == 0 ||
+                strcmp(it->mn, "MOVEQ") == 0 ||
+                strcmp(it->mn, "MOVNE") == 0 ||
+                strcmp(it->mn, "BMI") == 0 ||
+                strcmp(it->mn, "BPL") == 0 ||
+                strcmp(it->mn, "BVS") == 0 ||
+                strcmp(it->mn, "BVC") == 0 ||
+                strcmp(it->mn, "BAL") == 0) {
+                bad = 1;
+                break;
+            }
+        }
+        if (!bad && T.n > 0) gf_run_func(&T, pool, stt, dead, gs);
+        free(T.v);
+    }
+    free(starts);
+}
+
+static void ark_guardfold_text(AsmBuffer *b) {
+    DfLines L;
+    GfPool pool;
+    GfStats gs;
+    unsigned char *dead;
+    const char *src;
+    int srclen, i;
+    if (!b || !b->buf || b->len <= 0) return;
+    src = b->buf;
+    srclen = b->len;
+    if (!df_lines_split(src, srclen, &L)) return;
+    dead = (unsigned char *)calloc((size_t)(L.n ? L.n : 1), 1);
+    if (!dead) { df_lines_free(&L); return; }
+    memset(&pool, 0, sizeof pool);
+    memset(&gs, 0, sizeof gs);
+    gf_build_pool(&L, &pool);
+    gf_pass(L.v, L.n, &pool, dead, &gs);
+    {
+        DfLines out;
+        int olen = 0;
+        char *obuf;
+        memset(&out, 0, sizeof out);
+        for (i = 0; i < L.n; i++) {
+            char *cp;
+            if (dead[i]) continue;
+            cp = df_strdup(L.v[i]);
+            if (!cp || !df_lines_push(&out, cp)) {
+                if (cp) free(cp);
+                break;
+            }
+        }
+        obuf = df_lines_join(&out, &olen);
+        if (obuf) {
+            if (olen != b->len || memcmp(obuf, b->buf, (size_t)olen) != 0) {
+                asmbuf_reserve(b, olen);
+                memcpy(b->buf, obuf, (size_t)olen);
+                b->len = olen;
+                b->buf[olen] = 0;
+            }
+            free(obuf);
+        }
+        df_lines_free(&out);
+    }
+    gf_pool_free(&pool);
+    free(dead);
+    df_lines_free(&L);
+}
+#endif /* ARKCC_FEATURE_OPT_GUARDFOLD */
+
+#endif /* ARKCC_FEATURE_OPT_THINFOLD || ARKCC_FEATURE_OPT_MICROFOLD || ARKCC_FEATURE_OPT_GUARDFOLD */
 #endif
 
 /* Reverse of the Thumb-2 ThumbExpandImm() function: split a 32-bit

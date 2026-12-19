@@ -260,8 +260,23 @@ In `src/backend/arm/backend_arm.c`, reuse the S195/S196 `tf_*` framework and
 
 ## 5. Measured results (back-filled after implementation)
 
-(to be back-filled.)
+The C implementation of this batch (`ark_guardfold_text`, `src/backend/arm/backend_arm.c`) was measured on the 95 TUs under the frozen §2 criteria (OFF arm = full S196 ON flags; LE u32 `code_len` of `ARKOBJ2` in the `-c` object):
+
+- **Three-arm totals (instructions / code bytes / text chars)**:
+  - OFF: **5,533 / 13,708 / 235,017** (byte-identical to the S196 pin)
+  - `-fno-opt-guardfold`: **byte-identical per unit** to OFF (OFF IS OFF passes)
+  - ON (`+ -fopt-guardfold`): **5,336 / 13,324 / 231,056**
+- **Gain**: code bytes **-384 B (-2.801%)**, clears the 200 B bar (**184 B** margin); instructions 5,533 -> 5,336 (**-197**); text -3,961 chars. 13,324 / 13,920 = **0.95718x** (RATIO 9572), **596 B below armcc 13,920 B**.
+- **Difference from pre-registration (stated per §2)**: §2 wrote about **231,057** text chars; the C implementation measures **231,056**, one char less. The Python prototype emitted an extra trailing blank line (its line rewrite ended with an extra newline), while the C text pass deletes lines without adding any; the deleted line sets and contents are identical (107 BEQ / 79 CMP / 11 CBZ), and instruction and code-byte totals match exactly (5,336 / 13,324 B). Back-filled with the actual 231,056.
+- **Per unit**: only `stm32f4xx_hal_dma_ex.c` changes, code **2,188 -> 1,804 B (-384)**, text **46,984 -> 43,023 chars** (off sha256 `6ddb362e1850074b7448c6d99706874fbf2f77dd582206821ac2c6ddaa3a080c`, on sha256 `a21e75aeb19575dfa5e70cbf4146b4c874a1128bea0072750bf1d8561459b58f`); the other 94 units are byte-identical in `-c` code and `-S` text; no unit grows.
+- **Shape (line-level sequence diff)**: only **107 BEQ + 79 CMP + 11 CBZ = 197 lines** deleted, nothing added or rewritten; labels/directives/functions preserved; function and label sets unchanged; no unit instruction count grows.
+- **Rule hit distribution**: 79 paired `CMP+BEQ` deletions (158 lines), 28 `SUBS;BEQ` BEQ-only deletions (28 lines), 11 `CBZ` deletions (11 lines), 118 sites in total, matching the §3 prototype table; all in the 20 leaf comparison chains of `stm32f4xx_hal_dma_ex.c`.
+- **Test `tests/run_guardfold_tests.py`**: all checks passed (`all checks passed (2 skipped)`):
+  - Positive fixtures: `BEQ_POS_FIXTURE` deletes 8 out-of-range BEQs (and their 6 pure CMPs), keeps the in-range BEQs, code 352 -> 324 B, both arms return 40 with identical 512 B SRAM snapshot and sp; `CBZ_POS_FIXTURE` deletes 1 dead CBZ, code 184 -> 184 B, both arms return 0 with identical snapshot and sp;
+  - Negative fixtures: `RANGE_NEG_FIXTURE` (guard covers all compared values) text unchanged; `NOGUARD_NEG_FIXTURE` (no range guard) byte-identical; `SIGNED_NEG_FIXTURE` (`BLE` signed guard) byte-identical; all three run with identical results in both arms;
+  - Cropped build: with `-DARKCC_FEATURE_OPT_GUARDFOLD=0`, `-fopt-guardfold` is refused by name with `C3900U`, `-fno-opt-guardfold` is still accepted, and the no-flag text/object match the full build;
+  - Explicit skips (2, due to natural-C code shapes): no prune inside `IT` blocks (the corpus ITE forms are only in `stm32f4xx_ll_utils.c`, which has no guard hits and is unchanged as a whole); a dead BEQ kept when the fallthrough block starts with a flag reader (natural C always emits a `CMP` before a conditional branch; the safety guard is exercised by all 197 corpus deletions).
 
 ## 6. Gate and regression (back-filled after implementation)
 
-(to be back-filled.)
+(to be filled after the full `make test`.)

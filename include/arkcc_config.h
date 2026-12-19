@@ -1354,6 +1354,17 @@
 #   define ARKCC_FEATURE_OPT_MICROFOLD 1
 # endif
 #endif
+/* ARKCC_FEATURE_OPT_GUARDFOLD: -fopt-guardfold, S197 range-guarded equality
+ * pruning (forward must-constant + unsigned-bounds + affine dataflow; dead
+ * BEQ/CBZ deletion).  Reuses the S193 text-pass helpers, so it is cropped
+ * together with S193 in the STM32 profile. */
+#ifndef ARKCC_FEATURE_OPT_GUARDFOLD
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_SSA_EMIT || !ARKCC_FEATURE_OPT_DEEPFOLD
+#   define ARKCC_FEATURE_OPT_GUARDFOLD 0
+# else
+#   define ARKCC_FEATURE_OPT_GUARDFOLD 1
+# endif
+#endif
 /* ARKCC_FEATURE_OPT_POOLSHARE: -fopt-poolshare, S181 TU-wide literal pool
  * sharing.  One pass over the finished TU text merges every function's
  * literal pool into one shared pool at the end of the unit, one word per
