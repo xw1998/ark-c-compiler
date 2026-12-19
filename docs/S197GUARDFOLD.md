@@ -244,4 +244,10 @@ S188–S196 没有区间（bounds）数据流，这些死比较/死分支从未�
 
 ## 6. 门禁与回归（实现后回填）
 
-（全量 `make test` 后回填。）
+- **构建**：`arkcc.exe` 全量构建 `BUILD_EXIT=0`，新增 `ARKCC_FEATURE_OPT_GUARDFOLD` 段（`src/backend/arm/backend_arm.c`）**0 新警告**；`-DARKCC_FEATURE_OPT_GUARDFOLD=0` 裁剪构建通过，`-fopt-guardfold` 按名报 `C3900U`，`-fno-opt-guardfold` 仍被接受，无旗标时文本与对象和全量构建一致。
+- **单测**：`tests/run_guardfold_tests.py` 全部检查通过（`all checks passed (2 skipped)`，`EXIT=0`）；已并入 `Makefile` 的 `test` 列表（`test-guardfold`，位于 `test-microfold` 之后）。
+- **测试修正（实现未变、pin 未变）**：
+  1. `shape_of` 由「行多重集差」改为「逐行序列比对」（`difflib.SequenceMatcher`），因为多重集会把重复出现的指令行（如多条 `CMP r7, r10`）在全文里相消，导致语料统计只数出 53 BEQ / 3 CMP / 11 CBZ；序列比对按位置统计，实测 107 BEQ / 79 CMP / 11 CBZ，与 pin 一致，并保持「只许删行、不许增行/改写、只许 BEQ/CBZ/纯 CMP」的形态校验。
+  2. `BEQ_POS_FIXTURE` 断言按实际汇编形态更正：`if (v > bound) r = GETFLAG(v); else r = GETFLAG(v);` 的两个分支在未合并时各展开一份 12 路等值链，ON 臂共删 **8 条 BEQ + 6 条 CMP**（代码 352 → 324 B），保留区间内 BEQ，两臂返回值 40、512 B 快照与 sp 一致。
+- **全量 `make test`**：`MAKE_EXIT=0`，`test` 列表共 **129** 个测试脚本全部通过（`run_guardfold_tests.py` 在末尾，`all checks passed (2 skipped)`），无失败；唯一一行 `FAIL selftest ...` 是软浮点比较器自检（用于确认比较器能拒绝错误答案，随后打印 `self check: comparator rejects a wrong answer (ok)`）。
+- **无关改动**：工作区里 11 个已修改测试文件与各未跟踪构建目录均为既有 WIP，本批未暂存、未修改。

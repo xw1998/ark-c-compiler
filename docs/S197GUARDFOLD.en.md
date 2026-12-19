@@ -279,4 +279,10 @@ The C implementation of this batch (`ark_guardfold_text`, `src/backend/arm/backe
 
 ## 6. Gate and regression (back-filled after implementation)
 
-(to be filled after the full `make test`.)
+- **Build**: full `arkcc.exe` build `BUILD_EXIT=0`; the new `ARKCC_FEATURE_OPT_GUARDFOLD` section (`src/backend/arm/backend_arm.c`) adds **0 new warnings**. The cropped build (`-DARKCC_FEATURE_OPT_GUARDFOLD=0`) passes: `-fopt-guardfold` is refused by name with `C3900U`, `-fno-opt-guardfold` is still accepted, and with no flag the text and object match the full build.
+- **Unit test**: `tests/run_guardfold_tests.py` all checks passed (`all checks passed (2 skipped)`, `EXIT=0`); wired into the `Makefile` `test` list as `test-guardfold` after `test-microfold`.
+- **Test fixes (implementation and pins unchanged)**:
+  1. `shape_of` now uses a line-sequence diff (`difflib.SequenceMatcher`) instead of a line-multiset difference: the multiset cancelled repeated instruction lines (e.g. several `CMP r7, r10` occurrences elsewhere in the file) and only counted 53 BEQ / 3 CMP / 11 CBZ; the sequence diff counts by position and measures **107 BEQ / 79 CMP / 11 CBZ**, matching the pin, while keeping the shape rule (deletions only; BEQ / CBZ / pure CMP only; nothing added or rewritten).
+  2. The `BEQ_POS_FIXTURE` assertion was corrected to the actual assembly shape: `if (v > bound) r = GETFLAG(v); else r = GETFLAG(v);` leaves one 12-way equality chain in each branch when not merged, so the ON arm deletes **8 BEQs + 6 CMPs** in total (code 352 -> 324 B), keeps the in-range BEQs, and both arms return 40 with identical 512 B snapshot and sp.
+- **Full `make test`**: `MAKE_EXIT=0`; all **129** test scripts in the `test` list pass (`run_guardfold_tests.py` runs at the end, `all checks passed (2 skipped)`), no failures. The single `FAIL selftest ...` line is the soft-float comparator self-check (it proves the comparator rejects a wrong answer, followed by `self check: comparator rejects a wrong answer (ok)`).
+- **Untouched work**: the 11 modified test files and untracked build directories in the work tree are pre-existing WIP; this batch neither staged nor modified them.
