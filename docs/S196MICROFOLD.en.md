@@ -266,8 +266,116 @@ In `src/backend/arm/backend_arm.c`, reuse the S195 `tf_*` text-layer framework:
 
 ## 5. Measured results (filled in after implementation; section 2 criteria unchanged)
 
-(to be filled in after implementation)
+- Implementation and wiring: `src/backend/arm/backend_arm.c` reuses the S195
+  `tf_*` text-layer framework under
+  `#if ARKCC_FEATURE_OPT_THINFOLD || ARKCC_FEATURE_OPT_MICROFOLD`; a new
+  `#if ARKCC_FEATURE_OPT_MICROFOLD` section implements `ark_microfold_text`
+  with `mf_phase_rmwchain / mf_phase_domldr / mf_phase_bnext /
+  mf_phase_condinv / mf_phase_movwpool` in the fixed phase order rmwchain ->
+  domldr -> bnext -> condinv -> movwpool, invoked once after
+  `ark_thinfold_text`; new code has 0 GCC `-Wall -Wextra` warnings and the
+  build has 0 errors. `ARKCC_FEATURE_OPT_MICROFOLD` defaults to 1 (cropped to
+  0 when `ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_SSA_EMIT ||
+  !ARKCC_FEATURE_OPT_DEEPFOLD`); `-fopt-microfold` enables it (off by
+  default), `-fno-opt-microfold` disables it. The C implementation matches
+  the pre-registered prototype exactly on the 95 TU measurement (all three
+  totals and every per-unit code/text pin).
+- Three-arm measurement (95 TU, full S195 ON flags):
+
+  | Arm | Instructions | Code bytes | Text chars |
+  |---|---:|---:|---:|
+  | OFF (no flag) | 5,613 | 13,912 | 236,712 |
+  | `-fno-opt-microfold` | 5,613 | 13,912 | 236,712 |
+  | `-fopt-microfold` | 5,533 | **13,708** | 235,017 |
+
+- OFF IS OFF: without the flag and with `-fno-opt-microfold`, the 95-unit `-c`
+  code bytes and `-S` text are byte-identical per unit (0 differences) and
+  match the S195 ON pins exactly; 0 compile errors; 0 units grow in code bytes;
+  0 units grow in instruction count; instructions 5,613 -> 5,533 (-80), text
+  236,712 -> 235,017 (-1,695).
+- Bar and position: net saving **204 B (-1.466%) >= the 200 B bar** (4 B
+  margin); 13,708 / 13,920 = **0.98477x** (RATIO 9848), **212 B below armcc
+  13,920 B**; still opt-in off by default, existing test pins and the
+  recommended list unchanged.
+- Per-unit code bytes (OFF->ON; 11 units down, other 84 unchanged, 0 up):
+  `gpio.c` 80->72 (-8), `stm32f4xx_hal.c` 556->536 (-20),
+  `stm32f4xx_hal_dma.c` 1,924->1,920 (-4), `stm32f4xx_hal_dma_ex.c`
+  2,200->2,188 (-12), `stm32f4xx_hal_flash.c` 888->844 (-44),
+  `stm32f4xx_hal_flash_ex.c` 1,040->1,012 (-28), `stm32f4xx_hal_pwr.c`
+  416->408 (-8), `stm32f4xx_hal_rcc.c` 1,940->1,892 (-48),
+  `stm32f4xx_hal_rcc_ex.c` 968->952 (-16), `stm32f4xx_ll_utils.c` 780->776
+  (-4), `system_stm32f4xx.c` 228->216 (-12).
+- Text changes in 11 units (chars, OFF->ON): `gpio.c` 1039->978,
+  `stm32f4xx_hal.c` 9810->9638, `stm32f4xx_hal_dma.c` 28189->28133,
+  `stm32f4xx_hal_dma_ex.c` 47047->46984, `stm32f4xx_hal_flash.c`
+  13433->13036, `stm32f4xx_hal_flash_ex.c` 15010->14752,
+  `stm32f4xx_hal_pwr.c` 7406->7337, `stm32f4xx_hal_rcc.c` 26522->26140,
+  `stm32f4xx_hal_rcc_ex.c` 12864->12712, `stm32f4xx_ll_utils.c`
+  12676->12655, `system_stm32f4xx.c` 2749->2685; the other 84 units are
+  byte-identical in text and code; all 95 units keep their function set and
+  label set (no label added, deleted or renamed).
+- Line-shape tallies (rule rewrite pairing + remaining deleted lines):
+  rmwB 8, rmwA 19, condinv 4, movw 8, dom 4, bnext 2; deleted del:LDR 39,
+  del:ORR 19, del:STR 27, del:BIC 16, del:B 6, del:.arkdata 7, del:MOVS 7,
+  del:MOVT 8, del:BEQ 3, del:BMI 1, del:MOVW 1. Per-unit shape pins (pinned in
+  `run_microfold_tests.py`): `gpio.c` {rmwB:1, del:LDR:2, del:ORR:2, del:STR:1};
+  `stm32f4xx_hal.c` {rmwA:2, movw:3, del:LDR:2, del:ORR:2, del:STR:2, del:B:1,
+  del:.arkdata:3, del:MOVS:3, del:MOVT:3, bnext:1};
+  `stm32f4xx_hal_dma.c` {movw:1, del:B:1, del:.arkdata:1, del:MOVS:1,
+  del:MOVT:1, bnext:1}; `stm32f4xx_hal_dma_ex.c` {del:LDR:3, dom:3};
+  `stm32f4xx_hal_flash.c` {rmwB:1, rmwA:8, movw:1, del:STR:9, del:LDR:10,
+  del:ORR:5, del:BIC:5, del:.arkdata:1, del:MOVS:1, del:MOVT:1};
+  `stm32f4xx_hal_flash_ex.c` {rmwB:1, rmwA:5, del:LDR:7, del:ORR:4,
+  del:STR:6, del:BIC:3}; `stm32f4xx_hal_pwr.c` {rmwB:1, del:LDR:2, del:ORR:1,
+  del:STR:1, del:BIC:1}; `stm32f4xx_hal_rcc.c` {rmwB:4, condinv:4, del:B:4,
+  del:LDR:8, del:ORR:4, del:STR:4, del:BIC:4, del:BEQ:3, del:BMI:1};
+  `stm32f4xx_hal_rcc_ex.c` {rmwA:4, del:LDR:4, del:STR:4, del:BIC:3,
+  del:ORR:1}; `stm32f4xx_ll_utils.c` {del:LDR:1, dom:1};
+  `system_stm32f4xx.c` {movw:3, del:MOVW:1, del:MOVT:3, del:.arkdata:2,
+  del:MOVS:2}.
+- Executable fixtures (unicorn; both arms return the same value, 512-byte SRAM
+  snapshot and sp, and ON code never grows):
+  - rmwchain mode B positive `f()`: `LDR r2,[r0]` + `ORR r2,r2,#132` merged,
+    code 96->88 B, return value 132;
+  - rmwchain mode A positive `f()`: consecutive `ORR r1,r1,#4` / `#128`,
+    intermediate `STR r2,[r0]` 3->1, code 104->96 B, return value 132;
+  - rmwchain negative (different bases): both arms byte-identical, return 132;
+  - domldr positive `d4()`: `LDR r2,[r1,#0]` 2->1, code 104->100 B, return 11;
+  - domldr negative (store alias): both arms byte-identical, return 17;
+  - bnext positive `f()`: removes `B .L_f_3`, code 80->76 B, return 0;
+  - bnext negative: both arms byte-identical, return 6;
+  - condinv positive `e1()`: `BLS .L_e1_2` + `B .Ltail_0` -> `BHI .Ltail_0`,
+    code 96->94 B, return 1;
+  - condinv far-target negative `far4()` (300 stores push the shared tail out
+    of branch range): both arms byte-identical, keeps `BLS .L_far4_2` +
+    `B .Ltail_0`, return 1;
+  - movwpool positive `__arkcc_init_globals`: `.arkdata` 4->2,
+    `MOVT r1,#8192` 3->1, `LDR r1,.Llit_ps_1` / `LDR r1,.Llit_ps_0` appear,
+    code 108->100 B, return 16;
+  - movwpool negative (no matching pool word): both arms byte-identical,
+    return 7.
+  Fine-grained sub-cases not constructible from natural C (rmwchain
+  base/rA/rC guards and NOOP/unencodable immediate, chains across transparent
+  labels, domldr PUSH/POP sp facts, bnext with no following instruction,
+  condinv IT protection / target outside the label table, movwpool pool
+  distance out of range / unaligned / marker mismatch / `.arkdatasym` / pool
+  before use) are explicitly skipped in the test per section 2.4 (7 skips);
+  the 95 TU corpus covers every rule's hit form and the total pins.
 
 ## 6. Gate and regression (filled in after implementation)
 
-(to be filled in after implementation)
+- `tests/run_microfold_tests.py` is added and wired into `Makefile` `test`
+  (target `test-microfold`): 95 TU three-arm compile and OFF IS OFF, OFF/ON
+  three-number pins, 200 B bar and armcc ratio, 11-unit per-unit code pins,
+  11-unit text char + SHA256 pins, 84 units byte-identical, function set and
+  instruction count non-growing, per-unit and total line-shape pins, 95-unit
+  label set unchanged, 11 positive/negative fixtures executed in both arms
+  with unicorn, 7 explicit skips, cropped build `C3900U` and no-flag
+  `-S`/`-c` byte identity.
+- Measured: `env -u PYTHONHOME -u PYTHONPATH <python> tests/run_microfold_tests.py
+  ./arkcc.exe` passes every check (`TEST_EXIT=0`, 7 explicit skips, all
+  natural-C fixture gaps, reasons recorded in section 5).
+- Cropped build `-DARKCC_FEATURE_OPT_MICROFOLD=0`: `-fopt-microfold` is
+  refused by name with `C3900U`; `-fno-opt-microfold` is still accepted;
+  no-flag `-S` and `-c` outputs are byte-identical to the full build's.
+- Full regression `make test`: `MAKE_EXIT=0`, every test target passed (including `test-microfold` at the end of the list); the 3,698-line log has 71 `all checks passed` lines, 0 `FAIL`/`Traceback`/`make: ***` lines, and `run_microfold_tests.py` ends with `all checks passed (7 skipped)` before a clean exit.

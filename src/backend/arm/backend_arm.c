@@ -36201,6 +36201,9 @@ static void ark_dupfold_text(AsmBuffer *b);
 #if ARKCC_FEATURE_OPT_THINFOLD
 static void ark_thinfold_text(AsmBuffer *b);
 #endif
+#if ARKCC_FEATURE_OPT_MICROFOLD
+static void ark_microfold_text(AsmBuffer *b);
+#endif
 
 static char *codegen_arm(IrProgram *prog) {
     AsmBuffer buf;
@@ -40692,6 +40695,9 @@ arm_skip_frame_opts:
 #endif
 #if ARKCC_FEATURE_OPT_THINFOLD
     if (g_config.enable_opt_thinfold && buf.len > 0) ark_thinfold_text(&buf);
+#endif
+#if ARKCC_FEATURE_OPT_MICROFOLD
+    if (g_config.enable_opt_microfold && buf.len > 0) ark_microfold_text(&buf);
 #endif
     return buf.buf;
 }
@@ -47082,7 +47088,7 @@ static void ark_dupfold_text(AsmBuffer *b) {
 
 #endif /* ARKCC_FEATURE_OPT_DUPFOLD */
 
-#if ARKCC_FEATURE_OPT_THINFOLD
+#if ARKCC_FEATURE_OPT_THINFOLD || ARKCC_FEATURE_OPT_MICROFOLD
 
 /* ================= S195 -fopt-thinfold: thin folding ======================
  *
@@ -49560,6 +49566,7 @@ static void tf_opt_func(char **lines, int start, int n, const int *frec,
     }
 }
 
+#if ARKCC_FEATURE_OPT_THINFOLD
 static void ark_thinfold_text(AsmBuffer *b) {
     DfLines L;
     const char *src;
@@ -49644,6 +49651,1173 @@ static void ark_thinfold_text(AsmBuffer *b) {
 }
 
 #endif /* ARKCC_FEATURE_OPT_THINFOLD */
+
+#if ARKCC_FEATURE_OPT_MICROFOLD
+/* Bounded string copy used by the S196 micro-folding pass; unlike strncpy it
+ * is warning-free under -Wstringop-truncation and always terminates. */
+static void mf_scpy(char *d, size_t n, const char *src)
+{
+    size_t k = 0;
+    if (n == 0) return;
+    while (k + 1 < n && src[k]) { d[k] = src[k]; k++; }
+    d[k] = 0;
+}
+
+/* ================= S196 -fopt-microfold: micro folding ====================
+ *
+ * TU-level text pass over the finished Thumb-2 assembly of one translation
+ * unit, run after ark_thinfold_text.  Five rules run once in a fixed phase
+ * order:
+ *   rmwchain -> domldr -> bnext -> condinv -> movwpool
+ * rmwchain/domldr/bnext/condinv scan the whole TU, collect edits and apply
+ * them at the end of their phase; movwpool applies one hit at a time and
+ * re-lays out until no candidate remains.  Layouts (line byte widths and
+ * addresses) are recomputed from the current text at phase start with
+ * df_layout_text.  Any unsupported line leaves the whole function untouched.
+ * No new labels are ever created; unmatched lines stay byte-identical.  The
+ * whole pass is off unless g_config.enable_opt_microfold.
+ */
+
+typedef struct { signed char h[16]; } MfHold;
+
+typedef struct {
+    char base[16];
+    char ld[16];
+    char op[16];
+    char mn[8];
+    unsigned imm;
+    int l1, l2, l3;
+} MfUnit;
+
+/* layout: recompute per-line byte widths of the current text. */
+static void mf_relayout(DfLines *L, int *rec) {
+    int jlen = 0;
+    char *joined;
+    if (!L || L->n <= 0 || !rec) return;
+    joined = df_lines_join(L, &jlen);
+    if (!joined) return;
+    df_layout_text(joined, rec, L->n);
+    free(joined);
+}
+
+/* addresses from the current lines + per-line widths (comments/labels are
+ * zero-width, `.align 4` rounds up, `.word` is 4 bytes). */
+static void mf_positions(char **lines, int n, const int *rec, int *pos) {
+    int addr = 0, i;
+    for (i = 0; i < n; i++) {
+        char t[1024];
+        size_t sl;
+        pos[i] = addr;
+        tf_trim(lines[i], t, sizeof t);
+        sl = strlen(t);
+        if (sl == 0 || t[0] == '@' || t[sl - 1] == ':') continue;
+        if (t[0] == '.') {
+            if (strcmp(t, ".align 4") == 0) {
+                if (addr % 4) addr += 4 - (addr % 4);
+            } else if (strncmp(t, ".word", 5) == 0) {
+                addr += 4;
+            }
+            continue;
+        }
+        addr += (rec && rec[i] > 0) ? rec[i] : 4;
+    }
+}
+
+static int mf_is_rname(const char *t) {
+    char buf[32];
+    size_t i;
+    tf_trim(t, buf, sizeof buf);
+    if (buf[0] != 'r' || buf[1] == 0) return 0;
+    for (i = 1; buf[i]; i++) {
+        if (buf[i] < '0' || buf[i] > '9') return 0;
+    }
+    return 1;
+}
+
+static int mf_regidx(const char *t) {
+    char buf[32];
+    size_t i;
+    long v = 0;
+    tf_trim(t, buf, sizeof buf);
+    if (strcmp(buf, "sp") == 0) return 13;
+    if (strcmp(buf, "lr") == 0) return 14;
+    if (strcmp(buf, "pc") == 0) return 15;
+    if (buf[0] != 'r' || buf[1] == 0) return -1;
+    for (i = 1; buf[i]; i++) {
+        if (buf[i] < '0' || buf[i] > '9') return -1;
+        if (v < 1000) v = v * 10 + (buf[i] - '0');
+    }
+    return (v >= 0 && v < 16) ? (int)v : -1;
+}
+
+/* .L label token: `\.L[\w$.]+` */
+static int mf_is_labtok2(const char *t) {
+    size_t i;
+    if (!t || t[0] != '.' || t[1] != 'L' || !t[2]) return 0;
+    for (i = 2; t[i]; i++) {
+        if (!(df_wordch(t[i]) || t[i] == '.' || t[i] == '$')) return 0;
+    }
+    return 1;
+}
+
+/* `#digits` or `#0xHEX` (unsigned) */
+static int mf_parse_imm_tok(const char *t, unsigned *out) {
+    char buf[64];
+    const char *p = buf;
+    unsigned long v = 0;
+    int nd = 0;
+    tf_trim(t, buf, sizeof buf);
+    if (*p != '#') return 0;
+    p++;
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+        p += 2;
+        while ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') ||
+               (*p >= 'A' && *p <= 'F')) {
+            int d = (*p <= '9') ? (*p - '0') : ((*p | 32) - 'a' + 10);
+            v = (v << 4) | (unsigned long)d;
+            p++;
+            nd++;
+        }
+        if (!nd || *p) return 0;
+        *out = (unsigned)v;
+        return 1;
+    }
+    while (*p >= '0' && *p <= '9') {
+        v = v * 10 + (unsigned long)(*p - '0');
+        p++;
+        nd++;
+    }
+    if (!nd || *p) return 0;
+    *out = (unsigned)v;
+    return 1;
+}
+
+static void mf_first_op(const char *ops, char *out, size_t cap) {
+    TfOps o;
+    if (!cap) return;
+    tf_split_ops(ops, &o);
+    if (o.n > 0) {
+        strncpy(out, o.v[0], cap - 1);
+        out[cap - 1] = 0;
+    } else {
+        out[0] = 0;
+    }
+}
+
+/* ---------------- rmwchain ---------------- */
+
+static int mf_parse_rmw(const TfItem *a, const TfItem *o, const TfItem *s,
+                        MfUnit *u) {
+    TfMem ma, ms;
+    TfOps oo;
+    unsigned imm;
+    if (strcmp(a->mn, "LDR") != 0 || strcmp(s->mn, "STR") != 0) return 0;
+    if (strcmp(o->mn, "ORR") != 0 && strcmp(o->mn, "BIC") != 0 &&
+        strcmp(o->mn, "AND") != 0 && strcmp(o->mn, "EOR") != 0) return 0;
+    if (!tf_parse_mem(a->ops, &ma) || !tf_parse_mem(s->ops, &ms)) return 0;
+    if (ma.has_idx || ms.has_idx || ma.off != 0 || ms.off != 0) return 0;
+    if (!mf_is_rname(ma.dst) || !mf_is_rname(ma.base) ||
+        !mf_is_rname(ms.dst) || !mf_is_rname(ms.base)) return 0;
+    if (strcmp(ma.base, ms.base) != 0) return 0;
+    tf_split_ops(o->ops, &oo);
+    if (oo.n != 3) return 0;
+    if (!mf_is_rname(oo.v[0]) || !mf_is_rname(oo.v[1])) return 0;
+    if (!mf_parse_imm_tok(oo.v[2], &imm)) return 0;
+    if (strcmp(ma.dst, oo.v[1]) != 0) return 0;
+    if (strcmp(ms.dst, oo.v[0]) != 0) return 0;
+    if (strcmp(ma.base, ma.dst) == 0 || strcmp(ma.base, oo.v[0]) == 0)
+        return 0;
+    memset(u, 0, sizeof *u);
+    mf_scpy(u->base, sizeof u->base, ma.base);
+    mf_scpy(u->ld, sizeof u->ld, ma.dst);
+    mf_scpy(u->op, sizeof u->op, oo.v[0]);
+    mf_scpy(u->mn, sizeof u->mn, o->mn);
+    u->imm = imm;
+    u->l1 = a->line;
+    u->l2 = o->line;
+    u->l3 = s->line;
+    return 1;
+}
+
+static int mf_thumb_imm_ok(unsigned v) {
+    int r;
+    unsigned x;
+    for (r = 0; r < 32; r += 2) {
+        x = r ? ((v << r) | (v >> (32 - r))) : v;
+        if (x <= 0xffu) return 1;
+    }
+    return 0;
+}
+
+/* returns 1 and fills opx/immx when the chain composes into one instruction;
+ * 0 for NOOP or not composable. */
+static int mf_compose(const MfUnit *us, int k, char *opx, size_t cap,
+                      unsigned *immx) {
+    unsigned all = 0xffffffffu, P = all, Q = 0;
+    int t;
+    for (t = 0; t < k; t++) {
+        unsigned p2, q2, im = us[t].imm;
+        if (strcmp(us[t].mn, "ORR") == 0) {
+            p2 = all;
+            q2 = im;
+        } else if (strcmp(us[t].mn, "BIC") == 0) {
+            p2 = ~im;
+            q2 = 0;
+        } else if (strcmp(us[t].mn, "AND") == 0) {
+            p2 = im;
+            q2 = 0;
+        } else {
+            return 0;
+        }
+        P = P & p2;
+        Q = (Q & p2) | q2;
+    }
+    if (P == all && Q == 0) return 0;
+    if (P == all) {
+        if (!mf_thumb_imm_ok(Q)) return 0;
+        if (cap < 4) return 0;
+        strcpy(opx, "ORR");
+        *immx = Q;
+        return 1;
+    }
+    if (Q & P) return 0;
+    if (Q == 0) {
+        if (mf_thumb_imm_ok(P)) {
+            if (cap < 4) return 0;
+            strcpy(opx, "AND");
+            *immx = P;
+            return 1;
+        }
+        if (mf_thumb_imm_ok(~P)) {
+            if (cap < 4) return 0;
+            strcpy(opx, "BIC");
+            *immx = ~P;
+            return 1;
+        }
+        return 0;
+    }
+    if ((P | Q) == all && mf_thumb_imm_ok(Q)) {
+        if (cap < 4) return 0;
+        strcpy(opx, "ORR");
+        *immx = Q;
+        return 1;
+    }
+    return 0;
+}
+
+static void mf_func_starts(char **lines, int n, int **out_p, int *out_n) {
+    int *starts = 0;
+    int ns = 0, scap = 0, i;
+    for (i = 0; i < n; i++) {
+        char buf[1024];
+        size_t sl;
+        tf_trim(lines[i], buf, sizeof buf);
+        sl = strlen(buf);
+        if (sl == 0 || buf[sl - 1] != ':' || buf[0] == '.') continue;
+        if (ns >= scap) {
+            int nc = scap ? scap * 2 : 32;
+            int *nv = (int *)realloc(starts, (size_t)nc * sizeof(int));
+            if (!nv) break;
+            starts = nv;
+            scap = nc;
+        }
+        starts[ns++] = i;
+    }
+    *out_p = starts;
+    *out_n = ns;
+}
+
+static int mf_phase_rmwchain(DfLines *L, unsigned char *dead) {
+    int changed = 0, f, i;
+    int *starts = 0, ns = 0;
+    mf_func_starts(L->v, L->n, &starts, &ns);
+    for (f = 0; f < ns; f++) {
+        int st = starts[f];
+        int en = (f + 1 < ns) ? starts[f + 1] : L->n;
+        int fn = en - st;
+        TfItems T;
+        TfAn an;
+        TfEditList el;
+        int bi;
+        if (fn <= 0) continue;
+        if (!tf_parse_func(L->v + st, fn, &T)) continue;
+        if (!tf_an_build(&T, &an)) continue;
+        memset(&el, 0, sizeof el);
+        for (bi = 0; bi < an.nb; bi++) {
+            TfVec *blk = &an.blocks[bi];
+            int at = 0;
+            while (at < blk->n) {
+                MfUnit *us = 0;
+                int uk = 0, ucap = 0;
+                int j = at;
+                while (j + 2 < blk->n) {
+                    TfItem *a = &an.items.v[blk->v[j]];
+                    TfItem *o = &an.items.v[blk->v[j + 1]];
+                    TfItem *s = &an.items.v[blk->v[j + 2]];
+                    MfUnit u;
+                    if (!mf_parse_rmw(a, o, s, &u)) break;
+                    if (uk > 0 &&
+                        (strcmp(u.base, us[0].base) != 0 ||
+                         strcmp(u.ld, us[0].ld) != 0 ||
+                         strcmp(u.op, us[0].op) != 0))
+                        break;
+                    if (uk >= ucap) {
+                        int nc = ucap ? ucap * 2 : 8;
+                        MfUnit *nu = (MfUnit *)realloc(us, (size_t)nc * sizeof(MfUnit));
+                        if (!nu) break;
+                        us = nu;
+                        ucap = nc;
+                    }
+                    us[uk++] = u;
+                    j += 3;
+                }
+                if (uk >= 2) {
+                    TfItem *laststr = &an.items.v[blk->v[at + 3 * (uk - 1) + 2]];
+                    int raidx = mf_regidx(us[0].ld);
+                    int rc_cb = mf_regidx(us[0].op);
+                    int baseidx = mf_regidx(us[0].base);
+                    int rdead = (raidx >= 0) && !(laststr->pout & (1u << raidx));
+                    char opx[8];
+                    unsigned immx = 0;
+                    int useB = 0;
+                    if (rdead && mf_compose(us, uk, opx, sizeof opx, &immx) &&
+                        rc_cb != baseidx && rc_cb != raidx) {
+                        useB = 1;
+                    }
+                    if (useB) {
+                        char nl[128];
+                        snprintf(nl, sizeof nl, "    LDR %s, [%s]",
+                                 us[0].op, us[0].base);
+                        tf_el_add(&el, us[0].l1, nl);
+                        snprintf(nl, sizeof nl, "    %s %s, %s, #%u",
+                                 opx, us[0].op, us[0].op, immx);
+                        tf_el_add(&el, us[0].l2, nl);
+                        snprintf(nl, sizeof nl, "    STR %s, [%s]",
+                                 us[0].op, us[0].base);
+                        tf_el_add(&el, us[0].l3, nl);
+                        for (i = 1; i < uk; i++) {
+                            tf_el_add(&el, us[i].l1, 0);
+                            tf_el_add(&el, us[i].l2, 0);
+                            tf_el_add(&el, us[i].l3, 0);
+                        }
+                    } else {
+                        for (i = 0; i < uk - 1; i++) {
+                            char nl[128];
+                            snprintf(nl, sizeof nl, "    %s %s, %s, #%u",
+                                     us[i].mn, us[0].ld, us[0].ld,
+                                     us[i].imm);
+                            tf_el_add(&el, us[i].l2, nl);
+                            tf_el_add(&el, us[i].l3, 0);
+                        }
+                        for (i = 1; i < uk; i++) {
+                            tf_el_add(&el, us[i].l1, 0);
+                        }
+                    }
+                    changed++;
+                    free(us);
+                    at = j;
+                    continue;
+                }
+                free(us);
+                at++;
+            }
+        }
+        if (el.n) tf_apply_edits(L->v, st, dead, &el);
+        tf_el_free(&el);
+        tf_an_free(&an);
+    }
+    free(starts);
+    return changed;
+}
+
+/* ---------------- domldr ---------------- */
+
+static void mf_hold_clear(MfHold *h) {
+    int r;
+    for (r = 0; r < 16; r++) h->h[r] = -1;
+}
+
+static void mf_hold_kill(MfHold *h, unsigned bits) {
+    int r;
+    for (r = 0; r < 16; r++) {
+        int b = h->h[r];
+        if (b < 0) continue;
+        if ((bits & (1u << r)) || (bits & (1u << b))) h->h[r] = -1;
+    }
+}
+
+static int mf_hold_eq(const MfHold *a, const MfHold *b) {
+    int r;
+    for (r = 0; r < 16; r++) {
+        if (a->h[r] != b->h[r]) return 0;
+    }
+    return 1;
+}
+
+static MfHold mf_hold_meet(const MfHold *a, const MfHold *b) {
+    MfHold o;
+    int r;
+    for (r = 0; r < 16; r++) {
+        o.h[r] = (a->h[r] >= 0 && a->h[r] == b->h[r]) ? a->h[r] : (signed char)-1;
+    }
+    return o;
+}
+
+/* `^(r\d+),\s*\[(r\d+|sp)(?:,\s*#(\d+))?\]$` */
+static int mf_parse_ldr(const char *ops, char *rd, size_t rdcap,
+                        char *rb, size_t rbcap, int *off) {
+    char buf[512];
+    char *c, *p, *q;
+    tf_trim(ops, buf, sizeof buf);
+    c = strchr(buf, ',');
+    if (!c) return 0;
+    *c = 0;
+    tf_trim(buf, rd, rdcap);
+    if (!mf_is_rname(rd)) return 0;
+    p = c + 1;
+    while (df_is_ws(*p)) p++;
+    if (*p != '[') return 0;
+    p++;
+    q = strrchr(p, ']');
+    if (!q || q[1] != 0) return 0;
+    *q = 0;
+    c = strchr(p, ',');
+    if (c) {
+        char ob[64];
+        const char *d;
+        int v = 0, nd = 0;
+        *c = 0;
+        tf_trim(c + 1, ob, sizeof ob);
+        if (ob[0] != '#') return 0;
+        d = ob + 1;
+        while (*d >= '0' && *d <= '9') {
+            v = v * 10 + (*d - '0');
+            d++;
+            nd++;
+        }
+        if (!nd || *d) return 0;
+        *off = v;
+    } else {
+        *off = 0;
+    }
+    tf_trim(p, rb, rbcap);
+    if (!mf_is_rname(rb) && strcmp(rb, "sp") != 0) return 0;
+    return 1;
+}
+
+static int mf_is_movop(const char *mn) {
+    static const char *const list[] = {
+        "MOV", "MOVS", "MOVW", "MOVT", "MOVEQ", "MOVNE", "MVN", "MVNS",
+        "UXTB", "UXTH", "SXTB", "SXTH", "LSL", "LSR", "ASR", "LSLS", "LSRS",
+        "ASRS", "AND", "ORR", "BIC", "EOR", "ANDS", "ORRS", "BICS", "EORS",
+        "ADD", "SUB", "ADDS", "SUBS", "MUL", "MULS", "UDIV", "UBFX", 0
+    };
+    return tf_in_list(mn, list);
+}
+
+static void mf_dom_step(TfAn *an, TfVec *blk, const MfHold *in, int count,
+                        int *hits, int *nhits, int hcap, MfHold *out) {
+    MfHold val = *in;
+    int k;
+    for (k = 0; k < blk->n; k++) {
+        TfItem *it = &an->items.v[blk->v[k]];
+        const char *mn = it->mn;
+        if (strcmp(mn, "ITBLOCK") == 0 || strcmp(mn, "BL") == 0 ||
+            strcmp(mn, "BLX") == 0) {
+            mf_hold_clear(&val);
+            continue;
+        }
+        if (strcmp(mn, "B") == 0 || tf_is_condbr(mn) || strcmp(mn, "BX") == 0 ||
+            strcmp(mn, "CBZ") == 0 || strcmp(mn, "CBNZ") == 0) continue;
+        if (strcmp(mn, "CMP") == 0 || strcmp(mn, "CMN") == 0 ||
+            strcmp(mn, "TST") == 0 || strcmp(mn, "TEQ") == 0 ||
+            strcmp(mn, "DSB") == 0 || strcmp(mn, "ISB") == 0 ||
+            strcmp(mn, "DMB") == 0 || strcmp(mn, "NOP") == 0 ||
+            strcmp(mn, "SEV") == 0 || strcmp(mn, "WFE") == 0 ||
+            strcmp(mn, "WFI") == 0 || strcmp(mn, "YIELD") == 0 ||
+            strcmp(mn, "CPSID") == 0 || strcmp(mn, "CPSIE") == 0) continue;
+        if (strcmp(mn, "PUSH") == 0) {
+            int r;
+            for (r = 0; r < 16; r++) {
+                if (val.h[r] == 13) val.h[r] = -1;
+            }
+            continue;
+        }
+        if (strcmp(mn, "POP") == 0) {
+            int r;
+            for (r = 0; r < 16; r++) {
+                if (val.h[r] == 13) val.h[r] = -1;
+            }
+            mf_hold_kill(&val, it->d | it->u);
+            continue;
+        }
+        if (strcmp(mn, "STR") == 0 || strcmp(mn, "STRB") == 0 ||
+            strcmp(mn, "STRH") == 0 || strcmp(mn, "STRD") == 0 ||
+            strcmp(mn, "STM") == 0 || strcmp(mn, "STMDB") == 0 ||
+            strcmp(mn, "STMFD") == 0 || strcmp(mn, "STMEA") == 0) {
+            mf_hold_clear(&val);
+            continue;
+        }
+        if (strcmp(mn, "LDR") == 0 || strcmp(mn, "LDRB") == 0 ||
+            strcmp(mn, "LDRH") == 0 || strcmp(mn, "LDRSH") == 0) {
+            char rd[16], rb[16];
+            int off = 0;
+            int m = mf_parse_ldr(it->ops, rd, sizeof rd, rb, sizeof rb, &off);
+            if (strcmp(mn, "LDR") == 0 && m && off == 0) {
+                int rdi = mf_regidx(rd);
+                int rbi = mf_regidx(rb);
+                if (count && rdi >= 0 && rbi >= 0 && rdi != rbi &&
+                    val.h[rdi] == rbi) {
+                    if (*nhits < hcap) hits[(*nhits)++] = it->line;
+                }
+                if (rdi >= 0) mf_hold_kill(&val, 1u << rdi);
+                if (rdi >= 0 && rdi != rbi) val.h[rdi] = (signed char)rbi;
+            } else {
+                unsigned bits = it->d;
+                if (!bits) {
+                    char fo[64];
+                    mf_first_op(it->ops, fo, sizeof fo);
+                    bits = tf_regbit(fo);
+                }
+                mf_hold_kill(&val, bits);
+            }
+            continue;
+        }
+        if (mf_is_movop(mn)) {
+            char fo[64];
+            mf_first_op(it->ops, fo, sizeof fo);
+            if (strcmp(fo, "sp") == 0) {
+                mf_hold_clear(&val);
+            } else if (tf_is_reg(fo)) {
+                mf_hold_kill(&val, tf_regbit(fo));
+            } else {
+                mf_hold_clear(&val);
+            }
+            continue;
+        }
+        mf_hold_clear(&val);
+    }
+    *out = val;
+}
+
+static int mf_phase_domldr(DfLines *L, unsigned char *dead) {
+    int changed = 0, f, i;
+    int *starts = 0, ns = 0;
+    mf_func_starts(L->v, L->n, &starts, &ns);
+    for (f = 0; f < ns; f++) {
+        int st = starts[f];
+        int en = (f + 1 < ns) ? starts[f + 1] : L->n;
+        int fn = en - st;
+        TfItems T;
+        TfAn an;
+        int nb, u;
+        unsigned char *reach, *has_in, *has_out, *inq;
+        MfHold *IN, *OUT;
+        int *q = 0, qcap = 0, qh = 0, qt = 0;
+        int *hits = 0, nhits = 0;
+        if (fn <= 0) continue;
+        if (!tf_parse_func(L->v + st, fn, &T)) continue;
+        if (!tf_an_build(&T, &an)) continue;
+        nb = an.nb;
+        if (nb <= 0) {
+            tf_an_free(&an);
+            continue;
+        }
+        reach = (unsigned char *)calloc((size_t)nb, 1);
+        has_in = (unsigned char *)calloc((size_t)nb, 1);
+        has_out = (unsigned char *)calloc((size_t)nb, 1);
+        inq = (unsigned char *)calloc((size_t)nb, 1);
+        IN = (MfHold *)calloc((size_t)nb, sizeof(MfHold));
+        OUT = (MfHold *)calloc((size_t)nb, sizeof(MfHold));
+        hits = (int *)calloc((size_t)(an.items.n ? an.items.n : 1), sizeof(int));
+        if (!reach || !has_in || !has_out || !inq || !IN || !OUT || !hits)
+            goto dom_done;
+        /* reachability from block 0 */
+        qcap = 64;
+        q = (int *)malloc((size_t)qcap * sizeof(int));
+        if (!q) goto dom_done;
+        reach[0] = 1;
+        q[qt++] = 0;
+        while (qh < qt) {
+            int x = q[qh++];
+            int s;
+            for (s = 0; s < an.nsucc[x]; s++) {
+                int y = an.succ[x * 2 + s];
+                if (!reach[y]) {
+                    reach[y] = 1;
+                    if (qt >= qcap) {
+                        int nc = qcap * 2;
+                        int *nq = (int *)realloc(q, (size_t)nc * sizeof(int));
+                        if (!nq) break;
+                        q = nq;
+                        qcap = nc;
+                    }
+                    q[qt++] = y;
+                }
+            }
+        }
+        /* must-available dataflow */
+        qh = qt = 0;
+        memset(inq, 0, (size_t)nb);
+        mf_hold_clear(&IN[0]);
+        has_in[0] = 1;
+        inq[0] = 1;
+        q[qt++] = 0;
+        while (qh < qt) {
+            int u2 = q[qh++];
+            MfHold out, merged;
+            int prop = 0, s;
+            inq[u2] = 0;
+            mf_dom_step(&an, &an.blocks[u2], &IN[u2], 0, 0, 0, 0, &out);
+            if (!has_out[u2]) {
+                OUT[u2] = out;
+                has_out[u2] = 1;
+                prop = 1;
+            } else {
+                merged = mf_hold_meet(&out, &OUT[u2]);
+                if (!mf_hold_eq(&merged, &OUT[u2])) {
+                    OUT[u2] = merged;
+                    prop = 1;
+                }
+            }
+            if (!prop) continue;
+            for (s = 0; s < an.nsucc[u2]; s++) {
+                int v = an.succ[u2 * 2 + s];
+                int ch = 0;
+                if (!has_in[v]) {
+                    IN[v] = OUT[u2];
+                    has_in[v] = 1;
+                    ch = 1;
+                } else {
+                    MfHold nm = mf_hold_meet(&IN[v], &OUT[u2]);
+                    if (!mf_hold_eq(&nm, &IN[v])) {
+                        IN[v] = nm;
+                        ch = 1;
+                    }
+                }
+                if (ch && !inq[v]) {
+                    if (qt >= qcap) {
+                        int nc = qcap * 2;
+                        int *nq = (int *)realloc(q, (size_t)nc * sizeof(int));
+                        if (!nq) continue;
+                        q = nq;
+                        qcap = nc;
+                    }
+                    inq[v] = 1;
+                    q[qt++] = v;
+                }
+            }
+        }
+        /* count hits in block order */
+        for (u = 0; u < nb; u++) {
+            MfHold tmp;
+            if (!reach[u] || !has_in[u] || !has_out[u]) continue;
+            mf_dom_step(&an, &an.blocks[u], &IN[u], 1, hits, &nhits,
+                        an.items.n, &tmp);
+        }
+        if (nhits > 0) {
+            TfEditList el;
+            memset(&el, 0, sizeof el);
+            for (i = 0; i < nhits; i++) tf_el_add(&el, hits[i], 0);
+            if (el.n) {
+                tf_apply_edits(L->v, st, dead, &el);
+                changed += el.n;
+            }
+            tf_el_free(&el);
+        }
+dom_done:
+        free(q);
+        free(hits);
+        free(IN);
+        free(OUT);
+        free(inq);
+        free(has_out);
+        free(has_in);
+        free(reach);
+        tf_an_free(&an);
+    }
+    free(starts);
+    return changed;
+}
+
+/* ---------------- bnext ---------------- */
+
+static int mf_phase_bnext(DfLines *L, unsigned char *dead,
+                          const unsigned char *prot) {
+    int i, n = L->n, changed = 0;
+    TfEditList el;
+    memset(&el, 0, sizeof el);
+    for (i = 0; i < n; i++) {
+        char t[1024], tgt[160];
+        const char *p;
+        size_t sl;
+        int j, found = 0;
+        if (dead[i] || (prot && prot[i])) continue;
+        tf_trim(L->v[i], t, sizeof t);
+        if (t[0] != 'B' || !df_is_ws(t[1])) continue;
+        p = t + 1;
+        while (df_is_ws(*p)) p++;
+        if (!mf_is_labtok2(p)) continue;
+        sl = strlen(p);
+        if (sl >= sizeof tgt) continue;
+        memcpy(tgt, p, sl + 1);
+        j = i + 1;
+        while (j < n) {
+            char t2[1024];
+            size_t l2;
+            if (dead[j]) { j++; continue; }
+            tf_trim(L->v[j], t2, sizeof t2);
+            l2 = strlen(t2);
+            if (l2 == 0) { j++; continue; }
+            if (t2[l2 - 1] == ':' && strncmp(t2, ".cfi", 4) != 0 &&
+                strncmp(t2, ".size", 5) != 0 && strncmp(t2, ".global", 7) != 0 &&
+                strncmp(t2, ".type", 5) != 0) {
+                if (l2 - 1 == sl && strncmp(t2, tgt, sl) == 0) found = 1;
+                j++;
+                continue;
+            }
+            if (strncmp(t2, ".loc", 4) == 0 || strncmp(t2, ".cfi", 4) == 0 ||
+                strncmp(t2, ".size", 5) == 0 || strncmp(t2, ".type", 5) == 0) {
+                j++;
+                continue;
+            }
+            break;
+        }
+        if (found && j < n) {
+            char t2[1024];
+            size_t l2;
+            tf_trim(L->v[j], t2, sizeof t2);
+            l2 = strlen(t2);
+            if (l2 > 0 && t2[0] != '.' && t2[l2 - 1] != ':' &&
+                !(prot && prot[j])) {
+                tf_el_add(&el, i, 0);
+                changed++;
+            }
+        }
+    }
+    if (el.n) tf_apply_edits(L->v, 0, dead, &el);
+    tf_el_free(&el);
+    return changed;
+}
+
+/* ---------------- condinv ---------------- */
+
+static const char *mf_invcond(const char *c) {
+    static const char *const pairs[16][2] = {
+        {"BEQ", "BNE"}, {"BCS", "BCC"}, {"BMI", "BPL"}, {"BVS", "BVC"},
+        {"BHI", "BLS"}, {"BGE", "BLT"}, {"BGT", "BLE"}, {"BHS", "BLO"},
+        {"BNE", "BEQ"}, {"BCC", "BCS"}, {"BPL", "BMI"}, {"BVC", "BVS"},
+        {"BLS", "BHI"}, {"BLT", "BGE"}, {"BLE", "BGT"}, {"BLO", "BHS"},
+    };
+    int i;
+    for (i = 0; i < 16; i++) {
+        if (strcmp(c, pairs[i][0]) == 0) return pairs[i][1];
+    }
+    return 0;
+}
+
+/* split a conditional branch line `^<COND>\s+(\.L[\w$.]+)$` */
+static int mf_parse_condbr_line(const char *line, char *cond, size_t cc,
+                                char *tgt, size_t tc) {
+    char t[1024];
+    const char *p;
+    size_t i = 0;
+    tf_trim(line, t, sizeof t);
+    while (t[i] && !df_is_ws(t[i]) && t[i] != ',') i++;
+    if (i == 0 || i >= cc) return 0;
+    memcpy(cond, t, i);
+    cond[i] = 0;
+    if (!mf_invcond(cond)) return 0;
+    p = t + i;
+    while (df_is_ws(*p)) p++;
+    if (!mf_is_labtok2(p)) return 0;
+    if (strlen(p) >= tc) return 0;
+    strcpy(tgt, p);
+    return 1;
+}
+
+static int mf_phase_condinv(DfLines *L, unsigned char *dead,
+                            const int *rec, const unsigned char *prot) {
+    int n = L->n, i, changed = 0;
+    int *pos = 0;
+    char (*ln)[160] = 0;
+    int *ll = 0;
+    int nl = 0, lcap = 0;
+    unsigned char *done = 0;
+    TfEditList el;
+    pos = (int *)calloc((size_t)(n ? n : 1), sizeof(int));
+    done = (unsigned char *)calloc((size_t)(n ? n : 1), 1);
+    if (!pos || !done) {
+        free(pos);
+        free(done);
+        return 0;
+    }
+    mf_positions(L->v, n, rec, pos);
+    for (i = 0; i < n; i++) {
+        char t[1024];
+        size_t sl;
+        int k, seen = 0;
+        if (dead[i]) continue;
+        tf_trim(L->v[i], t, sizeof t);
+        sl = strlen(t);
+        if (sl < 2 || t[sl - 1] != ':') continue;
+        if (strncmp(t, ".cfi", 4) == 0) continue;
+        t[sl - 1] = 0;
+        for (k = 0; k < nl; k++) {
+            if (strcmp(ln[k], t) == 0) { seen = 1; break; }
+        }
+        if (seen) continue;
+        if (nl >= lcap) {
+            int nc = lcap ? lcap * 2 : 64;
+            char (*nln)[160] = (char (*)[160])realloc(ln, (size_t)nc * sizeof(*ln));
+            int *nll;
+            if (!nln) break;
+            ln = nln;
+            nll = (int *)realloc(ll, (size_t)nc * sizeof(int));
+            if (!nll) break;
+            ll = nll;
+            lcap = nc;
+        }
+        mf_scpy(ln[nl], 160, t);
+        ll[nl] = i;
+        nl++;
+    }
+    memset(&el, 0, sizeof el);
+    for (i = 0; i < n; i++) {
+        char cond[8], tgt[160], t2[1024], U[160];
+        const char *inv;
+        int j, k, found, ul, wB, unew, delta;
+        if (dead[i] || done[i] || (prot && prot[i])) continue;
+        if (!mf_parse_condbr_line(L->v[i], cond, sizeof cond, tgt, sizeof tgt))
+            continue;
+        j = i + 1;
+        while (j < n) {
+            size_t l2;
+            if (dead[j]) { j++; continue; }
+            tf_trim(L->v[j], t2, sizeof t2);
+            l2 = strlen(t2);
+            if (l2 == 0 || t2[l2 - 1] == ':' || t2[0] == '.') { j++; continue; }
+            break;
+        }
+        if (j >= n) continue;
+        tf_trim(L->v[j], t2, sizeof t2);
+        if (t2[0] != 'B' || !df_is_ws(t2[1])) continue;
+        {
+            const char *p = t2 + 1;
+            while (df_is_ws(*p)) p++;
+            if (!mf_is_labtok2(p)) continue;
+            if (strlen(p) >= sizeof U) continue;
+            strcpy(U, p);
+        }
+        k = j + 1;
+        found = 0;
+        while (k < n) {
+            char t3[1024];
+            size_t l3;
+            if (dead[k]) { k++; continue; }
+            tf_trim(L->v[k], t3, sizeof t3);
+            l3 = strlen(t3);
+            if (l3 == 0) { k++; continue; }
+            if (t3[l3 - 1] == ':' && strncmp(t3, ".cfi", 4) != 0 &&
+                strncmp(t3, ".size", 5) != 0) {
+                if (l3 - 1 == strlen(tgt) && strncmp(t3, tgt, l3 - 1) == 0)
+                    found = 1;
+                k++;
+                continue;
+            }
+            if (t3[0] == '.' && t3[l3 - 1] != ':') { k++; continue; }
+            break;
+        }
+        if (!found) continue;
+        ul = -1;
+        for (k = 0; k < nl; k++) {
+            if (strcmp(ln[k], U) == 0) { ul = ll[k]; break; }
+        }
+        if (ul < 0) continue;
+        wB = (rec && j < n && rec[j] > 0) ? rec[j] : 2;
+        unew = pos[ul] - ((ul > j) ? wB : 0);
+        delta = unew - (pos[i] + 4);
+        if (delta < -256 || delta > 254 || (delta % 2) != 0) continue;
+        inv = mf_invcond(cond);
+        if (!inv) continue;
+        {
+            char nl2[200];
+            snprintf(nl2, sizeof nl2, "    %s %s", inv, U);
+            tf_el_add(&el, i, nl2);
+            tf_el_add(&el, j, 0);
+            done[j] = 1;
+            changed++;
+        }
+    }
+    if (el.n) tf_apply_edits(L->v, 0, dead, &el);
+    tf_el_free(&el);
+    free(ln);
+    free(ll);
+    free(done);
+    free(pos);
+    return changed;
+}
+
+/* ---------------- movwpool ---------------- */
+
+static int mf_parse_int0(const char *t, unsigned *out) {
+    const char *p = t;
+    unsigned long v = 0;
+    int neg = 0, nd = 0;
+    if (*p == '-') { neg = 1; p++; }
+    else if (*p == '+') p++;
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+        p += 2;
+        while ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') ||
+               (*p >= 'A' && *p <= 'F')) {
+            int d = (*p <= '9') ? (*p - '0') : ((*p | 32) - 'a' + 10);
+            v = v * 16 + (unsigned long)d;
+            p++;
+            nd++;
+        }
+    } else {
+        while (*p >= '0' && *p <= '9') {
+            v = v * 10 + (unsigned long)(*p - '0');
+            p++;
+            nd++;
+        }
+    }
+    if (!nd || *p) return 0;
+    if (neg) v = (unsigned long)(-(long)v);
+    *out = (unsigned)(v & 0xffffffffUL);
+    return 1;
+}
+
+/* `^(MOVW|MOVS|MOVT)\s+(r\d+),\s*#(\d+)$` decimal-only immediate.
+ * kind: 0 MOVW, 1 MOVS, 2 MOVT. */
+static int mf_parse_movimm(const char *line, int *kind, char *dst, size_t dcap,
+                           unsigned *imm) {
+    char t[1024];
+    char mn[8];
+    const char *p;
+    char d[16];
+    size_t i = 0, j = 0;
+    unsigned long v = 0;
+    tf_trim(line, t, sizeof t);
+    while (t[i] && !df_is_ws(t[i])) i++;
+    if (i == 0 || i >= sizeof mn) return 0;
+    memcpy(mn, t, i);
+    mn[i] = 0;
+    if (strcmp(mn, "MOVW") == 0) *kind = 0;
+    else if (strcmp(mn, "MOVS") == 0) *kind = 1;
+    else if (strcmp(mn, "MOVT") == 0) *kind = 2;
+    else return 0;
+    p = t + i;
+    while (df_is_ws(*p)) p++;
+    while (*p && *p != ',' && !df_is_ws(*p)) {
+        if (j + 1 < sizeof d) d[j++] = *p;
+        p++;
+    }
+    d[j] = 0;
+    if (!mf_is_rname(d)) return 0;
+    strncpy(dst, d, dcap - 1);
+    dst[dcap - 1] = 0;
+    while (df_is_ws(*p)) p++;
+    if (*p != ',') return 0;
+    p++;
+    while (df_is_ws(*p)) p++;
+    if (*p != '#') return 0;
+    p++;
+    if (!(*p >= '0' && *p <= '9')) return 0;
+    while (*p >= '0' && *p <= '9') {
+        v = v * 10 + (unsigned long)(*p - '0');
+        p++;
+    }
+    if (*p || v > 65535UL) return 0;
+    *imm = (unsigned)v;
+    return 1;
+}
+
+typedef struct {
+    char lab[160];
+    unsigned val;
+    int marker;
+    int pos;
+} MfPool;
+
+static int mf_phase_movwpool(DfLines *L, unsigned char *dead, int *rec) {
+    int n = L->n, changed = 0;
+    int *pos = (int *)calloc((size_t)(n ? n : 1), sizeof(int));
+    if (!pos) return 0;
+    for (;;) {
+        MfPool *pools = 0;
+        int np = 0, pcap = 0, i, hit = 0;
+        mf_relayout(L, rec);
+        mf_positions(L->v, n, rec, pos);
+        for (i = 0; i + 1 < n; i++) {
+            char t[1024], tw[1024];
+            size_t sl, wl;
+            const char *wp;
+            unsigned val;
+            int marker = 0;
+            if (dead[i] || dead[i + 1]) continue;
+            tf_trim(L->v[i], t, sizeof t);
+            sl = strlen(t);
+            if (sl < 4 || t[sl - 1] != ':') continue;
+            t[sl - 1] = 0;
+            if (!mf_is_labtok2(t)) continue;
+            tf_trim(L->v[i + 1], tw, sizeof tw);
+            wl = strlen(tw);
+            if (wl <= 5 || strncmp(tw, ".word", 5) != 0 ||
+                !df_is_ws(tw[5])) continue;
+            wp = tw + 5;
+            while (df_is_ws(*wp)) wp++;
+            if (!*wp) continue;
+            if (strchr(wp, ' ') || strchr(wp, '\t')) continue;
+            if (!mf_parse_int0(wp, &val)) continue;
+            if (i > 0 && !dead[i - 1]) {
+                char pm[1024];
+                tf_trim(L->v[i - 1], pm, sizeof pm);
+                if (strcmp(pm, ".arkdataw") == 0) marker = 1;
+                else if (strncmp(pm, ".arkdatasymw", 12) == 0) marker = 2;
+            }
+            if (np >= pcap) {
+                int nc = pcap ? pcap * 2 : 64;
+                MfPool *nv = (MfPool *)realloc(pools, (size_t)nc * sizeof(MfPool));
+                if (!nv) break;
+                pools = nv;
+                pcap = nc;
+            }
+            strncpy(pools[np].lab, t, sizeof pools[np].lab - 1);
+            pools[np].lab[sizeof pools[np].lab - 1] = 0;
+            pools[np].val = val;
+            pools[np].marker = marker;
+            pools[np].pos = pos[i];
+            np++;
+        }
+        for (i = 0; i + 1 < n; i++) {
+            char dst[16], dst2[16];
+            unsigned lo, hi;
+            int k1, k2, w1, w2, marked = 0;
+            unsigned v2;
+            int ia, base, k, found = -1;
+            if (dead[i] || dead[i + 1]) continue;
+            if (!mf_parse_movimm(L->v[i], &k1, dst, sizeof dst, &lo) ||
+                k1 == 2)
+                continue;
+            if (!mf_parse_movimm(L->v[i + 1], &k2, dst2, sizeof dst2, &hi) ||
+                k2 != 2)
+                continue;
+            if (strcmp(dst, dst2) != 0) continue;
+            if (k1 == 1 && lo > 255) continue;
+            if (!tf_is_low(dst)) continue;
+            w1 = (rec && rec[i] > 0) ? rec[i] : 0;
+            w2 = (rec && rec[i + 1] > 0) ? rec[i + 1] : 0;
+            if (!w1 || !w2) continue;
+            if (k1 == 0 && !(w1 == 4 && w2 == 4)) continue;
+            if (k1 == 1 && !(w1 == 2 && w2 == 4)) continue;
+            if (i > 0 && !dead[i - 1]) {
+                char pm[1024];
+                tf_trim(L->v[i - 1], pm, sizeof pm);
+                if (strncmp(pm, ".arkdatasym", 11) == 0) continue;
+                if (strcmp(pm, ".arkdata") == 0) marked = 1;
+            }
+            v2 = ((lo & 0xffffu) | ((hi & 0xffffu) << 16)) & 0xffffffffu;
+            ia = pos[i];
+            base = (ia + 4) & ~3;
+            for (k = 0; k < np; k++) {
+                int off;
+                if (pools[k].val != v2) continue;
+                if (marked && pools[k].marker != 1) continue;
+                if (!marked && pools[k].marker != 0) continue;
+                if (pools[k].pos <= ia) continue;
+                off = pools[k].pos - base;
+                if (off >= 0 && off <= 1020 && (off % 4) == 0) {
+                    found = k;
+                    break;
+                }
+            }
+            if (found >= 0) {
+                hit = 1;
+                {
+                    TfEditList el;
+                    char nl[240];
+                    memset(&el, 0, sizeof el);
+                    snprintf(nl, sizeof nl, "    LDR %s, %s", dst, pools[found].lab);
+                    tf_el_add(&el, i, nl);
+                    tf_el_add(&el, i + 1, 0);
+                    if (marked && i > 0) tf_el_add(&el, i - 1, 0);
+                    tf_apply_edits(L->v, 0, dead, &el);
+                    tf_el_free(&el);
+                    changed++;
+                }
+                break;
+            }
+        }
+        free(pools);
+        if (!hit) break;
+    }
+    free(pos);
+    return changed;
+}
+
+static void ark_microfold_text(AsmBuffer *b) {
+    DfLines L;
+    int *rec = 0;
+    unsigned char *dead = 0;
+    unsigned char *prot = 0;
+    const char *src;
+    int srclen, i;
+    if (!b || !b->buf || b->len <= 0) return;
+    src = b->buf;
+    srclen = b->len;
+    if (!df_lines_split(src, srclen, &L)) return;
+    rec = (int *)calloc((size_t)(L.n ? L.n : 1), sizeof(int));
+    dead = (unsigned char *)calloc((size_t)(L.n ? L.n : 1), 1);
+    prot = (unsigned char *)calloc((size_t)(L.n ? L.n : 1), 1);
+    if (!rec || !dead || !prot) {
+        free(rec); free(dead); free(prot);
+        df_lines_free(&L);
+        return;
+    }
+    mf_relayout(&L, rec);
+    tf_it_protected(L.v, L.n, prot);
+    mf_phase_rmwchain(&L, dead);
+    mf_phase_domldr(&L, dead);
+    mf_phase_bnext(&L, dead, prot);
+    mf_relayout(&L, rec);
+    mf_phase_condinv(&L, dead, rec, prot);
+    mf_phase_movwpool(&L, dead, rec);
+    {
+        DfLines out;
+        int olen = 0;
+        char *obuf;
+        memset(&out, 0, sizeof out);
+        for (i = 0; i < L.n; i++) {
+            char *cp;
+            if (dead[i]) continue;
+            cp = df_strdup(L.v[i]);
+            if (!cp || !df_lines_push(&out, cp)) {
+                if (cp) free(cp);
+                break;
+            }
+        }
+        obuf = df_lines_join(&out, &olen);
+        if (obuf) {
+            if (olen != b->len || memcmp(obuf, b->buf, (size_t)olen) != 0) {
+                asmbuf_reserve(b, olen);
+                memcpy(b->buf, obuf, (size_t)olen);
+                b->len = olen;
+                b->buf[olen] = 0;
+            }
+            free(obuf);
+        }
+        df_lines_free(&out);
+    }
+    free(prot);
+    free(rec);
+    free(dead);
+    df_lines_free(&L);
+}
+
+#endif /* ARKCC_FEATURE_OPT_MICROFOLD */
+
+#endif /* ARKCC_FEATURE_OPT_THINFOLD || ARKCC_FEATURE_OPT_MICROFOLD */
 #endif
 
 /* Reverse of the Thumb-2 ThumbExpandImm() function: split a 32-bit

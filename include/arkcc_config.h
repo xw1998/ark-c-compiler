@@ -1342,6 +1342,18 @@
 #   define ARKCC_FEATURE_OPT_THINFOLD 1
 # endif
 #endif
+/* ARKCC_FEATURE_OPT_MICROFOLD: -fopt-microfold, S196 micro folding (5-rule
+ * fixed-order text pass: RMW chain merge, dominator redundant load
+ * elimination, fallthrough branch elimination, conditional branch
+ * inversion, and MOVW/MOVT to pool LDR).  Reuses the S193 text-pass helpers,
+ * so it is cropped together with S193 in the STM32 profile. */
+#ifndef ARKCC_FEATURE_OPT_MICROFOLD
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_SSA_EMIT || !ARKCC_FEATURE_OPT_DEEPFOLD
+#   define ARKCC_FEATURE_OPT_MICROFOLD 0
+# else
+#   define ARKCC_FEATURE_OPT_MICROFOLD 1
+# endif
+#endif
 /* ARKCC_FEATURE_OPT_POOLSHARE: -fopt-poolshare, S181 TU-wide literal pool
  * sharing.  One pass over the finished TU text merges every function's
  * literal pool into one shared pool at the end of the unit, one word per

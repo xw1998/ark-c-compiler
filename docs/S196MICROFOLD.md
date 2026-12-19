@@ -212,8 +212,101 @@ S195 `-fopt-thinfold` 之后，95 TU 代码字节为 **13,912 B**（5,613 指令
 
 ## 5. 实测结果（实现后回填，不改 §2 判据）
 
-（待实现后回填）
+- 实现与接线：`src/backend/arm/backend_arm.c` 复用 S195 `tf_*` 文本层框架，
+  `#if ARKCC_FEATURE_OPT_THINFOLD || ARKCC_FEATURE_OPT_MICROFOLD` 守卫公共区；
+  新增 `#if ARKCC_FEATURE_OPT_MICROFOLD` 段实现 `ark_microfold_text` 与
+  `mf_phase_rmwchain / mf_phase_domldr / mf_phase_bnext / mf_phase_condinv /
+  mf_phase_movwpool` 五项规则（固定相序 rmwchain → domldr → bnext → condinv →
+  movwpool），在 `ark_thinfold_text` 之后单点调用；新代码 GCC `-Wall -Wextra`
+  0 Warning，构建 0 错误。`ARKCC_FEATURE_OPT_MICROFOLD` 默认 1
+  （`ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_SSA_EMIT ||
+  !ARKCC_FEATURE_OPT_DEEPFOLD` 时裁为 0）；`-fopt-microfold` 打开、默认关，
+  `-fno-opt-microfold` 关闭。C 实现 95 TU 实测与预注册原型完全一致（三数字与
+  逐单元代码/文本 pin 全符合）。
+- 三臂实测（95 TU，S195 ON 完整旗标）：
+
+  | 臂 | 指令 | 代码字节 | 文本字符数 |
+  |---|---:|---:|---:|
+  | OFF（不加旗标） | 5,613 | 13,912 | 236,712 |
+  | `-fno-opt-microfold` | 5,613 | 13,912 | 236,712 |
+  | `-fopt-microfold` | 5,533 | **13,708** | 235,017 |
+
+- OFF IS OFF：不带旗标与 `-fno-opt-microfold` 的 95 单元 `-c` 代码字节与 `-S` 文本
+  逐单元逐字节一致（差异 0），且与 S195 ON 臂 pin 完全一致；0 编译错误；0 单元
+  代码字节增长；0 单元指令数增长；指令 5,613 → 5,533（−80），文本
+  236,712 → 235,017（−1,695）。
+- 门槛与定位：净省 **204 B（−1.466%）≥ 200 B 门槛**（余量 4 B）；
+  13,708 / 13,920 = **0.98477×**（RATIO 9848），**低于 armcc 13,920 B 212 B**；
+  本批仍 opt-in、默认关，未改既有测试 pin 与推荐配置列表。
+- 逐单元代码字节（OFF→ON；11 单元下降、其他 84 单元不变、0 增长）：
+  `gpio.c` 80→72（−8）、`stm32f4xx_hal.c` 556→536（−20）、
+  `stm32f4xx_hal_dma.c` 1,924→1,920（−4）、`stm32f4xx_hal_dma_ex.c` 2,200→2,188
+  （−12）、`stm32f4xx_hal_flash.c` 888→844（−44）、`stm32f4xx_hal_flash_ex.c`
+  1,040→1,012（−28）、`stm32f4xx_hal_pwr.c` 416→408（−8）、
+  `stm32f4xx_hal_rcc.c` 1,940→1,892（−48）、`stm32f4xx_hal_rcc_ex.c` 968→952
+  （−16）、`stm32f4xx_ll_utils.c` 780→776（−4）、`system_stm32f4xx.c` 228→216
+  （−12）。
+- 文本变化 11 单元（字符数，OFF→ON）：`gpio.c` 1039→978、`stm32f4xx_hal.c`
+  9810→9638、`stm32f4xx_hal_dma.c` 28189→28133、`stm32f4xx_hal_dma_ex.c`
+  47047→46984、`stm32f4xx_hal_flash.c` 13433→13036、`stm32f4xx_hal_flash_ex.c`
+  15010→14752、`stm32f4xx_hal_pwr.c` 7406→7337、`stm32f4xx_hal_rcc.c`
+  26522→26140、`stm32f4xx_hal_rcc_ex.c` 12864→12712、`stm32f4xx_ll_utils.c`
+  12676→12655、`system_stm32f4xx.c` 2749→2685；另外 84 单元文本与代码逐字节不变；
+  95 单元函数集合、标签集合均不变（无新增/删除/改名标签）。
+- 行级形态统计（规则改写配对 + 剩余删行，总计）：rmwB 8、rmwA 19、condinv 4、
+  movw 8、dom 4、bnext 2；删行 del:LDR 39、del:ORR 19、del:STR 27、del:BIC 16、
+  del:B 6、del:.arkdata 7、del:MOVS 7、del:MOVT 8、del:BEQ 3、del:BMI 1、
+  del:MOVW 1。逐单元形态 pin（`run_microfold_tests.py` 固化）：
+  `gpio.c` {rmwB:1, del:LDR:2, del:ORR:2, del:STR:1}；
+  `stm32f4xx_hal.c` {rmwA:2, movw:3, del:LDR:2, del:ORR:2, del:STR:2, del:B:1,
+  del:.arkdata:3, del:MOVS:3, del:MOVT:3, bnext:1}；
+  `stm32f4xx_hal_dma.c` {movw:1, del:B:1, del:.arkdata:1, del:MOVS:1, del:MOVT:1,
+  bnext:1}；`stm32f4xx_hal_dma_ex.c` {del:LDR:3, dom:3}；
+  `stm32f4xx_hal_flash.c` {rmwB:1, rmwA:8, movw:1, del:STR:9, del:LDR:10,
+  del:ORR:5, del:BIC:5, del:.arkdata:1, del:MOVS:1, del:MOVT:1}；
+  `stm32f4xx_hal_flash_ex.c` {rmwB:1, rmwA:5, del:LDR:7, del:ORR:4, del:STR:6,
+  del:BIC:3}；`stm32f4xx_hal_pwr.c` {rmwB:1, del:LDR:2, del:ORR:1, del:STR:1,
+  del:BIC:1}；`stm32f4xx_hal_rcc.c` {rmwB:4, condinv:4, del:B:4, del:LDR:8,
+  del:ORR:4, del:STR:4, del:BIC:4, del:BEQ:3, del:BMI:1}；
+  `stm32f4xx_hal_rcc_ex.c` {rmwA:4, del:LDR:4, del:STR:4, del:BIC:3, del:ORR:1}；
+  `stm32f4xx_ll_utils.c` {del:LDR:1, dom:1}；
+  `system_stm32f4xx.c` {movw:3, del:MOVW:1, del:MOVT:3, del:.arkdata:2,
+  del:MOVS:2}。
+- 可执行夹具（unicorn，两臂返回值/512 字节 SRAM 快照/sp 一致且 ON 代码不增长）：
+  - rmwchain 模式 B 正例 `f()`：`LDR r2,[r0]` + `ORR r2,r2,#132` 合成，代码
+    96→88 B，返回值 132；
+  - rmwchain 模式 A 正例 `f()`：`ORR r1,r1,#4` / `#128` 连续改值，中间
+    `STR r2,[r0]` 3→1，代码 104→96 B，返回值 132；
+  - rmwchain 负例（不同 base）：两臂文本逐字节一致，返回值 132；
+  - domldr 正例 `d4()`：`LDR r2,[r1,#0]` 2→1，代码 104→100 B，返回值 11；
+  - domldr 负例（中间存储别名）：两臂文本逐字节一致，返回值 17；
+  - bnext 正例 `f()`：删去 `B .L_f_3`，代码 80→76 B，返回值 0；
+  - bnext 负例：两臂文本逐字节一致，返回值 6；
+  - condinv 正例 `e1()`：`BLS .L_e1_2` + `B .Ltail_0` → `BHI .Ltail_0`，代码
+    96→94 B，返回值 1；
+  - condinv 远距负例 `far4()`（300 条存储把共享尾推出分支范围）：两臂文本逐字节
+    一致，保留 `BLS .L_far4_2` + `B .Ltail_0`，返回值 1；
+  - movwpool 正例 `__arkcc_init_globals`：`.arkdata` 4→2、`MOVT r1,#8192` 3→1、
+    出现 `LDR r1,.Llit_ps_1` / `LDR r1,.Llit_ps_0`，代码 108→100 B，返回值 16；
+  - movwpool 负例（池无匹配词）：两臂文本逐字节一致，返回值 7。
+  受自然 C 生成形态限制未构造的细粒度子情形（rmwchain base/rA/rC 守卫与 NOOP/
+  不可编码立即数、跨透明标签链、domldr 的 PUSH/POP sp 事实、bnext 无后继指令、
+  condinv IT 保护/目标不在标签表、movwpool 池距离越界/非对齐/marker 不匹配/
+  `.arkdatasym`/池在前方）按 §2.4 惯例在测试中显式 skip（7 项）；95 TU 语料已
+  覆盖全部 5 条规则的命中形态与总计 pin。
 
 ## 6. 门禁与回归（实现后回填）
 
-（待实现后回填）
+- `tests/run_microfold_tests.py` 已加入并接入 `Makefile` `test`（目标
+  `test-microfold`）：95 TU 三臂编译与 OFF IS OFF、OFF/ON 三数字 pin、200 B 门槛
+  与 armcc 比值、11 单元代码逐单元 pin、11 单元文本字符数与 SHA256 pin、84 单元
+  逐字节一致、函数集合与指令数不增长、行级形态分类逐单元与总计 pin、95 单元标签
+  集合不变、11 个正负夹具两臂 unicorn 执行、7 项显式 skip、裁剪构建 `C3900U`
+  与无旗标 `-S`/`-c` 逐字节一致。
+- 实测：`env -u PYTHONHOME -u PYTHONPATH <python> tests/run_microfold_tests.py
+  ./arkcc.exe` 全部检查通过（`TEST_EXIT=0`，7 项显式 skip，均为自然 C 夹具覆盖
+  缺口，理由与 §5 一致）。
+- 裁剪构建 `-DARKCC_FEATURE_OPT_MICROFOLD=0`：`-fopt-microfold` 按名拒绝并报
+  `C3900U`；`-fno-opt-microfold` 仍被接受；无旗标 `-S` 与 `-c` 产物与全量构建
+  逐字节一致。
+- 全量回归 `make test`：`MAKE_EXIT=0`，全部测试目标（含列表末尾的 `test-microfold`）通过；日志 3,698 行，71 处 `all checks passed`，0 处 `FAIL`/`Traceback`/`make: ***`，无编译警告相关失败；`run_microfold_tests.py` 输出 `all checks passed (7 skipped)` 后正常收尾。
