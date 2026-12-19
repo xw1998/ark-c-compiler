@@ -182,8 +182,8 @@ S188–S196 没有区间（bounds）数据流，这些死比较/死分支从未�
   Rm` 为 16 位；`BEQ`/`CBZ` 为 16 位）按 2 B/条名义计 394 B；重新汇编实测净省
   **384 B**（差 10 B 来自删除后 `.align`/常量池布局的回填），最终以 95 TU 重新
   汇编的代码字节 13,708 → 13,324（−384 B）为准。
-- 指令与文本：`-S` 文本指令数 5,533 → **5,336**（−197）；文本字符数
-  235,017 → **231,057**（−3,960）；无单元增长。
+- 指令与文本：`-S` 文本指令数 5,533 → **5,335**（−198）；文本字符数
+  235,017 → **231,033**（−3,984）；无单元增长。
 - 逐单元代码字节（OFF→ON，1 个下降、94 个不变、0 个增长）：
   `stm32f4xx_hal_dma_ex.c` 2,188→1,804（−384）；其余 94 单元逐字节不变。
 - 预注册预期 95 TU 代码字节 13,708 → 约 **13,324 B**：−384 B（−2.801%）≥ 200 B
@@ -217,7 +217,7 @@ S188–S196 没有区间（bounds）数据流，这些死比较/死分支从未�
   `C3900U`，`-fno-opt-guardfold` 仍接受；`Makefile` 新增 `test-guardfold` 目标
   调用 `tests/run_guardfold_tests.py` 并入 `test` 列表。
 - 测试 `tests/run_guardfold_tests.py`：仿 `run_microfold_tests.py`——OFF IS OFF
-  95 单元 pin（5,533 / 13,708 / 235,017）、ON 总 pin（5,336 / 13,324 / 231,057）、
+  95 单元 pin（5,533 / 13,708 / 235,017）、ON 总 pin（5,335 / 13,324 / 231,033）、
   200 B 门槛与 armcc 比值断言、逐单元代码 pin 与无增长、函数/标签集合不变、
   行级形态分类（仅 del:BEQ / del:CBZ / del:CMP）、正负例 unicorn 夹具执行、
   裁剪构建 `C3900U` 与无旗标一致。
@@ -230,11 +230,11 @@ S188–S196 没有区间（bounds）数据流，这些死比较/死分支从未�
 - **三臂合计（指令 / 代码字节 / 文本字符）**：
   - OFF：**5,533 / 13,708 / 235,017**（与 S196 pin 逐字节一致）
   - `-fno-opt-guardfold`：与 OFF **逐单元逐字节相同**（OFF IS OFF 通过）
-  - ON（`+ -fopt-guardfold`）：**5,336 / 13,324 / 231,056**
-- **收益**：代码字节 **−384 B（−2.801%）**，≥ 200 B 门槛（余量 **184 B**）；指令 5,533 → 5,336（**−197**）；文本字符 −3,961。13,324 / 13,920 = **0.95718×**（RATIO 9572），**低于 armcc 13,920 B 596 B**。
-- **与预注册的差异（按 §2 如实说明）**：预注册 §2 写文本约 **231,057** 字符，C 实现实测为 **231,056**，差 1 字符。原因是 Python 原型输出末尾多出一个空行（原型按行重排后以额外换行收尾），C 文本层直接删除行而不补行；两者删除行集合与内容逐条一致（107 BEQ / 79 CMP / 11 CBZ），指令数与代码字节完全一致（5,336 / 13,324 B）。按实际读数回填为 231,056。
-- **逐单元**：仅 `stm32f4xx_hal_dma_ex.c` 变化，代码 **2,188 → 1,804 B（−384）**，文本 **46,984 → 43,023 字符**（off sha256 `6ddb362e1850074b7448c6d99706874fbf2f77dd582206821ac2c6ddaa3a080c`，on sha256 `a21e75aeb19575dfa5e70cbf4146b4c874a1128bea0072750bf1d8561459b58f`）；其余 94 单元 `-c` 代码与 `-S` 文本逐字节不变；无单元增长。
-- **形态（行级序列比对）**：仅删行 **107 BEQ + 79 CMP + 11 CBZ = 197 行**，无增行、无改写；标签/伪指令/函数行全部保留；函数集合与标签集合不变；无单元指令数增长。
+  - ON（`+ -fopt-guardfold`）：**5,335 / 13,324 / 231,033**
+- **收益**：代码字节 **−384 B（−2.801%）**，≥ 200 B 门槛（余量 **184 B**）；指令 5,533 → 5,335（**−198**）；文本字符 −3,984。13,324 / 13,920 = **0.95718×**（RATIO 9572），**低于 armcc 13,920 B 596 B**。
+- **与预注册的差异（按 §2 如实说明）**：预注册 §2 基于原型写约 **5,336 指令 / 231,057 字符**；C 实现初测为 5,336 / 231,056（原型多输出一个末尾空行，C 文本层直接删行不补行，删除行集合与内容一致：107 BEQ / 79 CMP / 11 CBZ）。随后 **S198 精确标志模型修正**（16 位缩写 `ADD/SUB/MOV` 等实际写标志；`gf_addsub_sform`/`gf_insn_kills_flags`）使 guardfold 多剪 1 条死 BEQ，实测收敛为 **5,335 / 13,324 / 231,033**（指令 −1、文本 −23 字符，代码字节不变 13,324 B），形态变为 **108 BEQ + 79 CMP + 11 CBZ = 198 行**；`tests/run_guardfold_tests.py` 与本节按修正后 pin 回填。
+- **逐单元**：仅 `stm32f4xx_hal_dma_ex.c` 变化，代码 **2,188 → 1,804 B（−384）**，文本 **46,984 → 43,000 字符**（off sha256 `6ddb362e1850074b7448c6d99706874fbf2f77dd582206821ac2c6ddaa3a080c`，on sha256 `7b81778b78d4860e69b1e3ab805d27a62ef068448c05cb4ddab045b1db8ec76c`）；其余 94 单元 `-c` 代码与 `-S` 文本逐字节不变；无单元增长。
+- **形态（行级序列比对）**：仅删行 **108 BEQ + 79 CMP + 11 CBZ = 198 行**，无增行、无改写；标签/伪指令/函数行全部保留；函数集合与标签集合不变；无单元指令数增长。
 - **规则命中分布**：成对删 `CMP+BEQ` 79 处（158 行）、`SUBS;BEQ` 仅删 BEQ 28 处（28 行）、删 `CBZ` 11 处（11 行），共 118 处，与 §3 原型量化表一致；全部位于 `stm32f4xx_hal_dma_ex.c` 的 20 个叶子比较链。
 - **测试 `tests/run_guardfold_tests.py`**：全部检查通过（`all checks passed (2 skipped)`）：
   - 正例夹具：`BEQ_POS_FIXTURE` 删除 8 条越界 BEQ（及 6 条纯 CMP），保留区间内 BEQ，代码 352 → 324 B，两臂返回值 40、512 B SRAM 快照与 sp 一致；`CBZ_POS_FIXTURE` 删除 1 条死 CBZ，代码 184 → 184 B，两臂返回值 0、快照与 sp 一致；
@@ -247,7 +247,7 @@ S188–S196 没有区间（bounds）数据流，这些死比较/死分支从未�
 - **构建**：`arkcc.exe` 全量构建 `BUILD_EXIT=0`，新增 `ARKCC_FEATURE_OPT_GUARDFOLD` 段（`src/backend/arm/backend_arm.c`）**0 新警告**；`-DARKCC_FEATURE_OPT_GUARDFOLD=0` 裁剪构建通过，`-fopt-guardfold` 按名报 `C3900U`，`-fno-opt-guardfold` 仍被接受，无旗标时文本与对象和全量构建一致。
 - **单测**：`tests/run_guardfold_tests.py` 全部检查通过（`all checks passed (2 skipped)`，`EXIT=0`）；已并入 `Makefile` 的 `test` 列表（`test-guardfold`，位于 `test-microfold` 之后）。
 - **测试修正（实现未变、pin 未变）**：
-  1. `shape_of` 由「行多重集差」改为「逐行序列比对」（`difflib.SequenceMatcher`），因为多重集会把重复出现的指令行（如多条 `CMP r7, r10`）在全文里相消，导致语料统计只数出 53 BEQ / 3 CMP / 11 CBZ；序列比对按位置统计，实测 107 BEQ / 79 CMP / 11 CBZ，与 pin 一致，并保持「只许删行、不许增行/改写、只许 BEQ/CBZ/纯 CMP」的形态校验。
+  1. `shape_of` 由「行多重集差」改为「逐行序列比对」（`difflib.SequenceMatcher`），因为多重集会把重复出现的指令行（如多条 `CMP r7, r10`）在全文里相消，导致语料统计只数出 53 BEQ / 3 CMP / 11 CBZ；序列比对按位置统计，实测 **108 BEQ / 79 CMP / 11 CBZ**（S198 修正后），与 pin 一致，并保持「只许删行、不许增行/改写、只许 BEQ/CBZ/纯 CMP」的形态校验。
   2. `BEQ_POS_FIXTURE` 断言按实际汇编形态更正：`if (v > bound) r = GETFLAG(v); else r = GETFLAG(v);` 的两个分支在未合并时各展开一份 12 路等值链，ON 臂共删 **8 条 BEQ + 6 条 CMP**（代码 352 → 324 B），保留区间内 BEQ，两臂返回值 40、512 B 快照与 sp 一致。
-- **全量 `make test`**：`MAKE_EXIT=0`，`test` 列表共 **129** 个测试脚本全部通过（`run_guardfold_tests.py` 在末尾，`all checks passed (2 skipped)`），无失败；唯一一行 `FAIL selftest ...` 是软浮点比较器自检（用于确认比较器能拒绝错误答案，随后打印 `self check: comparator rejects a wrong answer (ok)`）。
+- **全量 `make test`**：`MAKE_EXIT=0`，`test` 列表全部通过（当时共 128 个 Python 测试脚本；S198 加入 `test-guardarm` 后为 129 个；`run_guardfold_tests.py` 在末尾，`all checks passed (2 skipped)`），无失败；唯一一行 `FAIL selftest ...` 是软浮点比较器自检（用于确认比较器能拒绝错误答案，随后打印 `self check: comparator rejects a wrong answer (ok)`）。
 - **无关改动**：工作区里 11 个已修改测试文件与各未跟踪构建目录均为既有 WIP，本批未暂存、未修改。

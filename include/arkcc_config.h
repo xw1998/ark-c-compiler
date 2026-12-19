@@ -1365,6 +1365,17 @@
 #   define ARKCC_FEATURE_OPT_GUARDFOLD 1
 # endif
 #endif
+/* ARKCC_FEATURE_OPT_GUARDARM: -fopt-guardarm, S198 always-taken guard
+ * folding (BNE/CBNZ whose equality is excluded by the S197 bounds dataflow
+ * become direct fall-through and the dead arm block is deleted).  Shares
+ * the S197 guardfold helpers, so it is cropped with them. */
+#ifndef ARKCC_FEATURE_OPT_GUARDARM
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_SSA_EMIT || !ARKCC_FEATURE_OPT_DEEPFOLD
+#   define ARKCC_FEATURE_OPT_GUARDARM 0
+# else
+#   define ARKCC_FEATURE_OPT_GUARDARM 1
+# endif
+#endif
 /* ARKCC_FEATURE_OPT_POOLSHARE: -fopt-poolshare, S181 TU-wide literal pool
  * sharing.  One pass over the finished TU text merges every function's
  * literal pool into one shared pool at the end of the unit, one word per

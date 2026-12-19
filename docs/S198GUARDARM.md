@@ -204,8 +204,32 @@ R1 死臂折叠、R2 共享臂分支反转、R3 恒真守卫降为无条件转�
 
 ## 5. 实测结果（实现后回填，不改 §2 判据）
 
-（待实现并跑完测试后回填。）
+本批 C 实现（`ark_guardarm_text`，`src/backend/arm/backend_arm.c`）在 95 TU 上按 §2 冻结口径实测，读数与 §2/§3 预期一致：
+
+- **三臂合计（指令 / 代码字节 / 文本字符）**：
+  - OFF 臂（S197 ON 完整旗标）：**5,335 / 13,324 / 231,033**
+  - `-fno-opt-guardarm`：与 OFF **逐单元逐字节相同**（OFF IS OFF 通过）
+  - ON（`+ -fopt-guardarm`）：**5,242 / 13,136 / 229,107**
+- **收益**：代码字节 **−188 B（−1.411%）**，指令 **−93**，文本字符 **−1,926**；13,136 / 13,920 = **0.94368×**（RATIO 9437），**低于 armcc 13,920 B 784 B**。
+- **门槛结论（如实）**：−188 B **低于冻结的 200 B 门槛 12 B，未达门槛**；按 §2 不放松判据、不凑数，以 opt-in、默认关交付，不进入推荐配置。
+- **逐单元**：仅 `stm32f4xx_hal_dma_ex.c` 变化，代码 **1,804 → 1,616 B（−188）**，文本 **43,000 → 41,074 字符**（off sha256 `7b81778b78d4860e69b1e3ab805d27a62ef068448c05cb4ddab045b1db8ec76c`，on sha256 `db1b30c0c8c73629102412e29bac30404e59ff5eb4127a7c2136bc9a812e8351`）；其余 94 单元 `-c` 代码与 `-S` 文本逐字节不变；无单元增长；95 单元函数集合、标签集合与指令数方向（不增）全部保持。
+- **形态（按 §2.3 口径的序列比对分类器）**：`del:CMP` 45（42 行删除 + 3 处 R3 折叠中的 CMP）、`del:BNE` 42、`del:LDR` 2、`del:B` 3、`del:MOV` 1、`rew:BEQ->BNE` 35、`rew:CBZ->CBNZ` 4、`rew:BNE->B` 3；无插入行，无标签/伪指令/函数被删除或改名，净删 93 行。
+- **测试 `tests/run_guardarm_tests.py`**：全部检查通过（`all checks passed (3 skipped)`）：
+  - R1 正例：死臂与配对的 `CMP+BNE` 4 行删除（代码 188 → 180 B）；
+  - R1 带标签直落臂正例：同样折叠死臂且两条臂的标签集合完全一致（标签行保留）；
+  - R2+R3 正例：2× `BEQ→BNE` 共享臂反转 + 1× `CMP+BNE→B` 恒真降级（代码 328 → 316 B）；
+  - R3 正例（`BEQ_POS_FIXTURE` 形态）：3× `CMP+BNE→B`（代码 324 → 320 B）；
+  - 4 个负例（`rangeneg` / `noguard` / `signedneg` / `cbzpos`）加 `-fopt-guardarm` 后文本逐字节不变；上述正负例两臂返回值、512 B SRAM 快照与 sp 全部一致且 ON 代码不增长；
+  - 3 项显式 skip（受自然 C 生成形态限制，均由语料形态覆盖）：R2 `CBZ→CBNZ` 夹具、恒真 `CBNZ` 夹具、直落块首条为 flag reader 的保守负例。
+- **实现期修正与说明**：
+  - **S197 精确标志模型修正**（已同步 `docs/S197GUARDFOLD.md`/`.en.md` 与 `tests/run_guardfold_tests.py`）：16 位缩写 `ADD/SUB/MOV` 等实际写标志、`.W` 不写，按此更新 guardfold pin 为 5,335 / 13,324 / 231,033（108 BEQ / 79 CMP / 11 CBZ）。
+  - **R1 标签边界收紧**：R1 死臂折叠要求直落块 `ft` 内不存在任何标签项（有则放弃折叠），确保任何情况下既有标签集合不变；语料命中不变（实测 pin 与形态均不变）。
+  - 调试 MISS 2 处 `BNE` 因目标首块处 flags 未死亡而保守不动。
 
 ## 6. 门禁与回归（实现后回填）
 
-（待实现并跑完测试后回填。）
+- **构建**：`arkcc.exe` 全量构建 `EXIT=0`，新增 `ARKCC_FEATURE_OPT_GUARDARM` 段（`src/backend/arm/backend_arm.c`）**0 新警告**；`-DARKCC_FEATURE_OPT_GUARDFOLD=0` 语法检查通过（GUARDARM 自动随 GUARDFOLD 为 0）。
+- **单测**：`tests/run_guardarm_tests.py` 全部检查通过（`all checks passed (3 skipped)`，`EXIT=0`）；`tests/run_guardfold_tests.py` 在 S197 精确标志模型修正后全部通过（`all checks passed (2 skipped)`，`EXIT=0`）；已并入 `Makefile` 的 `test` 列表（`test-guardarm`，位于 `test-guardfold` 之后）。
+- **裁剪构建**：`-DARKCC_FEATURE_OPT_GUARDARM=0` 时 `-fopt-guardarm` 按名报 `C3900U` 拒绝，`-fno-opt-guardarm` 仍接受，无旗标时 `-S` 文本与 `-c` 对象和全量构建逐字节一致。
+- **全量 `make test`**：`MAKE_EXIT=0`，`test` 列表共 **134** 个测试目标（129 个 Python 测试脚本 + 5 个编译冒烟目标）全部通过（`run_guardarm_tests.py` 在末尾，`all checks passed (3 skipped)`）；唯一一行 `FAIL selftest ...` 是软浮点比较器自检（随后打印 `self check: comparator rejects a wrong answer (ok)`）。
+- **无关改动**：工作区里 11 个已修改测试文件与各未跟踪构建目录均为既有 WIP，本批未暂存、未修改。

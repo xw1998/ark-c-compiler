@@ -16,15 +16,17 @@ What this gate pins (the frozen S197 admission numbers, docs/S197GUARDFOLD.md):
      pinned S196 figures 5,533 instructions / 13,708 code bytes / 235,017
      text bytes.
   2. WHAT IT IS WORTH.  With -fopt-guardfold the corpus moves to
-     5,336 instructions / 13,324 code bytes / 231,056 text bytes
-     (-384 B, -2.801%); no unit grows; 1 unit changes code bytes
-     (stm32f4xx_hal_dma_ex.c 2,188 -> 1,804 B) and every unit keeps its
-     function set and label set.  -384 B is ABOVE the frozen 200 B admission
-     bar (184 B margin).  13,324 B is 0.9572x armcc's 13,920 B (596 B below).
-     The switch stays opt-in, off by default.
-  3. TEXT SHAPE (as actually implemented and recorded in S197GUARDFOLD.md
-     section 5).  The only change is deleted instruction lines: 107 BEQ,
-     79 CMP (paired with a dead BEQ) and 11 CBZ in stm32f4xx_hal_dma_ex.c;
+     5,335 instructions / 13,324 code bytes / 231,033 text bytes
+     (-384 B, -2.801%; text and instruction pins corrected in S198 for the
+     exact 16-bit flag-setting model); no unit grows; 1 unit changes code
+     bytes (stm32f4xx_hal_dma_ex.c 2,188 -> 1,804 B) and every unit keeps
+     its function set and label set.  -384 B is ABOVE the frozen 200 B
+     admission bar (184 B margin).  13,324 B is 0.9572x armcc's 13,920 B
+     (596 B below).  The switch stays opt-in, off by default.
+  3. TEXT SHAPE (as implemented and recorded in S197GUARDFOLD.md section 5,
+     pin corrected in S198).  The only change is deleted instruction lines:
+     108 BEQ, 79 CMP (paired with a dead BEQ) and 11 CBZ in
+     stm32f4xx_hal_dma_ex.c;
      no line is added or rewritten; no label, directive or function is
      removed, renamed or added; no unit grows in code bytes or instruction
      count.
@@ -70,7 +72,7 @@ BASE_ARGS = MF.BASE_ARGS + ['-fopt-microfold']
 # Baseline arm pins: (insns, code, text).
 OFF_PIN = (5533, 13708, 235017)
 # With -fopt-guardfold.
-ON_PIN = (5336, 13324, 231056)
+ON_PIN = (5335, 13324, 231033)
 # Frozen admission bar; S197 clears it by 384 B.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
@@ -82,16 +84,16 @@ CHANGED = {
 }
 # Units whose -S text changes: (off chars, on chars, off sha256, on sha256).
 TEXT_CHANGED = {
-    'stm32f4xx_hal_dma_ex.c':         (46984, 43023,
+    'stm32f4xx_hal_dma_ex.c':         (46984, 43000,
         '6ddb362e1850074b7448c6d99706874fbf2f77dd582206821ac2c6ddaa3a080c',
-        'a21e75aeb19575dfa5e70cbf4146b4c874a1128bea0072750bf1d8561459b58f'),
+        '7b81778b78d4860e69b1e3ab805d27a62ef068448c05cb4ddab045b1db8ec76c'),
 }
 
 # Per-unit line-multiset shape pins: only instruction lines are deleted.
 SHAPE_PINS = {
-    'stm32f4xx_hal_dma_ex.c': {'del:BEQ': 107, 'del:CMP': 79, 'del:CBZ': 11},
+    'stm32f4xx_hal_dma_ex.c': {'del:BEQ': 108, 'del:CMP': 79, 'del:CBZ': 11},
 }
-SHAPE_TOTAL = {'del:BEQ': 107, 'del:CMP': 79, 'del:CBZ': 11}
+SHAPE_TOTAL = {'del:BEQ': 108, 'del:CMP': 79, 'del:CBZ': 11}
 
 # --- fixtures --------------------------------------------------------------
 

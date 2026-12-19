@@ -36207,6 +36207,9 @@ static void ark_microfold_text(AsmBuffer *b);
 #if ARKCC_FEATURE_OPT_GUARDFOLD
 static void ark_guardfold_text(AsmBuffer *b);
 #endif
+#if ARKCC_FEATURE_OPT_GUARDARM
+static void ark_guardarm_text(AsmBuffer *b);
+#endif
 
 static char *codegen_arm(IrProgram *prog) {
     AsmBuffer buf;
@@ -40704,6 +40707,9 @@ arm_skip_frame_opts:
 #endif
 #if ARKCC_FEATURE_OPT_GUARDFOLD
     if (g_config.enable_opt_guardfold && buf.len > 0) ark_guardfold_text(&buf);
+#endif
+#if ARKCC_FEATURE_OPT_GUARDARM
+    if (g_config.enable_opt_guardarm && buf.len > 0) ark_guardarm_text(&buf);
 #endif
     return buf.buf;
 }
@@ -47094,7 +47100,7 @@ static void ark_dupfold_text(AsmBuffer *b) {
 
 #endif /* ARKCC_FEATURE_OPT_DUPFOLD */
 
-#if ARKCC_FEATURE_OPT_THINFOLD || ARKCC_FEATURE_OPT_MICROFOLD || ARKCC_FEATURE_OPT_GUARDFOLD
+#if ARKCC_FEATURE_OPT_THINFOLD || ARKCC_FEATURE_OPT_MICROFOLD || ARKCC_FEATURE_OPT_GUARDFOLD || ARKCC_FEATURE_OPT_GUARDARM
 
 /* ================= S195 -fopt-thinfold: thin folding ======================
  *
@@ -50823,8 +50829,9 @@ static void ark_microfold_text(AsmBuffer *b) {
 
 #endif /* ARKCC_FEATURE_OPT_MICROFOLD */
 
-#if ARKCC_FEATURE_OPT_GUARDFOLD
+#if ARKCC_FEATURE_OPT_GUARDFOLD || ARKCC_FEATURE_OPT_GUARDARM
 /* ================= S197 -fopt-guardfold: range-guarded equality pruning ===
+ *                + S198 -fopt-guardarm: always-taken guard folding =========
  *
  * TU-level text pass over the finished Thumb-2 assembly of one translation
  * unit, run after ark_microfold_text.  It runs a forward must-constant +
@@ -50871,6 +50878,7 @@ typedef struct {
 
 typedef struct {
     int br_beq, br_cbz, cmp;
+    int br_bne, br_cbnz, arm_blk;
 } GfStats;
 
 typedef struct { int b; int kind; } GfEdge; /* 0 none, 1 not-taken, 2 taken */
@@ -51069,6 +51077,9 @@ static const char *const gf_flagw_list[] = {
     "BICS", "EORS", "LSLS", "LSRS", "ASRS", "MULS", "MVNS", "NEGS", "RORS",
     "ADCS", "SBCS", 0
 };
+static const char *const gf_sform2_list[] = {
+    "AND", "ORR", "BIC", "EOR", "MVN", 0
+};
 static const char *const gf_logic_list[] = {
     "AND", "ANDS", "ORR", "ORRS", "BIC", "BICS", "EOR", "EORS",
     "LSL", "LSLS", "LSR", "LSRS", "ASR", "ASRS", "ROR", "RORS",
@@ -51136,6 +51147,73 @@ static int gf_resolve_const(const GfState *s, const char *tok, unsigned *out) {
     if (buf[0] == '#') return gf_parse_imm_full(buf, out);
     r = gf_reg(buf);
     if (r >= 0 && s->hc[r]) { *out = s->cval[r]; return 1; }
+    return 0;
+}
+
+/* The text printer spells the 16-bit flag-setting Thumb forms (SUBS, ADDS,
+ * MOVS, LSLS, ADCS, ...) without the S: `SUB r7, r5, r6`, `MOV r0, #1`,
+ * `AND r0, r1`.  Which spelling is narrow is decided by the assembler from
+ * the operand shape (pass 1 / pass 2 rules in this file); these helpers
+ * mirror those rules so the flags state written by gf_transfer is the one
+ * the encoder actually produces.  A 32-bit spelling (ADD.W, AND.W, MOVW,
+ * ADDW, ...) does not touch the flags. */
+static int gf_addsub_sform(const char *mn, const TfOps *o, int d) {
+    int is_sub = strcmp(mn, "SUB") == 0;
+    int r1, r2;
+    unsigned iv;
+    if (d < 0 || d > 7) return 0;
+    r1 = o->n >= 2 ? gf_reg(o->v[1]) : -1;
+    r2 = o->n >= 3 ? gf_reg(o->v[2]) : -1;
+    if (o->n == 2 && o->v[1][0] == '#') {
+        /* ADD/SUB Rdn, #imm8 -> 0x3000/0x3800 (ADDS/SUBS) */
+        if (!gf_parse_imm_full(o->v[1], &iv)) return 0;
+        return iv <= 255;
+    }
+    if (o->n == 2) {
+        /* ADD Rd, Rm is the 16-bit T2 0x4400 (no flags); SUB Rdn, Rm is
+         * the 16-bit 0x1A00 SUBS form for low registers. */
+        if (r1 < 0 || r1 > 7) return 0;
+        return is_sub;
+    }
+    if (o->n != 3 || r1 < 0 || r1 > 7) return 0;
+    if (o->v[2][0] == '#') {
+        if (!gf_parse_imm_full(o->v[2], &iv)) return 0;
+        if (d == r1 && iv <= 255) return 1;
+        return iv <= 7;
+    }
+    return r2 >= 0 && r2 <= 7;
+}
+
+static int gf_logic_sform(const char *mn, const TfOps *o, int d) {
+    int r1, r2;
+    if (d < 0) return 0;
+    r1 = o->n >= 2 ? gf_reg(o->v[1]) : -1;
+    r2 = o->n >= 3 ? gf_reg(o->v[2]) : -1;
+    if (strcmp(mn, "ADC") == 0 || strcmp(mn, "SBC") == 0)
+        return 1;   /* the encoder only emits the 16-bit ADCS/SBCS form */
+    if (d > 7) return 0;
+    if (strcmp(mn, "LSL") == 0 || strcmp(mn, "LSR") == 0 ||
+        strcmp(mn, "ASR") == 0) {
+        if (o->n == 2) return r1 >= 0 && r1 <= 7;
+        if (o->n == 3) {
+            if (o->v[2][0] == '#') return r1 >= 0 && r1 <= 7;
+            return r1 == d && r2 >= 0 && r2 <= 7;
+        }
+        return 0;
+    }
+    if (strcmp(mn, "MUL") == 0) {
+        if (o->n == 2) return r1 >= 0 && r1 <= 7;
+        if (o->n == 3) return r1 == d && r2 >= 0 && r2 <= 7;
+        return 0;
+    }
+    if (strcmp(mn, "NEG") == 0 || strcmp(mn, "RSB") == 0) {
+        if (o->n != 2) return 0;
+        return r1 >= 0 && r1 <= 7;
+    }
+    if (tf_in_list(mn, gf_sform2_list)) {
+        if (o->n != 2) return 0;
+        return r1 >= 0 && r1 <= 7;
+    }
     return 0;
 }
 
@@ -51227,6 +51305,10 @@ static void gf_transfer(GfState *s, const TfItem *it, const GfPool *pool) {
         else gf_kwrite(s, d);
         if (strcmp(mn, "MOVS") == 0) {
             s->fl_kind = 2; s->fl_reg = d; s->fl_val = 0;
+        } else if (strcmp(mn, "MOV") == 0 && o.n == 2 && d >= 0 &&
+                   d <= 7 && o.v[1][0] == '#' && havev && v <= 255) {
+            /* 16-bit MOVS rD,#imm8 is printed as MOV */
+            s->fl_kind = 2; s->fl_reg = d; s->fl_val = 0;
         }
         return;
     }
@@ -51277,6 +51359,9 @@ static void gf_transfer(GfState *s, const TfItem *it, const GfPool *pool) {
         }
         if (strcmp(mn, "SUBS") == 0 || strcmp(mn, "ADDS") == 0) {
             s->fl_kind = 2; s->fl_reg = d; s->fl_val = 0;
+        } else if ((strcmp(mn, "ADD") == 0 || strcmp(mn, "SUB") == 0) &&
+                   gf_addsub_sform(mn, &o, d)) {
+            s->fl_kind = 2; s->fl_reg = d; s->fl_val = 0;
         }
         return;
     }
@@ -51289,6 +51374,8 @@ static void gf_transfer(GfState *s, const TfItem *it, const GfPool *pool) {
             } else {
                 gf_flags_clear(s);
             }
+        } else if (gf_logic_sform(mn, &o, d)) {
+            s->fl_kind = 2; s->fl_reg = d; s->fl_val = 0;
         }
         return;
     }
@@ -51436,6 +51523,51 @@ static int gf_eq_possible(const GfState *s, int reg, unsigned target) {
         }
     }
     return 1;
+}
+
+/* True when some other item of the function mentions `lab` as a token. */
+static int gf_lab_used(const TfItems *T, const char *lab, int self) {
+    int i;
+    size_t ll = strlen(lab);
+    for (i = 0; i < T->n; i++) {
+        const char *p;
+        if (i == self) continue;
+        if (T->v[i].kind == 0) {
+            if (strcmp(T->v[i].lab, lab) == 0) return 1;
+            continue;
+        }
+        p = T->v[i].ops;
+        while ((p = strstr(p, lab)) != NULL) {
+            char c0 = p == T->v[i].ops ? 0 : p[-1];
+            char c1 = p[ll];
+            int w0 = (c0 >= '0' && c0 <= '9') || (c0 >= 'a' && c0 <= 'z') ||
+                     (c0 >= 'A' && c0 <= 'Z') || c0 == '_' || c0 == '.' ||
+                     c0 == '$';
+            int w1 = (c1 >= '0' && c1 <= '9') || (c1 >= 'a' && c1 <= 'z') ||
+                     (c1 >= 'A' && c1 <= 'Z') || c1 == '_' || c1 == '.' ||
+                     c1 == '$';
+            if (!w0 && !w1) return 1;
+            p++;
+        }
+    }
+    return 0;
+}
+
+/* True when executing `it` overwrites or clears the flags (or leaves the
+ * flags unread by transferring control), so a paired pure CMP can be
+ * deleted ahead of it. */
+static int gf_insn_kills_flags(const TfItem *it, const GfPool *pool) {
+    const char *mn = it->mn;
+    GfState t;
+    if (strcmp(mn, "B") == 0 || strcmp(mn, "BX") == 0 ||
+        strcmp(mn, "BL") == 0 || strcmp(mn, "BLX") == 0)
+        return 1;
+    if (strcmp(mn, "POP") == 0 && (tf_regs_of(it->ops) & (1u << 15)))
+        return 1;
+    memset(&t, 0, sizeof t);
+    t.fl_kind = 2; t.fl_reg = 15; t.fl_val = 0;
+    gf_transfer(&t, it, pool);
+    return !(t.fl_kind == 2 && t.fl_reg == 15 && t.fl_val == 0);
 }
 
 static int gf_ivec_push(GfIVec *v, int x) {
@@ -51637,11 +51769,115 @@ static void gf_qpush(int *q, int qcap, int *qt, int *qnb,
     inq[b] = 1;
 }
 
+static const char *const gf_nf_safe_list[] = {
+    "MOV", "LDR", "STR", "ADD", "SUB", "LSL", "LSR", "ASR",
+    "AND", "ORR", "EOR", "BIC", "UXTB", "UXTH", "SXTB", "SXTH",
+    "LDRB", "STRB", "LDRH", "STRH", "LDRSB", "LDRSH", "LDRD",
+    "STRD", "MOVW", "MOVT", "ADR", "NOP", "CLZ", "REV", 0
+};
+
+/* True when the flags are overwritten before any read on every path
+ * that leaves item `ti`.  Straight-line non-flag instructions are
+ * scanned in place; CBZ/CBNZ, B and POP {pc} follow the CFG successors
+ * (bounded depth, conservative on cycles).  A conditional branch reads
+ * the flags and is therefore not dead; returning ends the path. */
+static int gf_flags_dead_blk(const TfItems *T, const GfCfg *G, int bi,
+                             int depth);
+
+static int gf_flags_dead_at(const TfItems *T, const GfCfg *G, int bi,
+                            int kstart, int depth) {
+    GfIVec *b = &G->blk.v[bi];
+    int i, n = 0;
+    for (i = kstart; i < b->n; i++) {
+        TfItem *it = &T->v[b->v[i]];
+        const char *mn;
+        if (it->kind != 1) continue;
+        mn = it->mn;
+        if (tf_in_list(mn, gf_cmp_pure_list) ||
+            tf_in_list(mn, gf_flagw_list))
+            return 1;
+        if (gf_is_term(it)) {
+            GfEdge ed[2];
+            int ne, e;
+            if (gf_is_brcond(mn)) return 0;
+            if (depth >= 8) return 0;
+            ne = gf_block_succ(G, bi, ed);
+            if (ne == 0) return 1;
+            for (e = 0; e < ne; e++) {
+                if (ed[e].b >= 0 &&
+                    !gf_flags_dead_blk(T, G, ed[e].b, depth + 1))
+                    return 0;
+            }
+            return 1;
+        }
+        if (tf_in_list(mn, gf_nf_safe_list)) {
+            if (++n > 24) return 0;
+            continue;
+        }
+        return 0;
+    }
+    if (depth >= 8) return 0;
+    for (i = bi + 1; i < G->blk.n; i++)
+        if (gf_blk_has_ins(G, i))
+            return gf_flags_dead_blk(T, G, i, depth + 1);
+    return 0;
+}
+
+static int gf_flags_dead_blk(const TfItems *T, const GfCfg *G, int bi,
+                             int depth) {
+    if (bi < 0 || bi >= G->blk.n) return 0;
+    return gf_flags_dead_at(T, G, bi, 0, depth);
+}
+
+static int gf_flags_dead_from(const TfItems *T, const GfCfg *G, int ti) {
+    int bi, k;
+    if (ti < 0 || !G) return 0;
+    for (bi = 0; bi < G->blk.n; bi++) {
+        GfIVec *b = &G->blk.v[bi];
+        for (k = 0; k < b->n; k++)
+            if (b->v[k] == ti)
+                return gf_flags_dead_at(T, G, bi, k, 0);
+    }
+    return 0;
+}
+
+/* Block that falls through into `bi` (nearest block below with insns). */
+static int gf_pred_block(const GfCfg *G, int bi) {
+    int j;
+    for (j = bi - 1; j >= 0; j--)
+        if (gf_blk_has_ins(G, j)) return j;
+    return -1;
+}
+
+/* Copy the raw branch line with a new mnemonic and operand text. */
+static char *gf_rewrite_br(const char *raw, const char *newmn,
+                           const char *ops_new) {
+    size_t i = 0, pre, l1 = strlen(raw), lm = strlen(newmn);
+    size_t lt = strlen(ops_new);
+    char *out;
+    while (raw[i] == ' ' || raw[i] == '\t') i++;
+    pre = i;
+    while (i < l1 && raw[i] != ' ' && raw[i] != '\t') i++;
+    out = (char *)malloc(pre + lm + (lt ? 1 + lt : 0) + 1);
+    if (!out) return 0;
+    memcpy(out, raw, pre);
+    memcpy(out + pre, newmn, lm);
+    if (lt) {
+        out[pre + lm] = ' ';
+        memcpy(out + pre + lm + 1, ops_new, lt);
+        out[pre + lm + 1 + lt] = 0;
+    } else {
+        out[pre + lm] = 0;
+    }
+    return out;
+}
+
 static void gf_run_func(TfItems *T, const GfPool *pool, int start,
-                        unsigned char *dead, GfStats *gs) {
+                        unsigned char *dead, GfStats *gs, int mode,
+                        char **raw, char **repl) {
     GfCfg G;
     GfState *IN = 0;
-    unsigned char *has = 0, *inq = 0;
+    unsigned char *has = 0, *inq = 0, *preds = 0;
     int *q = 0;
     int nb, bi, qh = 0, qt = 0, qnb = 0, qcap = 0, guard = 0, k;
     if (!gf_cfg_build(T, &G)) { gf_cfg_free(&G); return; }
@@ -51650,8 +51886,20 @@ static void gf_run_func(TfItems *T, const GfPool *pool, int start,
     IN = (GfState *)calloc((size_t)nb, sizeof(GfState));
     has = (unsigned char *)calloc((size_t)nb, 1);
     inq = (unsigned char *)calloc((size_t)nb, 1);
+    preds = (unsigned char *)calloc((size_t)nb, 1);
     q = (int *)calloc((size_t)nb + 1, sizeof(int));
-    if (!IN || !has || !inq || !q) goto done;
+    if (!IN || !has || !inq || !preds || !q) goto done;
+    if (mode == 1) {
+        int j, ei;
+        for (j = 0; j < nb; j++) {
+            GfEdge e[2];
+            int ne = gf_block_succ(&G, j, e);
+            for (ei = 0; ei < ne; ei++) {
+                if (e[ei].b >= 0 && e[ei].b < nb && preds[e[ei].b] < 255)
+                    preds[e[ei].b]++;
+            }
+        }
+    }
     qcap = nb + 1;
     memset(&IN[0], 0, sizeof(GfState));
     IN[0].fl_reg = -1;
@@ -51697,7 +51945,7 @@ static void gf_run_func(TfItems *T, const GfPool *pool, int start,
     for (bi = 0; bi < nb; bi++) {
         GfState st;
         GfIVec *b;
-        int last_flag_li = -1, last_pure = 0;
+        int last_flag_li = -1, last_pure = 0, prev_ins_ii = -1;
         if (!has[bi]) continue;
         st = IN[bi];
         b = &G.blk.v[bi];
@@ -51705,10 +51953,180 @@ static void gf_run_func(TfItems *T, const GfPool *pool, int start,
             int ii = b->v[k];
             TfItem *it = &T->v[ii];
             const char *mn;
+            int prev_ins = prev_ins_ii;
             if (it->kind != 1) continue;
+            prev_ins_ii = ii;
             mn = it->mn;
-            if (strcmp(mn, "BEQ") == 0 || strcmp(mn, "BNE") == 0 ||
-                strcmp(mn, "CBZ") == 0 || strcmp(mn, "CBNZ") == 0) {
+            if (mode == 1 &&
+                (strcmp(mn, "BNE") == 0 || strcmp(mn, "CBNZ") == 0)) {
+                int always = 0;
+                if (strcmp(mn, "BNE") == 0) {
+                    int poss = 1;
+                    if (st.fl_kind == 1)
+                        poss = gf_eq_possible(&st, st.fl_reg, st.fl_val);
+                    else if (st.fl_kind == 2)
+                        poss = gf_eq_possible(&st, st.fl_reg, 0);
+                    if (!poss) always = 1;
+                } else {
+                    TfOps oo;
+                    int rg;
+                    gf_split_ops(it->ops, &oo);
+                    rg = oo.n > 0 ? gf_reg(oo.v[0]) : -1;
+                    if (rg >= 0 && !gf_eq_possible(&st, rg, 0)) always = 1;
+                }
+                if (always) {
+                    int ft = (bi + 1 < nb && gf_blk_has_ins(&G, bi + 1))
+                             ? bi + 1 : -1;
+                    int tgt = -1, bn, ei2;
+                    GfEdge be[2];
+                    char tgtlab[192];
+                    int done = 0;
+                    bn = gf_block_succ(&G, bi, be);
+                    for (ei2 = 0; ei2 < bn; ei2++)
+                        if (be[ei2].kind == 2) tgt = be[ei2].b;
+                    tgtlab[0] = 0;
+                    if (strcmp(mn, "BNE") == 0)
+                        gf_last_tok(it->ops, tgtlab, sizeof tgtlab);
+                    /* R1: the fall-through block is a dead arm whose only
+                     * entry is this guard; drop the guard and the arm. */
+                    if (ft >= 0 && ft + 1 < nb && preds[ft] == 1 &&
+                        gf_blk_has_ins(&G, ft + 1) && tgt == ft + 1) {
+                        int ok = 1, fk;
+                        GfIVec *fb = &G.blk.v[ft];
+                        for (fk = 0; fk < fb->n; fk++) {
+                            TfItem *fi = &T->v[fb->v[fk]];
+                            if (fi->kind == 0) {
+                                /* keep the label set unchanged: a dead arm
+                                 * that carries any label is left alone */
+                                ok = 0;
+                                break;
+                            }
+                        }
+                        if (ok) {
+                            int ti = gf_blk_first_ins(&G, ft + 1);
+                            int cmpkill = 0, lo = -1, hi = -1, ln, fk2;
+                            if (strcmp(mn, "BNE") == 0 && last_flag_li >= 0 &&
+                                last_pure &&
+                                tf_in_list(T->v[last_flag_li].mn,
+                                           gf_cmp_pure_list) &&
+                                ti >= 0 && gf_flags_dead_from(T, &G, ti))
+                                cmpkill = 1;
+                            dead[start + it->line] = 1;
+                            for (fk2 = 0; fk2 < fb->n; fk2++) {
+                                int l = T->v[fb->v[fk2]].line;
+                                if (lo < 0 || l < lo) lo = l;
+                                if (l > hi) hi = l;
+                            }
+                            for (ln = lo; ln <= hi; ln++)
+                                dead[start + ln] = 1;
+                            gs->arm_blk++;
+                            if (cmpkill) {
+                                dead[start + T->v[last_flag_li].line] = 1;
+                                gs->cmp++;
+                            }
+                            if (strcmp(mn, "BNE") == 0) gs->br_bne++;
+                            else gs->br_cbnz++;
+                            done = 1;
+                        }
+                    }
+                    /* R2: the arm is shared by one BEQ and the dead
+                     * fall-through.  Invert the BEQ onto the guard's target
+                     * and drop the two-instruction compare block. */
+                    if (!done && strcmp(mn, "BNE") == 0 && ft >= 0 &&
+                        tgt >= 0 && tgt != ft && tgtlab[0] &&
+                        preds[ft] == 2 && preds[bi] == 1 &&
+                        last_flag_li >= 0 && last_pure &&
+                        tf_in_list(T->v[last_flag_li].mn,
+                                   gf_cmp_pure_list)) {
+                        GfIVec *bb = &G.blk.v[bi];
+                        int nin = 0, fk, first_ii = -1, last_ii = -1;
+                        int pa = -1, ali = -1, ok = 1;
+                        for (fk = 0; fk < bb->n; fk++) {
+                            if (T->v[bb->v[fk]].kind == 1) {
+                                if (first_ii < 0) first_ii = bb->v[fk];
+                                last_ii = bb->v[fk];
+                                nin++;
+                            }
+                        }
+                        if (nin != 2 || first_ii != last_flag_li ||
+                            last_ii != ii) ok = 0;
+                        if (ok) {
+                            GfEdge ae[2];
+                            int an, ae2, a_ft = -1, a_tg = -1;
+                            pa = gf_pred_block(&G, bi);
+                            if (pa < 0) ok = 0;
+                            ali = ok ? gf_blk_last_ins(&G, pa) : -1;
+                            if (ali < 0 ||
+                                (strcmp(T->v[ali].mn, "BEQ") != 0 &&
+                                 strcmp(T->v[ali].mn, "CBZ") != 0)) ok = 0;
+                            an = ok ? gf_block_succ(&G, pa, ae) : 0;
+                            for (ae2 = 0; ae2 < an && ok; ae2++) {
+                                if (ae[ae2].kind == 1) {
+                                    if (ae[ae2].b != bi) ok = 0;
+                                    a_ft = ae[ae2].b;
+                                } else if (ae[ae2].kind == 2) {
+                                    a_tg = ae[ae2].b;
+                                }
+                            }
+                            if (ok && !(a_ft == bi && a_tg == ft)) ok = 0;
+                            for (fk = 0; fk < bb->n && ok; fk++) {
+                                TfItem *fi = &T->v[bb->v[fk]];
+                                if (fi->kind == 0 &&
+                                    gf_lab_used(T, fi->lab, bb->v[fk]))
+                                    ok = 0;
+                            }
+                        }
+                        if (ok && ali >= 0) {
+                            char newops[256];
+                            const char *nmn;
+                            char *nl = 0;
+                            if (strcmp(T->v[ali].mn, "CBZ") == 0) {
+                                const char *op = T->v[ali].ops;
+                                const char *cm = strchr(op, ',');
+                                size_t pl = cm ? (size_t)(cm - op) + 1 : 0;
+                                if (pl >= 1 && pl < sizeof newops - 2 - strlen(tgtlab)) {
+                                    size_t q = pl;
+                                    memcpy(newops, op, pl);
+                                    newops[q++] = ' ';
+                                    strcpy(newops + q, tgtlab);
+                                    nmn = "CBNZ";
+                                    nl = gf_rewrite_br(raw[T->v[ali].line],
+                                                       nmn, newops);
+                                }
+                            } else {
+                                nl = gf_rewrite_br(raw[T->v[ali].line],
+                                                   "BNE", tgtlab);
+                            }
+                            if (nl) {
+                                repl[start + T->v[ali].line] = nl;
+                                dead[start + T->v[last_flag_li].line] = 1;
+                                dead[start + it->line] = 1;
+                                gs->br_bne++;
+                                done = 1;
+                            }
+                        }
+                    }
+                    /* R3: drop the pure compare of an always-taken guard
+                     * and branch unconditionally to the same target. */
+                    if (!done && strcmp(mn, "BNE") == 0 && tgt >= 0 &&
+                        tgt != ft && tgtlab[0] && last_flag_li >= 0 &&
+                        last_pure && prev_ins == last_flag_li &&
+                        tf_in_list(T->v[last_flag_li].mn,
+                                   gf_cmp_pure_list) &&
+                        gf_flags_dead_from(T, &G, gf_blk_first_ins(&G, tgt))) {
+                        char *nl = gf_rewrite_br(raw[it->line], "B", tgtlab);
+                        if (nl) {
+                            repl[start + it->line] = nl;
+                            dead[start + T->v[last_flag_li].line] = 1;
+                            gs->br_bne++;
+                            done = 1;
+                        }
+                    }
+                }
+            }
+            if (mode == 0 &&
+                (strcmp(mn, "BEQ") == 0 || strcmp(mn, "BNE") == 0 ||
+                 strcmp(mn, "CBZ") == 0 || strcmp(mn, "CBNZ") == 0)) {
                 int do_prune = 0, pure_cmp = 0;
                 if (strcmp(mn, "BEQ") == 0 || strcmp(mn, "BNE") == 0) {
                     int poss = 1;
@@ -51775,6 +52193,7 @@ done:
     free(IN);
     free(has);
     free(inq);
+    free(preds);
     free(q);
     gf_cfg_free(&G);
 }
@@ -51802,7 +52221,8 @@ static void gf_func_starts(char **lines, int n, int **out_p, int *out_n) {
 }
 
 static void gf_pass(char **lines, int n, const GfPool *pool,
-                    unsigned char *dead, GfStats *gs) {
+                    unsigned char *dead, GfStats *gs, int mode,
+                    char **repl) {
     int *starts = 0, ns = 0, f, i;
     gf_func_starts(lines, n, &starts, &ns);
     for (f = 0; f < ns; f++) {
@@ -51828,12 +52248,14 @@ static void gf_pass(char **lines, int n, const GfPool *pool,
                 break;
             }
         }
-        if (!bad && T.n > 0) gf_run_func(&T, pool, stt, dead, gs);
+        if (!bad && T.n > 0)
+            gf_run_func(&T, pool, stt, dead, gs, mode, lines + stt, repl);
         free(T.v);
     }
     free(starts);
 }
 
+#if ARKCC_FEATURE_OPT_GUARDFOLD
 static void ark_guardfold_text(AsmBuffer *b) {
     DfLines L;
     GfPool pool;
@@ -51850,7 +52272,7 @@ static void ark_guardfold_text(AsmBuffer *b) {
     memset(&pool, 0, sizeof pool);
     memset(&gs, 0, sizeof gs);
     gf_build_pool(&L, &pool);
-    gf_pass(L.v, L.n, &pool, dead, &gs);
+    gf_pass(L.v, L.n, &pool, dead, &gs, 0, 0);
     {
         DfLines out;
         int olen = 0;
@@ -51883,7 +52305,76 @@ static void ark_guardfold_text(AsmBuffer *b) {
 }
 #endif /* ARKCC_FEATURE_OPT_GUARDFOLD */
 
-#endif /* ARKCC_FEATURE_OPT_THINFOLD || ARKCC_FEATURE_OPT_MICROFOLD || ARKCC_FEATURE_OPT_GUARDFOLD */
+#if ARKCC_FEATURE_OPT_GUARDARM
+/* S198 guardarm: fold always-taken BNE/CBNZ guards and drop the dead arm.
+ * Same gf_* CFG / bounds / flags dataflow as guardfold (mode 1 keeps only
+ * the BNE/CBNZ rules), run after ark_guardfold_text. */
+static int ark_guardarm_once(AsmBuffer *b) {
+    DfLines L;
+    GfPool pool;
+    GfStats gs;
+    unsigned char *dead;
+    char **repl;
+    const char *src;
+    int srclen, i, changed = 0;
+    if (!b || !b->buf || b->len <= 0) return 0;
+    src = b->buf;
+    srclen = b->len;
+    if (!df_lines_split(src, srclen, &L)) return 0;
+    dead = (unsigned char *)calloc((size_t)(L.n ? L.n : 1), 1);
+    repl = (char **)calloc((size_t)(L.n ? L.n : 1), sizeof(char *));
+    if (!dead || !repl) {
+        free(dead); free(repl); df_lines_free(&L); return 0;
+    }
+    memset(&pool, 0, sizeof pool);
+    memset(&gs, 0, sizeof gs);
+    gf_build_pool(&L, &pool);
+    gf_pass(L.v, L.n, &pool, dead, &gs, 1, repl);
+    {
+        DfLines out;
+        int olen = 0;
+        char *obuf;
+        memset(&out, 0, sizeof out);
+        for (i = 0; i < L.n; i++) {
+            char *cp;
+            if (dead[i]) continue;
+            cp = df_strdup(repl[i] ? repl[i] : L.v[i]);
+            if (!cp || !df_lines_push(&out, cp)) {
+                if (cp) free(cp);
+                break;
+            }
+        }
+        obuf = df_lines_join(&out, &olen);
+        if (obuf) {
+            if (olen != b->len || memcmp(obuf, b->buf, (size_t)olen) != 0) {
+                asmbuf_reserve(b, olen);
+                memcpy(b->buf, obuf, (size_t)olen);
+                b->len = olen;
+                b->buf[olen] = 0;
+                changed = 1;
+            }
+            free(obuf);
+        }
+        df_lines_free(&out);
+    }
+    gf_pool_free(&pool);
+    for (i = 0; i < L.n; i++) free(repl[i]);
+    free(repl);
+    free(dead);
+    df_lines_free(&L);
+    return changed;
+}
+
+static void ark_guardarm_text(AsmBuffer *b) {
+    int it;
+    for (it = 0; it < 3; it++) {
+        if (!ark_guardarm_once(b)) break;
+    }
+}
+#endif /* ARKCC_FEATURE_OPT_GUARDARM */
+#endif /* ARKCC_FEATURE_OPT_GUARDFOLD || ARKCC_FEATURE_OPT_GUARDARM */
+
+#endif /* ARKCC_FEATURE_OPT_THINFOLD || ARKCC_FEATURE_OPT_MICROFOLD || ARKCC_FEATURE_OPT_GUARDFOLD || ARKCC_FEATURE_OPT_GUARDARM */
 #endif
 
 /* Reverse of the Thumb-2 ThumbExpandImm() function: split a 32-bit

@@ -211,8 +211,8 @@ texts, re-assembled with the full S197 assemble flags and read `ARKOBJ2`
   394 B; re-assembled net saving is **384 B** (the 10 B difference is
   `.align`/literal-pool layout back-fill after deletion). The official number
   is the re-assembled 95-TU code bytes 13,708 -> 13,324 (-384 B).
-- Instructions and text: `-S` instruction count 5,533 -> **5,336** (-197);
-  text chars 235,017 -> **231,057** (-3,960); no unit grows.
+- Instructions and text: `-S` instruction count 5,533 -> **5,335** (-198);
+  text chars 235,017 -> **231,033** (-3,984); no unit grows.
 - Per-unit code bytes (OFF -> ON; 1 shrinks, 94 identical, 0 grow):
   `stm32f4xx_hal_dma_ex.c` 2,188 -> 1,804 (-384); the other 94 units are
   byte-identical.
@@ -251,8 +251,8 @@ In `src/backend/arm/backend_arm.c`, reuse the S195/S196 `tf_*` framework and
   `test-guardfold` calling `tests/run_guardfold_tests.py` and adds it to
   `test`.
 - Test `tests/run_guardfold_tests.py` modelled on `run_microfold_tests.py`:
-  OFF IS OFF 95-unit pins (5,533 / 13,708 / 235,017), ON pins (5,336 /
-  13,324 / 231,057), 200 B bar and armcc ratio assertions, per-unit code pins
+  OFF IS OFF 95-unit pins (5,533 / 13,708 / 235,017), ON pins (5,335 /
+  13,324 / 231,033), 200 B bar and armcc ratio assertions, per-unit code pins
   and no growth, function/label set invariants, line-shape classifier (only
   del:BEQ / del:CBZ / del:CMP), positive/negative unicorn fixtures, cropped
   build `C3900U` and no-flag byte identity.
@@ -265,11 +265,11 @@ The C implementation of this batch (`ark_guardfold_text`, `src/backend/arm/backe
 - **Three-arm totals (instructions / code bytes / text chars)**:
   - OFF: **5,533 / 13,708 / 235,017** (byte-identical to the S196 pin)
   - `-fno-opt-guardfold`: **byte-identical per unit** to OFF (OFF IS OFF passes)
-  - ON (`+ -fopt-guardfold`): **5,336 / 13,324 / 231,056**
-- **Gain**: code bytes **-384 B (-2.801%)**, clears the 200 B bar (**184 B** margin); instructions 5,533 -> 5,336 (**-197**); text -3,961 chars. 13,324 / 13,920 = **0.95718x** (RATIO 9572), **596 B below armcc 13,920 B**.
-- **Difference from pre-registration (stated per §2)**: §2 wrote about **231,057** text chars; the C implementation measures **231,056**, one char less. The Python prototype emitted an extra trailing blank line (its line rewrite ended with an extra newline), while the C text pass deletes lines without adding any; the deleted line sets and contents are identical (107 BEQ / 79 CMP / 11 CBZ), and instruction and code-byte totals match exactly (5,336 / 13,324 B). Back-filled with the actual 231,056.
-- **Per unit**: only `stm32f4xx_hal_dma_ex.c` changes, code **2,188 -> 1,804 B (-384)**, text **46,984 -> 43,023 chars** (off sha256 `6ddb362e1850074b7448c6d99706874fbf2f77dd582206821ac2c6ddaa3a080c`, on sha256 `a21e75aeb19575dfa5e70cbf4146b4c874a1128bea0072750bf1d8561459b58f`); the other 94 units are byte-identical in `-c` code and `-S` text; no unit grows.
-- **Shape (line-level sequence diff)**: only **107 BEQ + 79 CMP + 11 CBZ = 197 lines** deleted, nothing added or rewritten; labels/directives/functions preserved; function and label sets unchanged; no unit instruction count grows.
+  - ON (`+ -fopt-guardfold`): **5,335 / 13,324 / 231,033**
+- **Gain**: code bytes **-384 B (-2.801%)**, clears the 200 B bar (**184 B** margin); instructions 5,533 -> 5,335 (**-198**); text -3,984 chars. 13,324 / 13,920 = **0.95718x** (RATIO 9572), **596 B below armcc 13,920 B**.
+- **Difference from pre-registration (stated per §2)**: §2 wrote about **5,336 instructions / 231,057 chars** from the prototype; the C implementation first measured 5,336 / 231,056 (the Python prototype emitted an extra trailing blank line; the C text pass deletes lines without adding any, with an identical deleted line set: 107 BEQ / 79 CMP / 11 CBZ). The **S198 exact flag-setting model fix** (16-bit abbreviated `ADD/SUB/MOV` etc. actually set flags; `gf_addsub_sform` / `gf_insn_kills_flags`) then let guardfold prune one more dead BEQ, converging to **5,335 / 13,324 / 231,033** (-1 instruction, -23 text chars, code bytes unchanged at 13,324 B), shape **108 BEQ + 79 CMP + 11 CBZ = 198 lines**; `tests/run_guardfold_tests.py` and this section are back-filled with the corrected pins.
+- **Per unit**: only `stm32f4xx_hal_dma_ex.c` changes, code **2,188 -> 1,804 B (-384)**, text **46,984 -> 43,000 chars** (off sha256 `6ddb362e1850074b7448c6d99706874fbf2f77dd582206821ac2c6ddaa3a080c`, on sha256 `7b81778b78d4860e69b1e3ab805d27a62ef068448c05cb4ddab045b1db8ec76c`); the other 94 units are byte-identical in `-c` code and `-S` text; no unit grows.
+- **Shape (line-level sequence diff)**: only **108 BEQ + 79 CMP + 11 CBZ = 198 lines** deleted, nothing added or rewritten; labels/directives/functions preserved; function and label sets unchanged; no unit instruction count grows.
 - **Rule hit distribution**: 79 paired `CMP+BEQ` deletions (158 lines), 28 `SUBS;BEQ` BEQ-only deletions (28 lines), 11 `CBZ` deletions (11 lines), 118 sites in total, matching the §3 prototype table; all in the 20 leaf comparison chains of `stm32f4xx_hal_dma_ex.c`.
 - **Test `tests/run_guardfold_tests.py`**: all checks passed (`all checks passed (2 skipped)`):
   - Positive fixtures: `BEQ_POS_FIXTURE` deletes 8 out-of-range BEQs (and their 6 pure CMPs), keeps the in-range BEQs, code 352 -> 324 B, both arms return 40 with identical 512 B SRAM snapshot and sp; `CBZ_POS_FIXTURE` deletes 1 dead CBZ, code 184 -> 184 B, both arms return 0 with identical snapshot and sp;
@@ -282,7 +282,7 @@ The C implementation of this batch (`ark_guardfold_text`, `src/backend/arm/backe
 - **Build**: full `arkcc.exe` build `BUILD_EXIT=0`; the new `ARKCC_FEATURE_OPT_GUARDFOLD` section (`src/backend/arm/backend_arm.c`) adds **0 new warnings**. The cropped build (`-DARKCC_FEATURE_OPT_GUARDFOLD=0`) passes: `-fopt-guardfold` is refused by name with `C3900U`, `-fno-opt-guardfold` is still accepted, and with no flag the text and object match the full build.
 - **Unit test**: `tests/run_guardfold_tests.py` all checks passed (`all checks passed (2 skipped)`, `EXIT=0`); wired into the `Makefile` `test` list as `test-guardfold` after `test-microfold`.
 - **Test fixes (implementation and pins unchanged)**:
-  1. `shape_of` now uses a line-sequence diff (`difflib.SequenceMatcher`) instead of a line-multiset difference: the multiset cancelled repeated instruction lines (e.g. several `CMP r7, r10` occurrences elsewhere in the file) and only counted 53 BEQ / 3 CMP / 11 CBZ; the sequence diff counts by position and measures **107 BEQ / 79 CMP / 11 CBZ**, matching the pin, while keeping the shape rule (deletions only; BEQ / CBZ / pure CMP only; nothing added or rewritten).
+  1. `shape_of` now uses a line-sequence diff (`difflib.SequenceMatcher`) instead of a line-multiset difference: the multiset cancelled repeated instruction lines (e.g. several `CMP r7, r10` occurrences elsewhere in the file) and only counted 53 BEQ / 3 CMP / 11 CBZ; the sequence diff counts by position and measures **108 BEQ / 79 CMP / 11 CBZ** (after the S198 correction), matching the pin, while keeping the shape rule (deletions only; BEQ / CBZ / pure CMP only; nothing added or rewritten).
   2. The `BEQ_POS_FIXTURE` assertion was corrected to the actual assembly shape: `if (v > bound) r = GETFLAG(v); else r = GETFLAG(v);` leaves one 12-way equality chain in each branch when not merged, so the ON arm deletes **8 BEQs + 6 CMPs** in total (code 352 -> 324 B), keeps the in-range BEQs, and both arms return 40 with identical 512 B snapshot and sp.
-- **Full `make test`**: `MAKE_EXIT=0`; all **129** test scripts in the `test` list pass (`run_guardfold_tests.py` runs at the end, `all checks passed (2 skipped)`), no failures. The single `FAIL selftest ...` line is the soft-float comparator self-check (it proves the comparator rejects a wrong answer, followed by `self check: comparator rejects a wrong answer (ok)`).
+- **Full `make test`**: `MAKE_EXIT=0`; all targets in the `test` list pass (128 Python test scripts at the time; 129 after S198 added `test-guardarm`; `run_guardfold_tests.py` runs at the end, `all checks passed (2 skipped)`), no failures. The single `FAIL selftest ...` line is the soft-float comparator self-check (it proves the comparator rejects a wrong answer, followed by `self check: comparator rejects a wrong answer (ok)`).
 - **Untouched work**: the 11 modified test files and untracked build directories in the work tree are pre-existing WIP; this batch neither staged nor modified them.

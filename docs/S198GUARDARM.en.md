@@ -254,8 +254,32 @@ In `src/backend/arm/backend_arm.c`, reusing the S195/S196/S197 `tf_*` /
 
 ## 5. Measured results (back-filled after implementation; §2 not changed)
 
-(To be back-filled after implementation and tests.)
+The C implementation of this batch (`ark_guardarm_text`, `src/backend/arm/backend_arm.c`) was measured on the 95 TUs under the frozen §2 criteria, matching the §2/§3 expectations:
+
+- **Three-arm totals (instructions / code bytes / text chars)**:
+  - OFF arm (full S197 ON flags): **5,335 / 13,324 / 231,033**
+  - `-fno-opt-guardarm`: **byte-identical per unit** to OFF (OFF IS OFF passes)
+  - ON (`+ -fopt-guardarm`): **5,242 / 13,136 / 229,107**
+- **Gain**: code bytes **-188 B (-1.411%)**, instructions **-93**, text chars **-1,926**; 13,136 / 13,920 = **0.94368x** (RATIO 9437), **784 B below armcc 13,920 B**.
+- **Admission bar (stated honestly)**: -188 B is **12 B short of the frozen 200 B bar and does not clear it**; per §2 the bar is not relaxed and nothing is padded, the switch ships opt-in, off by default, and is not added to the recommended list.
+- **Per unit**: only `stm32f4xx_hal_dma_ex.c` changes, code **1,804 -> 1,616 B (-188)**, text **43,000 -> 41,074 chars** (off sha256 `7b81778b78d4860e69b1e3ab805d27a62ef068448c05cb4ddab045b1db8ec76c`, on sha256 `db1b30c0c8c73629102412e29bac30404e59ff5eb4127a7c2136bc9a812e8351`); the other 94 units are byte-identical in `-c` code and `-S` text; no unit grows; function sets, label sets and instruction-count direction (not increased) hold for all 95 units.
+- **Shape (sequence-diff classifier per §2.3)**: `del:CMP` 45 (42 deleted lines + 3 R3 fold CMPs), `del:BNE` 42, `del:LDR` 2, `del:B` 3, `del:MOV` 1, `rew:BEQ->BNE` 35, `rew:CBZ->CBNZ` 4, `rew:BNE->B` 3; nothing inserted, no label/directive/function removed or renamed, 93 net lines deleted.
+- **Test `tests/run_guardarm_tests.py`**: all checks passed (`all checks passed (3 skipped)`):
+  - R1 positive: dead arm and its paired `CMP+BNE`, 4 lines deleted (code 188 -> 180 B);
+  - R1 labelled-fallthrough positive: same dead-arm fold with identical label sets on both arms (label lines kept);
+  - R2+R3 positive: 2x `BEQ->BNE` shared-arm reversals + 1x `CMP+BNE->B` fold (code 328 -> 316 B);
+  - R3 positive (`BEQ_POS_FIXTURE` shape): 3x `CMP+BNE->B` (code 324 -> 320 B);
+  - 4 negatives (`rangeneg` / `noguard` / `signedneg` / `cbzpos`): text byte-identical after adding `-fopt-guardarm`; all positives and negatives return the same value, 512 B SRAM snapshot and sp on both arms, and ON code never grows;
+  - 3 explicit skips (natural-C pipeline shape gaps, all covered by the corpus pins): R2 `CBZ->CBNZ` fixture, always-taken `CBNZ` fixture, dead arm kept when the fallthrough starts with a flag reader.
+- **Fixes and notes during implementation**:
+  - **S197 exact flag-setting model fix** (synced to `docs/S197GUARDFOLD.md`/`.en.md` and `tests/run_guardfold_tests.py`): 16-bit abbreviated `ADD/SUB/MOV` etc. actually set flags while `.W` forms do not; the guardfold pins are updated to 5,335 / 13,324 / 231,033 (108 BEQ / 79 CMP / 11 CBZ).
+  - **R1 label boundary tightened**: R1 dead-arm folding requires that the fallthrough block `ft` carries no label item at all (otherwise it gives up), so the existing label set never changes; corpus hits are unchanged (measured pins and shape unchanged).
+  - 2 debug MISS `BNE` sites stay conservative because flags are not dead at the start of the target block.
 
 ## 6. Gate and regression (back-filled after implementation)
 
-(To be back-filled after implementation and tests.)
+- **Build**: full `arkcc.exe` build `EXIT=0`; the new `ARKCC_FEATURE_OPT_GUARDARM` section (`src/backend/arm/backend_arm.c`) adds **0 new warnings**; `-DARKCC_FEATURE_OPT_GUARDFOLD=0` syntax check passes (GUARDARM follows GUARDFOLD to 0 automatically).
+- **Unit tests**: `tests/run_guardarm_tests.py` all checks passed (`all checks passed (3 skipped)`, `EXIT=0`); `tests/run_guardfold_tests.py` all checks passed after the S197 exact flag model fix (`all checks passed (2 skipped)`, `EXIT=0`); wired into the `Makefile` `test` list as `test-guardarm` after `test-guardfold`.
+- **Cropped build**: with `-DARKCC_FEATURE_OPT_GUARDARM=0`, `-fopt-guardarm` is refused by name with `C3900U`, `-fno-opt-guardarm` is still accepted, and the no-flag `-S` text and `-c` object match the full build byte for byte.
+- **Full `make test`**: `MAKE_EXIT=0`; all **134** targets in the `test` list (129 Python test scripts + 5 compile smoke targets) pass (`run_guardarm_tests.py` runs at the end, `all checks passed (3 skipped)`). The single `FAIL selftest ...` line is the soft-float comparator self-check (followed by `self check: comparator rejects a wrong answer (ok)`).
+- **Untouched work**: the 11 modified test files and untracked build directories in the work tree are pre-existing WIP; this batch neither staged nor modified them.
