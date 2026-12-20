@@ -352,8 +352,141 @@ Add a new `#if ARKCC_FEATURE_OPT_TAILFOLD` section to
 
 ## 5. Measured results (backfilled after implementation; criteria in 2 unchanged)
 
-(To be backfilled after implementation.)
+Measured on the 95-TU corpus (OFF = S199 ON arm, ON = OFF + `-fopt-tailfold`):
+
+- **Totals**: OFF **5,237 instructions / 12,916 code bytes / 229,069 text
+  chars** -> ON **5,175 instructions / 12,700 code bytes / 228,280 text
+  chars**; net **216 B** saved (1.6723%), instructions -62, text -789 chars.
+- **Bar and position**: 216 B >= 200 B bar, 16 B to spare; 12,700 / 13,920 =
+  0.91236x (RATIO 9124), **1,220 B** below armcc's 13,920 B.
+- **Deviation from pre-registration**: the pre-registration expected 252 B /
+  5,172 instructions / 227,944 chars; measured 36 B less, 3 instructions
+  more and 336 chars more. Backfilled as measured with no criteria relaxed:
+  1. **R7 zero pool word: 0 hits in the corpus (expected 5 words / 8 refs)**.
+     Every zero-valued pool word in the corpus has an `.arkdata` /
+     `.arkdatasymw` relocation marker on the line two above its `.Llit_*:`
+     label; folding it to `MOV #0` and deleting the `.word` would corrupt
+     link-time relocation. `tlf_pool_scan` now skips blank lines backwards
+     and detects the `.arkdata` prefix, excluding relocation entries from
+     pooling and zero folding entirely. After this fix R7 hits 0 in the
+     95 TU corpus (about 20 B of expected savings given up); the safety
+     boundary wins.
+  2. **R6 conservative region is tighter than the prototype**: under the
+     section 1.2 guards (writes to `src`, writes to `d`, RET, call argument
+     passing, live-out), only one `MOV` with 2 uses in
+     `stm32f4xx_hal_rcc.c` is folded (prototype estimated 5 sites / 4
+     units); `dma`, `flash_ex` and `gpio` candidates are rejected by the
+     write-`src` / call-argument guards and stay conservative.
+  3. **R8 actually merges 9 pool words** (`dma_ex` 7, `rcc` 2); the one
+     `ll_utils` group estimated in the pre-registration is no longer a
+     group once the R7 relocation entries are protected. The remaining
+     difference is alignment (e.g. `dma` 1908->1900 with unchanged
+     instruction count: 5 width transforms save only 8 B).
+- **Per-unit code bytes (12 changed units, OFF->ON)**:
+  `stm32f4xx_hal.c` 532->508 (-24); `stm32f4xx_hal_cortex.c` 824->820
+  (-4); `stm32f4xx_hal_dma.c` 1908->1900 (-8); `stm32f4xx_hal_dma_ex.c`
+  1496->1480 (-16); `stm32f4xx_hal_flash.c` 840->828 (-12);
+  `stm32f4xx_hal_flash_ex.c` 1012->1000 (-12); `stm32f4xx_hal_gpio.c`
+  900->880 (-20); `stm32f4xx_hal_pwr.c` 408->392 (-16);
+  `stm32f4xx_hal_pwr_ex.c` 340->312 (-28); `stm32f4xx_hal_rcc.c`
+  1872->1836 (-36); `stm32f4xx_hal_rcc_ex.c` 952->928 (-24);
+  `stm32f4xx_ll_utils.c` 744->728 (-16). The other 83 units keep their
+  code bytes (`stm32f4xx_hal_exti.c` changes text but code bytes stay
+  572->572).
+- **Per-unit instruction counts (OFF->ON)**: `hal` 201->188, `cortex`
+  330->328, `dma_ex` 651->648, `exti` 243->242, `flash` 338->336,
+  `flash_ex` 418->412, `gpio` 363->357, `pwr` 161->152, `pwr_ex`
+  126->118, `rcc` 728->724, `ll_utils` 296->288; total -62, no unit grows,
+  and `dma` / `rcc_ex` keep their instruction counts (width transforms
+  only save bytes).
+- **Text-changed units (13, chars OFF->ON)**: `hal` 9634->9600 (-34);
+  `cortex` 14183->14199 (+16); `dma` 28157->28155 (-2); `dma_ex`
+  41149->40935 (-214); `exti` 8635->8642 (+7); `flash` 13032->13029
+  (-3); `flash_ex` 14752->14690 (-62); `gpio` 10532->10415 (-117);
+  `pwr` 7337->7302 (-35); `pwr_ex` 6847->6776 (-71); `rcc`
+  26206->26073 (-133); `rcc_ex` 12712->12641 (-71); `ll_utils`
+  12521->12451 (-70); total 229,069 -> 228,280 (-789). Text growth in
+  `hal_cortex` / `exti` comes from R9 `.Ltailfold_*` labels and far `B`s;
+  their code bytes and instruction counts do not grow.
+- **Measured line-level rule shapes (12 code units / 13 text units)**:
+
+| Rule | Measured hits | Distribution |
+|---|---:|---|
+| R1 stack reload elimination | 3 deleted LDR rows | `gpio` |
+| R2 logical 2-op narrowing | 1 | `gpio` |
+| R3 three-operand temporary fold | 3 | `gpio` |
+| R4 bit-test fold | 40 folds / 40 branch rewrites | `dma` 5, `flash` 3, `pwr_ex` 5, `rcc` 15, `rcc_ex` 12 |
+| R5 Bcc-over-B inversion | 3 inversions / 3 B deletes | `dma_ex` |
+| R6 low-source MOV copy elimination | 1 MOV delete / 2 use rewrites | `rcc` |
+| R7 zero pool word to `MOV #0` | **0 words / 0 refs** (all relocation entries, protected) | - |
+| R8 duplicate pool word merge | 36 redirects / 9 `.word` deletes | `dma_ex` 29/7, `rcc` 7/2 |
+| R9 cross-function common tail | 20 labels / 43 tail rewrites (63 functions) | `hal` 5/13, `cortex` 2/2, `exti` 1/1, `flash` 1/2, `flash_ex` 2/6, `pwr` 4/7, `pwr_ex` 2/6, `rcc` 2/2, `ll_utils` 1/4 |
+
+  All 95 units keep their function sets; the existing label sets are kept,
+  with only `.Ltailfold_0..N-1` added (20 labels); untouched lines stay
+  byte-exact.
 
 ## 6. Gates and regression (backfilled after implementation)
 
-(To be backfilled after implementation.)
+- **Build**: `make arkcc.exe` succeeds with 0 compiler warnings from the new
+  S200 code (0 new warnings across the build; the 104 existing warnings are
+  unchanged).
+- **New test `tests/run_tailfold_tests.py`** (wired as `test-tailfold` and
+  added to the `test` list in `Makefile`): all 47 checks pass with 6 explicit
+  skips (reasons recorded):
+  1. R2 flags-live negative: natural C lowers `(a | b) != 0` to `ORRS` or a
+     two-operand `ORR`, so the pipeline cannot produce a 4-byte
+     `ORR rD, rD, rS` with flags live; the implementation keeps the flags
+     guard and R2 pins 1 site in the corpus;
+  2. R3 t-live / flags-live negative: C cannot force `OP t, a, b; MOV d, t`
+     while keeping t or the flags live afterwards; both guards stay in the
+     implementation and R3 pins 3 sites in the corpus;
+  3. R5 non-adjacent-Lx negative: `Bcc Lx; B Ly; Lx:` with Lx not pointing at
+     the instruction right after B is a register-allocator artifact and
+     natural C did not produce it (r5pos fired);
+  4. R6 region-writes-src negative: keeping `MOV d, src` with d live across a
+     region that writes src or passes src as a call argument is not reachable
+     from plain C; the implementation keeps those guards and R6 pins 3 sites
+     in the corpus;
+  5. R7 zero-value pool word positive and flags-live negative: after the
+     relocation fix every zero-valued pool word in the 95-TU corpus is a
+     `.arkdata`-marked relocation entry and stays a `.word`; R7 hits 0 in the
+     corpus (pinned) and natural C does not emit a non-relocation zero pool
+     word;
+  6. R8 duplicate pool word positive: duplicate pool words arise only in
+     HAL-scale functions where dupfold and poolshare both emit entries for the
+     same address (`dma_ex`: 7 words, `rcc`: 2 words); a minimal C fixture did
+     not reproduce two equal entries, so R8 is pinned through the corpus
+     shapes instead.
+- Test coverage (all pass): OFF IS OFF (`-fno-opt-tailfold` byte-identical to
+  the baseline OFF across 95 units for `-S`/`-c`); baseline OFF arm pins the
+  S199 ON totals 5,237 / 12,916 / 229,069; ON totals pin 5,175 / 12,700 /
+  228,280; 200 B bar (-216 B, 16 B margin); armcc ratio 0.9124x (1,220 B
+  below); instruction count -62 with no unit growth; 12-unit code byte pins
+  and no growth; 13-unit text pins (bytes + sha256) and 82 other units
+  byte-identical (`stm32f4xx_hal_exti.c` text-only +7 B, code bytes unchanged);
+  function and existing label sets unchanged, new labels only `.Ltailfold_*`
+  (9 units, 20 labels); the 13 changed units build with matching `-c` object
+  sizes in both arms; shape classification and tallies (`r1=3 r2=1 r3=3
+  r4_br=40 r4_fold=40 r5_del=3 r5_sw=3 r6_mov=1 r6_use=2 r7_ref=0 r7_word=0
+  r8_ref=36 r8_word=9 r9_lab=20 r9_tail=43`) match the pins.
+- Fixture positives and negatives (built in both arms and run on the ARM
+  emulator, comparing the return value, 512-byte SRAM snapshot and sp):
+  - Positives: R1+R2+R3 (GPIO shape, 604->588 B, R1/R2/R3 all fire, value 7);
+    R4 (168->164 B, value 10); R5 (212->208 B, value 4311); R6 (176->172 B,
+    value 49); R9 (144->132 B, value 282).
+  - Negatives: R1 (rD redefined plus `&v` indirect store), R2 (OR result
+    consumed by CBZ), R3 (temporary stays live into later uses), R4 (rD=r0
+    live after the branch), R9 (shared suffix is only the 2-byte `BX lr`) --
+    both arms byte-identical in text and identical in run results
+    (values 40 / 3 / 15 / 7 / 38).
+- Cropping: with `-DARKCC_FEATURE_OPT_TAILFOLD=0`, `-fopt-tailfold` is refused
+  by name (`Fatal error: C3900U: -fopt-tailfold is not compiled into this
+  build`), `-fno-opt-tailfold` still returns 0, and the no-flag `-S`/`-c`
+  output is byte-identical to the full build.
+- **Full `make test`**: exit code 0; all 131 `run_*_tests.py` scripts
+  (including the new `run_tailfold_tests.py`) and every Makefile target
+  (including the `arm_exec` emulation gate) pass with no existing pin broken;
+  the single `FAIL selftest` line printed by softfloat is the expected output
+  of a negative sample (followed by `self check: comparator rejects a wrong
+  answer (ok)`) and is not a gate failure.

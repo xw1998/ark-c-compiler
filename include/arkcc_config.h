@@ -1388,6 +1388,18 @@
 #   define ARKCC_FEATURE_OPT_SLIMARM 1
 # endif
 #endif
+/* ARKCC_FEATURE_OPT_TAILFOLD: -fopt-tailfold, S200 tail folding (stack reload
+ * elimination, logical narrowing, temporary fold, bit-test fold, branch
+ * inversion, low-source MOV copy elimination, literal pool zero/dup merge,
+ * cross-function common tail merge).  Shares the S199 helpers, so it is
+ * cropped together with SLIMARM. */
+#ifndef ARKCC_FEATURE_OPT_TAILFOLD
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_SSA_EMIT || !ARKCC_FEATURE_OPT_DEEPFOLD || !ARKCC_FEATURE_OPT_SLIMARM
+#   define ARKCC_FEATURE_OPT_TAILFOLD 0
+# else
+#   define ARKCC_FEATURE_OPT_TAILFOLD 1
+# endif
+#endif
 /* ARKCC_FEATURE_OPT_POOLSHARE: -fopt-poolshare, S181 TU-wide literal pool
  * sharing.  One pass over the finished TU text merges every function's
  * literal pool into one shared pool at the end of the unit, one word per
