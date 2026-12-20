@@ -74,6 +74,7 @@ typedef struct {
     int enable_opt_guardarm;        /* -fopt-guardarm: 守卫臂折叠（恒真 BNE/CBNZ 守卫降为直落并删除不可达死臂块与成对纯 CMP）（S198） */
     int enable_opt_slimarm;         /* -fopt-slimarm: 短臂折叠（分段高→低寄存器重命名/位测试折叠/CMP#-1→ADDS/薄包装尾调用/常量对池）（S199） */
     int enable_opt_tailfold;        /* -fopt-tailfold: 尾折叠（栈重载消除/逻辑收窄/三操作数临时合并/位测试/分支反转/MOV 拷贝消除/零池与重复池合并/公共尾合并）（S200） */
+    int enable_opt_lastfold;        /* -fopt-lastfold: 末折叠（可交换三寄存器短形式/零值寄存器取反折叠）（S201） */
     int enable_opt_spill;           /* -fopt-spill: 删跨块的栈往返（各臂 PUSH、汇合点 POP 的同一寄存器） */
     int enable_opt_ldhoist;         /* -fopt-ldhoist: 同一地址的重复装载提升到专用寄存器（S12-1） */
     int enable_opt_stackframe;      /* -fopt-stackframe: 删帧基址 MOV r6,sp/MOV sp,r6，改走 sp（S13） */

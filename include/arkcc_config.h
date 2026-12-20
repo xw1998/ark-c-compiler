@@ -1400,6 +1400,16 @@
 #   define ARKCC_FEATURE_OPT_TAILFOLD 1
 # endif
 #endif
+/* ARKCC_FEATURE_OPT_LASTFOLD: -fopt-lastfold, S201 closing text pass
+ * (commutative three-register short form, zero-register inversion fold).
+ * Shares the S200 helpers, so it is cropped together with TAILFOLD. */
+#ifndef ARKCC_FEATURE_OPT_LASTFOLD
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_SSA_EMIT || !ARKCC_FEATURE_OPT_DEEPFOLD || !ARKCC_FEATURE_OPT_SLIMARM || !ARKCC_FEATURE_OPT_TAILFOLD
+#   define ARKCC_FEATURE_OPT_LASTFOLD 0
+# else
+#   define ARKCC_FEATURE_OPT_LASTFOLD 1
+# endif
+#endif
 /* ARKCC_FEATURE_OPT_POOLSHARE: -fopt-poolshare, S181 TU-wide literal pool
  * sharing.  One pass over the finished TU text merges every function's
  * literal pool into one shared pool at the end of the unit, one word per
