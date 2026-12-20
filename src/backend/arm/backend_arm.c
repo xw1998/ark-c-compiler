@@ -36210,6 +36210,9 @@ static void ark_guardfold_text(AsmBuffer *b);
 #if ARKCC_FEATURE_OPT_GUARDARM
 static void ark_guardarm_text(AsmBuffer *b);
 #endif
+#if ARKCC_FEATURE_OPT_SLIMARM
+static void ark_slimarm_text(AsmBuffer *b);
+#endif
 
 static char *codegen_arm(IrProgram *prog) {
     AsmBuffer buf;
@@ -40710,6 +40713,9 @@ arm_skip_frame_opts:
 #endif
 #if ARKCC_FEATURE_OPT_GUARDARM
     if (g_config.enable_opt_guardarm && buf.len > 0) ark_guardarm_text(&buf);
+#endif
+#if ARKCC_FEATURE_OPT_SLIMARM
+    if (g_config.enable_opt_slimarm && buf.len > 0) ark_slimarm_text(&buf);
 #endif
     return buf.buf;
 }
@@ -52375,7 +52381,1976 @@ static void ark_guardarm_text(AsmBuffer *b) {
 #endif /* ARKCC_FEATURE_OPT_GUARDFOLD || ARKCC_FEATURE_OPT_GUARDARM */
 
 #endif /* ARKCC_FEATURE_OPT_THINFOLD || ARKCC_FEATURE_OPT_MICROFOLD || ARKCC_FEATURE_OPT_GUARDFOLD || ARKCC_FEATURE_OPT_GUARDARM */
-#endif
+#if ARKCC_FEATURE_OPT_SLIMARM
+
+/* ================= S199 -fopt-slimarm: slim-arm folding ===================
+ *
+ * Text-layer pass over the finished Thumb-2 assembly of one translation
+ * unit, run after ark_guardarm_text.  Per function it mirrors the S199
+ * prototype model: instruction items, register/flags read-write masks, CFG
+ * successors, register and flag liveness, must-def-in, dominators, and the
+ * assembler's own narrow/wide width rules.  Rules run in the fixed order
+ *   R1 segmented high->low register renaming (dominator-covered window)
+ *   R2 bit-test fold (AND #1<<k + CMP #0|#mask + BEQ/BNE -> LSLS + BMI/BPL)
+ *   R3 CMP #-1 -> ADDS scratch,#1 (dead low scratch)
+ *   R4 thin wrapper tail call (PUSH/BL/POP -> B target)
+ *   R5 MOVW/MOVT literal pool (shared per TU as .Llit_s199_N)
+ * Functions that fail to parse or contain IT blocks are left untouched by
+ * R1; R2/R3 skip IT-blocked instructions.  Whole pass is off unless
+ * g_config.enable_opt_slimarm.
+ */
+
+typedef struct {
+    int n;
+    char v[16][256];
+} S199Ops;
+
+typedef struct {
+    char name[128];
+    int idx;
+} S199Lab;
+
+typedef struct {
+    char lab[128];
+    int line;
+    char text[512];
+    char mn[64];
+    S199Ops ops;
+    unsigned R, W;
+    int wf, rf;
+    int bkind;      /* 0 plain, 1 B, 2 Bcc, 3 CBZ, 4 CALL, 5 RET */
+    char tgt[128];
+} S199Item;
+
+typedef struct {
+    int line;
+    char *text;
+} S199Insert;
+
+typedef struct {
+    int *v;
+    int n, cap;
+} S199Ivec;
+
+static int s199_iv_push(S199Ivec *a, int v) {
+    if (a->n >= a->cap) {
+        int nc = a->cap ? a->cap * 2 : 8;
+        int *nv = (int *)realloc(a->v, (size_t)nc * sizeof(int));
+        if (!nv) return 0;
+        a->v = nv;
+        a->cap = nc;
+    }
+    a->v[a->n++] = v;
+    return 1;
+}
+
+static int s199_in_list(const char *s, const char *const *list) {
+    int i;
+    for (i = 0; list[i]; i++) {
+        if (strcmp(s, list[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static int s199_is_cc(const char *mn) {
+    static const char *const cc[] = {
+        "BEQ", "BNE", "BCS", "BHS", "BCC", "BLO", "BMI", "BPL",
+        "BVS", "BVC", "BHI", "BLS", "BGE", "BLT", "BGT", "BLE", 0
+    };
+    return s199_in_list(mn, cc);
+}
+
+static int s199_is_flagwr(const char *mn) {
+    static const char *const l[] = {
+        "ADDS", "SUBS", "ANDS", "ORRS", "EORS", "BICS", "MOVS",
+        "LSLS", "LSRS", "ASRS", "MULS", "MVNS", "RSBS", "NEGS",
+        "CMP", "CMN", "TST", "TEQ", 0
+    };
+    return s199_in_list(mn, l);
+}
+
+static int s199_is_flagrd(const char *mn) {
+    static const char *const l[] = {
+        "ADC", "ADCS", "SBC", "SBCS", 0
+    };
+    return s199_is_cc(mn) || s199_in_list(mn, l);
+}
+
+static int s199_upper_starts_it(const char *mn) {
+    char a = mn[0], b = mn[1];
+    if (a >= 'a' && a <= 'z') a = (char)(a - 'a' + 'A');
+    if (b >= 'a' && b <= 'z') b = (char)(b - 'a' + 'A');
+    return a == 'I' && b == 'T';
+}
+
+static int s199_parse_hash_imm(const char *s, long long *out) {
+    char buf[128];
+    size_t i = 0, n;
+    if (!s) return 0;
+    while (s[i] && df_is_ws(s[i])) i++;
+    n = strlen(s + i);
+    while (n > 0 && df_is_ws(s[i + n - 1])) n--;
+    if (n == 0 || n >= sizeof buf) return 0;
+    memcpy(buf, s + i, n);
+    buf[n] = 0;
+    if (buf[0] != '#') return 0;
+    return df_py_int0(buf + 1, out);
+}
+
+static int s199_count_word(const char *s, const char *w) {
+    size_t wl = strlen(w), i = 0, n = strlen(s);
+    int c = 0;
+    while (i < n) {
+        if (i + wl <= n && strncmp(s + i, w, wl) == 0 &&
+            (i == 0 || !df_wordch(s[i - 1])) &&
+            (i + wl == n || !df_wordch(s[i + wl]))) {
+            c++;
+            i += wl;
+        } else {
+            i++;
+        }
+    }
+    return c;
+}
+
+static int s199_subst_buf(const char *src, const char *from, const char *to,
+                          char *dst, size_t cap) {
+    size_t fl = strlen(from), tl = strlen(to), n = strlen(src);
+    size_t i = 0, o = 0;
+    while (i < n) {
+        int hit = (i + fl <= n && strncmp(src + i, from, fl) == 0 &&
+                   (i == 0 || !df_wordch(src[i - 1])) &&
+                   (i + fl == n || !df_wordch(src[i + fl])));
+        if (hit) {
+            if (o + tl + 1 > cap) return 0;
+            memcpy(dst + o, to, tl);
+            o += tl;
+            i += fl;
+        } else {
+            if (o + 2 > cap) return 0;
+            dst[o++] = src[i++];
+        }
+    }
+    dst[o] = 0;
+    return 1;
+}
+
+static int s199_split_ops(const char *s, S199Ops *o) {
+    int depth = 0;
+    const char *p = s, *start = s;
+    o->n = 0;
+    if (!s || !*s) return 1;
+    for (;;) {
+        char c = *p;
+        if (c == 0 || (c == ',' && depth == 0)) {
+            size_t len = (size_t)(p - start);
+            const char *a = start;
+            size_t e = len;
+            while (e > 0 && df_is_ws(*a)) { a++; e--; }
+            while (e > 0 && df_is_ws(a[e - 1])) e--;
+            if (e > 0) {
+                if (e > 255 || o->n >= 16) return 0;
+                memcpy(o->v[o->n], a, e);
+                o->v[o->n][e] = 0;
+                o->n++;
+            }
+            if (c == 0) break;
+            start = p + 1;
+        } else if (c == '[') {
+            depth++;
+        } else if (c == ']') {
+            if (depth > 0) depth--;
+        }
+        p++;
+    }
+    return 1;
+}
+
+static unsigned s199_regs_of(const char *s) {
+    unsigned m = 0;
+    size_t i = 0, n = s ? strlen(s) : 0;
+    while (i < n) {
+        int prev_word = (i > 0 && df_wordch(s[i - 1]));
+        if (!prev_word) {
+            if (s[i] == 'r' && i + 2 < n && s[i + 1] == '1' &&
+                s[i + 2] >= '0' && s[i + 2] <= '2' &&
+                (i + 3 >= n || !df_wordch(s[i + 3]))) {
+                m |= (unsigned)1u << (10 + (s[i + 2] - '0'));
+                i += 3;
+                continue;
+            }
+            if (s[i] == 'r' && i + 1 < n &&
+                s[i + 1] >= '0' && s[i + 1] <= '9' &&
+                (i + 2 >= n || !df_wordch(s[i + 2]))) {
+                m |= (unsigned)1u << (s[i + 1] - '0');
+                i += 2;
+                continue;
+            }
+            if (i + 1 < n &&
+                ((s[i] == 's' && s[i + 1] == 'p') ||
+                 (s[i] == 'l' && s[i + 1] == 'r') ||
+                 (s[i] == 'p' && s[i + 1] == 'c') ||
+                 (s[i] == 'i' && s[i + 1] == 'p')) &&
+                (i + 2 >= n || !df_wordch(s[i + 2]))) {
+                int b = s[i] == 's' ? 13 :
+                        (s[i] == 'l' ? 14 : (s[i] == 'p' ? 15 : 16));
+                m |= (unsigned)1u << b;
+                i += 2;
+                continue;
+            }
+        }
+        i++;
+    }
+    return m;
+}
+
+static int s199_is_reg_named(const char *s) {
+    if (!s || !*s) return 0;
+    if (strcmp(s, "sp") == 0 || strcmp(s, "lr") == 0 ||
+        strcmp(s, "ip") == 0) return 1;
+    if (s[0] == 'r' && s[1]) {
+        const char *p = s + 1;
+        while (*p >= '0' && *p <= '9') p++;
+        if (*p == 0) return 1;
+    }
+    return 0;
+}
+
+static unsigned s199_tok_bit_exact(const char *t) {
+    if (!t) return 0;
+    if (strcmp(t, "sp") == 0) return (unsigned)1u << 13;
+    if (strcmp(t, "lr") == 0) return (unsigned)1u << 14;
+    if (strcmp(t, "pc") == 0) return (unsigned)1u << 15;
+    if (strcmp(t, "ip") == 0) return (unsigned)1u << 16;
+    if (t[0] == 'r' && t[1]) {
+        const char *p = t + 1;
+        int v = 0;
+        while (*p >= '0' && *p <= '9') {
+            v = v * 10 + (*p - '0');
+            p++;
+            if (v > 1000) return 0;
+        }
+        if (*p == 0 && v >= 0 && v <= 15) return (unsigned)1u << v;
+    }
+    return 0;
+}
+
+static int s199_is_low_tok(const char *t) {
+    return t && t[0] == 'r' && t[1] >= '0' && t[1] <= '7' && t[2] == 0;
+}
+
+static void s199_copy_tgt(char *dst, size_t cap, const char *src) {
+    if (cap == 0) return;
+    df_copy_n(dst, cap, src ? src : "");
+}
+
+static int s199_rw(const char *mn, const S199Ops *o, unsigned *pR,
+                   unsigned *pW, int *pwf, int *prf, int *pkind,
+                   char *tgt, size_t tgtcap) {
+    unsigned R = 0, W = 0;
+    int wf = s199_is_flagwr(mn);
+    int rf = s199_is_flagrd(mn);
+    int kind = 0;
+    int j;
+    char joined[2048];
+    size_t jn = 0;
+    tgt[0] = 0;
+    for (j = 0; j < o->n; j++) {
+        size_t ln = strlen(o->v[j]);
+        if (j) {
+            if (jn + 1 >= sizeof joined) return 0;
+            joined[jn++] = ' ';
+        }
+        if (jn + ln >= sizeof joined) return 0;
+        memcpy(joined + jn, o->v[j], ln);
+        jn += ln;
+    }
+    joined[jn] = 0;
+
+    if (strcmp(mn, "B") == 0) {
+        if (o->n < 1) return 0;
+        kind = 1;
+        s199_copy_tgt(tgt, tgtcap, o->v[0]);
+        *pR = 0; *pW = 0; *pwf = wf; *prf = rf; *pkind = kind;
+        return 1;
+    }
+    if (s199_is_cc(mn)) {
+        if (o->n < 1) return 0;
+        kind = 2;
+        s199_copy_tgt(tgt, tgtcap, o->v[0]);
+        *pR = 0; *pW = 0; *pwf = wf; *prf = rf; *pkind = kind;
+        return 1;
+    }
+    if (strcmp(mn, "CBZ") == 0 || strcmp(mn, "CBNZ") == 0) {
+        if (o->n < 2) return 0;
+        R |= s199_regs_of(o->v[0]);
+        kind = 3;
+        s199_copy_tgt(tgt, tgtcap, o->v[1]);
+        *pR = R; *pW = W; *pwf = wf; *prf = rf; *pkind = kind;
+        return 1;
+    }
+    if (strcmp(mn, "BL") == 0 || strcmp(mn, "BLX") == 0) {
+        if (strcmp(mn, "BLX") == 0 && o->n > 0) {
+            const char *t = o->v[0];
+            const char *p = t + 1;
+            if (t[0] == 'r' && t[1]) {
+                int alldig = 1;
+                while (*p) {
+                    if (*p < '0' || *p > '9') { alldig = 0; break; }
+                    p++;
+                }
+                if (alldig) R |= s199_tok_bit_exact(t);
+            }
+        }
+        R |= ((unsigned)1u << 0) | ((unsigned)1u << 1) |
+             ((unsigned)1u << 2) | ((unsigned)1u << 3);
+        W |= ((unsigned)1u << 0) | ((unsigned)1u << 1) |
+             ((unsigned)1u << 2) | ((unsigned)1u << 3) |
+             ((unsigned)1u << 12) | ((unsigned)1u << 14);
+        kind = 4;
+        *pR = R; *pW = W; *pwf = wf; *prf = rf; *pkind = kind;
+        return 1;
+    }
+    if (strcmp(mn, "BX") == 0) {
+        R = s199_regs_of(joined);
+        kind = 5;
+        *pR = R; *pW = W; *pwf = wf; *prf = rf; *pkind = kind;
+        return 1;
+    }
+    if (strcmp(mn, "PUSH") == 0) {
+        R = s199_regs_of(joined);
+        *pR = R; *pW = W; *pwf = wf; *prf = rf; *pkind = kind;
+        return 1;
+    }
+    if (strcmp(mn, "POP") == 0) {
+        unsigned rs = s199_regs_of(joined);
+        W = rs & ~((unsigned)1u << 15);
+        if (rs & ((unsigned)1u << 15)) kind = 5;
+        *pR = R; *pW = W; *pwf = wf; *prf = rf; *pkind = kind;
+        return 1;
+    }
+    if (strncmp(mn, "STR", 3) == 0) {
+        R = s199_regs_of(joined);
+        *pR = R; *pW = W; *pwf = wf; *prf = rf; *pkind = kind;
+        return 1;
+    }
+    if (strncmp(mn, "LDR", 3) == 0) {
+        if (o->n < 1) return 0;
+        W |= s199_regs_of(o->v[0]);
+        if (o->n > 1) {
+            char rest[2048];
+            size_t rn = 0;
+            for (j = 1; j < o->n; j++) {
+                size_t ln = strlen(o->v[j]);
+                if (j > 1) {
+                    if (rn + 1 >= sizeof rest) return 0;
+                    rest[rn++] = ' ';
+                }
+                if (rn + ln >= sizeof rest) return 0;
+                memcpy(rest + rn, o->v[j], ln);
+                rn += ln;
+            }
+            rest[rn] = 0;
+            R |= s199_regs_of(rest);
+        }
+        *pR = R; *pW = W; *pwf = wf; *prf = rf; *pkind = kind;
+        return 1;
+    }
+    if (strcmp(mn, "MOVW") == 0 || strcmp(mn, "MOVT") == 0) {
+        if (o->n < 1) return 0;
+        W |= s199_regs_of(o->v[0]);
+        if (o->n > 1) {
+            char rest[2048];
+            size_t rn = 0;
+            for (j = 1; j < o->n; j++) {
+                size_t ln = strlen(o->v[j]);
+                if (j > 1) {
+                    if (rn + 1 >= sizeof rest) return 0;
+                    rest[rn++] = ' ';
+                }
+                if (rn + ln >= sizeof rest) return 0;
+                memcpy(rest + rn, o->v[j], ln);
+                rn += ln;
+            }
+            rest[rn] = 0;
+            R |= s199_regs_of(rest);
+        }
+        if (strcmp(mn, "MOVT") == 0) R |= s199_regs_of(o->v[0]);
+        *pR = R; *pW = W; *pwf = wf; *prf = rf; *pkind = kind;
+        return 1;
+    }
+    if (strcmp(mn, "CMP") == 0 || strcmp(mn, "CMN") == 0 ||
+        strcmp(mn, "TST") == 0 || strcmp(mn, "TEQ") == 0) {
+        R = s199_regs_of(joined);
+        *pR = R; *pW = W; *pwf = wf; *prf = rf; *pkind = kind;
+        return 1;
+    }
+    if (strcmp(mn, "ITE") == 0 || strcmp(mn, "IT") == 0 ||
+        strcmp(mn, "ITT") == 0 || strcmp(mn, "ITET") == 0 ||
+        strcmp(mn, "ITTE") == 0) {
+        *pR = 0; *pW = 0; *pwf = wf; *prf = 1; *pkind = 0;
+        return 1;
+    }
+    if (strcmp(mn, "DSB") == 0 || strcmp(mn, "DMB") == 0 ||
+        strcmp(mn, "ISB") == 0 || strcmp(mn, "WFE") == 0 ||
+        strcmp(mn, "WFI") == 0 || strcmp(mn, "SEV") == 0 ||
+        strcmp(mn, "NOP") == 0 || strcmp(mn, "CPSID") == 0) {
+        *pR = 0; *pW = 0; *pwf = wf; *prf = rf; *pkind = 0;
+        return 1;
+    }
+    /* generic data processing */
+    if (o->n > 0 && s199_is_reg_named(o->v[0])) {
+        static const char *const nodestread[] = {
+            "MOV", "MOVS", "MOVW", "ADD", "ADDS", "SUB", "SUBS",
+            "AND", "ANDS", "ORR", "ORRS", "EOR", "EORS", "BIC", "BICS",
+            "LSL", "LSLS", "LSR", "LSRS", "ASR", "ASRS", "MUL", "MULS",
+            "MVN", "MVNS", "NEG", "RSB", "UXTB", "UXTH", "SXTB", "SXTH",
+            "ADDW", "SUBW", "RSBS", "NEGS", "MOVT", 0
+        };
+        static const char *const twoaddr[] = {
+            "AND", "ORR", "BIC", "EOR", "ANDS", "ORRS", "BICS", "EORS",
+            "ADD", "SUB", "ADDS", "SUBS", "LSL", "LSR", "ASR",
+            "LSLS", "LSRS", "ASRS", "MUL", "MULS", "NEG", "NEGS",
+            "MVN", "MVNS", 0
+        };
+        unsigned b0 = s199_tok_bit_exact(o->v[0]);
+        W |= b0;
+        if (!s199_in_list(mn, nodestread)) R |= b0;
+        if (o->n == 2 && s199_in_list(mn, twoaddr)) R |= b0;
+        for (j = 1; j < o->n; j++) R |= s199_regs_of(o->v[j]);
+    } else {
+        R = s199_regs_of(joined);
+    }
+    *pR = R; *pW = W; *pwf = wf; *prf = rf; *pkind = kind;
+    return 1;
+}
+
+/* ---------------- width rules (mirror rensim2.width) ---------------- */
+
+static int s199_canon_mn(const char *mn, char *out, size_t cap) {
+    size_t i, n = strlen(mn);
+    if (n >= cap) return 0;
+    for (i = 0; i < n; i++) {
+        char c = mn[i];
+        if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+        out[i] = c;
+    }
+    out[n] = 0;
+    if (n >= 2 && (strcmp(out + n - 2, ".W") == 0 ||
+                   strcmp(out + n - 2, ".N") == 0)) {
+        out[n - 2] = 0;
+    }
+    return 1;
+}
+
+static int s199_regnum(const char *s) {
+    char buf[32];
+    df_trim_copy(s, buf, sizeof buf);
+    if (strcmp(buf, "sp") == 0) return 13;
+    if (strcmp(buf, "lr") == 0) return 14;
+    if (strcmp(buf, "pc") == 0) return 15;
+    if (strcmp(buf, "ip") == 0) return 12;
+    if (buf[0] == 'r' && buf[1]) {
+        const char *p = buf + 1;
+        int v = 0;
+        while (*p >= '0' && *p <= '9') {
+            v = v * 10 + (*p - '0');
+            p++;
+            if (v > 1000) return -1;
+        }
+        if (*p == 0 && v >= 0 && v <= 15) return v;
+    }
+    return -1;
+}
+
+static int s199_ldst_width(const char *m, const S199Ops *o) {
+    char sbuf[256], inner[256], parts[8][64];
+    const char *s;
+    size_t n;
+    int rt, wb, nparts, has_rmv, rmv = 0, base, shift = 0, i;
+    long long imm = 0, tmp;
+    if (o->n < 2) return 4;
+    rt = s199_regnum(o->v[0]);
+    s = o->v[1];
+    while (*s && df_is_ws(*s)) s++;
+    n = strlen(s);
+    while (n > 0 && df_is_ws(s[n - 1])) n--;
+    if (n >= sizeof sbuf) return 4;
+    memcpy(sbuf, s, n);
+    sbuf[n] = 0;
+    wb = 0;
+    if (n > 0 && sbuf[n - 1] == '!') {
+        wb = 1;
+        sbuf[--n] = 0;
+    }
+    if (o->n > 2) wb = 1;
+    if (n == 0 || sbuf[0] != '[') return 4;
+    {
+        size_t a = 1, b = n;
+        if (sbuf[n - 1] == ']') b = n - 1;
+        if (b < a) b = a;
+        if (b - a >= sizeof inner) return 4;
+        memcpy(inner, sbuf + a, b - a);
+        inner[b - a] = 0;
+    }
+    nparts = 0;
+    {
+        const char *p = inner;
+        for (;;) {
+            const char *c = strchr(p, ',');
+            size_t len = c ? (size_t)(c - p) : strlen(p);
+            const char *a = p;
+            size_t e = len;
+            while (e > 0 && df_is_ws(*a)) { a++; e--; }
+            while (e > 0 && df_is_ws(a[e - 1])) e--;
+            if (e >= 63 || nparts >= 8) return 4;
+            memcpy(parts[nparts], a, e);
+            parts[nparts][e] = 0;
+            nparts++;
+            if (!c) break;
+            p = c + 1;
+        }
+    }
+    base = s199_regnum(parts[0]);
+    if (wb) return 4;
+    has_rmv = 0;
+    if (nparts == 1) {
+        has_rmv = 0;
+        imm = 0;
+        shift = 0;
+    } else if (nparts == 2) {
+        if (s199_parse_hash_imm(parts[1], &tmp)) {
+            has_rmv = 0;
+            imm = tmp;
+            shift = 0;
+        } else {
+            has_rmv = 1;
+            rmv = s199_regnum(parts[1]);
+            imm = 0;
+            shift = 0;
+        }
+    } else {
+        has_rmv = 1;
+        rmv = s199_regnum(parts[1]);
+        imm = 0;
+        if (s199_parse_hash_imm(parts[2], &tmp)) shift = (int)tmp;
+        else shift = 0;
+    }
+    if (has_rmv) {
+        if (rt >= 0 && rt <= 7 && base >= 0 && base <= 7 &&
+            rmv >= 0 && rmv <= 7 && shift == 0) return 2;
+        return 4;
+    }
+    if (strcmp(m, "LDR") == 0) {
+        if (rt >= 0 && rt <= 7 && (base == 13 || base == 15) &&
+            imm >= 0 && imm <= 1020 && imm % 4 == 0) return 2;
+        if (rt >= 0 && rt <= 7 && base >= 0 && base <= 7 &&
+            imm >= 0 && imm <= 124 && imm % 4 == 0) return 2;
+        return 4;
+    }
+    if (strcmp(m, "STR") == 0) {
+        if (rt >= 0 && rt <= 7 && base >= 0 && base <= 7 &&
+            imm >= 0 && imm <= 124 && imm % 4 == 0) return 2;
+        return 4;
+    }
+    if (strcmp(m, "LDRB") == 0 || strcmp(m, "STRB") == 0) {
+        if (rt >= 0 && rt <= 7 && base >= 0 && base <= 7 &&
+            imm >= 0 && imm <= 31) return 2;
+        return 4;
+    }
+    if (strcmp(m, "LDRH") == 0 || strcmp(m, "STRH") == 0) {
+        if (rt >= 0 && rt <= 7 && base >= 0 && base <= 7 &&
+            imm >= 0 && imm <= 62 && imm % 2 == 0) return 2;
+        return 4;
+    }
+    i = 0;
+    (void)i;
+    return 4;
+}
+
+static int s199_width(const char *mn, const S199Ops *o) {
+    static const char *const wide1[] = {
+        "MOVW", "MOVT", "UBFX", "BL", "B", "DSB", "DMB", "ISB",
+        "SDIV", "UDIV", "UMULL", "MLA", "MLS", "SMULL", "SMLAL",
+        "TBB", "TBH", "LDRD", "STRD", "ADDW", "SUBW", "ADR", "CLZ",
+        "MRS", "MSR", "BKPT", "RRX", 0
+    };
+    static const char *const cond_suffix[] = {
+        "EQ", "NE", "CS", "HS", "CC", "LO", "MI", "PL", "VS", "VC",
+        "HI", "LS", "GE", "LT", "GT", "LE", 0
+    };
+    static const char *const mov_family[] = {
+        "MOV", "MOVEQ", "MOVNE", "MOVLT", "MOVGT", "MOVLE", "MOVGE",
+        "MOVLO", "MOVHI", "MOVLS", "MOVHS", "MOVCS", "MOVCC", 0
+    };
+    static const char *const and_family[] = {
+        "AND", "ORR", "EOR", "BIC", "MVN",
+        "ANDS", "ORRS", "EORS", "BICS", "MVNS", 0
+    };
+    static const char *const shift_family[] = {
+        "LSL", "LSR", "ASR", "LSLS", "LSRS", "ASRS", 0
+    };
+    char m[64];
+    int n = o->n;
+    if (!s199_canon_mn(mn, m, sizeof m)) return 4;
+    if (s199_in_list(m, wide1)) return 4;
+    if (m[0] == 'B' && strcmp(m, "BIC") != 0 &&
+        strcmp(m, "BICS") != 0 && strlen(m) <= 4 &&
+        s199_in_list(m + 1, cond_suffix)) return 4;
+    if (s199_in_list(m, mov_family)) {
+        int rd, hasimm = 0;
+        long long imm = 0;
+        if (n == 2 && !s199_parse_hash_imm(o->v[1], &imm)) return 2;
+        rd = s199_regnum(o->v[0]);
+        if (n > 1) hasimm = s199_parse_hash_imm(o->v[1], &imm);
+        if (strcmp(m, "MOV") != 0) return 4;
+        return (rd >= 0 && rd <= 7 && hasimm &&
+                imm >= 0 && imm <= 255) ? 2 : 4;
+    }
+    if (strcmp(m, "ADD") == 0 || strcmp(m, "SUB") == 0 ||
+        strcmp(m, "ADDS") == 0 || strcmp(m, "SUBS") == 0) {
+        int is_sub = (m[0] == 'S');
+        int rd = n > 0 ? s199_regnum(o->v[0]) : -1;
+        long long imm;
+        if (n == 2) {
+            if (s199_parse_hash_imm(o->v[1], &imm)) {
+                return (rd >= 0 && rd <= 7 &&
+                        imm >= 0 && imm <= 255) ? 2 : 4;
+            }
+            {
+                int r2 = s199_regnum(o->v[1]);
+                if (!is_sub) return 2;
+                return (rd >= 0 && rd <= 7 &&
+                        r2 >= 0 && r2 <= 7) ? 2 : 4;
+            }
+        }
+        if (n == 3) {
+            int r1 = s199_regnum(o->v[1]);
+            if (s199_parse_hash_imm(o->v[2], &imm)) {
+                if (rd == r1 && rd >= 0 && rd <= 7 &&
+                    imm >= 0 && imm <= 255) return 2;
+                if (imm >= 0 && imm <= 7 && rd >= 0 && rd <= 7 &&
+                    r1 >= 0 && r1 <= 7) return 2;
+                return 4;
+            }
+            {
+                int r2 = s199_regnum(o->v[2]);
+                return (rd >= 0 && rd <= 7 && r1 >= 0 && r1 <= 7 &&
+                        r2 >= 0 && r2 <= 7) ? 2 : 4;
+            }
+        }
+        return 4;
+    }
+    if (strcmp(m, "CMP") == 0 || strcmp(m, "CMN") == 0) {
+        if (n == 2) {
+            long long imm;
+            int r0 = s199_regnum(o->v[0]);
+            if (s199_parse_hash_imm(o->v[1], &imm)) {
+                return (r0 >= 0 && r0 <= 7 &&
+                        imm >= 0 && imm <= 255) ? 2 : 4;
+            }
+            {
+                int r1 = s199_regnum(o->v[1]);
+                return (r0 >= 0 && r0 <= 7 &&
+                        r1 >= 0 && r1 <= 14) ? 2 : 4;
+            }
+        }
+        return 4;
+    }
+    if (s199_in_list(m, and_family)) {
+        if (n == 2) {
+            int rd = s199_regnum(o->v[0]);
+            int r1 = s199_regnum(o->v[1]);
+            long long tmp;
+            if (!s199_parse_hash_imm(o->v[1], &tmp) &&
+                rd >= 0 && rd <= 7 && r1 >= 0 && r1 <= 7) return 2;
+            return 4;
+        }
+        return 4;
+    }
+    if (s199_in_list(m, shift_family)) {
+        int rd = n > 0 ? s199_regnum(o->v[0]) : -1;
+        if (n == 2) {
+            int r2 = s199_regnum(o->v[1]);
+            if (r2 >= 0) {
+                return (rd >= 0 && rd <= 7 && r2 >= 0 && r2 <= 7) ? 2 : 4;
+            }
+            return 4;
+        }
+        if (n == 3) {
+            int r1 = s199_regnum(o->v[1]);
+            long long imm;
+            if (s199_parse_hash_imm(o->v[2], &imm)) {
+                return (rd >= 0 && rd <= 7 &&
+                        r1 >= 0 && r1 <= 7) ? 2 : 4;
+            }
+            {
+                int r2 = s199_regnum(o->v[2]);
+                return (rd >= 0 && rd <= 7 && r1 == rd &&
+                        r2 >= 0 && r2 <= 7) ? 2 : 4;
+            }
+        }
+        return 4;
+    }
+    if (strcmp(m, "MUL") == 0 || strcmp(m, "MULS") == 0) {
+        int rd = n > 0 ? s199_regnum(o->v[0]) : -1;
+        if (n == 2) {
+            int r2 = s199_regnum(o->v[1]);
+            return (rd >= 0 && rd <= 7 && r2 >= 0 && r2 <= 7) ? 2 : 4;
+        }
+        if (n == 3) {
+            int r1 = s199_regnum(o->v[1]);
+            int r2 = s199_regnum(o->v[2]);
+            return (rd == r1 && rd >= 0 && rd <= 7 &&
+                    r2 >= 0 && r2 <= 7) ? 2 : 4;
+        }
+        return 4;
+    }
+    if (strcmp(m, "NEG") == 0 || strcmp(m, "RSB") == 0 ||
+        strcmp(m, "SXTB") == 0 || strcmp(m, "SXTH") == 0 ||
+        strcmp(m, "UXTB") == 0 || strcmp(m, "UXTH") == 0) {
+        if (n == 2) {
+            int rd = s199_regnum(o->v[0]);
+            int r1 = s199_regnum(o->v[1]);
+            return (rd >= 0 && rd <= 7 && r1 >= 0 && r1 <= 7) ? 2 : 4;
+        }
+        return 4;
+    }
+    if (strcmp(m, "PUSH") == 0 || strcmp(m, "POP") == 0) {
+        int has_hi = 0, has_lr = 0, j;
+        for (j = 0; j < n; j++) {
+            const char *q = o->v[j];
+            char tok[64];
+            size_t tn = 0;
+            while (*q) {
+                char c = *q++;
+                if (c == '{' || c == '}') continue;
+                if (c == ',') {
+                    if (tn > 0) {
+                        int r;
+                        tok[tn] = 0;
+                        r = s199_regnum(tok);
+                        if (r >= 8 && r <= 12) has_hi = 1;
+                        if (r == 14) has_lr = 1;
+                        tn = 0;
+                    }
+                    continue;
+                }
+                if (tn < sizeof tok - 1) tok[tn++] = c;
+            }
+            if (tn > 0) {
+                int r;
+                tok[tn] = 0;
+                r = s199_regnum(tok);
+                if (r >= 8 && r <= 12) has_hi = 1;
+                if (r == 14) has_lr = 1;
+            }
+        }
+        if (strcmp(m, "PUSH") == 0) return has_hi ? 4 : 2;
+        if (has_hi || has_lr) return 4;
+        return 2;
+    }
+    if (strncmp(m, "LDR", 3) == 0 || strncmp(m, "STR", 3) == 0) {
+        return s199_ldst_width(m, o);
+    }
+    return 4;
+}
+
+static int s199_site_info(const S199Item *x, int H, int L, int fl_out) {
+    static const char *const flagset_narrow[] = {
+        "ADD", "SUB", "AND", "ORR", "EOR", "BIC", "MVN",
+        "LSL", "LSR", "ASR", "MUL", "NEG", "RSB", 0
+    };
+    char hn[8], ln[8], m[64];
+    S199Ops o2;
+    int j, found = 0, w0, w1;
+    sprintf(hn, "r%d", H);
+    sprintf(ln, "r%d", L);
+    if (!s199_canon_mn(x->mn, m, sizeof m)) return 0;
+    if (strcmp(m, "PUSH") == 0 || strcmp(m, "POP") == 0) return 0;
+    for (j = 0; j < x->ops.n; j++) {
+        if (s199_count_word(x->ops.v[j], hn) > 0) { found = 1; break; }
+    }
+    if (!found) return 0;
+    if ((x->W >> H) & 1u) return 0;
+    w0 = s199_width(x->mn, &x->ops);
+    if (w0 != 4) return 0;
+    o2.n = x->ops.n;
+    for (j = 0; j < x->ops.n; j++) {
+        if (!s199_subst_buf(x->ops.v[j], hn, ln, o2.v[j], sizeof o2.v[j]))
+            return 0;
+    }
+    w1 = s199_width(x->mn, &o2);
+    if (w1 != 2) return 0;
+    if (s199_in_list(m, flagset_narrow)) return fl_out ? 0 : 1;
+    return 1;
+}
+
+static int s199_find_lab(const S199Lab *labs, int nlab, const char *name) {
+    int i;
+    for (i = 0; i < nlab; i++) {
+        if (strcmp(labs[i].name, name) == 0) return labs[i].idx;
+    }
+    return -1;
+}
+
+static int s199_add_lab(S199Lab **plabs, int *pnlab, int *pcap,
+                        const char *name, int idx) {
+    int i;
+    S199Lab *labs = *plabs;
+    for (i = 0; i < *pnlab; i++) {
+        if (strcmp(labs[i].name, name) == 0) {
+            labs[i].idx = idx;
+            return 1;
+        }
+    }
+    if (*pnlab >= *pcap) {
+        int nc = *pcap ? *pcap * 2 : 8;
+        S199Lab *nl = (S199Lab *)realloc(labs, (size_t)nc * sizeof(S199Lab));
+        if (!nl) return 0;
+        labs = nl;
+        *plabs = labs;
+        *pcap = nc;
+    }
+    df_copy_n(labs[*pnlab].name, sizeof labs[*pnlab].name, name);
+    labs[*pnlab].idx = idx;
+    (*pnlab)++;
+    return 1;
+}
+
+static int s199_parse_func(const DfLines *L, int fs, int fe,
+                           S199Item **pitems, int *pn,
+                           S199Lab **plabs, int *pnlab) {
+    int idx, cap = 0, n = 0, lcap = 0, nlab = 0;
+    S199Item *items = 0;
+    S199Lab *labs = 0;
+    for (idx = fs + 1; idx < fe; idx++) {
+        const char *raw = L->v[idx];
+        char s[512];
+        size_t sl;
+        const char *a = raw;
+        while (*a && df_is_ws(*a)) a++;
+        sl = strlen(a);
+        while (sl > 0 && df_is_ws(a[sl - 1])) sl--;
+        if (sl >= sizeof s) goto fail;
+        memcpy(s, a, sl);
+        s[sl] = 0;
+        if (sl == 0 || s[0] == '@') continue;
+        if (strncmp(s, ".loc", 4) == 0) continue;
+        if (strncmp(s, ".file", 5) == 0) continue;
+        if (s[sl - 1] == ':') {
+            char lab[128];
+            if (sl - 1 >= sizeof lab) goto fail;
+            memcpy(lab, s, sl - 1);
+            lab[sl - 1] = 0;
+            if (!s199_add_lab(&labs, &nlab, &lcap, lab, n)) goto fail;
+            continue;
+        }
+        if (s[0] == '.') continue;
+        {
+            S199Item it;
+            size_t mlen = 0;
+            const char *q = s;
+            while (*q && !df_is_ws(*q)) { mlen++; q++; }
+            if (mlen == 0 || mlen >= sizeof it.mn) goto fail;
+            memset(&it, 0, sizeof it);
+            memcpy(it.mn, s, mlen);
+            it.mn[mlen] = 0;
+            while (*q && df_is_ws(*q)) q++;
+            it.line = idx;
+            df_copy_n(it.text, sizeof it.text, s);
+            if (!s199_split_ops(q, &it.ops)) goto fail;
+            if (!s199_rw(it.mn, &it.ops, &it.R, &it.W, &it.wf, &it.rf,
+                         &it.bkind, it.tgt, sizeof it.tgt)) goto fail;
+            if (n >= cap) {
+                int nc = cap ? cap * 2 : 32;
+                S199Item *ni = (S199Item *)realloc(items,
+                                               (size_t)nc * sizeof(S199Item));
+                if (!ni) goto fail;
+                items = ni;
+                cap = nc;
+            }
+            items[n++] = it;
+        }
+    }
+    *pitems = items;
+    *pn = n;
+    *plabs = labs;
+    *pnlab = nlab;
+    return 1;
+fail:
+    free(items);
+    free(labs);
+    return 0;
+}
+
+static int s199_regset_mask(const S199Ops *o, unsigned *out) {
+    unsigned m = 0;
+    int j;
+    for (j = 0; j < o->n; j++) {
+        const char *q = o->v[j];
+        char tok[64];
+        size_t tn = 0;
+        while (*q) {
+            char c = *q++;
+            if (c == '{' || c == '}') continue;
+            if (c == ',') {
+                if (tn > 0) {
+                    int r;
+                    tok[tn] = 0;
+                    r = s199_regnum(tok);
+                    if (r < 0) return 0;
+                    m |= (unsigned)1u << r;
+                    tn = 0;
+                }
+                continue;
+            }
+            if (tn < sizeof tok - 1) tok[tn++] = c;
+        }
+        if (tn > 0) {
+            int r;
+            tok[tn] = 0;
+            r = s199_regnum(tok);
+            if (r < 0) return 0;
+            m |= (unsigned)1u << r;
+        }
+    }
+    *out = m;
+    return 1;
+}
+
+static int s199_target_defined(const DfLines *L, const char *tgt) {
+    size_t tl = strlen(tgt);
+    int i;
+    if (tl == 0) return 0;
+    for (i = 0; i < L->n; i++) {
+        const char *s = L->v[i];
+        size_t j;
+        if (strncmp(s, tgt, tl) != 0 || s[tl] != ':') continue;
+        j = tl + 1;
+        while (s[j] && df_is_ws(s[j])) j++;
+        if (s[j] == 0) return 1;
+    }
+    return 0;
+}
+
+static int s199_tok_name(const char *op, char *out, size_t cap) {
+    df_copy_n(out, cap, op);
+    return 1;
+}
+
+typedef struct {
+    int p;
+    S199Ivec sites;
+} S199Cov;
+
+typedef struct {
+    int H, L, p, len;
+    int *sites;
+} S199Pool;
+
+static int s199_add_insert(S199Insert **pins, int *pnins, int *pinscap,
+                           int line, const char *text) {
+    char *cp;
+    if (*pnins >= *pinscap) {
+        int nc = *pinscap ? *pinscap * 2 : 8;
+        S199Insert *nv = (S199Insert *)realloc(*pins,
+                                  (size_t)nc * sizeof(S199Insert));
+        if (!nv) return 0;
+        *pins = nv;
+        *pinscap = nc;
+    }
+    cp = df_strdup(text);
+    if (!cp) return 0;
+    (*pins)[*pnins].line = line;
+    (*pins)[*pnins].text = cp;
+    (*pnins)++;
+    return 1;
+}
+
+static void s199_apply_r1(const DfLines *Ld, const S199Item *items, int N,
+                          const int *succ0, const int *succ1,
+                          const int *nsucc, const unsigned *li,
+                          const unsigned *lo, const unsigned *md_in,
+                          const unsigned char *flo,
+                          const unsigned long long *dom,
+                          const unsigned char *dom_null, int words,
+                          int has_it, char **repl, unsigned char *has_repl,
+                          S199Insert **pins, int *pnins, int *pinscap) {
+    static const int HIGH[5] = { 8, 9, 10, 11, 12 };
+    unsigned hm = 0x1Fu << 8;
+    int anyh = 0, hi, H, L, i, k, s, p;
+    unsigned char *site_ok = 0, *blocked = 0, *Rset = 0, *Bset = 0;
+    unsigned char *assigned = 0, *used_site = 0;
+    int *stack = 0, *order = 0, used_L_H[8];
+    S199Pool *pools = 0;
+    int npool = 0, poolcap = 0;
+    (void)lo;
+    if (has_it) return;
+    for (i = 0; i < N; i++) {
+        if ((items[i].R | items[i].W) & hm) { anyh = 1; break; }
+    }
+    if (!anyh) return;
+    site_ok = (unsigned char *)calloc((size_t)N, 1);
+    blocked = (unsigned char *)calloc((size_t)N, 1);
+    Rset = (unsigned char *)calloc((size_t)N, 1);
+    Bset = (unsigned char *)calloc((size_t)N, 1);
+    assigned = (unsigned char *)calloc((size_t)N, 1);
+    stack = (int *)calloc((size_t)N, sizeof(int));
+    if (!site_ok || !blocked || !Rset || !Bset || !assigned || !stack)
+        goto done;
+    for (hi = 0; hi < 5; hi++) {
+        H = HIGH[hi];
+        for (L = 0; L < 8; L++) {
+            char hn[8];
+            int any_site = 0;
+            S199Cov *covs = 0;
+            int ncov = 0, covcap = 0, ci;
+            sprintf(hn, "r%d", H);
+            for (i = 0; i < N; i++) {
+                unsigned hb = 1u << H, lb = 1u << L;
+                int ok;
+                blocked[i] = (unsigned char)
+                    (((items[i].W & hb) != 0) ||
+                     ((items[i].R & lb) != 0) ||
+                     ((items[i].W & lb) != 0));
+                ok = ((items[i].R & hb) != 0) &&
+                     !((items[i].W & hb) != 0) &&
+                     !((items[i].R & lb) != 0) &&
+                     !((items[i].W & lb) != 0) &&
+                     (s199_count_word(items[i].text, hn) == 1) &&
+                     s199_site_info(&items[i], H, L, (int)flo[i]);
+                site_ok[i] = (unsigned char)ok;
+                if (ok) any_site = 1;
+            }
+            if (!any_site) continue;
+            for (p = 0; p < N; p++) {
+                int rc = 0, bc = 0;
+                S199Ivec sites;
+                if (blocked[p]) continue;
+                if (li[p] & (1u << L)) continue;
+                if (!(md_in[p] & (1u << H))) continue;
+                memset(Rset, 0, (size_t)N);
+                Rset[p] = 1;
+                stack[rc++] = p;
+                while (rc > 0) {
+                    int u = stack[--rc];
+                    for (k = 0; k < nsucc[u]; k++) {
+                        int v = k == 0 ? succ0[u] : succ1[u];
+                        if (!Rset[v]) { Rset[v] = 1; stack[rc++] = v; }
+                    }
+                }
+                memset(Bset, 0, (size_t)N);
+                for (s = 0; s < N; s++) {
+                    if (Rset[s] && blocked[s]) {
+                        Bset[s] = 1;
+                        stack[bc++] = s;
+                    }
+                }
+                while (bc > 0) {
+                    int u = stack[--bc];
+                    if (u == p) continue;
+                    for (k = 0; k < nsucc[u]; k++) {
+                        int v = k == 0 ? succ0[u] : succ1[u];
+                        if (Rset[v] && !Bset[v] && v != p) {
+                            Bset[v] = 1;
+                            stack[bc++] = v;
+                        }
+                    }
+                }
+                memset(&sites, 0, sizeof sites);
+                for (s = 0; s < N; s++) {
+                    if (!site_ok[s] || !Rset[s] || Bset[s]) continue;
+                    if (dom_null[s]) continue;
+                    if (!(dom[(size_t)s * (size_t)words + (size_t)(p / 64)] &
+                          (1ULL << (p % 64)))) continue;
+                    if (!s199_iv_push(&sites, s)) break;
+                }
+                if (sites.n >= 1) {
+                    if (ncov >= covcap) {
+                        int nc = covcap ? covcap * 2 : 16;
+                        S199Cov *nv = (S199Cov *)realloc(covs,
+                                           (size_t)nc * sizeof(S199Cov));
+                        if (!nv) { free(sites.v); break; }
+                        covs = nv;
+                        covcap = nc;
+                    }
+                    covs[ncov].p = p;
+                    covs[ncov].sites = sites;
+                    ncov++;
+                } else {
+                    free(sites.v);
+                }
+            }
+            memset(assigned, 0, (size_t)N);
+            for (;;) {
+                int best = -1, best_new = -1;
+                for (ci = 0; ci < ncov; ci++) {
+                    int nw = 0, si;
+                    for (si = 0; si < covs[ci].sites.n; si++) {
+                        if (!assigned[covs[ci].sites.v[si]]) nw++;
+                    }
+                    if (nw < 2) continue;
+                    if (nw > best_new ||
+                        (nw == best_new && covs[ci].p < covs[best].p)) {
+                        best = ci;
+                        best_new = nw;
+                    }
+                }
+                if (best < 0) break;
+                {
+                    int si, nn = 0;
+                    int *ns = (int *)malloc((size_t)best_new * sizeof(int));
+                    if (!ns) break;
+                    for (si = 0; si < covs[best].sites.n; si++) {
+                        int v = covs[best].sites.v[si];
+                        if (!assigned[v]) {
+                            ns[nn++] = v;
+                            assigned[v] = 1;
+                        }
+                    }
+                    if (npool >= poolcap) {
+                        int nc = poolcap ? poolcap * 2 : 16;
+                        S199Pool *nv = (S199Pool *)realloc(pools,
+                                           (size_t)nc * sizeof(S199Pool));
+                        if (!nv) { free(ns); break; }
+                        pools = nv;
+                        poolcap = nc;
+                    }
+                    pools[npool].H = H;
+                    pools[npool].L = L;
+                    pools[npool].p = covs[best].p;
+                    pools[npool].len = nn;
+                    pools[npool].sites = ns;
+                    npool++;
+                }
+            }
+            for (ci = 0; ci < ncov; ci++) free(covs[ci].sites.v);
+            free(covs);
+        }
+    }
+    if (npool > 0) {
+        int a;
+        order = (int *)calloc((size_t)npool, sizeof(int));
+        used_site = (unsigned char *)calloc((size_t)N, 1);
+        for (k = 0; k < 8; k++) used_L_H[k] = -1;
+        if (order && used_site) {
+            for (a = 0; a < npool; a++) order[a] = a;
+            for (a = 1; a < npool; a++) {
+                int key = order[a], b = a - 1;
+                while (b >= 0) {
+                    int c = order[b];
+                    int better = 0;
+                    if (pools[key].len != pools[c].len)
+                        better = pools[key].len > pools[c].len;
+                    else if (pools[key].p != pools[c].p)
+                        better = pools[key].p < pools[c].p;
+                    if (!better) break;
+                    order[b + 1] = c;
+                    b--;
+                }
+                order[b + 1] = key;
+            }
+            for (a = 0; a < npool; a++) {
+                int pi = order[a];
+                int *ns = 0, nn = 0, si;
+                char lname[8], hname[8], buf[32];
+                if (used_L_H[pools[pi].L] != -1 &&
+                    used_L_H[pools[pi].L] != pools[pi].H) continue;
+                ns = (int *)malloc((size_t)pools[pi].len * sizeof(int));
+                if (!ns) continue;
+                for (si = 0; si < pools[pi].len; si++) {
+                    int v = pools[pi].sites[si];
+                    if (!used_site[v]) ns[nn++] = v;
+                }
+                if (nn < 2) { free(ns); continue; }
+                for (si = 0; si < nn; si++) used_site[ns[si]] = 1;
+                used_L_H[pools[pi].L] = pools[pi].H;
+                sprintf(lname, "r%d", pools[pi].L);
+                sprintf(hname, "r%d", pools[pi].H);
+                sprintf(buf, "    MOV %s, %s", lname, hname);
+                s199_add_insert(pins, pnins, pinscap,
+                                items[pools[pi].p].line, buf);
+                for (si = 0; si < nn; si++) {
+                    int ln = items[ns[si]].line;
+                    char *nl;
+                    size_t cap;
+                    if (has_repl[ln]) continue;
+                    cap = strlen(Ld->v[ln]) * 2 + 32;
+                    nl = (char *)malloc(cap);
+                    if (!nl) continue;
+                    if (!s199_subst_buf(Ld->v[ln], hname, lname, nl, cap)) {
+                        free(nl);
+                        continue;
+                    }
+                    repl[ln] = nl;
+                    has_repl[ln] = 1;
+                }
+                free(ns);
+            }
+        }
+    }
+done:
+    for (k = 0; k < npool; k++) free(pools[k].sites);
+    free(pools);
+    free(order);
+    free(used_site);
+    free(site_ok); free(blocked); free(Rset); free(Bset);
+    free(assigned); free(stack);
+}
+
+static void s199_process_func(const DfLines *L, int fs, int fe,
+                              char **repl, unsigned char *has_repl,
+                              unsigned char *del,
+                              S199Insert **pins, int *pnins, int *pinscap) {
+    S199Item *items = 0;
+    S199Lab *labs = 0;
+    int n = 0, nlab = 0;
+    int N, i, k;
+    int has_it = 0;
+    unsigned char *lab_at = 0, *tgt_lab_at = 0, *it_blocked = 0;
+    int *succ0 = 0, *succ1 = 0, *nsucc = 0;
+    unsigned *li = 0, *lo = 0, *md_in = 0;
+    unsigned char *fli = 0, *flo = 0;
+    int words = 0;
+    unsigned long long *dom = 0;
+    unsigned char *dom_null = 0;
+    int *stack = 0;
+
+    if (!s199_parse_func(L, fs, fe, &items, &n, &labs, &nlab)) return;
+    N = n;
+    if (N <= 0) { free(items); free(labs); return; }
+
+    lab_at = (unsigned char *)calloc((size_t)N, 1);
+    tgt_lab_at = (unsigned char *)calloc((size_t)N, 1);
+    it_blocked = (unsigned char *)calloc((size_t)N, 1);
+    succ0 = (int *)calloc((size_t)N, sizeof(int));
+    succ1 = (int *)calloc((size_t)N, sizeof(int));
+    nsucc = (int *)calloc((size_t)N, sizeof(int));
+    li = (unsigned *)calloc((size_t)N, sizeof(unsigned));
+    lo = (unsigned *)calloc((size_t)N, sizeof(unsigned));
+    md_in = (unsigned *)calloc((size_t)N, sizeof(unsigned));
+    fli = (unsigned char *)calloc((size_t)N, 1);
+    flo = (unsigned char *)calloc((size_t)N, 1);
+    stack = (int *)calloc((size_t)N, sizeof(int));
+    if (!lab_at || !tgt_lab_at || !it_blocked || !succ0 || !succ1 ||
+        !nsucc || !li || !lo || !md_in || !fli || !flo || !stack) goto done0;
+
+    for (i = 0; i < nlab; i++) {
+        if (labs[i].idx >= 0 && labs[i].idx < N) lab_at[labs[i].idx] = 1;
+    }
+    for (i = 0; i < N; i++) {
+        if (items[i].bkind == 1 || items[i].bkind == 2 ||
+            items[i].bkind == 3) {
+            int t = s199_find_lab(labs, nlab, items[i].tgt);
+            if (t >= 0 && t < N) tgt_lab_at[t] = 1;
+        }
+    }
+    {
+        for (i = 0; i < N; i++) {
+            if (s199_upper_starts_it(items[i].mn)) {
+                int cnt = (int)strlen(items[i].mn) - 1;
+                if (cnt < 1) cnt = 1;
+                has_it = 1;
+                for (k = i; k < N && k < i + 1 + cnt; k++) it_blocked[k] = 1;
+            }
+        }
+        /* successors */
+        for (i = 0; i < N; i++) {
+            int t = -1;
+            if (items[i].bkind == 1) {
+                t = s199_find_lab(labs, nlab, items[i].tgt);
+                if (t >= 0 && t < N) {
+                    succ0[i] = t;
+                    nsucc[i] = 1;
+                }
+            } else if (items[i].bkind == 2 || items[i].bkind == 3) {
+                if (i + 1 < N) {
+                    succ0[i] = i + 1;
+                    nsucc[i] = 1;
+                }
+                t = s199_find_lab(labs, nlab, items[i].tgt);
+                if (t >= 0 && t < N) {
+                    if (nsucc[i] == 0) succ0[i] = t;
+                    else succ1[i] = t;
+                    nsucc[i]++;
+                }
+            } else if (items[i].bkind == 5) {
+                nsucc[i] = 0;
+            } else {
+                if (i + 1 < N) {
+                    succ0[i] = i + 1;
+                    nsucc[i] = 1;
+                }
+            }
+        }
+        /* register liveness */
+        for (;;) {
+            int changed = 0;
+            for (i = N - 1; i >= 0; i--) {
+                unsigned o = 0;
+                unsigned inn;
+                for (k = 0; k < nsucc[i]; k++) {
+                    int v = k == 0 ? succ0[i] : succ1[i];
+                    o |= li[v];
+                }
+                inn = (o & ~items[i].W) | items[i].R;
+                if (o != lo[i] || inn != li[i]) {
+                    lo[i] = o;
+                    li[i] = inn;
+                    changed = 1;
+                }
+            }
+            if (!changed) break;
+        }
+        for (;;) {
+            int changed = 0;
+            for (i = N - 1; i >= 0; i--) {
+                int o = 0, inn;
+                for (k = 0; k < nsucc[i]; k++) {
+                    int v = k == 0 ? succ0[i] : succ1[i];
+                    if (fli[v]) o = 1;
+                }
+                if (items[i].wf) inn = 0;
+                else if (items[i].rf) inn = 1;
+                else inn = o;
+                if (o != (int)flo[i] || inn != (int)fli[i]) {
+                    flo[i] = (unsigned char)o;
+                    fli[i] = (unsigned char)inn;
+                    changed = 1;
+                }
+            }
+            if (!changed) break;
+        }
+        /* must-def-in (forward) */
+        {
+            int *pred_n = (int *)calloc((size_t)N, sizeof(int));
+            int *pred_off = (int *)calloc((size_t)(N + 1), sizeof(int));
+            int *pred_v = 0;
+            unsigned *out = (unsigned *)calloc((size_t)N, sizeof(unsigned));
+            unsigned char *outv = (unsigned char *)calloc((size_t)N, 1);
+            int tot = 0;
+            if (pred_n && pred_off && out && outv) {
+                for (i = 0; i < N; i++) {
+                    for (k = 0; k < nsucc[i]; k++) {
+                        int v = k == 0 ? succ0[i] : succ1[i];
+                        pred_n[v]++;
+                        tot++;
+                    }
+                }
+                for (i = 0; i < N; i++) pred_off[i + 1] = pred_off[i] + pred_n[i];
+                pred_v = (int *)calloc((size_t)(tot ? tot : 1), sizeof(int));
+                if (pred_v) {
+                    int *cur = (int *)calloc((size_t)N, sizeof(int));
+                    if (cur) {
+                        for (i = 0; i < N; i++) {
+                            for (k = 0; k < nsucc[i]; k++) {
+                                int v = k == 0 ? succ0[i] : succ1[i];
+                                pred_v[pred_off[v] + cur[v]++] = i;
+                            }
+                        }
+                        for (;;) {
+                            int changed = 0;
+                            for (i = 0; i < N; i++) {
+                                unsigned x;
+                                if (i == 0) {
+                                    x = ((unsigned)1u << 0) | ((unsigned)1u << 1) |
+                                        ((unsigned)1u << 2) | ((unsigned)1u << 3) |
+                                        ((unsigned)1u << 13) | ((unsigned)1u << 14);
+                                } else {
+                                    int p, have = 0;
+                                    unsigned inter = 0;
+                                    for (p = pred_off[i]; p < pred_off[i + 1]; p++) {
+                                        int pr = pred_v[p];
+                                        if (!outv[pr]) continue;
+                                        if (!have) { inter = out[pr]; have = 1; }
+                                        else inter &= out[pr];
+                                    }
+                                    if (!have) {
+                                        x = ((unsigned)1u << 0) | ((unsigned)1u << 1) |
+                                            ((unsigned)1u << 2) | ((unsigned)1u << 3) |
+                                            ((unsigned)1u << 13) | ((unsigned)1u << 14);
+                                    } else x = inter;
+                                }
+                                if (x != md_in[i]) { md_in[i] = x; changed = 1; }
+                                {
+                                    unsigned y = x | items[i].W;
+                                    if (!outv[i] || y != out[i]) {
+                                        out[i] = y;
+                                        outv[i] = 1;
+                                        changed = 1;
+                                    }
+                                }
+                            }
+                            if (!changed) break;
+                        }
+                        free(cur);
+                    }
+                    free(pred_v);
+                }
+            }
+            free(pred_n);
+            free(pred_off);
+            free(out);
+            free(outv);
+        }
+        /* dominators (classic intersection) */
+        words = (N + 63) / 64;
+        dom = (unsigned long long *)calloc((size_t)N * (size_t)words,
+                                           sizeof(unsigned long long));
+        dom_null = (unsigned char *)calloc((size_t)N, 1);
+        if (dom && dom_null) {
+            int *pred_n;
+            for (i = 1; i < N; i++) dom_null[i] = 1;
+            pred_n = (int *)calloc((size_t)N, sizeof(int));
+            int *pred_off = (int *)calloc((size_t)(N + 1), sizeof(int));
+            int *pred_v = 0;
+            int tot = 0;
+            dom_null[0] = 0;
+            dom[0] |= 1ULL;
+            if (pred_n && pred_off) {
+                for (i = 0; i < N; i++) {
+                    for (k = 0; k < nsucc[i]; k++) {
+                        int v = k == 0 ? succ0[i] : succ1[i];
+                        pred_n[v]++;
+                        tot++;
+                    }
+                }
+                for (i = 0; i < N; i++) pred_off[i + 1] = pred_off[i] + pred_n[i];
+                pred_v = (int *)calloc((size_t)(tot ? tot : 1), sizeof(int));
+                if (pred_v) {
+                    int *cur = (int *)calloc((size_t)N, sizeof(int));
+                    if (cur) {
+                        for (i = 0; i < N; i++) {
+                            for (k = 0; k < nsucc[i]; k++) {
+                                int v = k == 0 ? succ0[i] : succ1[i];
+                                pred_v[pred_off[v] + cur[v]++] = i;
+                            }
+                        }
+                        for (;;) {
+                            int changed = 0;
+                            for (i = 1; i < N; i++) {
+                                int p, have = 0, w;
+                                unsigned long long *tmp =
+                                    (unsigned long long *)calloc((size_t)words,
+                                                                 sizeof(unsigned long long));
+                                if (!tmp) break;
+                                for (p = pred_off[i]; p < pred_off[i + 1]; p++) {
+                                    int pr = pred_v[p];
+                                    if (dom_null[pr]) continue;
+                                    if (!have) {
+                                        memcpy(tmp,
+                                               dom + (size_t)pr * (size_t)words,
+                                               (size_t)words * sizeof(unsigned long long));
+                                        have = 1;
+                                    } else {
+                                        for (w = 0; w < words; w++) {
+                                            tmp[w] &= dom[(size_t)pr * (size_t)words + w];
+                                        }
+                                    }
+                                }
+                                if (!have) { free(tmp); continue; }
+                                tmp[i / 64] |= 1ULL << (i % 64);
+                                if (dom_null[i]) {
+                                    memcpy(dom + (size_t)i * (size_t)words, tmp,
+                                           (size_t)words * sizeof(unsigned long long));
+                                    dom_null[i] = 0;
+                                    changed = 1;
+                                } else {
+                                    if (memcmp(dom + (size_t)i * (size_t)words, tmp,
+                                               (size_t)words * sizeof(unsigned long long)) != 0) {
+                                        memcpy(dom + (size_t)i * (size_t)words, tmp,
+                                               (size_t)words * sizeof(unsigned long long));
+                                        changed = 1;
+                                    }
+                                }
+                                free(tmp);
+                            }
+                            if (!changed) break;
+                        }
+                        free(cur);
+                    }
+                    free(pred_v);
+                }
+            }
+            free(pred_n);
+            free(pred_off);
+
+            /* ---- R1 segmented high->low register renaming ---- */
+            s199_apply_r1(L, items, N, succ0, succ1, nsucc, li, lo, md_in,
+                          flo, dom, dom_null, words, has_it, repl, has_repl,
+                          pins, pnins, pinscap);
+
+            /* ---- R4 thin wrapper tail call (checked before R2/R3) ---- */
+            if (N == 3 && nlab == 0 &&
+                strcmp(items[0].mn, "PUSH") == 0 &&
+                strcmp(items[1].mn, "BL") == 0 &&
+                strcmp(items[2].mn, "POP") == 0 &&
+                items[1].ops.n == 1) {
+                unsigned prs = 0, pos = 0;
+                if (s199_regset_mask(&items[0].ops, &prs) &&
+                    s199_regset_mask(&items[2].ops, &pos)) {
+                    if ((prs & ((unsigned)1u << 14)) &&
+                        (pos & ((unsigned)1u << 15)) &&
+                        (prs & ~((unsigned)1u << 14)) ==
+                        (pos & ~((unsigned)1u << 15))) {
+                        const char *tgt = items[1].ops.v[0];
+                        if (s199_target_defined(L, tgt) &&
+                            !has_repl[items[0].line] &&
+                            !has_repl[items[1].line] &&
+                            !has_repl[items[2].line]) {
+                            char buf[256];
+                            sprintf(buf, "    B %s", tgt);
+                            repl[items[0].line] = df_strdup(buf);
+                            has_repl[items[0].line] = 1;
+                            del[items[1].line] = 1;
+                            has_repl[items[1].line] = 1;
+                            del[items[2].line] = 1;
+                            has_repl[items[2].line] = 1;
+                            goto after_r234;
+                        }
+                    }
+                }
+            }
+
+            /* ---- R2 bit-test fold ---- */
+            {
+                unsigned char *used = (unsigned char *)calloc((size_t)N, 1);
+                if (used) {
+                    for (i = 0; i < N; i++) {
+                        S199Item *x;
+                        char rD[16], rA[16];
+                        long long v, cv;
+                        int kk, kbit, shift;
+                        unsigned mask, rbits = 0;
+                        int jj = -1, ok = 1;
+                        if (used[i]) continue;
+                        x = &items[i];
+                        if (strcmp(x->mn, "AND") != 0 &&
+                            strcmp(x->mn, "ANDS") != 0) continue;
+                        if (x->ops.n != 3) continue;
+                        if (!s199_is_low_tok(x->ops.v[0]) ||
+                            !s199_is_low_tok(x->ops.v[1])) continue;
+                        if (!s199_parse_hash_imm(x->ops.v[2], &v)) continue;
+                        if (v <= 0 || (v & (v - 1)) != 0) continue;
+                        kbit = 0;
+                        {
+                            unsigned long long uv = (unsigned long long)v;
+                            while (uv > 1) { uv >>= 1; kbit++; }
+                        }
+                        if (kbit > 30) continue;
+                        mask = (unsigned)v;
+                        shift = 31 - kbit;
+                        if (i + 1 >= N) continue;
+                        {
+                            S199Item *y = &items[i + 1];
+                            if (strcmp(y->mn, "CMP") != 0 || y->ops.n != 2)
+                                continue;
+                            if (strcmp(y->ops.v[0], x->ops.v[0]) != 0)
+                                continue;
+                            if (!s199_parse_hash_imm(y->ops.v[1], &cv))
+                                continue;
+                            if (cv != 0 && cv != (long long)mask) continue;
+                        }
+                        s199_tok_name(x->ops.v[0], rD, sizeof rD);
+                        s199_tok_name(x->ops.v[1], rA, sizeof rA);
+                        rbits = s199_tok_bit_exact(rD) | s199_tok_bit_exact(rA);
+                        for (kk = i + 2; kk < N; kk++) {
+                            S199Item *z = &items[kk];
+                            if (strcmp(z->mn, "BEQ") == 0 ||
+                                strcmp(z->mn, "BNE") == 0) {
+                                jj = kk;
+                                break;
+                            }
+                            if (lab_at[kk]) { ok = 0; break; }
+                            if (z->wf || z->rf || z->bkind != 0) {
+                                ok = 0;
+                                break;
+                            }
+                            if ((z->R | z->W) & rbits) { ok = 0; break; }
+                        }
+                        if (!ok || jj < 0) continue;
+                        {
+                            int bad = 0;
+                            for (k = i + 1; k < jj; k++) {
+                                if (lab_at[k]) { bad = 1; break; }
+                            }
+                            if (bad) continue;
+                        }
+                        if (lab_at[jj] && tgt_lab_at[jj]) continue;
+                        if (flo[jj] || (lo[jj] & s199_tok_bit_exact(rD)))
+                            continue;
+                        {
+                            int bad = 0;
+                            for (k = i; k <= jj; k++) {
+                                if (it_blocked[k] ||
+                                    has_repl[items[k].line]) {
+                                    bad = 1;
+                                    break;
+                                }
+                            }
+                            if (bad) continue;
+                        }
+                        {
+                            char nc[8], buf[256];
+                            const char *c = items[jj].mn;
+                            if (cv == 0)
+                                strcpy(nc, strcmp(c, "BEQ") == 0 ?
+                                       "BPL" : "BMI");
+                            else
+                                strcpy(nc, strcmp(c, "BEQ") == 0 ?
+                                       "BMI" : "BPL");
+                            sprintf(buf, "    LSLS %s, %s, #%d",
+                                    rD, rA, shift);
+                            repl[items[i].line] = df_strdup(buf);
+                            has_repl[items[i].line] = 1;
+                            del[items[i + 1].line] = 1;
+                            has_repl[items[i + 1].line] = 1;
+                            {
+                                const char *old = L->v[items[jj].line];
+                                size_t w0 = 0, rl;
+                                char *nl;
+                                while (old[w0] && df_is_ws(old[w0])) w0++;
+                                rl = strlen(old);
+                                nl = (char *)malloc(rl + 16);
+                                if (nl) {
+                                    memcpy(nl, old, w0);
+                                    strcpy(nl + w0, nc);
+                                    strcpy(nl + w0 + strlen(nc),
+                                           old + w0 + 3);
+                                    repl[items[jj].line] = nl;
+                                    has_repl[items[jj].line] = 1;
+                                }
+                            }
+                            for (k = i; k <= jj; k++) used[k] = 1;
+                        }
+                    }
+                    free(used);
+                }
+            }
+
+            /* ---- R3 CMP #-1 -> ADDS T,X,#1 ---- */
+            for (i = 0; i < N; i++) {
+                S199Item *x = &items[i];
+                long long v, sv;
+                char X[16], T[16];
+                int t, found = -1;
+                if (strcmp(x->mn, "CMP") != 0 || x->ops.n != 2) continue;
+                if (!s199_is_low_tok(x->ops.v[0])) continue;
+                if (!s199_parse_hash_imm(x->ops.v[1], &v)) continue;
+                if (v >= 0x80000000LL) sv = v - 0x100000000LL;
+                else if (v < 0) sv = v;
+                else continue;
+                if (sv != -1) continue;
+                if (it_blocked[i]) continue;
+                if (has_repl[x->line]) continue;
+                s199_tok_name(x->ops.v[0], X, sizeof X);
+                for (t = 0; t < 8; t++) {
+                    if (t == (X[1] - '0')) continue;
+                    if (!(lo[i] & ((unsigned)1u << t))) {
+                        found = t;
+                        break;
+                    }
+                }
+                if (found < 0) continue;
+                sprintf(T, "r%d", found);
+                {
+                    char buf[128];
+                    sprintf(buf, "    ADDS %s, %s, #1", T, X);
+                    repl[x->line] = df_strdup(buf);
+                    has_repl[x->line] = 1;
+                }
+            }
+after_r234:
+            ;
+        }
+    }
+done0:
+    free(lab_at); free(tgt_lab_at); free(it_blocked);
+    free(succ0); free(succ1); free(nsucc);
+    free(li); free(lo); free(md_in); free(fli); free(flo); free(stack);
+    free(dom); free(dom_null);
+    free(items);
+    free(labs);
+}
+
+
+typedef struct {
+    int line;
+    char mn[32];
+    int nops;
+    char o0[128];
+    char o1[128];
+} S199R5Ins;
+
+typedef struct {
+    char lab[32];
+    unsigned val;
+} S199Lit;
+
+static int s199_r5_push_word(S199Lit **plits, int *pnlit, int *plitcap,
+                             unsigned val, char *lab, size_t labcap) {
+    int li;
+    for (li = 0; li < *pnlit; li++) {
+        if ((*plits)[li].val == val) {
+            df_copy_n(lab, labcap, (*plits)[li].lab);
+            return 1;
+        }
+    }
+    if (*pnlit >= *plitcap) {
+        int nc = *plitcap ? *plitcap * 2 : 8;
+        S199Lit *nv = (S199Lit *)realloc(*plits, (size_t)nc * sizeof(S199Lit));
+        if (!nv) return 0;
+        *plits = nv;
+        *plitcap = nc;
+    }
+    sprintf((*plits)[*pnlit].lab, ".Llit_s199_%d", *pnlit);
+    (*plits)[*pnlit].val = val;
+    df_copy_n(lab, labcap, (*plits)[*pnlit].lab);
+    (*pnlit)++;
+    return 1;
+}
+
+static void ark_slimarm_text(AsmBuffer *b) {
+    DfLines L;
+    DfLines out;
+    char **repl = 0;
+    unsigned char *has_repl = 0, *del = 0;
+    S199Insert *ins = 0;
+    int nins = 0, inscap = 0;
+    S199R5Ins *inst = 0;
+    int ninst = 0, instcap = 0;
+    S199Lit *lits = 0;
+    int nlit = 0, litcap = 0;
+    int *fstart = 0, *fend = 0;
+    int nfunc = 0, fcap = 0;
+    int nlines, i, k, idx;
+    if (!b || !b->buf || b->len <= 0) return;
+    if (!df_lines_split(b->buf, b->len, &L)) return;
+    nlines = L.n;
+    repl = (char **)calloc((size_t)nlines, sizeof(char *));
+    has_repl = (unsigned char *)calloc((size_t)nlines, 1);
+    del = (unsigned char *)calloc((size_t)nlines, 1);
+    if (!repl || !has_repl || !del) goto cleanup;
+    for (i = 0; i < nlines; i++) {
+        const char *s = L.v[i];
+        if (strstr(s, ".cfi_startproc")) {
+            if (nfunc >= fcap) {
+                int nc = fcap ? fcap * 2 : 32;
+                int *ns = (int *)realloc(fstart, (size_t)nc * sizeof(int));
+                int *ne;
+                if (!ns) break;
+                fstart = ns;
+                ne = (int *)realloc(fend, (size_t)nc * sizeof(int));
+                if (!ne) break;
+                fend = ne;
+                fcap = nc;
+            }
+            fstart[nfunc] = i;
+            continue;
+        }
+        if (strstr(s, ".cfi_endproc")) {
+            if (nfunc < fcap) {
+                fend[nfunc] = i;
+                nfunc++;
+            }
+            continue;
+        }
+    }
+    for (i = 0; i < nfunc; i++) {
+        s199_process_func(&L, fstart[i], fend[i], repl, has_repl, del,
+                          &ins, &nins, &inscap);
+    }
+    /* R5: MOVW/MOVT adjacent pair -> literal pool LDR */
+    for (i = 0; i < nlines; i++) {
+        const char *raw = L.v[i];
+        const char *a = raw;
+        const char *q;
+        size_t sl;
+        S199Ops ops;
+        S199R5Ins e;
+        while (*a && df_is_ws(*a)) a++;
+        sl = strlen(a);
+        while (sl > 0 && df_is_ws(a[sl - 1])) sl--;
+        if (sl == 0 || sl >= 512) continue;
+        if (a[0] == '.' || a[0] == '@' || a[0] == ';') continue;
+        if (!(raw[0] == '\t' ||
+              (raw[0] == ' ' && raw[1] == ' ' && raw[2] == ' ' &&
+               raw[3] == ' '))) continue;
+        q = a;
+        {
+            size_t ml = 0;
+            while (*q && !df_is_ws(*q)) { ml++; q++; }
+            if (ml == 0 || ml >= sizeof e.mn) continue;
+            memcpy(e.mn, a, ml);
+            e.mn[ml] = 0;
+            while (*q && df_is_ws(*q)) q++;
+        }
+        if (!s199_split_ops(q, &ops)) continue;
+        e.line = i;
+        e.nops = ops.n;
+        e.o0[0] = 0;
+        e.o1[0] = 0;
+        if (ops.n > 0) df_copy_n(e.o0, sizeof e.o0, ops.v[0]);
+        if (ops.n > 1) df_copy_n(e.o1, sizeof e.o1, ops.v[1]);
+        if (ninst >= instcap) {
+            int nc = instcap ? instcap * 2 : 256;
+            S199R5Ins *nv = (S199R5Ins *)realloc(inst,
+                                    (size_t)nc * sizeof(S199R5Ins));
+            if (!nv) break;
+            inst = nv;
+            instcap = nc;
+        }
+        inst[ninst++] = e;
+    }
+    {
+        int last = -1, tail_ok = 0;
+        for (i = nlines - 1; i >= 0; i--) {
+            const char *a = L.v[i];
+            while (*a && df_is_ws(*a)) a++;
+            if (*a) { last = i; break; }
+        }
+        if (last >= 0) {
+            const char *a = L.v[last];
+            while (*a && df_is_ws(*a)) a++;
+            tail_ok = (strncmp(a, ".word", 5) == 0);
+        }
+        if (tail_ok) {
+            for (k = 0; k + 1 < ninst; k++) {
+                S199R5Ins *e1 = &inst[k];
+                S199R5Ins *e2 = &inst[k + 1];
+                int i1 = e1->line, i2 = e2->line, bad = 0, z;
+                long long lo1, hi1;
+                unsigned val;
+                char lab[32], buf[80];
+                if (strcmp(e1->mn, "MOVW") != 0 ||
+                    strcmp(e2->mn, "MOVT") != 0) continue;
+                if (e1->nops != 2 || e2->nops != 2) continue;
+                if (strcmp(e1->o0, e2->o0) != 0) continue;
+                if (!s199_is_low_tok(e1->o0)) continue;
+                if (!s199_parse_hash_imm(e1->o1, &lo1)) continue;
+                if (!s199_parse_hash_imm(e2->o1, &hi1)) continue;
+                if (lo1 < 0 || lo1 > 0xffff ||
+                    hi1 < 0 || hi1 > 0xffff) continue;
+                for (z = i1 + 1; z < i2; z++) {
+                    const char *s = L.v[z];
+                    const char *a = s;
+                    size_t sl;
+                    while (*a && df_is_ws(*a)) a++;
+                    sl = strlen(a);
+                    while (sl > 0 && df_is_ws(a[sl - 1])) sl--;
+                    if (sl == 0) continue;
+                    if (sl >= 4 && strncmp(a, ".loc", 4) == 0) continue;
+                    if (sl >= 5 && strncmp(a, ".file", 5) == 0) continue;
+                    bad = 1;
+                    break;
+                }
+                if (bad) continue;
+                {
+                    const char *prev = 0;
+                    for (z = i1 - 1; z >= 0; z--) {
+                        const char *s = L.v[z];
+                        const char *a = s;
+                        size_t sl;
+                        while (*a && df_is_ws(*a)) a++;
+                        sl = strlen(a);
+                        while (sl > 0 && df_is_ws(a[sl - 1])) sl--;
+                        if (sl == 0) continue;
+                        if (sl >= 4 && strncmp(a, ".loc", 4) == 0) continue;
+                        if (sl >= 5 && strncmp(a, ".file", 5) == 0) continue;
+                        prev = a;
+                        break;
+                    }
+                    if (prev && strncmp(prev, ".arkdata", 8) == 0) continue;
+                }
+                if (has_repl[i1] || has_repl[i2]) continue;
+                val = ((unsigned)hi1 << 16) | (unsigned)lo1;
+                if (!s199_r5_push_word(&lits, &nlit, &litcap, val,
+                                       lab, sizeof lab)) continue;
+                sprintf(buf, "    LDR %s, %s", e1->o0, lab);
+                repl[i1] = df_strdup(buf);
+                if (!repl[i1]) continue;
+                has_repl[i1] = 1;
+                del[i2] = 1;
+                has_repl[i2] = 1;
+            }
+        }
+    }
+    memset(&out, 0, sizeof out);
+    for (idx = 0; idx < nlines; idx++) {
+        char *cp;
+        for (i = 0; i < nins; i++) {
+            if (ins[i].line != idx) continue;
+            cp = df_strdup(ins[i].text);
+            if (!cp || !df_lines_push(&out, cp)) {
+                if (cp) free(cp);
+                break;
+            }
+        }
+        if (has_repl[idx]) {
+            if (del[idx]) continue;
+            cp = df_strdup(repl[idx]);
+        } else {
+            cp = df_strdup(L.v[idx]);
+        }
+        if (!cp || !df_lines_push(&out, cp)) {
+            if (cp) free(cp);
+            break;
+        }
+    }
+    if (nlit > 0) {
+        char *empty = 0;
+        if (out.n > 0 && out.v[out.n - 1][0] == 0) {
+            empty = out.v[--out.n];
+        }
+        for (i = 0; i < nlit; i++) {
+            char buf[64];
+            char *cp;
+            sprintf(buf, "%s:", lits[i].lab);
+            cp = df_strdup(buf);
+            if (!cp || !df_lines_push(&out, cp)) {
+                if (cp) free(cp);
+                break;
+            }
+            sprintf(buf, "    .word 0x%08x", lits[i].val);
+            cp = df_strdup(buf);
+            if (!cp || !df_lines_push(&out, cp)) {
+                if (cp) free(cp);
+                break;
+            }
+        }
+        if (empty && !df_lines_push(&out, empty)) free(empty);
+    }
+    {
+        int olen = 0;
+        char *obuf = df_lines_join(&out, &olen);
+        if (obuf) {
+            if (olen != b->len || memcmp(obuf, b->buf, (size_t)olen) != 0) {
+                asmbuf_reserve(b, olen);
+                memcpy(b->buf, obuf, (size_t)olen);
+                b->len = olen;
+                b->buf[olen] = 0;
+            }
+            free(obuf);
+        }
+        df_lines_free(&out);
+    }
+cleanup:
+    for (i = 0; i < nlines; i++) free(repl ? repl[i] : 0);
+    free(repl);
+    free(has_repl);
+    free(del);
+    for (i = 0; i < nins; i++) free(ins[i].text);
+    free(ins);
+    free(inst);
+    free(lits);
+    free(fstart);
+    free(fend);
+    df_lines_free(&L);
+}
+
+#endif /* ARKCC_FEATURE_OPT_SLIMARM */
+#endif /* ARKCC_FEATURE_OPT_DEEPFOLD (S199 SLIMARM lives inside this guard) */
 
 /* Reverse of the Thumb-2 ThumbExpandImm() function: split a 32-bit
  * constant into the (i, imm3, imm8) fields of a modified immediate.

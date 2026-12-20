@@ -256,10 +256,73 @@ not use the S195 ITBLOCK simplification):
   fixtures, cropped-build `C3900U` and no-flag byte-identity.
 - Assembler side: no assembler changes in this batch.
 
-## 5. Measured results (to be backfilled after implementation; criteria in 2 unchanged)
+## 5. Measured results (backfilled after implementation; criteria in 2 unchanged)
 
-(To be backfilled.)
+After implementation the 95-TU corpus was re-measured per section 2; every
+number **matches the pre-registration**:
 
-## 6. Gates and regression (to be backfilled after implementation)
+| Metric | OFF (S198 ON) | ON (+`-fopt-slimarm`) | Delta |
+|---|---:|---:|---:|
+| 95-TU code bytes (`ARKOBJ2` `code_len`) | 13,136 | **12,916** | **-220 B (-1.6748%)** |
+| `-S` instruction lines | 5,242 | **5,237** | -5 |
+| `-S` text characters | 229,107 | **229,069** | -38 |
+| vs armcc 13,920 B | - | **0.92787x (RATIO 9279)** | 1,004 B below armcc |
 
-(To be backfilled.)
+- **Admission bar**: 220 B saved >= the frozen 200 B bar (20 B to spare);
+  shipped opt-in and off by default.
+- Per-unit code bytes match section 3 exactly: 8 units shrink (-220 B total),
+  87 units keep their code bytes (`stm32f4xx_hal_gpio.c` changes text only),
+  and **no unit grows** in code bytes.
+- The same 9 units change text, with per-unit character counts and sha256
+  pins matching section 3; the other 86 units are byte-identical in text and
+  code.
+- Line-level shape (ON vs OFF): R1 12 `MOV` inserts / 86 sites; R2 7
+  (`AND->LSLS` 7 / `CMP` deleted 7 / `BEQ/BNE->BMI/BPL` 7); R3 3; R4 3
+  (`BL`/`POP` deleted 3 each); R5 4 pairs / 3 pool words. Function sets and
+  existing label sets are unchanged across all 95 units; the only new labels
+  are `.Llit_s199_*`.
+- **Instruction-line note**: the 12 inserted R1 `MOV` rows add one `-S`
+  instruction line each to `stm32f4xx_hal_dma_ex.c`,
+  `stm32f4xx_hal_gpio.c` and `stm32f4xx_hal_rcc.c`, but none of these units
+  grows in code bytes; the total drops 5,242 -> 5,237 (-5), satisfying
+  section 2 ("ON instruction count must not exceed OFF; no unit code bytes
+  grow").
+- The implementation is the section 4 plan (single pass, five rules,
+  config/cropping wiring, `test-slimarm` added to `test`); no assembler
+  changes.
+
+## 6. Gates and regression (backfilled after implementation)
+
+- **Build**: `make arkcc.exe` succeeds with 0 compiler warnings from the new
+  S199 code (no new warnings across the build).
+- **New test `tests/run_slimarm_tests.py`** (wired as `test-slimarm` and added
+  to the `test` list in `Makefile`): every check passes with 3 explicit skips
+  (reasons recorded):
+  1. R2 natural-C positive: the frozen pipeline folds `AND+CMP+Bcc` in an
+     earlier pass, so natural C cannot leave `AND; CMP; Bcc` for S199; only the
+     7 corpus hits (with an intervening `MOV`, in `stm32f4xx_hal_dma.c` and
+     `stm32f4xx_ll_utils.c`) reach R2 and are pinned in the shape checks;
+  2. R2 `rD`-live / flags-live guard negatives: natural C only exposes these
+     shapes folded earlier or inside IT blocks; covered by the intervening-write
+     negative fixture and the implementation guards;
+  3. R5 non-`.word` TU-tail negative: every natural C TU with a `MOVW/MOVT`
+     pair also ends with a `.word` literal-pool entry, so the guard cannot be
+     isolated through a C fixture; the implementation keeps the guard and all
+     4 corpus pairs satisfy it.
+- Test coverage (all pass): OFF IS OFF (95-unit pins 5,242 / 13,136 / 229,107
+  and byte-identical `-S`/`-c`); ON totals (5,237 / 12,916 / 229,069); 200 B bar
+  (-220 B, 20 B margin); armcc ratio 0.92787x (1,004 B below); 8-unit code byte
+  pins and no growth; 9-unit text pins (bytes + sha256) and 86 other units
+  byte-identical; `stm32f4xx_hal_gpio.c` text-only change; function and
+  existing label sets unchanged, only `.Llit_s199_*` added; three R1 units add
+  one instruction row each with no code-byte growth, total -5; line-level shape
+  classification and tallies (`r1_ins=12 r1_site=86 r2_br=7 r2_fold=7 r3=3 r4=3
+  r4_del=3 r5_lit=3 r5_pair=4`) match the pins; R1/R3/R4 positive and negative
+  fixtures, R5 positive and `.arkdata` negative, R2 negative all run identically
+  in both arms (return value, 512-byte SRAM snapshot, sp); cropped build
+  (`-DARKCC_FEATURE_OPT_SLIMARM=0`) refuses `-fopt-slimarm` by name with
+  `C3900U`, still accepts `-fno-opt-slimarm`, and its no-flag `-S`/`-c` output
+  is byte-identical to the full build.
+- **Full `make test`**: exit code 0; all 130 Python test scripts (including the
+  new `run_slimarm_tests.py`) and every Makefile target pass with no existing
+  pin broken.

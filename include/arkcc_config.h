@@ -1376,6 +1376,18 @@
 #   define ARKCC_FEATURE_OPT_GUARDARM 1
 # endif
 #endif
+/* ARKCC_FEATURE_OPT_SLIMARM: -fopt-slimarm, S199 slim-arm folding (segmented
+ * high->low register renaming with dominator-covered windows, bit-test fold,
+ * CMP #-1 -> ADDS scratch, thin wrapper tail call, MOVW/MOVT literal pool).
+ * Self-contained analysis, reuses only the S193 DfLines text helpers, so it is
+ * cropped together with S193 in the STM32 profile. */
+#ifndef ARKCC_FEATURE_OPT_SLIMARM
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_SSA_EMIT || !ARKCC_FEATURE_OPT_DEEPFOLD
+#   define ARKCC_FEATURE_OPT_SLIMARM 0
+# else
+#   define ARKCC_FEATURE_OPT_SLIMARM 1
+# endif
+#endif
 /* ARKCC_FEATURE_OPT_POOLSHARE: -fopt-poolshare, S181 TU-wide literal pool
  * sharing.  One pass over the finished TU text merges every function's
  * literal pool into one shared pool at the end of the unit, one word per
