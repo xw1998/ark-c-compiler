@@ -1410,6 +1410,17 @@
 #   define ARKCC_FEATURE_OPT_LASTFOLD 1
 # endif
 #endif
+/* ARKCC_FEATURE_OPT_TRIMFOLD: -fopt-trimfold, S202 text pass (result
+ * forwarding, copy forwarding, logical-immediate chain merge, leaf-function
+ * frame elimination).  Shares the S200 helpers, so it is cropped together
+ * with LASTFOLD. */
+#ifndef ARKCC_FEATURE_OPT_TRIMFOLD
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_SSA_EMIT || !ARKCC_FEATURE_OPT_DEEPFOLD || !ARKCC_FEATURE_OPT_SLIMARM || !ARKCC_FEATURE_OPT_TAILFOLD || !ARKCC_FEATURE_OPT_LASTFOLD
+#   define ARKCC_FEATURE_OPT_TRIMFOLD 0
+# else
+#   define ARKCC_FEATURE_OPT_TRIMFOLD 1
+# endif
+#endif
 /* ARKCC_FEATURE_OPT_POOLSHARE: -fopt-poolshare, S181 TU-wide literal pool
  * sharing.  One pass over the finished TU text merges every function's
  * literal pool into one shared pool at the end of the unit, one word per

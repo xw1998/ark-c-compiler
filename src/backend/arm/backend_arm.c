@@ -36287,6 +36287,9 @@ static void ark_tailfold_text(AsmBuffer *b);
 #if ARKCC_FEATURE_OPT_LASTFOLD
 static void ark_lastfold_text(AsmBuffer *b);
 #endif
+#if ARKCC_FEATURE_OPT_TRIMFOLD
+static void ark_trimfold_text(AsmBuffer *b);
+#endif
 
 static char *codegen_arm(IrProgram *prog) {
     AsmBuffer buf;
@@ -40799,6 +40802,9 @@ arm_skip_frame_opts:
 #endif
 #if ARKCC_FEATURE_OPT_LASTFOLD
     if (g_config.enable_opt_lastfold && buf.len > 0) ark_lastfold_text(&buf);
+#endif
+#if ARKCC_FEATURE_OPT_TRIMFOLD
+    if (g_config.enable_opt_trimfold && buf.len > 0) ark_trimfold_text(&buf);
 #endif
     return buf.buf;
 }
@@ -56388,6 +56394,562 @@ cleanup:
 }
 
 #endif /* ARKCC_FEATURE_OPT_LASTFOLD */
+
+
+#if ARKCC_FEATURE_OPT_TRIMFOLD
+
+/* ============ S202 -fopt-trimfold: trim fold ========================
+ *
+ * S202 TU-level text pass over the finished Thumb-2 assembly, run after
+ * ark_lastfold_text.  Reuses the S200 TlfFn/TlfItem model (parsed items,
+ * CFG successors, exact register and flag liveness, actual width).  Fixed
+ * phase order:
+ *   T3 result forwarding    pure-dest OP rD.. ; MOV rS, rD -> OP rS..
+ *   T2 copy forwarding      MOV rD, rS ; y(rD) -> y(rS) when rD dies
+ *   T1 logical chain merge  adjacent ORR/AND/BIC/EOR rD,rD,#imm -> one op
+ *   T4 leaf frame elim      drop the redundant PUSH/POP frame of leaf funcs
+ * Functions that fail to parse, contain IT blocks, or were touched by an
+ * earlier rule are left untouched.  Whole pass is off unless
+ * g_config.enable_opt_trimfold.
+ */
+
+static int tf_low_tok(const char *t) {
+    return t && t[0] == 'r' && t[1] >= '0' && t[1] <= '7' && t[2] == 0;
+}
+
+static int tf_rnum_tok(const char *t) {
+    int v = 0;
+    const char *p;
+    if (!t || t[0] != 'r' || !t[1]) return -1;
+    for (p = t + 1; *p; p++) {
+        if (*p < '0' || *p > '9') return -1;
+        v = v * 10 + (*p - '0');
+        if (v > 15) return -1;
+    }
+    return v;
+}
+
+static int tf_is_target(const TlfFn *fn, int idx) {
+    int i;
+    for (i = 0; i < fn->nlab; i++)
+        if (fn->labs[i].idx == idx) return 1;
+    return 0;
+}
+
+static int tf_line_ok(const TlfCtx *c, const TlfItem *x) {
+    int ln = x->line;
+    if (ln < 0 || ln >= c->nlines) return 0;
+    if (c->edited[ln]) return 0;
+    return tlf_line_is_norm(c->cur[ln], x->norm);
+}
+
+static int tf_fmt(char *dst, size_t cap, const char *mn, const S199Ops *o) {
+    size_t n = 4, ml;
+    int j;
+    if (cap < 8) return 0;
+    dst[0] = ' '; dst[1] = ' '; dst[2] = ' '; dst[3] = ' ';
+    ml = strlen(mn);
+    if (n + ml + 1 >= cap) return 0;
+    memcpy(dst + n, mn, ml);
+    n += ml;
+    for (j = 0; j < o->n; j++) {
+        size_t vl = strlen(o->v[j]);
+        if (j == 0) {
+            if (n + 1 + vl + 1 >= cap) return 0;
+            dst[n++] = ' ';
+        } else {
+            if (n + 2 + vl + 1 >= cap) return 0;
+            dst[n++] = ','; dst[n++] = ' ';
+        }
+        memcpy(dst + n, o->v[j], vl);
+        n += vl;
+    }
+    dst[n] = 0;
+    return 1;
+}
+
+/* lexical register set of an instruction item's operands (comments cut) */
+static unsigned tf_item_regs(const TlfItem *x) {
+    char buf[512];
+    const char *p = x->text;
+    char *at;
+    size_t n;
+    while (*p && df_is_ws(*p)) p++;
+    while (*p && !df_is_ws(*p)) p++;
+    while (*p && df_is_ws(*p)) p++;
+    n = strlen(p);
+    if (n >= sizeof buf) n = sizeof buf - 1;
+    memcpy(buf, p, n);
+    buf[n] = 0;
+    at = strchr(buf, '@');
+    if (at) *at = 0;
+    return s199_regs_of(buf);
+}
+
+static int tf_mn_in_list(const char *mn, const char *const *list) {
+    int i;
+    for (i = 0; list[i]; i++)
+        if (strcmp(mn, list[i]) == 0) return 1;
+    return 0;
+}
+
+static int tf_hash_imm_u(const char *s, unsigned *out) {
+    long long v;
+    if (!s199_parse_hash_imm(s, &v)) return 0;
+    *out = (unsigned)(v & 0xFFFFFFFFLL);
+    return 1;
+}
+
+static int tf_imm_enc(unsigned v) {
+    unsigned a, b, c;
+    return thumb_imm12_a(v, &a, &b, &c);
+}
+
+static int tf_log_kind(const char *mn, int *k) {
+    if (strcmp(mn, "ORR") == 0) { *k = 0; return 1; }
+    if (strcmp(mn, "AND") == 0) { *k = 1; return 1; }
+    if (strcmp(mn, "BIC") == 0) { *k = 2; return 1; }
+    if (strcmp(mn, "EOR") == 0) { *k = 3; return 1; }
+    return 0;
+}
+
+/* ---------------- T3 result forwarding ---------------- */
+
+static const char *const tf_t3_allow[] = {
+    "AND", "ORR", "BIC", "EOR", "ANDS", "ORRS", "BICS", "EORS",
+    "ADD", "SUB", "ADDS", "SUBS", "LSL", "LSR", "ASR", "LSLS", "LSRS", "ASRS",
+    "MOV", "MOVS", "MOVW", "MOVT", "MVN", "MVNS", "NEG", "NEGS",
+    "RSB", "RSBS", "MUL", "MULS", "UXTB", "UXTH", "SXTB", "SXTH",
+    "REV", "REV16", "REVSH", "LDR", "LDRB", "LDRH", "LDRSB", "LDRSH",
+    "CLZ", "SDIV", "UDIV", 0
+};
+
+static void tf_apply_t3(TlfCtx *c, TlfFn *fn) {
+    int ii, n = fn->n;
+    for (ii = 0; ii + 1 < n; ii++) {
+        TlfItem *x = &fn->it[ii];
+        TlfItem *y = &fn->it[ii + 1];
+        const S199Ops *xo = &x->ops;
+        const S199Ops *yo = &y->ops;
+        int rd, rs;
+        S199Ops o2;
+        char out[1024];
+        if (x->kind != 0) continue;
+        if (!tf_mn_in_list(x->mn, tf_t3_allow)) continue;
+        if (x->sz <= 0) continue;
+        if (xo->n < 1) continue;
+        if (y->kind != 0) continue;
+        if (strcmp(y->mn, "MOV") != 0) continue;
+        if (y->sz != 2 || y->wf) continue;
+        if (yo->n != 2) continue;
+        rs = tf_rnum_tok(yo->v[0]);
+        rd = tf_rnum_tok(yo->v[1]);
+        if (rs < 0 || rs > 12 || rd < 0 || rd > 12 || rs == rd) continue;
+        if (!tf_line_ok(c, x) || !tf_line_ok(c, y)) continue;
+        if (tf_is_target(fn, ii + 1)) continue;
+        if (tf_rnum_tok(xo->v[0]) != rd) continue;
+        if ((x->W & (1u << rd)) == 0) continue;
+        if ((x->R & (1u << rd)) != 0) continue;
+        if (y->nsucc <= 0) continue;
+        if ((fn->lo[ii + 1] & (1u << rd)) != 0) continue;
+        o2 = *xo;
+        df_copy_n(o2.v[0], sizeof o2.v[0], yo->v[0]);
+        if (s199_width(x->mn, &o2) != x->sz) continue;
+        if (!tf_fmt(out, sizeof out, x->mn, &o2)) continue;
+        tlf_set_line(c->cur, x->line, out);
+        c->edited[x->line] = 1;
+        tlf_set_line(c->cur, y->line, "");
+        c->edited[y->line] = 1;
+    }
+}
+
+/* ---------------- T2 copy forwarding ---------------- */
+
+static void tf_apply_t2(TlfCtx *c, TlfFn *fn) {
+    int ii, n = fn->n, j;
+    for (ii = 0; ii + 1 < n; ii++) {
+        TlfItem *x = &fn->it[ii];
+        TlfItem *y = &fn->it[ii + 1];
+        const S199Ops *xo = &x->ops;
+        const S199Ops *yo = &y->ops;
+        int rd, rs;
+        S199Ops o2;
+        char out[1024];
+        if (x->kind != 0) continue;
+        if (strcmp(x->mn, "MOV") != 0) continue;
+        if (x->sz != 2 || x->wf) continue;
+        if (xo->n != 2) continue;
+        rd = tf_rnum_tok(xo->v[0]);
+        rs = tf_rnum_tok(xo->v[1]);
+        if (rd < 0 || rd > 12 || rs < 0 || rs > 12 || rd == rs) continue;
+        if (!tf_line_ok(c, x) || !tf_line_ok(c, y)) continue;
+        if (tf_is_target(fn, ii) || tf_is_target(fn, ii + 1)) continue;
+        if (y->nsucc <= 0) continue;
+        if ((fn->lo[ii + 1] & (1u << rd)) != 0) continue;
+        if (y->kind == 3) {
+            if (yo->n != 2) continue;
+            if (tf_rnum_tok(yo->v[0]) != rd) continue;
+            if (!tf_low_tok(yo->v[0]) || !tf_low_tok(xo->v[1])) continue;
+            if (y->sz != 2) continue;
+            o2 = *yo;
+            df_copy_n(o2.v[0], sizeof o2.v[0], xo->v[1]);
+            if (!tf_fmt(out, sizeof out, y->mn, &o2)) continue;
+        } else if (y->kind == 0 &&
+                   strcmp(y->mn, "PUSH") != 0 &&
+                   strcmp(y->mn, "POP") != 0) {
+            if ((y->R & (1u << rd)) == 0) continue;
+            if ((y->W & (1u << rd)) != 0) continue;
+            o2.n = yo->n;
+            for (j = 0; j < yo->n; j++) {
+                if (!s199_subst_buf(yo->v[j], xo->v[0], xo->v[1],
+                                    o2.v[j], sizeof o2.v[j])) break;
+            }
+            if (j != yo->n) continue;
+            if (s199_width(y->mn, &o2) != y->sz) continue;
+            if (!tf_fmt(out, sizeof out, y->mn, &o2)) continue;
+        } else continue;
+        tlf_set_line(c->cur, y->line, out);
+        c->edited[y->line] = 1;
+        tlf_set_line(c->cur, x->line, "");
+        c->edited[x->line] = 1;
+    }
+}
+
+/* ---------------- T1 logical-immediate chain merge ---------------- */
+
+static void tf_apply_t1(TlfCtx *c, TlfFn *fn) {
+    int n = fn->n, ii;
+    for (ii = 0; ii < n; ii++) {
+        TlfItem *x0 = &fn->it[ii];
+        unsigned im[6];
+        int mnk[6], len = 1, is_eor, k, j;
+        if (!tf_line_ok(c, x0)) continue;
+        if (x0->kind != 0 || x0->sz != 4 || x0->ops.n != 3) continue;
+        if (!tf_low_tok(x0->ops.v[0])) continue;
+        if (strcmp(x0->ops.v[0], x0->ops.v[1]) != 0) continue;
+        if (!tf_log_kind(x0->mn, &mnk[0])) continue;
+        if (!tf_hash_imm_u(x0->ops.v[2], &im[0])) continue;
+        is_eor = (mnk[0] == 3);
+        while (len < 6) {
+            TlfItem *y;
+            int mk;
+            unsigned v;
+            if (ii + len >= n) break;
+            y = &fn->it[ii + len];
+            if (!tf_line_ok(c, y)) break;
+            if (tf_is_target(fn, ii + len)) break;
+            if (y->kind != 0 || y->sz != 4 || y->ops.n != 3) break;
+            if (!tf_low_tok(y->ops.v[0])) break;
+            if (strcmp(y->ops.v[0], y->ops.v[1]) != 0) break;
+            if (strcmp(y->ops.v[0], x0->ops.v[0]) != 0) break;
+            if (!tf_log_kind(y->mn, &mk)) break;
+            if ((mk == 3) != is_eor) break;
+            if (!tf_hash_imm_u(y->ops.v[2], &v)) break;
+            mnk[len] = mk;
+            im[len] = v;
+            len++;
+        }
+        for (k = len; k >= 2; k--) {
+            char out[1024];
+            S199Ops o2;
+            const char *smn = 0;
+            unsigned imm = 0;
+            int ok = 0;
+            if (is_eor) {
+                unsigned X = 0;
+                for (j = 0; j < k; j++) X ^= im[j];
+                if (X != 0 && tf_imm_enc(X)) { ok = 1; smn = "EOR"; imm = X; }
+            } else {
+                unsigned A = 0xFFFFFFFFu, O = 0;
+                for (j = 0; j < k; j++) {
+                    unsigned A2, O2;
+                    if (mnk[j] == 0) { A2 = 0xFFFFFFFFu; O2 = im[j]; }
+                    else if (mnk[j] == 1) { A2 = im[j]; O2 = 0; }
+                    else { A2 = ~im[j]; O2 = 0; }
+                    O = (O & A2) | O2;
+                    A = A & A2;
+                }
+                if (O == 0) {
+                    if (A != 0xFFFFFFFFu) {
+                        if (tf_imm_enc(A)) { ok = 1; smn = "AND"; imm = A; }
+                        else if (tf_imm_enc(~A)) { ok = 1; smn = "BIC"; imm = ~A; }
+                    }
+                } else if ((A | O) == 0xFFFFFFFFu) {
+                    if (tf_imm_enc(O)) { ok = 1; smn = "ORR"; imm = O; }
+                }
+            }
+            if (!ok) continue;
+            o2.n = 3;
+            df_copy_n(o2.v[0], sizeof o2.v[0], x0->ops.v[0]);
+            df_copy_n(o2.v[1], sizeof o2.v[1], x0->ops.v[0]);
+            if (imm > 0x7FFFFFFFu)
+                snprintf(o2.v[2], sizeof o2.v[2], "#0x%08x", imm);
+            else
+                snprintf(o2.v[2], sizeof o2.v[2], "#%u", imm);
+            if (s199_width(smn, &o2) != x0->sz) continue;
+            if (!tf_fmt(out, sizeof out, smn, &o2)) continue;
+            tlf_set_line(c->cur, x0->line, out);
+            c->edited[x0->line] = 1;
+            for (j = 1; j < k; j++) {
+                c->edited[fn->it[ii + j].line] = 1;
+                tlf_set_line(c->cur, fn->it[ii + j].line, "");
+            }
+            ii += k - 1;
+            break;
+        }
+    }
+}
+
+/* ---------------- T4 leaf-function frame elimination ---------------- */
+
+static void tf_apply_t4(TlfCtx *c, TlfFn *fn) {
+    int n = fn->n, i, j, bend, has_pop;
+    const TlfItem *q;
+    unsigned pushm, saved, used, avail;
+    int map_from[4], map_to[4], nm = 0;
+    char *newl[512];
+    int nnew = 0;
+    if (!fn->parsed_ok || fn->has_it || n < 2) return;
+    if (n >= 512) return;
+    for (i = 0; i < n; i++)
+        if (!tf_line_ok(c, &fn->it[i])) return;
+    if (strcmp(fn->it[0].mn, "PUSH") != 0 || fn->it[0].kind != 0) return;
+    pushm = tf_item_regs(&fn->it[0]);
+    if ((pushm & ~(0x0F0u | (1u << 14))) != 0) return;
+    if ((pushm & (1u << 14)) == 0) return;
+    saved = pushm & 0x0F0u;
+    has_pop = 0;
+    q = &fn->it[n - 1];
+    if (strcmp(q->mn, "POP") == 0) {
+        unsigned popm;
+        if (q->kind != 5) return;
+        popm = tf_item_regs(q);
+        if (popm != (saved | (1u << 15))) return;
+        has_pop = 1;
+    } else {
+        int lab;
+        if (q->kind != 1) return;
+        if (!q->tgt[0]) return;
+        lab = s199_find_lab(fn->labs, fn->nlab, q->tgt);
+        if (lab < 0) return;
+    }
+    bend = has_pop ? n - 1 : n;
+    used = 0;
+    for (i = 1; i < bend; i++) {
+        const TlfItem *x = &fn->it[i];
+        if (x->kind == 4 || x->kind == 5) return;
+        if (strcmp(x->mn, "PUSH") == 0 || strcmp(x->mn, "POP") == 0) return;
+        if (strcmp(x->mn, "BL") == 0 || strcmp(x->mn, "BLX") == 0 ||
+            strcmp(x->mn, "BX") == 0) return;
+        used |= tf_item_regs(x);
+    }
+    if (used & ~(0xFFu | (1u << 13))) return;
+    if (used & ((1u << 14) | (1u << 15))) return;
+    avail = (~used) & 0x0Fu;
+    for (i = 4; i <= 7; i++) {
+        if ((saved & (1u << i)) == 0) continue;
+        if ((used & (1u << i)) == 0) continue;
+        if (avail == 0) return;
+        for (j = 0; j < 4; j++)
+            if (avail & (1u << j)) break;
+        map_from[nm] = i;
+        map_to[nm] = j;
+        nm++;
+        avail &= ~(1u << j);
+    }
+    /* precompute rewritten body lines (no partial application on failure) */
+    for (i = 1; i < bend; i++) {
+        const TlfItem *x = &fn->it[i];
+        char cur[1024], nxt[1024];
+        int ln = x->line;
+        if (ln < 0 || ln >= c->nlines) goto abort;
+        df_copy_n(cur, sizeof cur, c->cur[ln]);
+        for (j = 0; j < nm; j++) {
+            char from[8], to[8];
+            snprintf(from, sizeof from, "r%d", map_from[j]);
+            snprintf(to, sizeof to, "r%d", map_to[j]);
+            if (!s199_subst_buf(cur, from, to, nxt, sizeof nxt)) goto abort;
+            df_copy_n(cur, sizeof cur, nxt);
+        }
+        newl[nnew] = df_strdup(cur);
+        if (!newl[nnew]) goto abort;
+        nnew++;
+    }
+    for (i = 0; i < nnew; i++) {
+        int ln = fn->it[1 + i].line;
+        tlf_set_line(c->cur, ln, newl[i]);
+        c->edited[ln] = 1;
+        free(newl[i]);
+    }
+    tlf_set_line(c->cur, fn->it[0].line, "");
+    c->edited[fn->it[0].line] = 1;
+    if (has_pop) {
+        tlf_set_line(c->cur, q->line, "    BX lr");
+        c->edited[q->line] = 1;
+    }
+    return;
+abort:
+    for (i = 0; i < nnew; i++) free(newl[i]);
+}
+
+/* A branch to a label outside the function (for example a tail-merged
+ * shared tail created by -fopt-tailfold) makes the intra-function liveness
+ * unsound: the destination code can read callee-saved registers or the
+ * return value.  Skip such functions, and also skip any function whose
+ * own labels are branch targets of another function. */
+static int tf_fn_has_ext_branch(const TlfFn *fn) {
+    int i;
+    for (i = 0; i < fn->n; i++) {
+        const TlfItem *x = &fn->it[i];
+        if (x->kind == 1 || x->kind == 2 || x->kind == 3) {
+            if (!x->tgt[0]) return 1;
+            if (s199_find_lab(fn->labs, fn->nlab, x->tgt) < 0) return 1;
+        }
+    }
+    return 0;
+}
+
+static int tf_lab_cross_referred(const TlfFn *fns, int nfn, int fi) {
+    int k, i, t;
+    for (k = 0; k < nfn; k++) {
+        if (k == fi) continue;
+        for (i = 0; i < fns[k].n; i++) {
+            const TlfItem *x = &fns[k].it[i];
+            if (x->kind != 1 && x->kind != 2 && x->kind != 3) continue;
+            if (!x->tgt[0]) continue;
+            if (s199_find_lab(fns[k].labs, fns[k].nlab, x->tgt) >= 0)
+                continue;
+            t = s199_find_lab(fns[fi].labs, fns[fi].nlab, x->tgt);
+            if (t >= 0) return 1;
+        }
+    }
+    return 0;
+}
+
+static void tf_apply(TlfCtx *c) {
+    int fi;
+    for (fi = 0; fi < c->nfn; fi++) {
+        TlfFn *fn = &c->fns[fi];
+        if (!fn->parsed_ok || fn->has_it || fn->n <= 0) continue;
+        if (tf_fn_has_ext_branch(fn)) continue;
+        if (tf_lab_cross_referred(c->fns, c->nfn, fi)) continue;
+        tf_apply_t3(c, fn);
+        tf_apply_t2(c, fn);
+        tf_apply_t1(c, fn);
+        tf_apply_t4(c, fn);
+    }
+}
+
+static void ark_trimfold_text(AsmBuffer *b) {
+    DfLines L;
+    TlfCtx c;
+    int *rec = 0;
+    int nlines, i, olen = 0, pending = -1;
+    char *joined = 0;
+    memset(&L, 0, sizeof L);
+    memset(&c, 0, sizeof c);
+    if (!b || !b->buf || b->len <= 0) return;
+    if (!df_lines_split(b->buf, b->len, &L)) return;
+    nlines = L.n;
+    c.nlines = nlines;
+    c.L = &L;
+    c.cur = (char **)calloc((size_t)nlines, sizeof(char *));
+    c.edited = (unsigned char *)calloc((size_t)nlines, 1);
+    c.ln_fn = (int *)malloc((size_t)nlines * sizeof(int));
+    c.ln_ii = (int *)malloc((size_t)nlines * sizeof(int));
+    rec = (int *)calloc((size_t)nlines, sizeof(int));
+    if (!c.cur || !c.edited || !c.ln_fn || !c.ln_ii || !rec) goto cleanup;
+    for (i = 0; i < nlines; i++) {
+        c.cur[i] = df_strdup(L.v[i]);
+        if (!c.cur[i]) goto cleanup;
+        c.ln_fn[i] = -1;
+        c.ln_ii[i] = -1;
+    }
+    joined = df_lines_join(&L, &olen);
+    if (!joined) goto cleanup;
+    df_layout_text(joined, rec, nlines);
+    free(joined);
+    joined = 0;
+    for (i = 0; i < nlines; i++) {
+        if (strstr(L.v[i], ".cfi_startproc")) {
+            pending = i;
+        } else if (strstr(L.v[i], ".cfi_endproc")) {
+            if (pending >= 0) {
+                if (c.nfn >= c.fncap) {
+                    int nc = c.fncap ? c.fncap * 2 : 32;
+                    TlfFn *nf = (TlfFn *)realloc(c.fns,
+                                         (size_t)nc * sizeof(TlfFn));
+                    if (!nf) { pending = -1; break; }
+                    c.fns = nf;
+                    c.fncap = nc;
+                }
+                if (tlf_parse_fn(&L, rec, pending, i, &c.fns[c.nfn])) {
+                    TlfFn *fn = &c.fns[c.nfn];
+                    fn->parsed_ok = 1;
+                    if (!fn->has_it) {
+                        if (!tlf_analyze(fn)) fn->parsed_ok = 0;
+                    }
+                    if (fn->parsed_ok && !fn->has_it) {
+                        int j;
+                        for (j = 0; j < fn->n; j++) {
+                            int ln = fn->it[j].line;
+                            if (ln >= 0 && ln < nlines) {
+                                c.ln_fn[ln] = c.nfn;
+                                c.ln_ii[ln] = j;
+                            }
+                        }
+                    }
+                    c.nfn++;
+                }
+            }
+            pending = -1;
+        }
+    }
+    tf_apply(&c); /* T3 -> T2 -> T1 -> T4 */
+    {
+        DfLines out;
+        char *obuf;
+        memset(&out, 0, sizeof out);
+        for (i = 0; i < nlines; i++) {
+            char *cp = df_strdup(c.cur[i]);
+            if (!cp || !df_lines_push(&out, cp)) {
+                if (cp) free(cp);
+                break;
+            }
+        }
+        obuf = df_lines_join(&out, &olen);
+        if (obuf) {
+            if (olen != b->len || memcmp(obuf, b->buf, (size_t)olen) != 0) {
+                asmbuf_reserve(b, olen);
+                memcpy(b->buf, obuf, (size_t)olen);
+                b->len = olen;
+                b->buf[olen] = 0;
+            }
+            free(obuf);
+        }
+        df_lines_free(&out);
+    }
+cleanup:
+    if (joined) free(joined);
+    for (i = 0; i < c.nfn; i++) tlf_fn_free(&c.fns[i]);
+    free(c.fns);
+    free(c.pool);
+    if (c.cur) {
+        for (i = 0; i < nlines; i++) free(c.cur[i]);
+    }
+    free(c.cur);
+    free(c.edited);
+    free(c.ln_fn);
+    free(c.ln_ii);
+    if (c.inslab) {
+        for (i = 0; i < nlines; i++) free(c.inslab[i]);
+    }
+    free(c.inslab);
+    free(rec);
+    df_lines_free(&L);
+}
+
+#endif /* ARKCC_FEATURE_OPT_TRIMFOLD */
 
 #endif /* ARKCC_FEATURE_OPT_SLIMARM */
 #endif /* ARKCC_FEATURE_OPT_DEEPFOLD (S199 SLIMARM lives inside this guard) */

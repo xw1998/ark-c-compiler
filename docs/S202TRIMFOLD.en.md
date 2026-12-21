@@ -1,9 +1,10 @@
 # S202: Result forwarding, logical-immediate chain merge and leaf-function frame elimination (`-fopt-trimfold`)
 
-**Status**: criteria frozen before implementation (pre-registration); readings do
-not redefine them; §5/§6/§7 are backfilled after implementation; opt-in, off by
-default; S202 is the closing batch of the S192–S202 series. Section 7 gives the
-wrap-up framework for the series.
+**Status**: implemented and backfilled with measurements — the 95 TU drop from
+12,692 B to **12,644 B (net −48 B, −0.3782%)**, below the frozen 200 B bar
+(152 B short), recorded honestly per §2.1 without relaxing the criterion;
+opt-in, off by default; S202 is the closing batch of the S192–S202 series and
+§7 is the series wrap-up.
 
 ## 1. Goal
 
@@ -311,16 +312,188 @@ standalone text pass `ark_trimfold_text(AsmBuffer *b)`:
 
 ## 5. Measured results (backfilled after implementation; §2 criteria unchanged)
 
-Backfilled after implementation (OFF/ON totals, per-unit, shape, fixtures,
-differences from pre-registration).
+### 5.1 Totals (95 TU)
+
+| Arm | Instr | Code bytes | Text chars |
+|---|---:|---:|---:|
+| OFF (`-fopt-tailfold -fopt-lastfold`) | 5,175 | 12,692 | 228,272 |
+| ON (OFF + `-fopt-trimfold`) | 5,156 | 12,644 | 227,814 |
+| Change | −19 | **−48 B (−0.3782%)** | −458 |
+
+- 12,644 / 13,920 = **0.90833×** (RATIO 9083), 1,276 B below armcc.
+- **48 B < 200 B bar (152 B short)**; recorded honestly per §2.1 without
+  relaxing the criterion; opt-in, off by default.
+- No unit grows code bytes.
+
+### 5.2 Per-unit code bytes (OFF → ON)
+
+| Unit | OFF | ON | Change |
+|---|---:|---:|---:|
+| `stm32f4xx_hal_cortex.c` | 820 | 804 | −16 |
+| `stm32f4xx_hal_dma.c` | 1,900 | 1,896 | −4 |
+| `stm32f4xx_hal_flash.c` | 828 | 824 | −4 |
+| `stm32f4xx_hal_flash_ex.c` | 1,000 | 992 | −8 |
+| `stm32f4xx_hal_pwr.c` | 392 | 388 | −4 |
+| `stm32f4xx_hal_rcc_ex.c` | 928 | 920 | −8 |
+| `stm32f4xx_ll_utils.c` | 728 | 724 | −4 |
+| Other 88 units | — | — | 0 |
+
+`main.c` text shrinks 2,259 → 2,242 chars (T4 removes `PUSH`), but code bytes
+are unchanged (absorbed by 4-byte alignment), so it is not in the table. Eight
+units change text (including `main.c`); their char counts and sha256 are
+pinned and checked; the other 87 units are byte-identical in text and code.
+
+### 5.3 Hit shapes and sites
+
+Line-aligned shape classification (rules never add/remove lines) gives
+**T4 = 14, T1 = 4, T3 = 1, T2 = 0** across the corpus, with per-unit pins:
+`main.c` {t4:1}; `stm32f4xx_hal_cortex.c` {t4:7}; `stm32f4xx_hal_dma.c`
+{t3:1, t4:1}; `stm32f4xx_hal_flash.c` {t1:1}; `stm32f4xx_hal_flash_ex.c`
+{t1:2}; `stm32f4xx_hal_pwr.c` {t4:2}; `stm32f4xx_hal_rcc_ex.c`
+{t1:1, t4:1}; `stm32f4xx_ll_utils.c` {t4:2}.
+
+- **T4 (14 functions)**: matches the frozen §1.0 list — `main.c`
+  `Error_Handler`; 7 in cortex (`__NVIC_SetPriorityGrouping`/
+  `__NVIC_EnableIRQ`/`__NVIC_DisableIRQ`/`__NVIC_SystemReset`/
+  `HAL_MPU_Disable`/`HAL_MPU_Enable`/`HAL_CORTEX_ClearEvent`); dma
+  `DMA_CheckFifoParam`; pwr `HAL_PWR_EnterSLEEPMode`/
+  `HAL_PWR_EnterSTANDBYMode`; rcc_ex `HAL_RCCEx_GetPeriphCLKConfig`;
+  ll_utils `LL_mDelay`/`UTILS_GetPLLOutputFrequency`. `PUSH` removed, `POP`
+  becomes `BX lr`.
+- **T1 (4 chains)**: `stm32f4xx_hal_flash.c` `BIC #768; ORR #768` →
+  `ORR #768`; `stm32f4xx_hal_flash_ex.c` `ORR #2048; BIC #2048` →
+  `BIC #2048` and `ORR #4096; BIC #4096` → `BIC #4096`;
+  `stm32f4xx_hal_rcc_ex.c` `BIC #7936; BIC #8192` → `BIC #16128`. Each
+  chain removes one 4-byte instruction (−16 B total).
+- **T3 (1 site)**: `stm32f4xx_hal_dma.c` `HAL_DMA_PollForTransfer`
+  `LDR r0, [r9, #0]; MOV r10, r0` → `LDR r10, [r9, #0]` (−2 B).
+- **T2 (0 sites)**: matches §3.
+- Branch relaxation after deletions: −2 B extra each in cortex and rcc_ex.
+
+Correctness fix during development: an initial 12,632 B reading had T2 rewrite
+4 functions in `stm32f4xx_hal_flash_ex.c` (`MOV r5, r0; CBNZ r5` followed by a
+shared tail reading `r5`); adding the cross-function shared-tail guard
+(`tf_fn_has_ext_branch` / `tf_lab_cross_referred`) dropped T2 to 0 and put the
+total at 12,644 B. The same guard skips 1 T1 chain in `stm32f4xx_hal.c`
+`HAL_Init` (its `.Ltailfold_3` tail is referenced by another function's `B`).
+
+### 5.4 Fixtures (`tests/run_trimfold_tests.py`)
+
+| Fixture | Pipeline | Shape | Result |
+|---|---|---|---|
+| T1 positive | full | {t1:1} | code 96 → 92 B, value 771, same result |
+| T1 negative (merged mask 0xFF0000FF not encodable) | full | — | text byte-identical, value 4,278,190,335 |
+| T4 positive | full | {t4:1} | code 104 → 100 B, value 3 |
+| T4 non-leaf (`BL`) negative | full | — | text unchanged, value 18 |
+| T4 `PUSH` with r0–r3 negative | full | — | text unchanged, value 21 |
+| T4 no free low register negative | full | — | text unchanged, value 128 |
+| T3 positive | minimal | {t3:1} | text rewritten (code 142 → 142 B), value 15 |
+| T2 positive | minimal | {t2:1} | code 128 → 126 B, value 13 |
+| T3/T2 destination live negative | minimal | — | text unchanged, value 13 |
+
+All fixtures match across arms (512 B snapshot and `sp` identical). Three
+skips follow the S201 precedent: T2 flags-live/partial-word and T3
+branch-target negatives are not reachable from natural C; the T2/T3 exact
+cross-function shared-tail fixture is verified by the corpus pin (T2 = 0, T3
+site is not a target).
+
+### 5.5 Differences from pre-registration
+
+§3 expected 12,642 B / −50 B / 5,155 instr / RATIO 9082; measured **12,644 B
+/ −48 B / 5,156 instr / RATIO 9083**, +2 B, from:
+
+1. 1 T1 chain in `stm32f4xx_hal.c` (−4 B) skipped by the shared-tail guard
+   (+4 B);
+2. `main.c` T4 removes `PUSH` in text but alignment absorbs the code bytes
+   (expected −2 B, measured 0, +2 B);
+3. branch relaxation gives −2 B extra each in cortex and rcc_ex (−4 B).
+
+Net +4 + 2 − 4 = +2 B. Also, the §3 per-unit note lists cortex as −10
+(5 functions), inconsistent with the frozen §1.0 list of 7 functions; the
+frozen total (T4 28 B + T1 20 B + T3 2 B = 50 B) counts 14 functions and is
+correct, and the measured cortex is −16 B (7 frames −14 B + branch relaxation
+−2 B). All other units match §3.
 
 ## 6. Gate and regression (backfilled after implementation)
 
-Backfilled after implementation (build warning count, new tests, full
-`make test`, OFF IS OFF re-check).
+- **Build**: full `make` has 0 errors; compiler warnings are **104**, the
+  same as S201 (0 new).
+- **New test**: `tests/run_trimfold_tests.py` is wired into the `Makefile`
+  `test` list (`test-trimfold` at the end of the list), passing both
+  standalone and in the full run: 95-unit OFF IS OFF (`-fno-opt-trimfold`
+  byte-identical in text and `-c`); OFF arm equals the S201 ON pin (5,175 /
+  12,692 / 228,272); ON pin 5,156 / 12,644 / 227,814; honest −48 B and
+  152 B short of the 200 B bar; 0.9083× armcc; per-unit code pins for 7
+  units and text sha256 for 8 units; the other 87 units byte-identical;
+  function sets, label sets and raw label lines unchanged; instruction count
+  does not grow; shape pins (T1=4, T2=0, T3=1, T4=14); fixture shapes and
+  run results match; cropped build rejects `-fopt-trimfold` with `C3900U`,
+  accepts `-fno-opt-trimfold`, and matches the full build byte for byte when
+  off. Three skips and reasons are in §5.4.
+- **Full `make test`**: completed in one run, `FULLTEST_RC=0`, all 135 test
+  targets (including the new `test-trimfold` and S201 `test-lastfold`)
+  passed, no failures.
 
 ## 7. S192–S202 series wrap-up (backfilled after implementation)
 
-Backfilled after implementation; framework: series positioning, per-batch table
-(S191–S202), cumulative, bar discipline, closing judgement (text layer
-exhausted + S202 structure/data-flow increment), delivery shape.
+### 7.1 Series positioning
+
+S192–S202 is the second leg of the 95-TU code-byte compression series
+(S190–S191 brought the baseline down to 14,900 B). This leg goes from
+14,900 B to 12,644 B; S201 converged at the end of the per-instruction short
+form channel, and S202, as the closing batch, first moved to the
+structure/data-flow layer and settles the series.
+
+### 7.2 Per-batch readings (ON arm, 95 TU; armcc `-O2` baseline 13,920 B)
+
+| Batch | Flag | Instr | Code bytes | vs previous |
+|---|---|---:|---:|---:|
+| S191 | `-fopt-bytefold` | 5,878 | 14,900 | — (series start) |
+| S192 | `-fopt-slimfold` | 5,861 | 14,732 | −168 B |
+| S193 | `-fopt-deepfold` | 5,856 | 14,512 | −220 B |
+| S194 | `-fopt-dupfold` | 5,762 | 14,268 | −244 B |
+| S195 | `-fopt-thinfold` | 5,613 | 13,912 | −356 B |
+| S196 | `-fopt-microfold` | 5,533 | 13,708 | −204 B |
+| S197 | `-fopt-guardfold` | 5,335 | 13,324 | −384 B |
+| S198 | `-fopt-guardarm` | 5,242 | 13,136 | −188 B (below 200 B bar, opt-in) |
+| S199 | `-fopt-slimarm` | 5,237 | 12,916 | −220 B |
+| S200 | `-fopt-tailfold` | 5,175 | 12,700 | −216 B |
+| S201 | `-fopt-lastfold` | 5,175 | 12,692 | −8 B (below bar, opt-in) |
+| S202 | `-fopt-trimfold` | 5,156 | 12,644 | −48 B (below bar, opt-in) |
+
+### 7.3 Cumulative
+
+S191 (14,900 B / 5,878 instr / 241,325 text chars) → S202 (12,644 B /
+5,156 instr / 227,814 text chars): net **−2,256 B (−15.14%)**, **−722
+instructions (−12.28%)**, text chars −13,511. Relative to armcc 13,920 B it
+is **1,276 B lower (0.90833×)**.
+
+### 7.4 Bar discipline
+
+The frozen 200 B bar was never relaxed; S198 (188 B), S201 (8 B) and S202
+(48 B) missed it and are recorded honestly with actual readings, delivered
+opt-in and off by default, without padding or changing the metric.
+
+### 7.5 Channel status and closing judgement
+
+- The per-instruction text-layer channel of S192–S201 is exhausted (S201
+  found only 8 B).
+- S202 first moved to the structure/data-flow layer (result forwarding,
+  logical-immediate chain merge, leaf-function frame elimination) and found
+  only 48 B of legal sites on the 95 TU: T2 has no sites in the full
+  pipeline, T3 has 1, T4 has 14 leaf frames, T1 has 4 chains (the 5th is
+  skipped by the shared-tail guard). Structural redundancy beyond
+  per-instruction short forms is very thin on this corpus.
+- Conclusion: the series is in a deliverable state; all 11 batches S192–S202
+  are off by default, independently trimmable, reproducible, and add no new
+  compiler warnings. Further progress does not lie in this corpus's
+  structure layer; new 200-B channels need another corpus or metric.
+
+### 7.6 Delivery shape
+
+Each batch has five fixed parts: pre-registered criteria (Chinese and English
+docs, frozen and committed/pushed separately) → implementation (opt-in, off by
+default, trimmable, trimmed build rejects by name with `C3900U`) → tests
+(standalone script in `make test`, with OFF IS OFF / full pins / negatives /
+trimmed build) → gate (0 new build warnings, full `make test`) → measured
+backfill (criteria unchanged).

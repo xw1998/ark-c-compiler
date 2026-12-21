@@ -125,6 +125,7 @@ void config_init(void) {
     g_config.enable_opt_slimarm = 0;
     g_config.enable_opt_tailfold = 0;
     g_config.enable_opt_lastfold = 0;
+    g_config.enable_opt_trimfold = 0;
     g_config.enable_opt_spill    = 0;
     g_config.enable_opt_ldhoist  = 0;
     g_config.enable_opt_stackframe = 0;
@@ -665,6 +666,8 @@ void config_apply_args(int argc, char **argv) {
                 g_config.enable_opt_tailfold            = enable;
             else if (ark_streq(name, "opt-lastfold") || ark_streq(name, "lastfold"))
                 g_config.enable_opt_lastfold            = enable;
+            else if (ark_streq(name, "opt-trimfold") || ark_streq(name, "trimfold"))
+                g_config.enable_opt_trimfold            = enable;
             else if (ark_streq(name, "opt-spill") || ark_streq(name, "spill"))
                 g_config.enable_opt_spill               = enable;
             else if (ark_streq(name, "opt-ldhoist") || ark_streq(name, "ldhoist"))
@@ -851,6 +854,7 @@ void config_print(void) {
     ark_log("  opt_slimarm=%d\n", g_config.enable_opt_slimarm);
     ark_log("  opt_tailfold=%d\n", g_config.enable_opt_tailfold);
     ark_log("  opt_lastfold=%d\n", g_config.enable_opt_lastfold);
+    ark_log("  opt_trimfold=%d\n", g_config.enable_opt_trimfold);
     ark_log("  dce_cfg=%d reloc_data=%d reg_top=%d rt_lazy=%d asm_extra=%d\n",
             g_config.enable_dce_cfg, g_config.enable_reloc_data,
             g_config.enable_reg_top, g_config.enable_rt_lazy,
