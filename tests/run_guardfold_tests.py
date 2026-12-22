@@ -70,9 +70,9 @@ NOFLAG = '-fno-opt-guardfold'
 BASE_ARGS = MF.BASE_ARGS + ['-fopt-microfold']
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5533, 13708, 235017)
+OFF_PIN = (5534, 13708, 235032)
 # With -fopt-guardfold.
-ON_PIN = (5335, 13324, 231033)
+ON_PIN = (5336, 13324, 231048)
 # Frozen admission bar; S197 clears it by 384 B.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]

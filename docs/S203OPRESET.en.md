@@ -188,4 +188,51 @@ unchanged.
 
 ## 5. Measurements (backfilled after implementation, criteria unchanged)
 
-To be backfilled after replaying the implementation and the full gate.
+## 5. Measurements (backfilled after implementation, criteria unchanged)
+
+- **Preset matrix (§2.1)**: `-v` matches the §1.1 table bit for bit: `-O0`
+  all 0; `-O1` first five 1, the rest 0; `-O2`/`-O3` all 1;
+  `-O2 -fno-opt-fold` all 0; `-O1 -fopt-fold` all 1; `-O2 -fopt-fold` all 1;
+  the manual-mode probe `-O2 -fopt-thinfold` yields only `opt_thinfold=1`.
+- **Cropped build (§2.2)**: the `arkcc` built with
+  `-DARKCC_FEATURE_OPT_TRIMFOLD=0` accepts `-O2` with `trimfold=0` and the
+  other ten 1; an explicit `-fopt-trimfold` is still refused by name with
+  `C3900U`; `-O2 -fopt-fold` succeeds with `trimfold=0`; with no flag the
+  `-S` and `-c` outputs are byte-identical to the full build.
+- **95 TU plain preset readings (§2.3, exact match to the frozen pins)**:
+
+  | arm | insns | code bytes | text chars |
+  |---|---:|---:|---:|
+  | `-O0` | 67,368 | 148,076 | 1,204,815 |
+  | `-O1` | 26,123 | 61,532 | 618,984 |
+  | `-O2` | 25,940 | 61,404 | 613,782 |
+  | `-O3` | 25,940 | 61,404 | 613,782 |
+  | `-O2 -fno-opt-fold` | 47,386 | 106,620 | 902,215 |
+  | `-O1 -fopt-fold` | 25,845 | 61,260 | 613,821 |
+
+  All 95 units compile with both `-S` and `-c` in all six arms
+  (`run_opreset_tests.py`).
+- **Equivalence (§2.4)**: on all 95 units `-O2` and `-O2` plus the 11
+  explicit `-fopt-*` flags produce sha256-identical `-S` output (diff = 0).
+- **Key units (§2.5)**: `stm32f4xx_hal_dma.c`, `_dma_ex.c`, `_rcc.c`,
+  `_rcc_ex.c`, `stm32f4xx_ll_utils.c` all build with `-c` at `-O1` and
+  `-O2` (rc=0).
+- **Runtime (§2.6)**: `-O2 --vector-table` images: `FRAMED` returns 16 and
+  `BIG_STRUCT` returns 5.
+- **Existing gates (§2.7)**: all 11 fold gates (slimfold→trimfold) pass with
+  the §1.5 pin updates; the new `run_opreset_tests.py` passes; the full
+  `make test` passes in one run (RC=0).
+  - Implementation note (criteria unchanged): the full gate also exposed 14
+    existing `-O2` tests (`addr`, `strength`, `cbz`, `branch`, `vstack`,
+    `userasm`, `boolmat`, `addrkeep`, `gvn`, `gbase`, `ubfx`, `arghint`,
+    `framelea`, `widepool`) whose off/on arms rely on `-O2` not carrying the
+    folds. They are the same class as the six tests of §1.4 and receive only
+    `-fno-opt-fold` in their compile calls to restore the fold-free baseline;
+    no assertion or pin was changed.
+- **Build (§2.8)**: host `gcc -Wall -O2` builds with 104 warnings, equal to
+  the baseline, 0 new warnings.
+- **No relaxation (§2.9)**: the four §1.3 fixes are conservative guards or
+  rollbacks placed where the problem arises; the assembler layout engine and
+  every pass's rules are untouched. Apart from the pre-registered §1.5 fold
+  test pin updates, no code-byte pin was updated and no assertion was
+  deleted.

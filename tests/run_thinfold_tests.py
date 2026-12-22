@@ -15,7 +15,7 @@ What this gate pins (the frozen S195 admission numbers, docs/S195THINFOLD.md):
      `-fno-opt-thinfold`; the off totals are the pinned S194 figures
      5,762 instructions / 14,268 code bytes / 239,803 text bytes.
   2. WHAT IT IS WORTH.  With -fopt-thinfold the corpus moves to
-     5,613 instructions / 13,912 code bytes / 236,712 text bytes
+     5,614 instructions / 13,912 code bytes / 236,727 text bytes (13 text-changing units)
      (-356 B, -2.495%); no unit grows; 13 units change code bytes and every
      unit keeps its function set.  -356 B is ABOVE the frozen 200 B admission
      bar (156 B margin).  13,912 B is 0.9994x armcc's 13,920 B (8 B below;
@@ -70,7 +70,7 @@ BASE_ARGS = SF.BASE_ARGS + ['-fopt-slimfold', '-fopt-deepfold',
 # Baseline arm pins: (insns, code, text).
 OFF_PIN = (5762, 14268, 239803)
 # With -fopt-thinfold.
-ON_PIN = (5613, 13912, 236712)
+ON_PIN = (5614, 13912, 236727)
 # Frozen admission bar; S195 clears it by 156 B.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
@@ -94,9 +94,6 @@ CHANGED = {
 }
 # Units whose -S text changes: (off chars, on chars, off sha256, on sha256).
 TEXT_CHANGED = {
-    'gpio.c':                         (1054, 1039,
-        'a7284415e3e0d167bd06b46be35bd040743e6d5c6c5f54f590b0c41831253665',
-        '5c3b2e6463efef6fd58ab7ae4fb95ab42c05bc1398ad4d0fcee1fe806887bfd5'),
     'stm32f4xx_hal.c':                (9894, 9810,
         'cb58b16d90c72ac590b88fea561c4dbd39d465e9a4f4e1615d4af381a64cd812',
         '96b24035f55df29eedee159e64e77c98704c018d464dfba1e9d26bcdb87557c8'),
@@ -142,7 +139,6 @@ TEXT_CHANGED = {
 #   thread, itmovs, pushpop, sadd, memrewrite, destrewrite, cmpcbz, bittest
 #   del:<MN>  removed instruction lines of that mnemonic
 SHAPE_PINS = {
-    'gpio.c': {'memrewrite': 4, 'del:MOV': 1},
     'stm32f4xx_hal.c': {'thread': 1, 'destrewrite': 4, 'del:MOV': 4,
                         'del:B': 1},
     'stm32f4xx_hal_cortex.c': {'destrewrite': 2, 'del:MOVW': 1,
@@ -174,12 +170,14 @@ SHAPE_PINS = {
     'system_stm32f4xx.c': {'del:UBFX': 1, 'del:MOV': 1},
 }
 SHAPE_TOTAL = {
-    'memrewrite': 25, 'thread': 75, 'destrewrite': 16, 'sadd': 8,
-    'cmpcbz': 6, 'bittest': 6, 'itmovs': 2, 'pushpop': 1,
-    'del:MOV': 40, 'del:B': 39, 'del:ADD': 12, 'del:POP': 11,
-    'del:PUSH': 10, 'del:CMP': 9, 'del:LSL': 7, 'del:AND': 6, 'del:ORR': 4,
-    'del:BEQ': 3, 'del:BNE': 3, 'del:MOVW': 2, 'del:MOVT': 1, 'del:BIC': 1,
-    'del:UBFX': 1,
+    'memrewrite': 21,     'thread': 75,     'destrewrite': 16,
+    'sadd': 8,     'cmpcbz': 6,     'bittest': 6,
+    'itmovs': 2,     'pushpop': 1,     'del:MOV': 39,
+    'del:B': 39,     'del:ADD': 12,     'del:POP': 11,
+    'del:PUSH': 10,     'del:CMP': 9,     'del:LSL': 7,
+    'del:AND': 6,     'del:ORR': 4,     'del:BEQ': 3,
+    'del:BNE': 3,     'del:MOVW': 2,     'del:MOVT': 1,
+    'del:BIC': 1,     'del:UBFX': 1,
 }
 
 CF_RE = re.compile(r'\.Lcf_\d+_(\d+)')
@@ -568,7 +566,7 @@ def main():
         check(not grew, 'no unit grows', ', '.join(grew) if grew else 'none')
         tch = sorted(k for k in off if off[k] != on[k])
         check(tch == sorted(TEXT_CHANGED),
-              'exactly the pinned 14 units change text',
+              'exactly the pinned 13 units change text',
               '%d units' % len(tch))
         tbad = []
         for k, pin in TEXT_CHANGED.items():
@@ -579,7 +577,7 @@ def main():
             if got != pin:
                 tbad.append(k)
         check(not tbad, 'each changed unit text matches its pinned bytes '
-              'and sha256', ', '.join(tbad[:3]) if tbad else '14 units')
+              'and sha256', ', '.join(tbad[:3]) if tbad else '13 units')
         other = [k for k in off if k not in TEXT_CHANGED]
         check(all(off[k] == on[k] and offb[k] == onb[k] for k in other),
               'the other 81 units are byte-identical in text and code',
@@ -621,8 +619,8 @@ def main():
                 continue
             pairs[base] = (t0, t1)
         check(len(pairs) == len(TEXT_CHANGED) and not build_bad,
-              'the 14 changed units build in both arms with matching -c bytes',
-              '; '.join(build_bad[:3]) if build_bad else '14 units')
+              'the 13 changed units build in both arms with matching -c bytes',
+              '; '.join(build_bad[:3]) if build_bad else '13 units')
         shape_bad = []
         tot = Counter()
         for base in sorted(pairs):

@@ -157,4 +157,44 @@ tailfold/lastfold/trimfold）的 95 TU ON/OFF 总 pin 指令数 +1、文本字�
 
 ## 5. 实测结果（实现后回填，不改 §2 判据）
 
-待实现重放与全量门禁后回填。
+## 5. 实测结果（实现后回填，不改 §2 判据）
+
+- **预设矩阵（§2.1）**：`-v` 输出与 §1.1 表逐位一致：`-O0` 全 0；`-O1`
+  前 5 项 1 其余 0；`-O2`/`-O3` 全 1；`-O2 -fno-opt-fold` 全 0；`-O1 -fopt-fold`
+  全 1；`-O2 -fopt-fold` 全 1；手工模式探针 `-O2 -fopt-thinfold` 仅
+  `opt_thinfold=1`。
+- **裁剪构建（§2.2）**：`-DARKCC_FEATURE_OPT_TRIMFOLD=0` 构建的 `arkcc`：
+  `-O2` 成功且 `trimfold=0`、其余 10 项为 1；显式 `-fopt-trimfold` 仍报
+  `C3900U` 按名拒绝；`-O2 -fopt-fold` 成功且 `trimfold=0`；不带旗标时 `-S`
+  与 `-c` 产物与全量构建逐字节一致。
+- **95 TU plain 预设读数（§2.3，与冻结 pin 逐项相等）**：
+
+  | 臂 | 指令 | 代码字节 | 文本字符 |
+  |---|---:|---:|---:|
+  | `-O0` | 67,368 | 148,076 | 1,204,815 |
+  | `-O1` | 26,123 | 61,532 | 618,984 |
+  | `-O2` | 25,940 | 61,404 | 613,782 |
+  | `-O3` | 25,940 | 61,404 | 613,782 |
+  | `-O2 -fno-opt-fold` | 47,386 | 106,620 | 902,215 |
+  | `-O1 -fopt-fold` | 25,845 | 61,260 | 613,821 |
+
+  六臂中全部 95 单元 `-S` 与 `-c` 均成功（`run_opreset_tests.py` 实测）。
+- **等价性（§2.4）**：95 个 TU 上 `-O2` 与 `-O2` + 11 个显式 `-fopt-*` 的
+  `-S` sha256 逐单元相同（diff = 0）。
+- **关键 TU（§2.5）**：`stm32f4xx_hal_dma.c`、`_dma_ex.c`、`_rcc.c`、
+  `_rcc_ex.c`、`stm32f4xx_ll_utils.c` 在 `-O1`、`-O2` 下 `-c` 全部 rc=0。
+- **运行时语义（§2.6）**：`-O2 --vector-table` 镜像：`FRAMED` 返回 16，
+  `BIG_STRUCT` 返回 5。
+- **既有门禁（§2.7）**：11 个 fold 门禁（slimfold→trimfold）按 §1.5 更新
+  pin 后全过；新增 `run_opreset_tests.py` 全过；全量 `make test` 一次全过
+  （RC=0）。
+  - 实现期补充说明（不改判据）：全量门禁还暴露出 14 个既有 `-O2` 测试
+    （`addr`、`strength`、`cbz`、`branch`、`vstack`、`userasm`、`boolmat`、
+    `addrkeep`、`gvn`、`gbase`、`ubfx`、`arghint`、`framelea`、`widepool`）
+    的 off/on 臂依赖「`-O2` 不带 fold」。它们与 §1.4 的 6 个测试同类，只
+    在编译调用中加 `-fno-opt-fold` 恢复无 fold 基线，未改任何断言或 pin。
+- **构建（§2.8）**：宿主 `gcc -Wall -O2` 构建警告总数 104，与基线持平，0
+  个新增警告。
+- **不放松（§2.9）**：§1.3 的四处修复均是在产生问题处加保守守卫/回退，
+  未改汇编器布局引擎与任何 pass 的规则判定；除 §1.5 预注册的 fold 测试
+  pin 更新外，未更新任何代码字节 pin，未删除任何测试断言。

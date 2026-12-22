@@ -121,7 +121,7 @@ def build(arkcc, work, flags, tag, image=False):
     src = os.path.join(work, 'ua.c')
     out = os.path.join(work, 'ua_%s.%s' % (tag, 'bin' if image else 's'))
     head = IMG_ARM if image else ASM_ARM
-    rc, log = run([arkcc] + head + ['-O2', '-I', INC, src, '-o', out]
+    rc, log = run([arkcc] + head + ['-O2', '-fno-opt-fold', '-I', INC, src, '-o', out]
                   + list(flags), work)
     if rc != 0:
         return None, log.strip().splitlines()[:1] or ['build failed']

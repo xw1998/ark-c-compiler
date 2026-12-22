@@ -87,9 +87,9 @@ NOFLAG = '-fno-opt-trimfold'
 BASE_ARGS = TA.BASE_ARGS + [TA.FLAG, LF.FLAG]
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5175, 12692, 228272)
+OFF_PIN = (5176, 12692, 228287)
 # With -fopt-trimfold.
-ON_PIN = (5156, 12644, 227814)
+ON_PIN = (5157, 12644, 227829)
 # Frozen admission bar; S202 saves 48 B, 152 B short (reported, not relaxed).
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]

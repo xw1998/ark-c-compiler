@@ -48976,6 +48976,12 @@ static int tf_rule_copyfold(char **sub, int n, const int *frec,
                                 redefined = 1;
                                 break;
                             }
+                            /* The rewritten load stores into rB itself
+                             * (e.g. MOV r3,r0; LDR r0,[r3,#0] -> LDR
+                             * r0,[r0,#0]): rB no longer holds the base
+                             * for the remaining rewrites. */
+                            if (tf_is_ldrop(q->mn) &&
+                                strcmp(pm.dst, rB) == 0) break;
                             continue;
                         }
                         if ((q->u & bT) || (q->d & bT)) break;
@@ -48988,6 +48994,11 @@ static int tf_rule_copyfold(char **sub, int n, const int *frec,
                 }
                 if (q->u & bT) break;
                 if (q->d & bB) break;
+                /* PUSH/POP move sp implicitly: [sp, #off] rewritten from
+                 * [rT, #off] is only valid while sp itself is unchanged. */
+                if (strcmp(rB, "sp") == 0 &&
+                    (strcmp(q->mn, "PUSH") == 0 ||
+                     strcmp(q->mn, "POP") == 0)) break;
                 if (strcmp(q->mn, "BL") == 0 ||
                     strcmp(q->mn, "BLX") == 0) {
                     unsigned cl = 0xFu | ((unsigned)1u << 12) |
@@ -48999,8 +49010,10 @@ static int tf_rule_copyfold(char **sub, int n, const int *frec,
             }
             if (!ok) { tf_el_free(&tmp); continue; }
             if (!redefined) {
-                TfItem *last = &an->items.v[blk->v[bn - 1]];
-                if (last->pout & bT) { tf_el_free(&tmp); continue; }
+                TfItem *at = (j < bn) ? &an->items.v[blk->v[j]]
+                                      : &an->items.v[blk->v[bn - 1]];
+                unsigned live = (j < bn) ? at->pin : at->pout;
+                if (live & bT) { tf_el_free(&tmp); continue; }
             }
             if (growth > 2) { tf_el_free(&tmp); continue; }
             tf_el_add(el, a->line, 0);
@@ -49069,6 +49082,12 @@ static int tf_rule_addfold(char **sub, int n, const int *frec,
                                 redefined = 1;
                                 break;
                             }
+                            /* The rewritten load stores into rB itself
+                             * (e.g. MOV r3,r0; LDR r0,[r3,#0] -> LDR
+                             * r0,[r0,#0]): rB no longer holds the base
+                             * for the remaining rewrites. */
+                            if (tf_is_ldrop(q->mn) &&
+                                strcmp(pm.dst, rB) == 0) break;
                             continue;
                         }
                         if ((q->u & bT) || (q->d & bT)) break;
@@ -49081,6 +49100,11 @@ static int tf_rule_addfold(char **sub, int n, const int *frec,
                 }
                 if (q->u & bT) break;
                 if (q->d & bB) break;
+                /* PUSH/POP move sp implicitly: [sp, #off] rewritten from
+                 * [rT, #off] is only valid while sp itself is unchanged. */
+                if (strcmp(rB, "sp") == 0 &&
+                    (strcmp(q->mn, "PUSH") == 0 ||
+                     strcmp(q->mn, "POP") == 0)) break;
                 if (strcmp(q->mn, "BL") == 0 ||
                     strcmp(q->mn, "BLX") == 0) {
                     unsigned cl = 0xFu | ((unsigned)1u << 12) |
@@ -49092,8 +49116,10 @@ static int tf_rule_addfold(char **sub, int n, const int *frec,
             }
             if (!ok) { tf_el_free(&tmp); continue; }
             if (!redefined) {
-                TfItem *last = &an->items.v[blk->v[bn - 1]];
-                if (last->pout & bT) { tf_el_free(&tmp); continue; }
+                TfItem *at = (j < bn) ? &an->items.v[blk->v[j]]
+                                      : &an->items.v[blk->v[bn - 1]];
+                unsigned live = (j < bn) ? at->pin : at->pout;
+                if (live & bT) { tf_el_free(&tmp); continue; }
             }
             if (growth > 2) { tf_el_free(&tmp); continue; }
             tf_el_add(el, a->line, 0);
@@ -50497,8 +50523,50 @@ static int mf_phase_bnext(DfLines *L, unsigned char *dead,
             l2 = strlen(t2);
             if (l2 > 0 && t2[0] != '.' && t2[l2 - 1] != ':' &&
                 !(prot && prot[j])) {
-                tf_el_add(&el, i, 0);
-                changed++;
+                /* S203: if the previous real instruction is a CBZ/CBNZ whose
+                 * target label sits between it and the next real instruction
+                 * after this B, deleting the B makes the target the very next
+                 * instruction -- an offset of -2 that T1 cannot encode. */
+                int pr = -1, k2, skip = 0;
+                char pt[1024], clab[160], lt2[1024];
+                size_t cl = 0, ql;
+                for (k2 = i - 1; k2 >= 0; k2--) {
+                    if (dead[k2]) continue;
+                    tf_trim(L->v[k2], pt, sizeof pt);
+                    ql = strlen(pt);
+                    if (ql == 0) continue;
+                    if (pt[ql - 1] == ':') continue;
+                    if (pt[0] == '.') continue;
+                    pr = k2;
+                    break;
+                }
+                if (pr >= 0 &&
+                    (strncmp(pt, "CBZ", 3) == 0 || strncmp(pt, "CBNZ", 4) == 0) &&
+                    df_is_ws(pt[strncmp(pt, "CBZ", 3) == 0 ? 3 : 4])) {
+                    size_t e2 = strlen(pt);
+                    while (e2 > 0 && df_is_ws(pt[e2 - 1])) pt[--e2] = 0;
+                    k2 = (int)e2;
+                    while (k2 > 0 && !df_is_ws(pt[k2 - 1]) && pt[k2 - 1] != ',')
+                        k2--;
+                    if (k2 < (int)e2 && mf_is_labtok2(pt + k2)) {
+                        cl = e2 - (size_t)k2;
+                        if (cl < sizeof clab) {
+                            memcpy(clab, pt + k2, cl + 1);
+                            for (k2 = pr + 1; k2 < j && !skip; k2++) {
+                                if (dead[k2]) continue;
+                                tf_trim(L->v[k2], lt2, sizeof lt2);
+                                ql = strlen(lt2);
+                                if (ql == cl + 1 && lt2[ql - 1] == ':' &&
+                                    strncmp(lt2, clab, cl) == 0)
+                                    skip = 1;
+                            }
+                        }
+                    }
+                }
+                if (!skip) {
+                    tf_el_add(&el, i, 0);
+                    changed++;
+                }
             }
         }
     }
@@ -54200,6 +54268,64 @@ static int s199_r5_push_word(S199Lit **plits, int *pnlit, int *plitcap,
     return 1;
 }
 
+/* S203: every LDR to a shared .Llit_s199_* word must stay within the
+ * 32-bit literal reach (0..4092 bytes, four-aligned, from the aligned PC). */
+static int s199_ldr_reach_ok(DfLines *out, int nlit) {
+    int jlen = 0, i, addr = 0;
+    char *joined;
+    int *rec = 0, *pos = 0;
+    int ok = 1;
+    if (nlit <= 0 || out->n <= 0) return 1;
+    joined = df_lines_join(out, &jlen);
+    rec = (int *)calloc((size_t)out->n, sizeof(int));
+    pos = (int *)calloc((size_t)out->n + 1, sizeof(int));
+    if (!joined || !rec || !pos) {
+        free(joined); free(rec); free(pos);
+        return 0;
+    }
+    df_layout_text(joined, rec, out->n);
+    for (i = 0; i < out->n; i++) {
+        char t[1024];
+        size_t sl;
+        pos[i] = addr;
+        tf_trim(out->v[i], t, sizeof t);
+        sl = strlen(t);
+        if (sl == 0) continue;
+        if (t[sl - 1] == ':') continue;
+        if (t[0] == '.') {
+            if (strcmp(t, ".align 4") == 0) {
+                if (addr % 4) addr += 4 - (addr % 4);
+            } else if (strncmp(t, ".word", 5) == 0) {
+                addr += 4;
+            }
+            continue;
+        }
+        addr += (rec[i] > 0) ? rec[i] : 4;
+    }
+    pos[out->n] = addr;
+    for (i = 0; i < out->n && ok; i++) {
+        char t[1024], *comma, *tok;
+        size_t sl;
+        int k = -1, off;
+        tf_trim(out->v[i], t, sizeof t);
+        sl = strlen(t);
+        if (sl < 12 || strncmp(t, "LDR ", 4) != 0) continue;
+        comma = strchr(t, ',');
+        if (!comma) continue;
+        tok = comma + 1;
+        while (*tok && df_is_ws(*tok)) tok++;
+        if (strncmp(tok, ".Llit_s199_", 11) != 0) continue;
+        k = atoi(tok + 11);
+        if (k < 0 || k >= nlit) continue;
+        off = (addr + 4 * k) - ((pos[i] + 4) & ~3);
+        if (off < 0 || off > 4092) ok = 0;
+    }
+    free(joined);
+    free(rec);
+    free(pos);
+    return ok;
+}
+
 static void ark_slimarm_text(AsmBuffer *b) {
     DfLines L;
     DfLines out;
@@ -54211,6 +54337,7 @@ static void ark_slimarm_text(AsmBuffer *b) {
     int ninst = 0, instcap = 0;
     S199Lit *lits = 0;
     int nlit = 0, litcap = 0;
+    int *r5i1 = 0, *r5i2 = 0, nr5 = 0, r5cap = 0;
     int *fstart = 0, *fend = 0;
     int nfunc = 0, fcap = 0;
     int nlines, i, k, idx;
@@ -54362,53 +54489,95 @@ static void ark_slimarm_text(AsmBuffer *b) {
                 has_repl[i1] = 1;
                 del[i2] = 1;
                 has_repl[i2] = 1;
+                if (nr5 >= r5cap) {
+                    int nc = r5cap ? r5cap * 2 : 16;
+                    int *n1 = (int *)realloc(r5i1, (size_t)nc * sizeof(int));
+                    int *n2;
+                    if (!n1) break;
+                    r5i1 = n1;
+                    n2 = (int *)realloc(r5i2, (size_t)nc * sizeof(int));
+                    if (!n2) break;
+                    r5i2 = n2;
+                    r5cap = nc;
+                }
+                r5i1[nr5] = i1;
+                r5i2[nr5] = i2;
+                nr5++;
             }
         }
     }
-    memset(&out, 0, sizeof out);
-    for (idx = 0; idx < nlines; idx++) {
-        char *cp;
-        for (i = 0; i < nins; i++) {
-            if (ins[i].line != idx) continue;
-            cp = df_strdup(ins[i].text);
-            if (!cp || !df_lines_push(&out, cp)) {
-                if (cp) free(cp);
-                break;
+    {
+        int attempt;
+        for (attempt = 0; attempt < 2; attempt++) {
+            memset(&out, 0, sizeof out);
+            for (idx = 0; idx < nlines; idx++) {
+                char *cp;
+                for (i = 0; i < nins; i++) {
+                    if (ins[i].line != idx) continue;
+                    cp = df_strdup(ins[i].text);
+                    if (!cp || !df_lines_push(&out, cp)) {
+                        if (cp) free(cp);
+                        break;
+                    }
+                }
+                if (has_repl[idx]) {
+                    if (del[idx]) continue;
+                    cp = df_strdup(repl[idx]);
+                } else {
+                    cp = df_strdup(L.v[idx]);
+                }
+                if (!cp || !df_lines_push(&out, cp)) {
+                    if (cp) free(cp);
+                    break;
+                }
             }
-        }
-        if (has_repl[idx]) {
-            if (del[idx]) continue;
-            cp = df_strdup(repl[idx]);
-        } else {
-            cp = df_strdup(L.v[idx]);
-        }
-        if (!cp || !df_lines_push(&out, cp)) {
-            if (cp) free(cp);
+            if (nlit > 0) {
+                char *empty = 0;
+                if (out.n > 0 && out.v[out.n - 1][0] == 0) {
+                    empty = out.v[--out.n];
+                }
+                for (i = 0; i < nlit; i++) {
+                    char buf[64];
+                    char *cp;
+                    sprintf(buf, "%s:", lits[i].lab);
+                    cp = df_strdup(buf);
+                    if (!cp || !df_lines_push(&out, cp)) {
+                        if (cp) free(cp);
+                        break;
+                    }
+                    sprintf(buf, "    .word 0x%08x", lits[i].val);
+                    cp = df_strdup(buf);
+                    if (!cp || !df_lines_push(&out, cp)) {
+                        if (cp) free(cp);
+                        break;
+                    }
+                }
+                if (empty && !df_lines_push(&out, empty)) free(empty);
+            }
+            if (attempt == 0 && nlit > 0 && nr5 > 0 &&
+                !s199_ldr_reach_ok(&out, nlit)) {
+                /* S203: a shared pool at the TU tail can be too far from an
+                 * LDR in a large unit.  Drop the R5 rewrites for this unit
+                 * and keep the MOVW/MOVT pairs. */
+                for (k = 0; k < nr5; k++) {
+                    int a1 = r5i1[k], a2 = r5i2[k];
+                    if (a1 >= 0 && a1 < nlines) {
+                        free(repl[a1]);
+                        repl[a1] = 0;
+                        has_repl[a1] = 0;
+                    }
+                    if (a2 >= 0 && a2 < nlines) {
+                        del[a2] = 0;
+                        has_repl[a2] = 0;
+                    }
+                }
+                nlit = 0;
+                df_lines_free(&out);
+                memset(&out, 0, sizeof out);
+                continue;
+            }
             break;
         }
-    }
-    if (nlit > 0) {
-        char *empty = 0;
-        if (out.n > 0 && out.v[out.n - 1][0] == 0) {
-            empty = out.v[--out.n];
-        }
-        for (i = 0; i < nlit; i++) {
-            char buf[64];
-            char *cp;
-            sprintf(buf, "%s:", lits[i].lab);
-            cp = df_strdup(buf);
-            if (!cp || !df_lines_push(&out, cp)) {
-                if (cp) free(cp);
-                break;
-            }
-            sprintf(buf, "    .word 0x%08x", lits[i].val);
-            cp = df_strdup(buf);
-            if (!cp || !df_lines_push(&out, cp)) {
-                if (cp) free(cp);
-                break;
-            }
-        }
-        if (empty && !df_lines_push(&out, empty)) free(empty);
     }
     {
         int olen = 0;
@@ -54433,6 +54602,8 @@ cleanup:
     free(ins);
     free(inst);
     free(lits);
+    free(r5i1);
+    free(r5i2);
     free(fstart);
     free(fend);
     df_lines_free(&L);
@@ -55675,14 +55846,93 @@ static int tlf_lab_subst(const char *line, const char *from, const char *to,
     return 1;
 }
 
+/* S203: byte position of every current line, for the R8 reach check. */
+static int tlf_cur_pos(TlfCtx *c, int **ppos) {
+    int i, total = 0, addr = 0, *rec = 0, *pos = 0;
+    char *buf;
+    size_t off = 0;
+    for (i = 0; i < c->nlines; i++) total += (int)strlen(c->cur[i]) + 1;
+    buf = (char *)malloc((size_t)total + 1);
+    rec = (int *)calloc((size_t)(c->nlines ? c->nlines : 1), sizeof(int));
+    pos = (int *)calloc((size_t)(c->nlines + 1), sizeof(int));
+    if (!buf || !rec || !pos) { free(buf); free(rec); free(pos); return 0; }
+    for (i = 0; i < c->nlines; i++) {
+        size_t sl = strlen(c->cur[i]);
+        memcpy(buf + off, c->cur[i], sl);
+        off += sl;
+        buf[off++] = '\n';
+    }
+    buf[off] = 0;
+    df_layout_text(buf, rec, c->nlines);
+    for (i = 0; i < c->nlines; i++) {
+        char t[1024];
+        size_t sl;
+        pos[i] = addr;
+        df_trim_copy(c->cur[i], t, sizeof t);
+        sl = strlen(t);
+        if (sl == 0) continue;
+        if (t[sl - 1] == ':') continue;
+        if (t[0] == '.') {
+            if (strcmp(t, ".align 4") == 0) {
+                if (addr % 4) addr += 4 - (addr % 4);
+            } else if (strncmp(t, ".word", 5) == 0) {
+                addr += 4;
+            }
+            continue;
+        }
+        addr += (rec[i] > 0) ? rec[i] : 4;
+    }
+    pos[c->nlines] = addr;
+    free(buf);
+    free(rec);
+    *ppos = pos;
+    return 1;
+}
+
+/* S203: can every LDR referencing `from_lab` still reach the `.word` at
+ * `keep_idx` after pools at `removed` are gone, through either the narrow or
+ * the 32-bit literal form? */
+static int tlf_dedup_reach_ok(TlfCtx *c, const int *pos0, const char *from_lab,
+                              int keep_idx, const int *removed, int nrem) {
+    int ln, k, tgt, shift = 0, lim;
+    /* Every literal load may fall back to the 4-byte 32-bit form whose
+     * aligned-PC reach is 0..4092 bytes; the assembler still narrows
+     * `.Llit_lp_*` to the 16-bit form whenever the final offset fits
+     * 0..1020, and a narrowed site can only shorten its offset. */
+    lim = 4092;
+    for (k = 0; k < nrem; k++)
+        if (removed[k] < keep_idx) shift += 4;
+    tgt = pos0[keep_idx] - shift;
+    if ((tgt & 3) != 0) return 0;
+    for (ln = 0; ln < c->nlines; ln++) {
+        char rd[64], lab[128];
+        int pc, off;
+        if (!tlf_ldr_lab_parse(c->cur[ln], rd, sizeof rd, lab, sizeof lab))
+            continue;
+        if (strcmp(lab, from_lab) != 0) continue;
+        for (shift = 0, k = 0; k < nrem; k++)
+            if (removed[k] < ln) shift += 4;
+        pc = pos0[ln] - shift;
+        off = tgt - ((pc + 4) & ~3);
+        if (off < 0 || off > lim || (off & 3) != 0)
+            return 0;
+    }
+    return 1;
+}
+
 /* R8: duplicate literal pool word merge */
 static void tlf_apply_dedup(TlfCtx *c) {
     int np = c->npool, i, j;
     unsigned char *bad, *done;
+    int *pos0 = 0, *removed = 0, nrem = 0;
     if (np <= 0) return;
     bad = (unsigned char *)calloc((size_t)np, 1);
     done = (unsigned char *)calloc((size_t)np, 1);
-    if (!bad || !done) { free(bad); free(done); return; }
+    removed = (int *)malloc((size_t)np * sizeof(int));
+    if (!bad || !done || !removed || !tlf_cur_pos(c, &pos0)) {
+        free(bad); free(done); free(removed); free(pos0);
+        return;
+    }
     for (i = 0; i < np; i++) {
         TlfPool *p = &c->pool[i];
         int ln;
@@ -55715,6 +55965,10 @@ static void tlf_apply_dedup(TlfCtx *c) {
             int ln;
             if (bad[j] || c->pool[j].val != c->pool[i].val || j == keep)
                 continue;
+            /* S203: never retarget an LDR to a pool it cannot reach. */
+            if (!tlf_dedup_reach_ok(c, pos0, pj->lab, c->pool[keep].idx,
+                                    removed, nrem))
+                continue;
             done[j] = 1;
             for (ln = 0; ln < c->nlines; ln++) {
                 char rd[64], lab[128], buf[1024];
@@ -55731,12 +55985,15 @@ static void tlf_apply_dedup(TlfCtx *c) {
             if (pj->idx > 0 && pj->idx < c->nlines) {
                 tlf_set_line(c->cur, pj->idx, "");
                 c->edited[pj->idx] = 1;
+                if (nrem < np) removed[nrem++] = pj->idx;
             }
         }
         done[keep] = 1;
     }
     free(bad);
     free(done);
+    free(removed);
+    free(pos0);
 }
 
 /* R9: cross-function common tail merge (.Ltailfold_N) */

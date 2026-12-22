@@ -55,8 +55,8 @@ except Exception:                                        # pragma: no cover
 
 FLAG = '-fopt-gbase'
 INC = os.path.join(ROOT, 'stdlib', 'include')
-ASM_ARM = ['-target', 'arm', '-O2', '-mcpu', 'Cortex-M4', '-S']
-IMG_ARM = ['-target', 'arm', '--vector-table', '-O2', '-mcpu', 'Cortex-M4']
+ASM_ARM = ['-target', 'arm', '-O2', '-fno-opt-fold', '-mcpu', 'Cortex-M4', '-S']
+IMG_ARM = ['-target', 'arm', '--vector-table', '-O2', '-fno-opt-fold', '-mcpu', 'Cortex-M4']
 # The pass lives inside the value form, which only exists behind best-of-two.
 VALUE_FORM = ['-fopt-bot2']
 

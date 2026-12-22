@@ -209,12 +209,12 @@ def run(argv, cwd):
 def build(arkcc, work, name, flags, tag):
     src = os.path.join(work, name + '.c')
     asm = os.path.join(work, '%s_%s.s' % (name, tag))
-    rc, log = run([arkcc] + ASM_ARM + ['-O2', '-I', INC, src, '-o', asm]
+    rc, log = run([arkcc] + ASM_ARM + ['-O2', '-fno-opt-fold', '-I', INC, src, '-o', asm]
                   + list(flags), work)
     if rc != 0:
         return None, None, log.strip().splitlines()[:1] or ['asm failed']
     img = os.path.join(work, '%s_%s.bin' % (name, tag))
-    rc, log = run([arkcc] + IMG_ARM + ['-O2', '-I', INC, src, '-o', img]
+    rc, log = run([arkcc] + IMG_ARM + ['-O2', '-fno-opt-fold', '-I', INC, src, '-o', img]
                   + list(flags), work)
     if rc != 0:
         return None, None, log.strip().splitlines()[:1] or ['image failed']
@@ -229,7 +229,7 @@ def build_asm(arkcc, work, name, flags, tag):
     (__aeabi_lcmp) that a single-file image would have to reject."""
     src = os.path.join(work, name + '.c')
     asm = os.path.join(work, '%s_%s.s' % (name, tag))
-    rc, log = run([arkcc] + ASM_ARM + ['-O2', '-I', INC, src, '-o', asm]
+    rc, log = run([arkcc] + ASM_ARM + ['-O2', '-fno-opt-fold', '-I', INC, src, '-o', asm]
                   + list(flags), work)
     if rc != 0:
         return None, None, log.strip().splitlines()[:1] or ['asm failed']

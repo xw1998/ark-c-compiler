@@ -63,9 +63,9 @@ BASE_ARGS = SF.BASE_ARGS + ['-fopt-slimfold', '-fopt-deepfold',
                             '-fopt-dupfold', '-fopt-thinfold']
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5613, 13912, 236712)
+OFF_PIN = (5614, 13912, 236727)
 # With -fopt-microfold.
-ON_PIN = (5533, 13708, 235017)
+ON_PIN = (5534, 13708, 235032)
 # Frozen admission bar; S196 clears it by 4 B.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
@@ -87,9 +87,9 @@ CHANGED = {
 }
 # Units whose -S text changes: (off chars, on chars, off sha256, on sha256).
 TEXT_CHANGED = {
-    'gpio.c':                         (1039, 978,
-        '5c3b2e6463efef6fd58ab7ae4fb95ab42c05bc1398ad4d0fcee1fe806887bfd5',
-        '7e041eb13c98d18fdb416900c1570b0fd80e293219e937fd4ee1e885b9ffce72'),
+    'gpio.c':                         (1054, 993,
+        'a7284415e3e0d167bd06b46be35bd040743e6d5c6c5f54f590b0c41831253665',
+        '0aaf03ea4d53d0a669cd321d13ba115e285dcf1533a8d1a86a5898ad382ab3c8'),
     'stm32f4xx_hal.c':                (9810, 9638,
         '96b24035f55df29eedee159e64e77c98704c018d464dfba1e9d26bcdb87557c8',
         'eeafe744d9e3e9ef9bbc7bf9d625a16730f6d50ad8756ebf98b607988cb675a9'),

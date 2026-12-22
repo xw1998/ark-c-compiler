@@ -397,9 +397,69 @@ void config_load_file(const char *path) {
  *   --remove_unneeded_entities
  *   --cpp : error "C++ not supported"
  */
+/* S203: fold preset tied to the -O level.
+ *   -O0: none of the eleven S192-S202 fold passes
+ *   -O1: slimfold, deepfold, dupfold, thinfold, microfold   (S192-S196)
+ *   -O2: all eleven (adds guardfold, guardarm, slimarm, tailfold,
+ *                    lastfold, trimfold)                     (S197-S202)
+ * A pass that was cropped out of this build (ARKCC_FEATURE_OPT_x == 0)
+ * simply stays off: the preset must never turn -O2 into a hard error on a
+ * trimmed compiler.  Spelling one of the passes out on the command line
+ * (any -fopt-* / -fno-opt-*) selects manual mode and the preset is not
+ * expanded at all, so existing per-pass invocations keep their old image. */
+static void config_apply_fold_preset(int lvl) {
+    int p1 = (lvl >= 1);
+    int p2 = (lvl >= 2);
+    g_config.enable_opt_slimfold  = p1 && ARKCC_FEATURE_OPT_SLIMFOLD;
+    g_config.enable_opt_deepfold  = p1 && ARKCC_FEATURE_OPT_DEEPFOLD;
+    g_config.enable_opt_dupfold   = p1 && ARKCC_FEATURE_OPT_DUPFOLD;
+    g_config.enable_opt_thinfold  = p1 && ARKCC_FEATURE_OPT_THINFOLD;
+    g_config.enable_opt_microfold = p1 && ARKCC_FEATURE_OPT_MICROFOLD;
+    g_config.enable_opt_guardfold = p2 && ARKCC_FEATURE_OPT_GUARDFOLD;
+    g_config.enable_opt_guardarm  = p2 && ARKCC_FEATURE_OPT_GUARDARM;
+    g_config.enable_opt_slimarm   = p2 && ARKCC_FEATURE_OPT_SLIMARM;
+    g_config.enable_opt_tailfold  = p2 && ARKCC_FEATURE_OPT_TAILFOLD;
+    g_config.enable_opt_lastfold  = p2 && ARKCC_FEATURE_OPT_LASTFOLD;
+    g_config.enable_opt_trimfold  = p2 && ARKCC_FEATURE_OPT_TRIMFOLD;
+}
+
+/* All eleven fold passes at once: the -O2 preset set, or none at all
+ * (-fno-opt-fold).  A cropped build only gets the passes it compiled in. */
+static void config_apply_fold_all(int enable) {
+    g_config.enable_opt_slimfold  = enable && ARKCC_FEATURE_OPT_SLIMFOLD;
+    g_config.enable_opt_deepfold  = enable && ARKCC_FEATURE_OPT_DEEPFOLD;
+    g_config.enable_opt_dupfold   = enable && ARKCC_FEATURE_OPT_DUPFOLD;
+    g_config.enable_opt_thinfold  = enable && ARKCC_FEATURE_OPT_THINFOLD;
+    g_config.enable_opt_microfold = enable && ARKCC_FEATURE_OPT_MICROFOLD;
+    g_config.enable_opt_guardfold = enable && ARKCC_FEATURE_OPT_GUARDFOLD;
+    g_config.enable_opt_guardarm  = enable && ARKCC_FEATURE_OPT_GUARDARM;
+    g_config.enable_opt_slimarm   = enable && ARKCC_FEATURE_OPT_SLIMARM;
+    g_config.enable_opt_tailfold  = enable && ARKCC_FEATURE_OPT_TAILFOLD;
+    g_config.enable_opt_lastfold  = enable && ARKCC_FEATURE_OPT_LASTFOLD;
+    g_config.enable_opt_trimfold  = enable && ARKCC_FEATURE_OPT_TRIMFOLD;
+}
+
+static int config_has_explicit_opt_flag(int argc, char **argv) {
+    int i;
+    for (i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (!a) continue;
+        /* The master switch -fopt-fold / -fno-opt-fold is part of the
+         * preset itself, not a per-pass manual selection: it does not
+         * turn the preset off, it requests or clears the fold set. */
+        if (strcmp(a, "-fopt-fold") == 0 || strcmp(a, "-fno-opt-fold") == 0)
+            continue;
+        if (strncmp(a, "-fopt-", 6) == 0 || strncmp(a, "-fno-opt-", 9) == 0)
+            return 1;
+    }
+    return 0;
+}
+
 void config_apply_args(int argc, char **argv) {
     int i;
+    int manual_opt = 0;
     if (!argv) return;
+    manual_opt = config_has_explicit_opt_flag(argc, argv);
     for (i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (!a || a[0] != '-') continue;
@@ -411,6 +471,7 @@ void config_apply_args(int argc, char **argv) {
                 g_config.enable_opt_inline    = 1;
                 g_config.enable_opt_vectorize = 1;
             }
+            if (!manual_opt) config_apply_fold_preset(g_config.opt_level);
             continue;
         }
         if (ark_streq(a, "-g")) {
@@ -531,7 +592,10 @@ void config_apply_args(int argc, char **argv) {
                 name = a + 2;
             }
             if (!*name) continue;
-            if      (ark_streq(name, "vla"))            g_config.enable_vla           = enable;
+            if (ark_streq(name, "opt-fold")) {
+                config_apply_fold_all(enable);
+            }
+            else if (ark_streq(name, "vla"))            g_config.enable_vla           = enable;
             else if (ark_streq(name, "complex"))        g_config.enable_complex       = enable;
             else if (ark_streq(name, "wchar"))          g_config.enable_wchar         = enable;
             else if (ark_streq(name, "trigraph"))       g_config.enable_trigraph      = enable;

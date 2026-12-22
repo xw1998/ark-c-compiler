@@ -72,9 +72,9 @@ NOFLAG = '-fno-opt-guardarm'
 BASE_ARGS = G.BASE_ARGS + [G.FLAG]
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5335, 13324, 231033)
+OFF_PIN = (5336, 13324, 231048)
 # With -fopt-guardarm.
-ON_PIN = (5242, 13136, 229107)
+ON_PIN = (5243, 13136, 229122)
 # Frozen admission bar; S198 is 12 B short of it (reported, not relaxed).
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]

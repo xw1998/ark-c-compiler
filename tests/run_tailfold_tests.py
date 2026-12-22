@@ -95,9 +95,9 @@ NOFLAG = '-fno-opt-tailfold'
 BASE_ARGS = S.BASE_ARGS + [S.FLAG]
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5237, 12916, 229069)
+OFF_PIN = (5238, 12916, 229084)
 # With -fopt-tailfold.
-ON_PIN = (5175, 12700, 228280)
+ON_PIN = (5176, 12700, 228295)
 # Frozen admission bar; S200 meets it by 16 B.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]

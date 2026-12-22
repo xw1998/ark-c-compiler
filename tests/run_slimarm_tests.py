@@ -87,9 +87,9 @@ NOFLAG = '-fno-opt-slimarm'
 BASE_ARGS = GA.BASE_ARGS + [GA.FLAG]
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5242, 13136, 229107)
+OFF_PIN = (5243, 13136, 229122)
 # With -fopt-slimarm.
-ON_PIN = (5237, 12916, 229069)
+ON_PIN = (5238, 12916, 229084)
 # Frozen admission bar; S199 meets it by 20 B.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]

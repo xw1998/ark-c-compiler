@@ -113,7 +113,7 @@ def main():
     work = tempfile.mkdtemp(prefix='arkcc_movimm_')
     try:
         write(os.path.join(work, 'mv.c'), BODY)
-        text, blob, err = build(arkcc, work, 'mv', ['-O2'], 'm2')
+        text, blob, err = build(arkcc, work, 'mv', ['-O2', '-fno-opt-fold'], 'm2')
         if err:
             check(False, 'the fixture builds', err[0][:120])
             return 1

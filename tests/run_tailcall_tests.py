@@ -166,9 +166,9 @@ ARM = ['-target', 'arm', '--cpu', 'Cortex-M7']
 # before this pass ever sees them and "B leaf" could never appear.  This gate is
 # about the branch rewrite, so inlining is switched off and the call sites stay.
 NOINL = ['--no_autoinline']
-ASM = ARM + ['-O2', '-S'] + NOINL
-OBJ = ARM + ['-O2', '-c'] + NOINL
-IMG = ARM + ['-O2', '--vector-table'] + NOINL
+ASM = ARM + ['-O2', '-fno-opt-fold', '-S'] + NOINL
+OBJ = ARM + ['-O2', '-fno-opt-fold', '-c'] + NOINL
+IMG = ARM + ['-O2', '-fno-opt-fold', '--vector-table'] + NOINL
 
 def as_body_lines(text):
     n = 0

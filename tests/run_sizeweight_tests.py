@@ -180,9 +180,9 @@ def read(path):
         return f.read()
 
 ARM = ['-target', 'arm', '--cpu', 'Cortex-M7']
-ASM = ARM + ['-O2', '-S']
-OBJ = ARM + ['-O2', '-c']
-IMG = ARM + ['-O2', '--vector-table']
+ASM = ARM + ['-O2', '-fno-opt-fold', '-S']
+OBJ = ARM + ['-O2', '-fno-opt-fold', '-c']
+IMG = ARM + ['-O2', '-fno-opt-fold', '--vector-table']
 
 def body_lines(text):
     """Instruction lines: everything that is not a label, directive, comment or
