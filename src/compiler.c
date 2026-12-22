@@ -1834,6 +1834,7 @@ int ark_frontend_unit(const ArkOptions *opts, IrProgram *shared,
 
     preproc_reset();
     preproc_set_main_file(opts->input_path);
+    preproc_set_preinclude(opts->preinclude);
     /* -E is the only consumer of the line markers: the pipeline lexes this
      * same buffer, where `# 12 "f.c"` would be a directive.  See
      * docs/PP_MARKERS.md for what is emitted and why. */
@@ -1922,6 +1923,14 @@ int ark_frontend_unit(const ArkOptions *opts, IrProgram *shared,
         g_arm_fpu_dp = cpu->has_fpu_dp ? 1 : 0;
         /* CPUs without FPU support automatically disable hardware FPU codegen */
         if (!cpu->has_fpu) g_config.enable_fpu_hw = 0;
+        /* --fpu none selects software floating point: the FPU is not used, so
+         * __TARGET_FPU_VFP (armcc's "generates FPU instructions" selector,
+         * which CMSIS core_cm4.h turns into an #error when __FPU_PRESENT is
+         * 0) must not be defined even for an FPU-capable core. */
+        if (g_config.fpu_type && ark_streq(g_config.fpu_type, "none")) {
+            preproc_undef("__TARGET_FPU_VFP");
+            g_config.enable_fpu_hw = 0;
+        }
         if (opts->verbose) {
             ark_log("[arkcc] cpu=%s arch_m=%d dsp=%d fpu=%d\n",
                     cpu->name, cpu->arch_m, cpu->has_dsp, cpu->has_fpu);
@@ -1977,6 +1986,24 @@ int ark_frontend_unit(const ArkOptions *opts, IrProgram *shared,
              * with no diagnostic.  Packed word slots (below) are exactly that
              * layout. */
             preproc_define("__ARK_VA_WORD_SLOTS", "1");
+            /* GNU-style builtin spellings on top of the same word walk.
+             * Code that does not include <stdarg.h> (e.g. the bare-metal libc
+             * shim compiled by arkcc) spells its varargs with the GCC builtins
+             * `__builtin_va_list` / `__builtin_va_arg(ap, T)` /
+             * `__builtin_va_start(ap, last)` / `__builtin_va_end(ap)`.
+             * Without these, `typedef __builtin_va_list` is just an undefined
+             * identifier.  The bodies mirror <stdarg.h>'s word-slot branch
+             * exactly (same 8-byte alignment fix-up for _Alignof >= 8), so
+             * both spellings produce the same code. */
+            preproc_define("__builtin_va_list", "unsigned int *");
+            preproc_define_func("__builtin_va_arg", "ap,type",
+                "(*(type *)(((_Alignof(type) >= 8) ? "
+                "((ap) = (unsigned int *)(((unsigned int)(ap) + 7u) & ~7u)) : (ap)), "
+                "((ap) += (unsigned)((sizeof(type) + 3) / 4)) - "
+                "(unsigned)((sizeof(type) + 3) / 4)))");
+            preproc_define_func("__builtin_va_start", "ap,last",
+                "((void)((ap) = _ark_va_ptr))");
+            preproc_define_func("__builtin_va_end", "ap", "((void)0)");
             /* ...and irgen must not reserve the C backend's 8 KB slot area:
              * these backends build the region out of the caller's own words
              * (the registers/stack block, or the cdecl stack block), so
@@ -3292,6 +3319,13 @@ int ark_compile(const ArkOptions *opts) {
         {
             extern void arm_reset_ram_window(void);
             arm_reset_ram_window();
+            /* Scatter-aware base addresses: without this an assembly-only
+             * unit keeps the hardcoded 0x08000000 ARM flash base and every
+             * absolute code/data address it bakes is off by that much. */
+            if (ark_streq(be2->name, "arm")) {
+                extern void arm_scatter_load(void);
+                arm_scatter_load();
+            }
         }
         if (asm_len < 0) {
             diag_tool(DIAG_SEV_ERROR, opts->input_path,

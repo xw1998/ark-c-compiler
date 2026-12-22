@@ -68,6 +68,9 @@ static void     decl_skip_group(Parser *p);
 /* Currently parsed function name, for __func__ substitution */
 static const char *g_current_func_name = 0;
 
+/* Register-binding name captured from `register T x __asm("reg")` by decl_parse(). */
+static char *g_decl_reg_name = 0;
+
 static int is_decl_start(Parser *p);
 
 static int is_basic_type_token(TokenKind k) {
@@ -263,18 +266,26 @@ static void skip_qualifiers(Parser *p, int *saw_volatile, int *saw_const,
     }
 }
 
-/* __svc(n) - ARM Compiler 5 SVC declaration; returns SVC number, 0 means not found */
+/* __svc(n) - ARM Compiler 5 SVC declaration; returns SVC number, 0 means not found.
+ * The operand is an integer constant expression, not just a bare literal:
+ * arkrtos_svc_call.h spells the numbers through macros such as
+ * `#define ARKRTOS_SVC_DEV_IO (0x10)`, so `__svc((0x10))` is what actually
+ * reaches the parser.  Parsing only TOK_NUM left the '(' unconsumed and the
+ * declaration failed with "expected identifier in declaration". */
 static int parse_svc(Parser *p) {
     int svc_num = 0;
     if (lexer_peek(p->lex).kind != TOK_SVC) return 0;
     lexer_advance(p->lex);
     if (lexer_peek(p->lex).kind != TOK_LPAREN) return 0;
     lexer_advance(p->lex);
-    if (lexer_peek(p->lex).kind == TOK_NUM) {
-        svc_num = lexer_peek(p->lex).value;
-        lexer_advance(p->lex);
+    if (lexer_peek(p->lex).kind != TOK_RPAREN) {
+        AstNode *e = parse_cond_expr(p);
+        long long v = 0;
+        if (e && eval_const_expr(e, &v)) svc_num = (int)v;
+        else perror_at(p, "the __svc operand must be an integer constant expression");
     }
     if (lexer_peek(p->lex).kind == TOK_RPAREN) lexer_advance(p->lex);
+    else perror_at(p, "expected ')' after __svc number");
     return svc_num;
 }
 
@@ -1920,12 +1931,17 @@ static DeclNode *decl_parse(Parser *p, int top) {
         lexer_advance(p->lex);
     }
     /* armcc/GCC register binding: `register T name __asm("reg")`.
-     * Skip the __asm("regname") clause - we don't honor register binding
-     * (would require backend support for specific register allocation). */
+     * Capture the register name so irgen can lower reads/writes to MRS/MSR
+     * (CMSIS __get_ / __set_ accessors rely on this for primask/control/psp/...). */
     if (lexer_peek(p->lex).kind == TOK_ASM) {
         lexer_advance(p->lex);
         if (lexer_peek(p->lex).kind == TOK_LPAREN) {
-            decl_skip_group(p);
+            lexer_advance(p->lex);
+            if (lexer_peek(p->lex).kind == TOK_STR) {
+                g_decl_reg_name = mem_strdup(lexer_peek(p->lex).str);
+                lexer_advance(p->lex);
+            }
+            if (lexer_peek(p->lex).kind == TOK_RPAREN) lexer_advance(p->lex);
         }
     }
     decl_parse_suffixes(p, n, !top);
@@ -2007,6 +2023,7 @@ static Type *parse_declarator(Parser *p, Type *base, char **out_name) {
     p->name_line = 0;
     p->name_col  = 0;
     g_decl_func_active = 0;
+    g_decl_reg_name = 0;
     root = decl_parse(p, 1);
     t = decl_apply(p, root, base, out_name);
     t = decl_normalise(t);
@@ -2064,9 +2081,11 @@ static int parse_smc(Parser *p) {
     lexer_advance(p->lex);
     if (lexer_peek(p->lex).kind == TOK_LPAREN) {
         lexer_advance(p->lex);
-        if (lexer_peek(p->lex).kind == TOK_NUM) {
-            num = lexer_peek(p->lex).value;
-            lexer_advance(p->lex);
+        if (lexer_peek(p->lex).kind != TOK_RPAREN) {
+            AstNode *e = parse_cond_expr(p);
+            long long v = 0;
+            if (e && eval_const_expr(e, &v)) num = (int)v;
+            else perror_at(p, "the __smc operand must be an integer constant expression");
         }
         if (lexer_peek(p->lex).kind == TOK_RPAREN) lexer_advance(p->lex);
     }
@@ -2937,6 +2956,7 @@ static AstNode *parse_local_var_decl(Parser *p, Type *base, int storage, int is_
     int cur_atomic = g_decl_is_atomic;
     for (;;) {
         char *name = 0;
+        char *decl_reg_name = 0;
         Type *t;
         {
             /* Only here may a run-time array length be honoured; a typedef at
@@ -2944,6 +2964,7 @@ static AstNode *parse_local_var_decl(Parser *p, Type *base, int storage, int is_
             int save_vla_ctx = g_vla_ctx;
             g_vla_ctx = is_typedef ? VLA_CTX_NONE : VLA_CTX_LOCAL;
             t = parse_declarator(p, base, &name);
+            decl_reg_name = g_decl_reg_name;
             g_vla_ctx = save_vla_ctx;
         }
         if (cur_atomic) check_atomic_type(p, t);
@@ -3117,6 +3138,7 @@ static AstNode *parse_local_var_decl(Parser *p, Type *base, int storage, int is_
         {
             AstNode *n = ast_var_decl(name, t, init, line);
             n->col = decl_name_col;
+            n->u.var.reg_name = decl_reg_name;
             /* For char buf[sizeof(x)] form, deduce size via sizeof at parse time.
              * z is a placeholder; actual size computed during sema. parse_block handles this.
              * This is a compile-time construct; sema does the actual size computation. */

@@ -44,6 +44,7 @@ typedef struct Symbol {
     int            is_asm_func;  /* __asm whole-function body */
     int            forceinline;  /* __forceinline */
     char          *alias_target; /* __attribute__((alias("xxx"))) */
+    char          *reg_name;     /* CMSIS register x __asm("reg") binding, or 0 */
     struct Symbol *next;
 } Symbol;
 

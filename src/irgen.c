@@ -40,6 +40,42 @@ int g_ir_vararg_words = 0;
 
 /* Internal buffer used to serialize an AST initializer list into a C source
  * snippet. 64 KB is enough for ordinary examples. */
+/* CMSIS register-binding support: `register T x __asm("reg")`.
+ * irgen lowers reads/writes of such a variable to a pseudo-call to one of
+ * these names; backend_arm.c expands them to MRS / MSR.  Only the core
+ * special-purpose registers that CMSIS spells are recognised. */
+static const char *sreg_builtin_name(const char *reg, int is_set) {
+    static const char *const names[] = {
+        "primask", "basepri", "basepri_max", "faultmask", "control",
+        "apsr", "ipsr", "xpsr", "msp", "psp", "fpscr"
+    };
+    static const char *const get_names[] = {
+        "__arkcc_sreg_get_primask", "__arkcc_sreg_get_basepri",
+        "__arkcc_sreg_get_basepri_max", "__arkcc_sreg_get_faultmask",
+        "__arkcc_sreg_get_control", "__arkcc_sreg_get_apsr",
+        "__arkcc_sreg_get_ipsr", "__arkcc_sreg_get_xpsr",
+        "__arkcc_sreg_get_msp", "__arkcc_sreg_get_psp",
+        "__arkcc_sreg_get_fpscr"
+    };
+    static const char *const set_names[] = {
+        "__arkcc_sreg_set_primask", "__arkcc_sreg_set_basepri",
+        "__arkcc_sreg_set_basepri_max", "__arkcc_sreg_set_faultmask",
+        "__arkcc_sreg_set_control", "__arkcc_sreg_set_apsr",
+        "__arkcc_sreg_set_ipsr", "__arkcc_sreg_set_xpsr",
+        "__arkcc_sreg_set_msp", "__arkcc_sreg_set_psp",
+        "__arkcc_sreg_set_fpscr"
+    };
+    int i;
+    if (!reg) return 0;
+    for (i = 0; i < 11; i++) {
+        const char *a = reg, *b = names[i];
+        while (*a && *a == *b) { a++; b++; }
+        if (*a == 0 && *b == 0)
+            return is_set ? set_names[i] : get_names[i];
+    }
+    return 0;
+}
+
 typedef struct StrBuf {
     char *data;
     int   len;
@@ -1680,6 +1716,18 @@ static IrProgram *irgen_program_impl(AstNode *prog, IrProgram *out) {
         }
     }
 
+    /* sema pre-registers `_ark_va_ptr` (the <stdarg.h> / __builtin_va_start
+     * handle that the backends answer with a frame address), but sym_init()
+     * above wipes the symbol table.  Without this restore, a translation unit
+     * that only uses the GCC builtin spelling (`__builtin_va_start`, as the
+     * bare-metal libc shim does) leaves AST_VAR unable to resolve it and the
+     * generated code reads 0 instead of the caller's argument image. */
+    if (!sym_find("_ark_va_ptr")) {
+        Symbol *vp = sym_add(SYM_GLOBAL, "_ark_va_ptr",
+                             type_pointer(type_uint()), 0);
+        vp->is_extern = 1;
+    }
+
     for (i = 0; i < prog->u.program.decl_count; i++) {
         AstNode *d = prog->u.program.decls[i];
         if (d->kind == AST_ASM_FUNC) {
@@ -2417,6 +2465,13 @@ static void irgen_stmt(IrGen *g, AstNode *node) {
                 break;
             }
             if (!node->u.var.name) break;
+            if (node->u.var.name && node->u.var.reg_name &&
+                sreg_builtin_name(node->u.var.reg_name, 0) != 0) {
+                Symbol *sr = sym_add(SYM_VAR, node->u.var.name,
+                                     node->u.var.var_type, 0);
+                sr->reg_name = node->u.var.reg_name;
+                break;
+            }
             /* _Complex float is a real 8-byte object: the operator set keeps
              * it in double precision on the expression stack, and every access
              * to the object carries IR_AUX_COMPLEX so the backends widen on the
@@ -4010,6 +4065,13 @@ static void irgen_expr(IrGen *g, AstNode *node) {
                 ir_emit(g->fn, IR_PUSH_INT, 0, node->u.name, 0);
                 break;
             }
+            if (s->reg_name) {
+                const char *nm = sreg_builtin_name(s->reg_name, 0);
+                if (nm) {
+                    ir_emit(g->fn, IR_CALL, 0, nm, 0);
+                    break;
+                }
+            }
             if (s->kind == SYM_FUNC) {
                 /* C99 6.3.2.1p4: a function designator used in a value
                  * context decays to a pointer to that function. Emitting the
@@ -4760,6 +4822,14 @@ static void irgen_expr(IrGen *g, AstNode *node) {
                 }
                 if (L->kind == AST_VAR) {
                     Symbol *s = sym_find(L->u.name);
+                    if (s && s->reg_name) {
+                        const char *nm = sreg_builtin_name(s->reg_name, 1);
+                        if (nm) {
+                            irgen_expr(g, node->u.binary.right);
+                            ir_emit(g->fn, IR_CALL, 1, nm, 0);
+                            break;
+                        }
+                    }
                     irgen_expr(g, node->u.binary.right);
                     /* float <-> int assignment needs an explicit conversion instruction */
                     {
@@ -5132,6 +5202,19 @@ static void irgen_expr(IrGen *g, AstNode *node) {
                 }
                 if (L->kind == AST_VAR) {
                     Symbol *s = sym_find(L->u.name);
+                    if (s && s->reg_name) {
+                        const char *gnm = sreg_builtin_name(s->reg_name, 0);
+                        const char *snm = sreg_builtin_name(s->reg_name, 1);
+                        if (gnm && snm) {
+                            ir_emit(g->fn, IR_CALL, 0, gnm, 0);
+                            irgen_expr(g, node->u.binary.right);
+                            irgen_maybe_widen_for_binary(g, s->type, node->u.binary.right ? node->u.binary.right->type : 0);
+                            irgen_emit_binary_op(g, bop, s->type, node->u.binary.right ? node->u.binary.right->type : 0);
+                            irgen_bool_norm_top(g, s->type);
+                            ir_emit(g->fn, IR_CALL, 1, snm, 0);
+                            break;
+                        }
+                    }
                     if (s && s->kind == SYM_GLOBAL) {
                         const char *gname = L->u.name;
                         if (s->is_static) gname = static_local_name(g->fn->name, L->u.name);

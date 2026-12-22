@@ -9020,6 +9020,60 @@ static void rme_mov_imm(AsmBuffer *b, int rd, int imm) {
  * section reads PRIMASK instead of hardcoding "enabled": a nested section must
  * get the outer mask bit back.  Returns 1 when it emitted the body; the caller
  * then emits no BL and reads the result from r0, as the stack machine does. */
+/* CMSIS register binding: `register T x __asm("reg")` is lowered by irgen
+ * to a pseudo-call named __arkcc_sreg_get_<reg> / __arkcc_sreg_set_<reg>;
+ * expand those to MRS / MSR.  The getter leaves its value in r0 (the normal
+ * IR_CALL result); the setter's argument is already popped into r0. */
+static int arkcc_sreg_info(const char *name, int *is_set, const char **reg) {
+    static const char *const regs[] = {
+        "primask", "basepri", "basepri_max", "faultmask", "control",
+        "apsr", "ipsr", "xpsr", "msp", "psp", "fpscr"
+    };
+    static const char *const gets[] = {
+        "__arkcc_sreg_get_primask", "__arkcc_sreg_get_basepri",
+        "__arkcc_sreg_get_basepri_max", "__arkcc_sreg_get_faultmask",
+        "__arkcc_sreg_get_control", "__arkcc_sreg_get_apsr",
+        "__arkcc_sreg_get_ipsr", "__arkcc_sreg_get_xpsr",
+        "__arkcc_sreg_get_msp", "__arkcc_sreg_get_psp",
+        "__arkcc_sreg_get_fpscr"
+    };
+    static const char *const sets[] = {
+        "__arkcc_sreg_set_primask", "__arkcc_sreg_set_basepri",
+        "__arkcc_sreg_set_basepri_max", "__arkcc_sreg_set_faultmask",
+        "__arkcc_sreg_set_control", "__arkcc_sreg_set_apsr",
+        "__arkcc_sreg_set_ipsr", "__arkcc_sreg_set_xpsr",
+        "__arkcc_sreg_set_msp", "__arkcc_sreg_set_psp",
+        "__arkcc_sreg_set_fpscr"
+    };
+    int i;
+    if (!name) return 0;
+    for (i = 0; i < 11; i++) {
+        if (ark_streq(name, gets[i])) { *is_set = 0; *reg = regs[i]; return 1; }
+        if (ark_streq(name, sets[i])) { *is_set = 1; *reg = regs[i]; return 1; }
+    }
+    return 0;
+}
+static int arkcc_is_sreg_builtin(const char *name) {
+    int is_set; const char *reg;
+    return arkcc_sreg_info(name, &is_set, &reg);
+}
+static int arkcc_emit_sreg(AsmBuffer *b, const char *name) {
+    int is_set, i;
+    const char *reg;
+    char up[24];
+    char t[64];
+    if (!arkcc_sreg_info(name, &is_set, &reg)) return 0;
+    for (i = 0; reg[i] && i < 23; i++)
+        up[i] = (reg[i] >= 'a' && reg[i] <= 'z') ? (char)(reg[i] - 32) : reg[i];
+    up[i] = 0;
+    if (is_set)
+        snprintf(t, sizeof t, "    MSR %s, r0\n", up);
+    else
+        snprintf(t, sizeof t, "    MRS r0, %s\n", up);
+    asmbuf_puts(b, t);
+    return 1;
+}
+
 static int rme_inline_builtin(AsmBuffer *b, const char *name) {
     if (ark_streq(name, "__nop"))                     asmbuf_puts(b, "    NOP\n");
     else if (ark_streq(name, "__isb"))                asmbuf_puts(b, "    ISB SY\n");
@@ -9035,11 +9089,21 @@ static int rme_inline_builtin(AsmBuffer *b, const char *name) {
     else if (ark_streq(name, "__sev"))                asmbuf_puts(b, "    SEV\n");
     else if (ark_streq(name, "__clz"))                asmbuf_puts(b, "    CLZ r0, r0\n");
     else if (ark_streq(name, "__rbit"))               asmbuf_puts(b, "    RBIT r0, r0\n");
+    /* armcc exclusive-access intrinsics (CMSIS cmsis_armcc.h maps
+     * __LDREXW/__STREXW/__CLREX onto them in the __CC_ARM branch):
+     *   __ldrex(ptr)        -> LDREX r0, [r0]
+     *   __strex(val, ptr)   -> MOV r2, r0 ; STREX r0, r2, [r1]  (STREX needs Rd != Rt)
+     *   __clrex()           -> CLREX */
+    else if (ark_streq(name, "__clrex"))              asmbuf_puts(b, "    CLREX\n");
+    else if (ark_streq(name, "__ldrex"))              asmbuf_puts(b, "    LDREX r0, [r0]\n");
+    else if (ark_streq(name, "__strex"))
+        asmbuf_puts(b, "    MOV r2, r0\n    STREX r0, r2, [r1]\n");
     else if (ark_streq(name, "__arkcc_crit_save")) {
         asmbuf_puts(b, "    MRS r0, PRIMASK\n");
         asmbuf_puts(b, "    CPSID i\n");
     }
     else if (ark_streq(name, "__arkcc_crit_restore")) asmbuf_puts(b, "    MSR PRIMASK, r0\n");
+    else if (arkcc_emit_sreg(b, name)) { }
     else return 0;
     return 1;
 }
@@ -34415,7 +34479,7 @@ static void arm_scatter_derive_bases(void) {
 }
 #endif
 
-static void arm_scatter_load(void) {
+void arm_scatter_load(void) {
     g_scatter_loaded = 0;
     g_scatter.load_regions = 0;
     g_scatter.error_count = 0;
@@ -38735,8 +38799,12 @@ static char *codegen_arm(IrProgram *prog) {
                         ark_streq(I->name, "__sev") ||
                         ark_streq(I->name, "__clz") ||
                         ark_streq(I->name, "__rbit") ||
+                        ark_streq(I->name, "__clrex") ||
+                        ark_streq(I->name, "__ldrex") ||
+                        ark_streq(I->name, "__strex") ||
                         ark_streq(I->name, "__arkcc_crit_save") ||
-                        ark_streq(I->name, "__arkcc_crit_restore"))) {
+                        ark_streq(I->name, "__arkcc_crit_restore") ||
+                        arkcc_is_sreg_builtin(I->name))) {
                         int reg_args = (real_args > 4) ? 4 : real_args;
                         int stack_args = (real_args > 4) ? (real_args - 4) : 0;
                         for (k = 0; k < reg_args; k++) {
@@ -38771,6 +38839,13 @@ static char *codegen_arm(IrProgram *prog) {
                          * __CC_ARM branch, so vendor code (HAL_CRYP) calls it
                          * with one argument; the result is uint32_t. */
                         else if (ark_streq(I->name, "__rbit"))  asmbuf_puts(&buf, "    RBIT r0, r0\n");
+                        /* armcc exclusive-access intrinsics, same expansion as
+                         * rme_inline_builtin: CMSIS cmsis_armcc.h maps
+                         * __LDREXW/__STREXW/__CLREX onto them. */
+                        else if (ark_streq(I->name, "__clrex")) asmbuf_puts(&buf, "    CLREX\n");
+                        else if (ark_streq(I->name, "__ldrex")) asmbuf_puts(&buf, "    LDREX r0, [r0]\n");
+                        else if (ark_streq(I->name, "__strex"))
+                            asmbuf_puts(&buf, "    MOV r2, r0\n    STREX r0, r2, [r1]\n");
                         /* C11 <stdatomic.h> critical section.  The target is a
                          * single core, so interrupt masking is a real mutual
                          * exclusion; reading PRIMASK first is what makes the
@@ -38786,6 +38861,7 @@ static char *codegen_arm(IrProgram *prog) {
                         else if (ark_streq(I->name, "__arkcc_crit_restore")) {
                             asmbuf_puts(&buf, "    MSR PRIMASK, r0\n");
                         }
+                        else if (arkcc_emit_sreg(&buf, I->name)) { }
                         emit_push_r0(&buf);
                         break;
                     }
@@ -40954,6 +41030,32 @@ static int strieq_a(const char *a, const char *b) {
     }
     return *a == 0 && *b == 0;
 }
+/* MRS/MSR with an optional IT-block condition suffix (MRSEQ / MRSNE): the
+ * condition is carried by the enclosing IT instruction, so the encoding of
+ * the MRS/MSR word itself does not change.  Returns 1 = MRS, 2 = MSR, 0 =
+ * neither.  Used by both pass 1 (size) and pass 2 (emit) so a suffixed
+ * spelling cannot be sized 2 and emitted 4. */
+static int mrs_msr_which_a(const char *mn) {
+    static const char *const cc[] = {
+        "EQ","NE","CS","HS","CC","LO","MI","PL",
+        "VS","VC","HI","LS","GE","LT","GT","LE",0
+    };
+    int kind = 0, i;
+    if (strieq_a(mn, "MRS")) return 1;
+    if (strieq_a(mn, "MSR")) return 2;
+    if (!mn[0] || !mn[1] || !mn[2] || !mn[3] || !mn[4] || mn[5]) return 0;
+    if (strieq_a(mn, "MRS") || (mn[0] == 'M' || mn[0] == 'm') ) {
+        /* compare the three-letter base case-insensitively */
+        if ((my_toupper_a(mn[0]) == 'M') && (my_toupper_a(mn[1]) == 'R') &&
+            (my_toupper_a(mn[2]) == 'S')) kind = 1;
+        else if ((my_toupper_a(mn[0]) == 'M') && (my_toupper_a(mn[1]) == 'S') &&
+                 (my_toupper_a(mn[2]) == 'R')) kind = 2;
+    }
+    if (!kind) return 0;
+    for (i = 0; cc[i]; i++)
+        if (strieq_a(mn + 3, cc[i])) return kind;
+    return 0;
+}
 static int starts_with_a(const char *s, const char *prefix) {
     while (*prefix) {
         if (*s != *prefix) return 0;
@@ -41733,6 +41835,7 @@ static int op_size_a(const char *op) {
     if (strieq_a(op, "BEQ") || strieq_a(op, "BNE") || strieq_a(op, "BCS") ||
         strieq_a(op, "BCC") || strieq_a(op, "BGE") || strieq_a(op, "BLT") ||
         strieq_a(op, "BGT") || strieq_a(op, "BLE") ||
+        strieq_a(op, "BMI") || strieq_a(op, "BPL") ||
         strieq_a(op, "BHI") || strieq_a(op, "BLS") ||
         strieq_a(op, "BLO") || strieq_a(op, "BHS")) return 4;
     /* Barriers DMB/DSB/ISB use 32-bit T1 encoding (0xF3BF 0x8F4x/5x/6x).
@@ -41745,7 +41848,7 @@ static int op_size_a(const char *op) {
      * in the file shifts by 2 bytes. */
     if (strieq_a(op, "MLA") || strieq_a(op, "MLS") ||
         strieq_a(op, "SMULL") || strieq_a(op, "SMLAL")) return 4;
-    if (strieq_a(op, "MRS") || strieq_a(op, "MSR")) return 4;
+    if (mrs_msr_which_a(op)) return 4;
     if (strieq_a(op, "ADR.W") || strieq_a(op, "CBZ.W") || strieq_a(op, "CBNZ.W")) return 4;
     /* --asm-extra: table branches and the 64-bit load/store pair have no
      * 16-bit encoding at all, so pass 1 must count 4 bytes for them. */
@@ -41755,6 +41858,10 @@ static int op_size_a(const char *op) {
     if (strieq_a(op, "CLZ"))    return 4;
     if (strieq_a(op, "RBIT"))   return 4;
     if (strieq_a(op, "SADD16")) return 4;
+    /* LDREX/STREX/CLREX (armcc __ldrex/__strex/__clrex intrinsics) are
+     * Thumb-2 only. */
+    if (strieq_a(op, "LDREX") || strieq_a(op, "STREX") ||
+        strieq_a(op, "CLREX")) return 4;
     /* #1 FIX: VFP instructions are all 32-bit (two 16-bit halfwords).
      * Without this, pass1 counts 2 bytes but pass2 emits 4, causing
      * all subsequent labels/branches to be off by 2 bytes per VFP instr. */
@@ -42433,6 +42540,19 @@ static void pass1_a(ArmAsm *a) {
                     if (*p != '#') third_is_reg = 1;
                 }
                 pc += third_is_reg ? 4 : 2;
+            } else if (strieq_a(first, "CMN")) {
+                /* Matches the pass-2 encoder: CMN Rn,#imm is always the
+                 * 32-bit T1 form; CMN Rn,Rm is 16-bit only for two low
+                 * registers.  Falling through to op_size_a() counted 2 for
+                 * every CMN and shifted every later label. */
+                int rn = parse_reg_a(&p);
+                eat_comma_a(&p);
+                if (*p == '#') {
+                    pc += 4;
+                } else {
+                    int rm = parse_reg_a(&p);
+                    pc += (rn >= 0 && rn <= 7 && rm >= 0 && rm <= 7) ? 2 : 4;
+                }
             } else if (strieq_a(first, "CMP")) {
                 /* CMP Rn, #imm: T1 (2B) for imm 0-255, T2 (4B) for larger.
                  * CMP Rn, Rm: T2 (2B) names r0-r15 in Rn but only r0-r7 in
@@ -44849,6 +44969,8 @@ static int df_edit_push(DfEdit **e, int *n, int *cap, int line, char *newt) {
     return 1;
 }
 
+static int df_prev_is_arkdata(const DfLines *L, int line);
+
 static int df_stage_f(DfLines *L, const int *rec) {
     DfRows R;
     DfFuncs F;
@@ -44873,6 +44995,7 @@ static int df_stage_f(DfLines *L, const int *rec) {
             char rT[8], rB[8], D[8];
             long long imm;
             if (it->kind != 1) continue;
+            if (df_prev_is_arkdata(L, it->line)) continue;
             if (df_parse_movw_fold(it->mn, it->ops, D, sizeof D, &imm)) {
                 if (imm >= 0 && imm <= 255) {
                     if (df_flags_dead_after(&an, idx)) {
@@ -45246,6 +45369,20 @@ static int df_starts_arkdata(const char *line) {
     return strncmp(p, ".arkdata", 8) == 0;
 }
 
+/* The `.arkdata` / `.arkdatasym` directive tags the MOVW/MOVT pair that
+ * follows it.  deepfold must leave such a pair alone: the linker patches the
+ * two halves as a unit and rejects anything else. */
+static int df_prev_is_arkdata(const DfLines *L, int line) {
+    int li = line - 1;
+    while (li >= 0) {
+        const char *p = L->v[li];
+        while (df_is_ws(*p)) p++;
+        if (*p == 0 || strncmp(p, ".loc", 4) == 0) { li--; continue; }
+        return df_starts_arkdata(p);
+    }
+    return 0;
+}
+
 static int df_pool_scan(const DfLines *L, DfPool *pool) {
     int li;
     memset(pool, 0, sizeof *pool);
@@ -45313,7 +45450,7 @@ static int df_find_site_label(const char *ops, char *lbl, size_t cap) {
     return 0;
 }
 
-static int df_collect_sites(const DfARows *R, const DfPool *pool,
+static int df_collect_sites(const DfLines *L, const DfARows *R, const DfPool *pool,
                             DfSite **outs, int *ns, int *cs,
                             DfAnchor **outa, int *na, int *ca) {
     int ri, in_fn = 0, it = 0;
@@ -45345,6 +45482,7 @@ static int df_collect_sites(const DfARows *R, const DfPool *pool,
                 (*na)++;
             }
             if (r->size != 4) continue;
+            if (r->line >= 0 && df_prev_is_arkdata(L, r->line)) continue;
             {
                 DfOps o;
                 int have = 0;
@@ -45520,7 +45658,7 @@ static int df_stage_p(DfLines *L, const int *rec) {
     int old_n = L->n;
     if (!df_rows_annot3(L, rec, &R)) return 1;
     if (!df_pool_scan(L, &pool)) { df_arows_free(&R); return 1; }
-    if (!df_collect_sites(&R, &pool, &sites, &nsites, &csites,
+    if (!df_collect_sites(L, &R, &pool, &sites, &nsites, &csites,
                           &anchors, &nanchors, &canchors)) goto done;
     if (nsites == 0 || nanchors == 0) { ok = 1; goto done; }
 
@@ -48341,7 +48479,7 @@ static int tf_an_build(TfItems *T, TfAn *an) {
                 if (an->nsucc[bi]) {
                     for (k = 0; k < an->nsucc[bi]; k++) out |= bin_[an->succ[bi * 2 + k]];
                 } else {
-                    out = 1u;
+                    out = 0xFu; /* r0-r3 may carry 64-bit/struct/complex return values */
                 }
                 inn = buse[bi] | (out & ~bdef[bi]);
                 if (out != bout[bi] || inn != bin_[bi]) {
@@ -48713,6 +48851,27 @@ static int tf_rule_const0(char **sub, int n, const int *frec,
     return el->n > 0;
 }
 
+/* True when the closest code line above `line` is a `.arkdata` marker (or a
+ * MOVW/MOVT pair that one marks): a constant-pair deletion must leave such
+ * a pair alone or the marker is left behind pointing at whatever follows. */
+static int tf_prev_is_arkdata(char **sub, int n, int line) {
+    int li = line - 1, back = 0;
+    while (li >= 0 && li < n && back < 2) {
+        char t[512];
+        tf_trim(sub[li], t, sizeof t);
+        if (t[0] == 0 || strncmp(t, ".loc", 4) == 0 ||
+            strncmp(t, ".file", 5) == 0) { li--; continue; }
+        if (strncmp(t, ".arkdata", 8) == 0) return 1;
+        if (strncmp(t, "MOVW", 4) == 0 || strncmp(t, "MOVT", 4) == 0) {
+            back++;
+            li--;
+            continue;
+        }
+        return 0;
+    }
+    return 0;
+}
+
 static int tf_rule_constpair(char **sub, int n, const int *frec,
                              TfAn *an, TfEditList *el) {
     int bi;
@@ -48755,7 +48914,8 @@ static int tf_rule_constpair(char **sub, int n, const int *frec,
                             long long hi;
                             if (tf_immval(ox.v[1], &hi) && hi >= 0) {
                                 long long val = ((hi & 0xffff) << 16) | lo;
-                                if (val == known.v[ki]) {
+                                if (val == known.v[ki] &&
+                                    !tf_prev_is_arkdata(sub, n, it->line)) {
                                     if (strcmp(mn, "MOVW") == 0 ||
                                         !it->fd || !it->fpout) {
                                         tf_el_add(el, it->line, 0);
@@ -48793,7 +48953,8 @@ static int tf_rule_constpair(char **sub, int n, const int *frec,
                     if (ki >= 0) {
                         long long nv = (known.v[ki] & 0xffff) |
                                        ((v & 0xffff) << 16);
-                        if (nv == known.v[ki]) {
+                        if (nv == known.v[ki] &&
+                            !tf_prev_is_arkdata(sub, n, it->line)) {
                             tf_el_add(el, it->line, 0);
                             return 1;
                         }
@@ -55127,7 +55288,7 @@ static int tlf_analyze(TlfFn *fn) {
                     loreg |= li[s];
                     if (fli[s]) f = 1;
                 }
-                if (x->kind == 5) loreg |= 1u | ((unsigned)1u << 13);
+                if (x->kind == 5) loreg |= 0xFu | ((unsigned)1u << 13); /* r0-r3 may hold 64-bit/struct returns */
                 rset = pass ? tlf_R2(x) : x->R;
                 l_li = (loreg & ~x->W) | rset;
                 fi_ = ((f && !x->wf) || x->rf) ? 1 : 0;
@@ -56019,6 +56180,28 @@ static void tlf_group_push(TlfGroup *g, int fi, int st) {
     g->nocc++;
 }
 
+/* A tail that starts at the MOVW or MOVT of a `.arkdata`-tagged pair would
+ * split the pair across two functions: the linker patches such a pair as a
+ * unit and rejects a half.  Refuse those candidates. */
+static int tlf_tail_splits_arkdata(const TlfCtx *c, const TlfFn *fn, int s) {
+    int ln = fn->it[s].line, pj, back = 0;
+    if (strncmp(fn->it[s].mn, "MOVW", 4) != 0 &&
+        strncmp(fn->it[s].mn, "MOVT", 4) != 0) return 0;
+    if (ln < 0 || ln > c->nlines) return 0;
+    for (pj = ln - 1; pj >= 0 && back < 2; pj--) {
+        char prv[512];
+        df_trim_copy(c->L->v[pj], prv, sizeof prv);
+        if (prv[0] == 0 || strncmp(prv, ".loc", 4) == 0) continue;
+        if (strncmp(prv, ".arkdata", 8) == 0) return 1;
+        if (strncmp(prv, "MOVW", 4) == 0 || strncmp(prv, "MOVT", 4) == 0) {
+            back++;
+            continue;
+        }
+        return 0;
+    }
+    return 0;
+}
+
 static void tlf_apply_tail(TlfCtx *c) {
     TlfGroup *gs = 0;
     int ng = 0, gcap = 0, fi, i;
@@ -56055,6 +56238,7 @@ static void tlf_apply_tail(TlfCtx *c) {
             }
             if (stop) break;
             if (fn->it[s].kind == 4) break;
+            if (tlf_tail_splits_arkdata(c, fn, s)) continue;
             for (j = s + 1; j < n; j++)
                 if (tgt[j]) { bad = 1; break; }
             if (bad) continue;
@@ -58298,7 +58482,7 @@ static void pass2_a(ArmAsm *a) {
                 }
             }
         }
-        else if (strieq_a(first, "MRS") || strieq_a(first, "MSR")) {
+        else if (mrs_msr_which_a(first)) {
             /* MRS Rd, <spec> / MSR <spec>, Rn.
              * Deliberately NOT gated by --asm-extra, although the extension
              * list used to carry it: the ARM backend emits `MRS r0, PRIMASK`
@@ -58310,7 +58494,7 @@ static void pass2_a(ArmAsm *a) {
              *       would need a system register the M-profile core may not
              *       implement, and silently encoding a wrong sysm is worse than
              *       refusing. */
-            int is_mrs = strieq_a(first, "MRS");
+            int is_mrs = (mrs_msr_which_a(first) == 1);
             char sp1[32], sp2[32];
             int sysm = -1;
             int rd, rn;
@@ -58326,17 +58510,22 @@ static void pass2_a(ArmAsm *a) {
             }
             {
                 const char *nm = is_mrs ? sp1 : sp2;
-                if (strieq_a(nm, "MSP"))            sysm = 8;
+                if (strieq_a(nm, "APSR"))           sysm = 0;
+                else if (strieq_a(nm, "XPSR"))      sysm = 3;
+                else if (strieq_a(nm, "IPSR"))      sysm = 5;
+                else if (strieq_a(nm, "EPSR"))      sysm = 6;
+                else if (strieq_a(nm, "MSP"))       sysm = 8;
                 else if (strieq_a(nm, "PSP"))       sysm = 9;
                 else if (strieq_a(nm, "PRIMASK"))   sysm = 16;
-                else if (strieq_a(nm, "FAULTMASK")) sysm = 17;
-                else if (strieq_a(nm, "BASEPRI"))   sysm = 19;
+                else if (strieq_a(nm, "BASEPRI"))   sysm = 17;
+                else if (strieq_a(nm, "BASEPRI_MAX")) sysm = 18;
+                else if (strieq_a(nm, "FAULTMASK")) sysm = 19;
                 else if (strieq_a(nm, "CONTROL"))   sysm = 20;
             }
             if (sysm < 0) {
                 diag_tool(DIAG_SEV_ERROR, "arkcc",
-                          "MRS/MSR supports MSP, PSP, PRIMASK, FAULTMASK, "
-                          "BASEPRI and CONTROL only", 0,0,0,0,0,0);
+                          "MRS/MSR supports APSR, IPSR, EPSR, XPSR, MSP, PSP, "
+                          "PRIMASK, BASEPRI, BASEPRI_MAX, FAULTMASK and CONTROL only", 0,0,0,0,0,0);
                 a->hard_errors++;
                 sysm = 16;
             }
@@ -58912,6 +59101,47 @@ static void pass2_a(ArmAsm *a) {
                 out16(a, 0xBF00);
             }
         }
+        else if (strieq_a(first, "CMN")) {
+            /* CMN has no 16-bit immediate form: CMN Rn,#imm is always the
+             * 32-bit T1 0xF11n_0Fii (same fields as CMP.W, opcode 0xF110);
+             * CMN Rn,Rm is 16-bit T1 0x42C0 for low registers, 32-bit T2
+             * 0xEB1n_0F0m otherwise.  Encodings verified against gas:
+             * CMN r0,r1 = 0x42C8, CMN r8,r9 = 0xEB180F09,
+             * CMN r0,#4 = 0xF1100F04, CMN r0,#-1 = 0xF1103FFF. */
+            int rn = parse_reg_a(&p);
+            eat_comma_a(&p);
+            if (*p == '#') {
+                int imm = parse_imm_a(&p);
+                unsigned i, imm3, imm8;
+                if (rn < 0 || !thumb_imm12_a((unsigned)imm, &i, &imm3, &imm8)) {
+                    char b1[12];
+                    diag_tool(DIAG_SEV_ERROR, "arkcc",
+                              "CMN immediate %s cannot be encoded as a "
+                              "modified immediate", diag_num(b1, imm),
+                              0,0,0,0,0);
+                    a->hard_errors++;
+                    out16(a, 0xBF00);
+                    out16(a, 0xBF00);
+                } else {
+                    out16(a, 0xF110u | ((i & 1u) << 10) | (unsigned)(rn & 0xF));
+                    out16(a, ((imm3 & 7u) << 12) | 0x0F00u | imm8);
+                }
+            } else {
+                int rm = parse_reg_a(&p);
+                if (rn >= 0 && rn <= 7 && rm >= 0 && rm <= 7) {
+                    out16(a, 0x42C0 | ((rm & 7) << 3) | (rn & 7));
+                } else if (rn >= 0 && rm >= 0) {
+                    out16(a, 0xEB10u | (unsigned)(rn & 0xF));
+                    out16(a, 0x0F00u | (unsigned)(rm & 0xF));
+                } else {
+                    diag_tool(DIAG_SEV_ERROR, "arkcc",
+                              "bad register operand for CMN", 0,0,0,0,0,0);
+                    a->hard_errors++;
+                    out16(a, 0xBF00);
+                    out16(a, 0xBF00);
+                }
+            }
+        }
         else if (strieq_a(first, "CMP")) {
             int rn = parse_reg_a(&p);
             eat_comma_a(&p);
@@ -59012,7 +59242,13 @@ static void pass2_a(ArmAsm *a) {
                          * address; resolve_refs_a() still counts it, so a
                          * single-file .bin build keeps refusing (a baked 0 in a
                          * .bin is an image that jumps to the vector table). */
-                        add_ref_a(a, a->pc, sym, is_func ? 11 : 10);
+                        /* The link-time symbol table (g_ld_syms) holds code
+                         * labels only, so an unresolved LDR =sym always names
+                         * a function; type 11 makes the linker OR in the Thumb
+                         * bit, which BLX requires (type 10 gave an even address
+                         * and an INVSTATE UsageFault on Cortex-M). */
+                        (void)is_func;
+                        add_ref_a(a, a->pc, sym, 11);
                         addr = (int)g_flash_base;   /* placeholder base */
                     } else {
                         /* code/data label - add Flash base address (scatter-aware),
@@ -59781,22 +60017,82 @@ static void pass2_a(ArmAsm *a) {
             /* TST (register): 16-bit T1 0100000000 Rm Rn for r0-r7,
              * 32-bit T2 0xEA1n_0F0m for high registers.
              * Encodings verified against armasm: TST r4,r1 = 0x420C,
-             * TST r8,r9 = 0xEA180F09, TST r0,r12 = 0xEA100F0C. */
+             * TST r8,r9 = 0xEA180F09, TST r0,r12 = 0xEA100F0C.
+             * TST (immediate): always the 32-bit T1 form
+             * 0xF01n_0Fii (i:imm3:imm8 = ThumbExpandImm), verified against
+             * gas: TST lr,#4 = 0xF01E0F04, TST r0,#200 = 0xF0100FC8. */
             int rn = parse_reg_a(&p);
             int rm;
             eat_comma_a(&p);
-            rm = parse_reg_a(&p);
-            if (rn >= 0 && rn <= 7 && rm >= 0 && rm <= 7) {
-                out16(a, 0x4200 | ((rm & 7) << 3) | (rn & 7));
-            } else if (rn >= 0 && rm >= 0) {
-                out16(a, 0xEA10 | (rn & 0xF));
-                out16(a, 0x0F00 | (rm & 0xF));
+            if (*p == '#') {
+                unsigned i, imm3, imm8;
+                int imm = parse_imm_a(&p);
+                if (rn < 0 || !thumb_imm12_a((unsigned)imm, &i, &imm3, &imm8)) {
+                    char b1[12];
+                    diag_tool(DIAG_SEV_ERROR, "arkcc",
+                              "TST immediate %s is not encodable as a modified immediate",
+                              diag_num(b1, imm), 0,0,0,0,0);
+                    a->hard_errors++;
+                    out16(a, 0xBF00);
+                    out16(a, 0xBF00);
+                } else {
+                    out16(a, 0xF010u | ((i & 1u) << 10) | (unsigned)(rn & 0xF));
+                    out16(a, ((imm3 & 7u) << 12) | 0x0F00u | imm8);
+                }
+            } else {
+                rm = parse_reg_a(&p);
+                if (rn >= 0 && rn <= 7 && rm >= 0 && rm <= 7) {
+                    out16(a, 0x4200 | ((rm & 7) << 3) | (rn & 7));
+                } else if (rn >= 0 && rm >= 0) {
+                    out16(a, 0xEA10 | (rn & 0xF));
+                    out16(a, 0x0F00 | (rm & 0xF));
+                } else {
+                    diag_tool(DIAG_SEV_ERROR, "arkcc",
+                              "bad register operand for TST", 0,0,0,0,0,0);
+                    a->hard_errors++;
+                    out16(a, 0xBF00);
+                }
+            }
+        }
+        else if (strieq_a(first, "LDREX") || strieq_a(first, "STREX")) {
+            /* Exclusive access, Thumb-2 T1 (verified against GNU as):
+             *   LDREX Rt, [Rn]      = 0xE850|Rn, (Rt<<12)|0x0F00
+             *   STREX Rd, Rt, [Rn]  = 0xE840|Rn, (Rt<<12)|(Rd<<8)
+             * (armcc __ldrex(ptr) / __strex(value, ptr); Rd is the status). */
+            int is_st = strieq_a(first, "STREX");
+            int rd = parse_reg_a(&p);
+            int rt = rd, rn = -1;
+            if (is_st) {
+                eat_comma_a(&p);
+                rt = parse_reg_a(&p);
+            }
+            eat_comma_a(&p);
+            skip_space_a(&p);
+            if (*p == '[') p++;
+            rn = parse_reg_a(&p);
+            skip_space_a(&p);
+            if (*p == ']') p++;
+            if (is_st ? (rd >= 0 && rt >= 0 && rn >= 0)
+                      : (rt >= 0 && rn >= 0)) {
+                if (is_st) {
+                    out16(a, 0xE840u | (unsigned)(rn & 0xF));
+                    out16(a, ((unsigned)(rt & 0xF) << 12) |
+                              ((unsigned)(rd & 0xF) << 8));
+                } else {
+                    out16(a, 0xE850u | (unsigned)(rn & 0xF));
+                    out16(a, ((unsigned)(rt & 0xF) << 12) | 0x0F00u);
+                }
             } else {
                 diag_tool(DIAG_SEV_ERROR, "arkcc",
-                          "bad register operand for TST", 0,0,0,0,0,0);
+                          "bad register operand for LDREX/STREX", 0,0,0,0,0,0);
                 a->hard_errors++;
                 out16(a, 0xBF00);
+                out16(a, 0xBF00);
             }
+        }
+        else if (strieq_a(first, "CLREX")) {
+            out16(a, 0xF3BF);
+            out16(a, 0x8F2F);
         }
         else if (strieq_a(first, "CLZ")) {
             /* CLZ Rd, Rm: 32-bit T1 111110101011 Rm 1111 1000 Rd 0000.

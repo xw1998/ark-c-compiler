@@ -98,6 +98,7 @@ Symbol *sym_add(SymKind kind, const char *name, Type *type, int offset) {
     s->is_unused = 0;
     s->is_asm_func = 0;
     s->forceinline = 0;
+    s->reg_name = 0;
     s->alias_target = 0;
     s->next = g_table[h];
     g_table[h] = s;

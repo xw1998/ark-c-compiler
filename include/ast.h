@@ -92,6 +92,7 @@ struct AstNode {
             /* 0.6.x: TLS and register-variable attributes */
             int      is_tls;     /* __thread storage class */
             int      global_reg; /* __global_reg(n) number; -1 = not set */
+            char    *reg_name;   /* register T x __asm("reg") binding name, or 0 */
         } var;
         struct { AstNode *array; AstNode *index; } array_access;
         struct { char *name; AstNode **args; int arg_count; int arg_capacity; AstNode *callee; } call;
