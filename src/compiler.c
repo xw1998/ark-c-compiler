@@ -1438,9 +1438,18 @@ static int ld_partial_link(const ArkOptions *opts, char *read_buf,
         /* Same placement rule as the image linker: a riscv32 object is
          * PC-relative and may be placed anywhere, but keeping 16-byte
          * alignment preserves the section alignment the assembler assumed.
-         * ARM objects stay back-to-back. */
+         * ARM objects are 4-byte aligned: the assembler's `.align 4`
+         * (literal pools, word tables) is relative to the section start,
+         * so an object placed at 2 mod 4 breaks every internal aligned
+         * word.  x86 objects stay back-to-back. */
         if (isa_rv32) {
             while ((out_len & 15) && out_len < buf_size) code_buf[out_len++] = 0;
+        } else {
+            const ArkBackend *pl_be = opts->target ? ark_backend_find(opts->target) : 0;
+            int pl_arm = (!opts->target) || (pl_be && ark_streq(pl_be->name, "arm"));
+            if (pl_arm) {
+                while ((out_len & 3) && out_len < buf_size) code_buf[out_len++] = 0;
+            }
         }
         base = out_len;
         if (pos + 4 > n) { goto truncated; }
@@ -2435,6 +2444,13 @@ int ark_compile(const ArkOptions *opts) {
          * the image died on the first indirect call.  i386 loads at 0, so the
          * flag is false for it. */
         int is_x64_link = (link_be && ark_streq(link_be->name, "x86_64")) ? 1 : 0;
+        /* ARM object sections carry 4-byte relative alignment (`.align 4`
+         * in front of literal pools and word tables).  They must land on a
+         * 4-byte boundary or the assembler's internal alignment is lost;
+         * an object whose code size is 2 mod 4 used to shift the next one
+         * by two bytes and misalign every pool word in it. */
+        int is_arm_link = (!link_be && !opts->target) ||
+                          (link_be && ark_streq(link_be->name, "arm")) ? 1 : 0;
 
         /* The link phase allocates its symbol table, relocation table and
          * image buffer from the same bump pool the compiler uses, and this
@@ -2521,9 +2537,16 @@ int ark_compile(const ArkOptions *opts) {
                     /* A riscv32 object references everything PC-relative, so it
                      * can be placed anywhere; 16 bytes keeps the section
                      * alignment the assembler applied inside it meaningful, and
-                     * zero padding keeps the image free of uninitialised bytes.
-                     * ARM objects stay back-to-back, exactly as before. */
+                     * zero padding keeps the image free of uninitialised bytes. */
                     while ((out_len & 15) && out_len < LD_BUF_SIZE)
+                        out_buf[out_len++] = 0;
+                } else if (is_arm_link) {
+                    /* ARM: keep the assembler's 4-byte section alignment.
+                     * Back-to-back placement misaligned any object that
+                     * followed an odd (2 mod 4) code size -- literal pool
+                     * words then sat at 2 mod 4 and `LDR rd,[pc,#off]`
+                     * loaded the wrong half of the word. */
+                    while ((out_len & 3) && out_len < LD_BUF_SIZE)
                         out_buf[out_len++] = 0;
                 }
                 base = out_len;

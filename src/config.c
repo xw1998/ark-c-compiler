@@ -397,6 +397,82 @@ void config_load_file(const char *path) {
  *   --remove_unneeded_entities
  *   --cpp : error "C++ not supported"
  */
+/* S206: the 66 non-fold flags of the recommended chain (S16 base chain 33 +
+ * S202 recommended chain B1-B3 33) tied to the -O level together with the
+ * fold preset below.
+ *   a (lvl >= 1): S16 base chain 33
+ *   b (lvl >= 2): B1-B3 33
+ * Every bit is ANDed with its compile-time feature macro so a cropped build
+ * simply leaves that pass off instead of failing the -O level. */
+static void config_apply_opt66(int a, int b) {
+    g_config.enable_opt_coalesce = a && ARKCC_FEATURE_OPT_COALESCE;
+    g_config.enable_opt_addr = a && ARKCC_FEATURE_OPT_ADDR;
+    g_config.enable_opt_branch = a && ARKCC_FEATURE_OPT_BRANCH;
+    g_config.enable_opt_cbranch = a && ARKCC_FEATURE_OPT_CBRANCH;
+    g_config.enable_opt_cbz = a && ARKCC_FEATURE_OPT_CBZ;
+    g_config.enable_opt_constcache = a && ARKCC_FEATURE_OPT_CONSTCACHE;
+    g_config.enable_opt_copyprop = a && ARKCC_FEATURE_OPT_COPYPROP;
+    g_config.enable_opt_deadpush = a && ARKCC_FEATURE_OPT_DEADPUSH;
+    g_config.enable_opt_imm = a && ARKCC_FEATURE_OPT_IMM;
+    g_config.enable_opt_live = a && ARKCC_FEATURE_OPT_LIVE;
+    g_config.enable_opt_peep = a && ARKCC_FEATURE_OPT_PEEP;
+    g_config.enable_opt_prop = a && ARKCC_FEATURE_OPT_PROP;
+    g_config.enable_opt_slotreg = a && ARKCC_FEATURE_OPT_SLOTREG;
+    g_config.enable_opt_strength = a && ARKCC_FEATURE_OPT_STRENGTH;
+    g_config.enable_opt_vstack = a && ARKCC_FEATURE_OPT_VSTACK;
+    g_config.enable_opt_vreg = a && ARKCC_FEATURE_OPT_VREG;
+    g_config.enable_opt_cmat = a && ARKCC_FEATURE_OPT_CMAT;
+    g_config.enable_opt_pair = a && ARKCC_FEATURE_OPT_PAIR;
+    g_config.enable_opt_litpool = a && ARKCC_FEATURE_OPT_LITPOOL;
+    g_config.enable_opt_frame = a && ARKCC_FEATURE_OPT_FRAME;
+    g_config.enable_opt_voldmb = a && ARKCC_FEATURE_OPT_VOLDBM;
+    g_config.enable_opt_constcond = a && ARKCC_FEATURE_OPT_CONSTCOND;
+    g_config.enable_opt_boolmat = a && ARKCC_FEATURE_OPT_BOOLMAT;
+    g_config.enable_opt_exit = a && ARKCC_FEATURE_OPT_EXIT;
+    g_config.enable_opt_bitmask = a && ARKCC_FEATURE_OPT_BITMASK;
+    g_config.enable_opt_spill = a && ARKCC_FEATURE_OPT_SPILL;
+    g_config.enable_opt_ldhoist = a && ARKCC_FEATURE_OPT_LDHOIST;
+    g_config.enable_opt_stackframe = a && ARKCC_FEATURE_OPT_STACKFRAME;
+    g_config.enable_opt_deadins = a && ARKCC_FEATURE_OPT_DEADINS;
+    g_config.enable_opt_ladderload = a && ARKCC_FEATURE_OPT_LADDER;
+    g_config.enable_opt_ladderstage = a && ARKCC_FEATURE_OPT_LADDER;
+    g_config.enable_opt_birthdest = a && ARKCC_FEATURE_OPT_REGBIRTH;
+    g_config.enable_opt_basefold = a && ARKCC_FEATURE_OPT_REGBIRTH;
+    g_config.enable_opt_bot2 = b && ARKCC_FEATURE_OPT_BOT2;
+    g_config.enable_opt_chainfold = b && ARKCC_FEATURE_OPT_CHAINFOLD;
+    g_config.enable_opt_pushpop = b && ARKCC_FEATURE_OPT_PUSHPOP;
+    g_config.enable_opt_addrfold = b && ARKCC_FEATURE_OPT_ADDRFOLD;
+    g_config.enable_opt_remat = b && ARKCC_FEATURE_OPT_REMAT;
+    g_config.enable_opt_deadblk = b && ARKCC_FEATURE_OPT_DEADBLK;
+    g_config.enable_opt_brclean = b && ARKCC_FEATURE_OPT_BRCLEAN;
+    g_config.enable_opt_logbranch = b && ARKCC_FEATURE_OPT_LOGBRANCH;
+    g_config.enable_opt_isel2 = b && ARKCC_FEATURE_OPT_ISEL2;
+    g_config.enable_opt_boolfold = b && ARKCC_FEATURE_OPT_BOOLFOLD;
+    g_config.enable_opt_split = b && ARKCC_FEATURE_OPT_SPLIT;
+    g_config.enable_opt_arghint = b && ARKCC_FEATURE_OPT_ARGHINT;
+    g_config.enable_opt_widepool = b && ARKCC_FEATURE_OPT_WIDEPOOL;
+    g_config.enable_opt_vregir = b && ARKCC_FEATURE_OPT_VREGIR;
+    g_config.enable_opt_3addr = b && ARKCC_FEATURE_OPT_3ADDR;
+    g_config.enable_opt_keep = b && ARKCC_FEATURE_OPT_KEEP;
+    g_config.enable_opt_coal2 = b && ARKCC_FEATURE_OPT_COAL2;
+    g_config.enable_opt_immreuse = b && ARKCC_FEATURE_OPT_IMMREUSE;
+    g_config.enable_opt_fullir = b && ARKCC_FEATURE_OPT_FULLIR;
+    g_config.enable_opt_mem2reg = b && ARKCC_FEATURE_OPT_MEM2REG;
+    g_config.enable_opt_poolreload = b && ARKCC_FEATURE_OPT_POOLRELOAD;
+    g_config.enable_opt_cmpbase = b && ARKCC_FEATURE_OPT_CMPBASE;
+    g_config.enable_opt_poolshare = b && ARKCC_FEATURE_OPT_POOLSHARE;
+    g_config.enable_opt_litnarrow = b && ARKCC_FEATURE_OPT_LITNARROW;
+    g_config.enable_opt_lowtmp = b && ARKCC_FEATURE_OPT_LOWTMP;
+    g_config.enable_opt_boolbr = b && ARKCC_FEATURE_OPT_BOOLBR;
+    g_config.enable_opt_reg16 = b && ARKCC_FEATURE_OPT_REG16;
+    g_config.enable_opt_reg16b = b && ARKCC_FEATURE_OPT_REG16B;
+    g_config.enable_opt_cmphoist = b && ARKCC_FEATURE_OPT_CMPHOIST;
+    g_config.enable_opt_epimerge = b && ARKCC_FEATURE_OPT_EPIMERGE;
+    g_config.enable_opt_latefold = b && ARKCC_FEATURE_OPT_LATEFOLD;
+    g_config.enable_opt_widthfold = b && ARKCC_FEATURE_OPT_WIDTHFOLD;
+    g_config.enable_opt_bytefold = b && ARKCC_FEATURE_OPT_BYTEFOLD;
+}
+
 /* S203: fold preset tied to the -O level.
  *   -O0: none of the eleven S192-S202 fold passes
  *   -O1: slimfold, deepfold, dupfold, thinfold, microfold   (S192-S196)
@@ -439,6 +515,13 @@ static void config_apply_fold_all(int enable) {
     g_config.enable_opt_trimfold  = enable && ARKCC_FEATURE_OPT_TRIMFOLD;
 }
 
+/* S206: all 77 recommended-chain flags at once (-fopt-all / -fno-opt-all).
+ * Master switch: not a manual-mode selector, filtered by the feature macros. */
+static void config_apply_opt_all(int enable) {
+    config_apply_opt66(enable, enable);
+    config_apply_fold_all(enable);
+}
+
 static int config_has_explicit_opt_flag(int argc, char **argv) {
     int i;
     for (i = 1; i < argc; i++) {
@@ -447,7 +530,8 @@ static int config_has_explicit_opt_flag(int argc, char **argv) {
         /* The master switch -fopt-fold / -fno-opt-fold is part of the
          * preset itself, not a per-pass manual selection: it does not
          * turn the preset off, it requests or clears the fold set. */
-        if (strcmp(a, "-fopt-fold") == 0 || strcmp(a, "-fno-opt-fold") == 0)
+        if (strcmp(a, "-fopt-fold") == 0 || strcmp(a, "-fno-opt-fold") == 0 ||
+            strcmp(a, "-fopt-all") == 0 || strcmp(a, "-fno-opt-all") == 0)
             continue;
         if (strncmp(a, "-fopt-", 6) == 0 || strncmp(a, "-fno-opt-", 9) == 0)
             return 1;
@@ -471,7 +555,11 @@ void config_apply_args(int argc, char **argv) {
                 g_config.enable_opt_inline    = 1;
                 g_config.enable_opt_vectorize = 1;
             }
-            if (!manual_opt) config_apply_fold_preset(g_config.opt_level);
+            if (!manual_opt) {
+                config_apply_opt66(g_config.opt_level >= 1,
+                                   g_config.opt_level >= 2);
+                config_apply_fold_preset(g_config.opt_level);
+            }
             continue;
         }
         if (ark_streq(a, "-g")) {
@@ -594,6 +682,9 @@ void config_apply_args(int argc, char **argv) {
             if (!*name) continue;
             if (ark_streq(name, "opt-fold")) {
                 config_apply_fold_all(enable);
+            }
+            else if (ark_streq(name, "opt-all")) {
+                config_apply_opt_all(enable);
             }
             else if (ark_streq(name, "vla"))            g_config.enable_vla           = enable;
             else if (ark_streq(name, "complex"))        g_config.enable_complex       = enable;

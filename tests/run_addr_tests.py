@@ -186,11 +186,11 @@ def build(arkcc, work, name, flags, tag):
     """Compile one fixture twice: assembly text and a bootable image."""
     src = os.path.join(work, name + '.c')
     asm = os.path.join(work, '%s_%s.s' % (name, tag))
-    rc, log = run([arkcc] + ASM_ARM + ['-O2', '-fno-opt-fold', '-I', INC, src, '-o', asm] + list(flags), work)
+    rc, log = run([arkcc] + ASM_ARM + ['-O2', '-fno-opt-all', '-I', INC, src, '-o', asm] + list(flags), work)
     if rc != 0:
         return None, None, log.strip().splitlines()[:1] or ['asm failed']
     img = os.path.join(work, '%s_%s.bin' % (name, tag))
-    rc, log = run([arkcc] + IMG_ARM + ['-O2', '-fno-opt-fold', '-I', INC, src, '-o', img] + list(flags), work)
+    rc, log = run([arkcc] + IMG_ARM + ['-O2', '-fno-opt-all', '-I', INC, src, '-o', img] + list(flags), work)
     if rc != 0:
         return None, None, log.strip().splitlines()[:1] or ['image failed']
     with open(asm, encoding='utf-8') as fh:

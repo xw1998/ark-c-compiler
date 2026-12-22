@@ -1,8 +1,8 @@
 # S206: Fold all recommended-chain `-fopt-*` flags into per-`-O` presets
 
-**Status**: pre-registered (criteria frozen before implementation) — this
-document is committed alone first; implementation, measurements and the image
-re-run are backfilled in §5 by a later commit. S206 continues the S203
+**Status**: the §2 criteria stay as frozen at pre-registration; §5 is
+backfilled with implementation, measurements and the image re-run (unmet
+items in §5.8). S206 continues the S203
 configuration close-out: S203 folded only the 11 fold passes into `-O`
 presets and the remaining 66 flags of the recommended chain still had to be
 spelled out one by one. This batch folds **all 77** recommended-chain
@@ -198,3 +198,162 @@ sets, key units, runtime semantics. The existing `test-opreset` target in the
   reads its `judge()`.
 
 ## 5. Measurements (backfilled after implementation, criteria unchanged)
+
+### 5.1 Implementation
+
+**Status**: implementation, measurements and the image re-run are complete; the §2 criteria stay frozen, unmet items are in §5.8.
+
+- `src/config.c`: added `config_apply_opt66(a, b)` (the 33 A-flag bits follow
+  `-O` >= 1, the 33 B1-B3 bits follow `-O` >= 2) and
+  `config_apply_opt_all(enable)`; every bit is still ANDed with its
+  compile-time crop macro; `-f opt-all` / `-fno-opt-all` act as positional
+  master switches and do not enter manual mode; an explicit `-fopt-*` /
+  `-fno-opt-*` still enters manual mode.
+- The 20 test files of §1.4 only swapped `-fno-opt-fold` for `-fno-opt-all`;
+  no assertion or pin was changed.
+- `tests/run_opreset_tests.py` rewritten per §1.5; `Makefile` untouched.
+
+**Implementation notes (criteria unchanged)**: the full preset exposed 5
+latent compiler defects; all were handled as "fix arkcc first, do not touch
+the §2 criteria". The changes are in `backend_arm.c` / `compiler.c` and do
+not change any pass's rule judgement (guards, boundaries and alignment only):
+
+1. `coalesce` (whole-function copy coalescing inside `lv_pass`) renamed the
+   register compared by `CBZ/CBNZ` into r8-r15, but `CBZ/CBNZ` only encode
+   r0-r7: the pair is now left uncoalesced for high registers.
+2. `cmat` dropped the `MOVW/MOVT` pair under a `.arkdata/.arkdatasym` marker
+   as a dead write, misdirecting the link-time relocation: the marker is now
+   tracked and the pair protected.
+3. The `copyprop` boundary set lacked `CBZ/CBNZ` and `BCS/BCC/BMI/BPL/BVS/BVC`;
+   propagation across such a branch deleted a `MOV rD, rS` still read on the
+   target path: they are added to `cp_is_boundary`.
+4. The linker aligned ARM objects on 2 bytes, misplacing link addresses: two
+   partial-link paths now align on 4 bytes.
+5. `reg16` rule A lowered an r8 temporary web to r0 and clobbered the return
+   value (reproduced as `p_sched_next` in the S205 image): added
+   `rg_live_exits`, which restores r0-r3 liveness from the exit at the entry
+   of rules A/B/C/D and treats `POP {...,pc}`, `BX lr`, tail calls and
+   indirect `BX reg` as exits with all registers live.
+
+### 5.2 Preset matrix and cropped build (§2.1, §2.2)
+
+- All 12 `-v` matrix rows are ok: `-O0` all zero (77 zeros), `-O1` = A 33 +
+  first 5 folds, `-O2`/`-O3`/`-O2 -fopt-fold` all ones,
+  `-O1 -fopt-fold` = A 33 + 11 folds, `-O1 -fopt-all` all ones,
+  `-O2 -fno-opt-all` all zeros, `-O2 -fno-opt-fold` = 66 ones + 11 folds
+  zero, and the three manual probes (`-O2 -fopt-boolbr`,
+  `-O2 -fopt-thinfold`, `-O2 -fno-opt-all -fopt-boolbr`) each set only the
+  targeted bit.
+- Cropped build (`-DARKCC_FEATURE_OPT_BOOLBR=0
+  -DARKCC_FEATURE_OPT_TRIMFOLD=0`, same toolchain as delivery): `-O2` rc=0
+  with `boolbr=0`, `trimfold=0` and the other 75 bits 1; explicit
+  `-fopt-boolbr` / `-fopt-trimfold` are refused by name with `C3900U`;
+  `-O2 -fopt-all` rc=0 with the same mask; with no flag, `-S` and `-c` are
+  byte-identical to the full build. §2.2 fully passes.
+
+### 5.3 95-TU size (§2.3)
+
+| Arm | Frozen pin (insns / code bytes / text chars) | Measured (insns / code bytes / text chars) | Delta |
+|---|---|---|---|
+| `-O0` | 67,368 / 148,076 / 1,204,625 | 67,368 / 148,076 / 1,204,625 | equal |
+| `-O1` | 8,656 / 22,694 / 350,261 | 8,656 / 22,694 / 350,261 | equal |
+| `-O2` | 5,169 / 12,688 / 227,922 | 5,162 / 12,732 / 227,838 | insns -7, code +44, text -84 |
+| `-O3` | 5,169 / 12,688 / 227,922 | 5,162 / 12,732 / 227,838 | same as `-O2` (and `-O3` equals `-O2` per unit) |
+| `-O2 -fno-opt-all` | 47,386 / 106,620 / 902,025 | 47,386 / 106,620 / 902,025 | equal |
+| `-O2 -fno-opt-fold` | 5,878 / 14,900 / 241,135 | 5,876 / 15,088 / 241,306 | insns -2, code +188, text +171 |
+| `-O1 -fopt-all` | 5,244 / 12,916 / 231,248 | 5,237 / 12,964 / 231,162 | insns -7, code +48, text -86 |
+
+All 95 units build (`-S` and `-c` rc=0) in every arm.
+
+**Reading**: the frozen pin is the reading taken at pre-registration on the
+compiler before the 5 defect fixes; §2.3 is not rewritten. `-O0`, `-O1` and
+`-O2 -fno-opt-all` match the pin exactly, and precisely those three arms do
+not enable (or only enable the A group of) the passes affected by the fixes.
+The four diverging arms all enable the 33 B1-B3 flags; the difference comes
+only from output changes after the 5 defect fixes: the `cbz`/`vreg` guard
+removes 7 instructions, and 4-byte alignment grows each unit's `code_len`.
+`-O2` and 77 explicit flags are sha256-identical per unit (§2.4), so the
+`-O` level to 77-bit mapping itself has no error. Per §2.10 the pins are not
+updated; this section records the drift honestly and **the 4 rows of §2.3
+(`-O2`, `-O3`, `-O2 -fno-opt-fold`, `-O1 -fopt-all`) are not met**.
+
+### 5.4 Equivalence, key TUs, runtime (§2.4-§2.6)
+
+- `-O2` versus `-O2` + 77 explicit `-fopt-*`: per-unit `-S` sha256 identical
+  on all 95 TUs (diff=0); `-O1` versus `-O1` + 38 explicit flags likewise
+  diff=0.
+- The 5 key TUs (dma, dma_ex, rcc, rcc_ex, ll_utils) build with `-c` rc=0
+  under both `-O1` and `-O2`.
+- Runtime semantics (Python 3.12 with unicorn 2.1.4): `FRAMED`
+  (`ex_framed(2,3)`) returns 16 and `BIG_STRUCT` (`big(t).q[2]`) returns 5
+  under `-O2 --vector-table`, matching §2.6.
+
+### 5.5 Ark RTOS MPS2-AN386 image re-run (§2.7)
+
+- The delivered build (standard `cc -Wall -Wextra -O2`, 103 warnings /
+  0 errors) rebuilt all 78 C sources with default `-O2`, all rc=0 (`--fpu
+  none`, scatter and relocation options as in S205); linking the 84 objects
+  (`aeabi`, `aeabi_float`, `mdk_trace_stub`, `context_pp.s`, `aeabi_divmod.s`)
+  succeeded.
+- Image **91,020 bytes**, sha256
+  `1725bd3a0061b623e31f20b6c498ac4f182a0bd9ef749db4c645fb488bac497d`
+  (objects built by the two host toolchains link byte-identically). The old
+  S205 image was 294,276 bytes with sha256
+  `878e59a50548dc653660ee5a16b8e1cb6db506f10cd628f8426e671ab978aa7f`.
+- QEMU `mps2-an386` (`-cpu cortex-m4`) serial log has 17 lines; Ark RTOS
+  `tools/qemu_m4_gate.py::judge()` returns True with all 6 criteria passing:
+  `boot-banner`, `boot-params` (task 1/2, sem handle, 25 MHz, 500 us),
+  `svc` (7 rounds all svc_ok), `rounds` (7 consecutive), `tick-delta`
+  (steady d_tick=1000, d_ms=500 consistent with the tick conversion),
+  `sem-wake` (B woken 7 times, monotonic without repeats).
+- SysTick `0xe000e010` = `0x00010007 0x000030d3` (`LOAD` still `0x30d3`);
+  `0xe000ed28` (CFSR) and `0xe000ed2c` (HFSR) are both 0.
+
+### 5.6 Existing-test isolation regression (§2.8)
+
+Of the 20 isolated tests **13 return rc=0** (addr, boolmat, branch, cbz,
+movimm, pipeline, strength, userasm, vstack, objir, sizeweight, tailcall,
+tailmerge) and **7 return rc=1** (addrkeep, arghint, framelea, gbase, gvn,
+ubfx, widepool). Every failure is on the "corpus total pin" check only: the
+instruction count matches the old pin exactly and the text length is
+uniformly 190 less; all other assertions (changed-unit list, per-unit deltas,
+byte-identical unchanged units, trigger/sibling controls, cropped build
+refuses by name, cropped build same text) pass:
+
+| Test | Old pin (insns / text) | Measured (insns / text) |
+|---|---|---|
+| framelea (PIPELINE) | 7,171 / 285,365 | 7,171 / 285,175 |
+| addrkeep off / on | 7,171 / 285,365; 7,019 / 282,083 | 7,171 / 285,175; 7,019 / 281,893 |
+| arghint off / on | 7,171 / 285,365; 7,140 / 284,553 | 7,171 / 285,175; 7,140 / 284,363 |
+| gbase off / on | 7,171 / 285,365; 7,160 / 285,050 | 7,171 / 285,175; 7,160 / 284,860 |
+| gvn off / on | 7,171 / 285,365; 7,169 / 285,222 | 7,171 / 285,175; 7,169 / 285,032 |
+| ubfx off / on | 7,171 / 285,365; 7,150 / 284,954 | 7,171 / 285,175; 7,150 / 284,764 |
+| widepool off / one flag / both flags | 7,171 / 285,365; 7,168 / 284,023; 7,105 / 282,596 | 7,171 / 285,175; 7,168 / 283,833; 7,105 / 282,406 |
+
+(`objir`, `sizeweight`, `tailcall` and `tailmerge` need unicorn for their
+emulator section; under a Python without unicorn they raise `NameError` in
+the emulator helper, which is pre-existing helper behaviour. With a Python
+carrying unicorn 2.1.4 all four return rc=0.)
+
+For the same reason the rewritten `run_opreset_tests.py` reports **4 failed
+checks** (the four unmet pin rows of §5.3); everything else is ok (12 preset
+checks, 6 cropped-build checks, 2 equivalence checks, 10 key-TU checks,
+2 runtime checks). Per §2.10 no assertion is deleted and no pin updated; the
+pin drift of the 7 isolated tests and of `run_opreset_tests.py` is recorded
+as not met.
+
+### 5.7 Build (§2.9)
+
+Standard host build (`cc -Wall -Wextra -O2 -std=c99`, `cc` being the
+toolchain's default host compiler): **103 warnings, 0 errors**, equal to the
+103 baseline, no new warnings.
+
+### 5.8 Unmet items (§2.10)
+
+1. The 4 frozen pin rows of §2.3 (see §5.3).
+2. The 7 isolated-test pin checks plus the same 4 pin checks in
+   `run_opreset_tests.py` (§2.8, see §5.6); all are pre-existing pin drift
+   caused by output changes after the 5 defect fixes.
+3. §4 "do not add or modify any optimisation pass": the 5 defect fixes touch
+   pass guards/boundaries and link alignment without changing any pass's
+   rule judgement; listed one by one in §5.1.

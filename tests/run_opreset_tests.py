@@ -1,48 +1,56 @@
 #!/usr/bin/env python3
-"""Gate for the S203 `-O` fold presets (docs/S203OPRESET.md).
+"""Gate for the S206 `-O` full opt presets (docs/S206OPALL.md).
 
-S192-S202 delivered 11 TU-level fold passes (`-fopt-slimfold` ...
-`-fopt-trimfold`), each opt-in and off by default.  S203 folds them into
-the `-O` levels so that a plain `-O1`/`-O2` carries a useful subset without
-spelling out 40+ explicit flags:
+S203 folded the 11 S192-S202 fold passes into the `-O` levels; the other 66
+flags of the recommended chain (S16 base chain 33 + S202 recommended chain
+B1-B3 33) still had to be spelled out by hand.  S206 folds all 77 flags into
+the `-O` levels:
 
-  -O0   all 11 off
-  -O1   slimfold deepfold dupfold thinfold microfold (the first five)
-  -O2   all 11 on        (-O3 is clamped to -O2, so the same)
-  -O3   all 11 on
+  -O0   all 77 off
+  -O1   group A 33 + the first five folds (slimfold..microfold)      = 38
+  -O2   all 77 on        (-O3 is clamped to -O2, so the same)
+  -O3   all 77 on
 
 An explicit per-pass `-fopt-*` / `-fno-opt-*` anywhere on the command line
 puts the driver in manual mode: `-O` then does NOT expand the preset.  The
-master switch `-fopt-fold` / `-fno-opt-fold` is position-sensitive, always
-honoured, and does not enter manual mode.  Every preset bit is ANDed with
-its compile-time `ARKCC_FEATURE_OPT_<PASS>` macro.
+two master switches are position-sensitive, always honoured, and do not
+enter manual mode:
 
-What this gate pins (the frozen S203 admission numbers):
+  -fopt-fold / -fno-opt-fold   the 11 fold passes only
+  -fopt-all  / -fno-opt-all    all 77 preset flags
 
-  1. PRESET MATRIX.  `-v` reports the exact 11-bit vector for -O0/-O1/-O2/-O3,
-     -O2 -fno-opt-fold, -O1 -fopt-fold, -O2 -fopt-fold and the manual-mode
-     probe -O2 -fopt-thinfold.
-  2. CROPPED OUT, REFUSED.  A build with -DARKCC_FEATURE_OPT_TRIMFOLD=0 still
-     accepts -O2 (trimfold stays 0, the other ten are 1), writes the same
-     text and object as the full build when no flag is given, still refuses
-     an explicit -fopt-trimfold by name (C3900U), and accepts -O2 -fopt-fold
-     with trimfold=0.
-  3. 95 TU PLAIN PRESET READINGS.  On the 95-unit corpus with no S16 flags
+Every preset bit is ANDed with its compile-time `ARKCC_FEATURE_OPT_<PASS>`
+macro.
+
+What this gate pins (the frozen S206 admission numbers):
+
+  1. PRESET MATRIX.  `-v` reports the exact 77-bit vector for -O0/-O1/-O2/
+     -O3, -O2 -fopt-fold, -O1 -fopt-fold, -O1 -fopt-all, -O2 -fno-opt-all,
+     -O2 -fno-opt-fold and the manual-mode probes -O2 -fopt-boolbr,
+     -O2 -fopt-thinfold, -O2 -fno-opt-all -fopt-boolbr.
+  2. CROPPED OUT, REFUSED.  A build with -DARKCC_FEATURE_OPT_BOOLBR=0
+     -DARKCC_FEATURE_OPT_TRIMFOLD=0 still accepts -O2 (boolbr and trimfold
+     stay 0, the other 75 are 1), writes the same text and object as the
+     full build when no flag is given, still refuses explicit -fopt-boolbr
+     and -fopt-trimfold by name (C3900U), and accepts -O2 -fopt-all with the
+     same mask.
+  3. 95 TU PLAIN PRESET READINGS.  On the 95-unit corpus with no other flags
      (just `-target arm -mcpu Cortex-M4` plus the HAL defines), the pinned
      totals are:
 
-       arm                insns   code bytes   text chars
-       -O0                67,368      148,076    1,204,815
-       -O1                26,123       61,532      618,984
-       -O2                25,940       61,404      613,782
-       -O3                25,940       61,404      613,782
-       -O2 -fno-opt-fold  47,386      106,620      902,215
-       -O1 -fopt-fold     25,845       61,260      613,821
+       arm                    insns   code bytes   text chars
+       -O0                    67,368      148,076    1,204,625
+       -O1                     8,656       22,694      350,261
+       -O2                     5,169       12,688      227,922
+       -O3                     5,169       12,688      227,922
+       -O2 -fno-opt-all       47,386      106,620      902,025
+       -O2 -fno-opt-fold       5,878       14,900      241,135
+       -O1 -fopt-all           5,244       12,916      231,248
 
      Every unit must compile (-S and -c) in every arm.
-  4. EQUIVALENCE.  On all 95 units `-O2` and `-O2` + the 11 explicit `-fopt-*`
-     flags produce sha256-identical `-S` output without hidden `-fopt-*`
-     flags on the command line (the preset vector is exactly the manual one).
+  4. EQUIVALENCE.  On all 95 units `-O2` equals `-O2` + the 77 explicit
+     `-fopt-*` flags and `-O1` equals `-O1` + the 38 explicit flags (A 33 +
+     first five folds), sha256 per unit.
   5. KEY UNITS.  stm32f4xx_hal_dma.c, _dma_ex.c, _rcc.c, _rcc_ex.c and
      stm32f4xx_ll_utils.c build with `-c` at -O1 and -O2.
   6. RUNTIME.  FRAMED (ex_framed(2,3)) returns 16 and BIG_STRUCT (big(t).q[2])
@@ -73,22 +81,53 @@ try:
 except Exception:                                        # pragma: no cover
     E = I = None
 
-PASSES = ['slimfold', 'deepfold', 'dupfold', 'thinfold', 'microfold',
-          'guardfold', 'guardarm', 'slimarm', 'tailfold', 'lastfold',
-          'trimfold']
+GROUP_A = [
+    'coalesce', 'addr', 'branch', 'cbranch', 'cbz', 'constcache', 'copyprop',
+    'deadpush', 'imm', 'live', 'peep', 'prop', 'slotreg', 'strength',
+    'vstack', 'vreg', 'cmat', 'pair', 'litpool', 'frame', 'voldmb',
+    'constcond', 'boolmat', 'exit', 'bitmask', 'spill', 'ldhoist',
+    'stackframe', 'deadins', 'ladderload', 'ladderstage', 'birthdest',
+    'basefold',
+]
 
-OFF = (0,) * 11
-O1 = (1,) * 5 + (0,) * 6
-ON = (1,) * 11
-THIN_ONLY = tuple(1 if p == 'thinfold' else 0 for p in PASSES)
+GROUP_B = [
+    'bot2', 'chainfold', 'pushpop', 'addrfold', 'remat', 'deadblk',
+    'brclean', 'logbranch', 'isel2', 'boolfold', 'split', 'arghint',
+    'widepool', 'vregir', '3addr', 'keep', 'coal2', 'immreuse', 'fullir',
+    'mem2reg', 'poolreload', 'cmpbase', 'poolshare', 'litnarrow', 'lowtmp',
+    'boolbr', 'reg16', 'reg16b', 'cmphoist', 'epimerge', 'latefold',
+    'widthfold', 'bytefold',
+]
+
+FOLDS = ['slimfold', 'deepfold', 'dupfold', 'thinfold', 'microfold',
+         'guardfold', 'guardarm', 'slimarm', 'tailfold', 'lastfold',
+         'trimfold']
+
+FIRST_FIVE_FOLDS = FOLDS[:5]
+
+PASSES = GROUP_A + GROUP_B + FOLDS
+assert len(PASSES) == 77 and len(set(PASSES)) == 77
+
+def vec(on):
+    s = set(on)
+    return tuple(1 if p in s else 0 for p in PASSES)
+
+OFF = vec([])
+O1 = vec(GROUP_A + FIRST_FIVE_FOLDS)
+ON = vec(PASSES)
+A_AND_FOLDS = vec(GROUP_A + FOLDS)
+NOFOLD = vec(GROUP_A + GROUP_B)
+BOOLBR_ONLY = vec(['boolbr'])
+THIN_ONLY = vec(['thinfold'])
 
 PINS = [
-    ('O0', ['-O0'], (67368, 148076, 1204815)),
-    ('O1', ['-O1'], (26123, 61532, 618984)),
-    ('O2', ['-O2'], (25940, 61404, 613782)),
-    ('O3', ['-O3'], (25940, 61404, 613782)),
-    ('O2nofold', ['-O2', '-fno-opt-fold'], (47386, 106620, 902215)),
-    ('O1fold', ['-O1', '-fopt-fold'], (25845, 61260, 613821)),
+    ('O0', ['-O0'], (67368, 148076, 1204625)),
+    ('O1', ['-O1'], (8656, 22694, 350261)),
+    ('O2', ['-O2'], (5169, 12688, 227922)),
+    ('O3', ['-O3'], (5169, 12688, 227922)),
+    ('O2noall', ['-O2', '-fno-opt-all'], (47386, 106620, 902025)),
+    ('O2nofold', ['-O2', '-fno-opt-fold'], (5878, 14900, 241135)),
+    ('O1all', ['-O1', '-fopt-all'], (5244, 12916, 231248)),
 ]
 
 KEY_UNITS = {'stm32f4xx_hal_dma.c', 'stm32f4xx_hal_dma_ex.c',
@@ -97,6 +136,8 @@ KEY_UNITS = {'stm32f4xx_hal_dma.c', 'stm32f4xx_hal_dma_ex.c',
 
 FLAG = '-fopt-fold'
 NOFLAG = '-fno-opt-fold'
+ALLFLAG = '-fopt-all'
+NOALL = '-fno-opt-all'
 
 failures, skips = [], []
 
@@ -212,10 +253,14 @@ def main():
             ('O1', ['-O1'], O1),
             ('O2', ['-O2'], ON),
             ('O3', ['-O3'], ON),
-            ('O2nofold', ['-O2', NOFLAG], OFF),
-            ('O1fold', ['-O1', FLAG], ON),
             ('O2fold', ['-O2', FLAG], ON),
+            ('O1fold', ['-O1', FLAG], A_AND_FOLDS),
+            ('O1all', ['-O1', ALLFLAG], ON),
+            ('O2noall', ['-O2', NOALL], OFF),
+            ('O2nofold', ['-O2', NOFLAG], NOFOLD),
+            ('O2boolbr', ['-O2', '-fopt-boolbr'], BOOLBR_ONLY),
             ('O2thin', ['-O2', '-fopt-thinfold'], THIN_ONLY),
+            ('O2noallboolbr', ['-O2', NOALL, '-fopt-boolbr'], BOOLBR_ONLY),
         ]
         for tag, flags, want in matrix:
             rc, log = v_run(arkcc, work, flags, tag)
@@ -226,24 +271,28 @@ def main():
                   'rc=%d got=%s' % (rc, ''.join(str(x) for x in got)))
 
         # --- 2. cropped build -------------------------------------------------
-        fields = 'trimfold'
+        crop_fields = ('boolbr', 'trimfold')
         cropped, err = H.build_arkcc(
-            work, ['-DARKCC_FEATURE_OPT_TRIMFOLD=0'], 'arkcc_notrim')
+            work, ['-DARKCC_FEATURE_OPT_BOOLBR=0',
+                   '-DARKCC_FEATURE_OPT_TRIMFOLD=0'], 'arkcc_noboolbr_trim')
         if not cropped:
-            skip('a build without trimfold keeps the preset clamped', err)
+            skip('a build without boolbr/trimfold keeps the preset clamped', err)
         else:
-            want_crop = tuple(0 if p == fields else 1 for p in PASSES)
+            want_crop = vec([p for p in PASSES if p not in crop_fields])
             rc, log = v_run(cropped, work, ['-O2'], 'crop_o2')
             check(rc == 0 and fold_vec(log) == want_crop,
-                  'cropped build -O2 succeeds with trimfold=0, other ten=1',
+                  'cropped build -O2 succeeds with boolbr=0, trimfold=0, '
+                  'the other 75=1',
                   'rc=%d got=%s' % (rc, fold_vec(log)))
-            rc, log = v_run(cropped, work, ['-fopt-trimfold'], 'crop_trim')
-            check(rc != 0 and 'C3900U' in log and 'trimfold' in log,
-                  'cropped build still refuses explicit -fopt-trimfold',
-                  (log.strip().splitlines() or [''])[0][:90])
-            rc, log = v_run(cropped, work, ['-O2', FLAG], 'crop_all')
+            for bad_name in crop_fields:
+                rc, log = v_run(cropped, work, ['-fopt-' + bad_name],
+                                'crop_' + bad_name)
+                check(rc != 0 and 'C3900U' in log and bad_name in log,
+                      'cropped build still refuses explicit -fopt-%s' % bad_name,
+                      (log.strip().splitlines() or [''])[0][:90])
+            rc, log = v_run(cropped, work, ['-O2', ALLFLAG], 'crop_all')
             check(rc == 0 and fold_vec(log) == want_crop,
-                  'cropped build -O2 -fopt-fold succeeds, trimfold=0',
+                  'cropped build -O2 -fopt-all succeeds, same mask',
                   'rc=%d got=%s' % (rc, fold_vec(log)))
             src = os.path.join(ROOT, 'examples', 'hello.c')
             for mode in ('-S', '-c'):
@@ -277,12 +326,13 @@ def main():
                   'insns=%d code=%d text=%d want=%s' % (
                       got[0], got[1], got[2], want))
 
-        # --- 4. equivalence at -O2 --------------------------------------------
-        f11 = ['-fopt-' + p for p in PASSES]
+        # --- 4. equivalence at -O2 and -O1 ------------------------------------
+        f77 = ['-fopt-' + p for p in PASSES]
+        f38 = ['-fopt-' + p for p in (GROUP_A + FIRST_FIVE_FOLDS)]
 
-        def one_eq(idx, src):
+        def one_eq(idx, src, lhs, rhs):
             out = []
-            for tag, flags in (('a', ['-O2']), ('b', ['-O2'] + f11)):
+            for tag, flags in (('a', lhs), ('b', rhs)):
                 d = os.path.join(work, 'eq', tag, '%02d' % idx)
                 os.makedirs(d, exist_ok=True)
                 s = os.path.join(d, os.path.basename(src) + '.s')
@@ -298,13 +348,17 @@ def main():
                     out.append(hashlib.sha256(fh.read()).hexdigest())
             return (os.path.basename(src), out[0], out[1])
 
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            rows = list(ex.map(lambda it: one_eq(it[0], it[1]),
-                               list(enumerate(units))))
-        bad = [r for r in rows if r[1] != r[2]]
-        check(not bad and len(rows) == 95,
-              '-O2 equals -O2 + 11 explicit folds on all 95 units (sha256)',
-              'diff=%d' % len(bad))
+        for label, lhs, rhs in (('O2 vs O2+77', ['-O2'], ['-O2'] + f77),
+                                ('O1 vs O1+38', ['-O1'], ['-O1'] + f38)):
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                rows = list(ex.map(
+                    lambda it: one_eq(it[0], it[1], lhs, rhs),
+                    list(enumerate(units))))
+            bad = [r for r in rows if r[1] != r[2]]
+            check(not bad and len(rows) == 95,
+                  '-O2 equals -O2 + 77 explicit flags (sha256)' if label.startswith('O2')
+                  else '-O1 equals -O1 + 38 explicit flags (sha256)',
+                  'diff=%d' % len(bad))
 
         # --- 5. key units build with -c at -O1 and -O2 ------------------------
         for src in units:

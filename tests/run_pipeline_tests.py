@@ -241,9 +241,9 @@ def main():
                   '(the flags are honoured, not ignored)')
 
             # --- 6. effect: lite really skips inlining ---------------------
-            b2, _, _ = asm_of(arkcc, work, 'call.c', ['-target', 'arm', '-O2', '-fno-opt-fold'], 'cO2')
+            b2, _, _ = asm_of(arkcc, work, 'call.c', ['-target', 'arm', '-O2', '-fno-opt-all'], 'cO2')
             bl, _, _ = asm_of(arkcc, work, 'call.c',
-                              ['-target', 'arm', '-O2', '--pipeline=lite', '-fno-opt-fold'], 'cLite')
+                              ['-target', 'arm', '-O2', '--pipeline=lite', '-fno-opt-all'], 'cLite')
             bn, _, _ = asm_of(arkcc, work, 'call.c',
                               ['-target', 'arm', '-O2', '-fno-opt-inline'], 'cNoInl')
             if b2 is None or bl is None or bn is None:

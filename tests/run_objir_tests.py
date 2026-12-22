@@ -66,7 +66,7 @@ int Reset_Handler(void)
 '''
 
 ARM = ['-target', 'arm', '--cpu', 'Cortex-M7']
-IMG = ARM + ['-O1', '-fno-opt-fold', '--vector-table']
+IMG = ARM + ['-O1', '-fno-opt-all', '--vector-table']
 
 # --- cross-unit inline + cross-unit constant fold ------------------------
 INL_MAIN = '''\
@@ -210,9 +210,9 @@ def main():
             write(os.path.join(work, name), text)
 
         # ------------------------------------------- 1. the object carries IR
-        rc, log = run(arkcc, ARM + ['-O2', '-fno-opt-fold', '-c', '--obj-ir', '-o', 'inl_main.o',
+        rc, log = run(arkcc, ARM + ['-O2', '-fno-opt-all', '-c', '--obj-ir', '-o', 'inl_main.o',
                                     'inl_main.c'], work)
-        rc2, log2 = run(arkcc, ARM + ['-O2', '-fno-opt-fold', '-c', '-o', 'inl_main_plain.o',
+        rc2, log2 = run(arkcc, ARM + ['-O2', '-fno-opt-all', '-c', '-o', 'inl_main_plain.o',
                                       'inl_main.c'], work)
         data = blob(os.path.join(work, 'inl_main.o')) if rc == 0 else b''
         plain = blob(os.path.join(work, 'inl_main_plain.o')) if rc2 == 0 else b''
@@ -224,9 +224,9 @@ def main():
               'with=%d without=%d' % (len(data), len(plain)))
 
         # ------------------------------------ 2. --lto == --ipo, and it did work
-        run(arkcc, ARM + ['-O2', '-fno-opt-fold', '-c', '--obj-ir', '-o', 'inl_lib.o',
+        run(arkcc, ARM + ['-O2', '-fno-opt-all', '-c', '--obj-ir', '-o', 'inl_lib.o',
                           'inl_lib.c'], work)
-        rc, log = run(arkcc, ARM + ['-O2', '-fno-opt-fold', '--ipo', '--const-global', '-S',
+        rc, log = run(arkcc, ARM + ['-O2', '-fno-opt-all', '--ipo', '--const-global', '-S',
                                     '-o', 'ipo.s', 'inl_main.c', 'inl_lib.c'],
                       work)
         ipo_asm = asm_text(os.path.join(work, 'ipo.s')) if rc == 0 else ''
@@ -236,7 +236,7 @@ def main():
               'rc=%d has_bl=%s has_100=%s'
               % (rc, 'BL one' in body, 'MOV r0, #100' in body))
         rc, log = run(arkcc, ARM + ['--lto', '-link', 'inl_main.o', 'inl_lib.o',
-                                    '-O2', '-fno-opt-fold', '--const-global', '-S', '-o',
+                                    '-O2', '-fno-opt-all', '--const-global', '-S', '-o',
                                     'lto.s'], work)
         lto_asm = asm_text(os.path.join(work, 'lto.s')) if rc == 0 else ''
         check(rc == 0 and digest(os.path.join(work, 'lto.s')) ==
@@ -253,10 +253,10 @@ def main():
             skip('the merged program answers 102', 'no unicorn')
 
         # ------------------------------- 3. images match, too (not just -S)
-        rc, _ = run(arkcc, ARM + ['-O2', '-fno-opt-fold', '--ipo', '--const-global', '-o',
+        rc, _ = run(arkcc, ARM + ['-O2', '-fno-opt-all', '--ipo', '--const-global', '-o',
                                   'ipo.bin', 'inl_main.c', 'inl_lib.c'], work)
         rc2, log = run(arkcc, ARM + ['--lto', '-link', 'inl_main.o', 'inl_lib.o',
-                                     '-O2', '-fno-opt-fold', '--const-global', '-o', 'lto.bin'],
+                                     '-O2', '-fno-opt-all', '--const-global', '-o', 'lto.bin'],
                        work)
         check(rc == 0 and rc2 == 0 and
               digest(os.path.join(work, 'ipo.bin')) ==
@@ -266,12 +266,12 @@ def main():
 
         # ---------------- 4. file-statics survive the round trip unchanged
         for n in ('stat_a', 'stat_b', 'stat_main'):
-            run(arkcc, ARM + ['-O1', '-fno-opt-fold', '-c', '--obj-ir', '-o', n + '.o', n + '.c'],
+            run(arkcc, ARM + ['-O1', '-fno-opt-all', '-c', '--obj-ir', '-o', n + '.o', n + '.c'],
                 work)
-        rc, log = run(arkcc, ARM + ['-O1', '-fno-opt-fold', '--ipo', '-S', '-o', 'st_ipo.s',
+        rc, log = run(arkcc, ARM + ['-O1', '-fno-opt-all', '--ipo', '-S', '-o', 'st_ipo.s',
                                     'stat_main.c', 'stat_a.c', 'stat_b.c'], work)
         rc2, log2 = run(arkcc, ARM + ['--lto', '-link', 'stat_main.o',
-                                      'stat_a.o', 'stat_b.o', '-O1', '-fno-opt-fold', '-S', '-o',
+                                      'stat_a.o', 'stat_b.o', '-O1', '-fno-opt-all', '-S', '-o',
                                       'st_lto.s'], work)
         t_ipo = asm_text(os.path.join(work, 'st_ipo.s')) if rc == 0 else ''
         t_lto = asm_text(os.path.join(work, 'st_lto.s')) if rc2 == 0 else ''
@@ -287,12 +287,12 @@ def main():
             skip('that program answers 79', 'no unicorn')
 
         # --------------------- 5. object order: same order = same program
-        run(arkcc, ARM + ['-O1', '-fno-opt-fold', '-c', '--obj-ir', '-o', 'a.o', 'stat_a.c'], work)
-        run(arkcc, ARM + ['-O1', '-fno-opt-fold', '-c', '--obj-ir', '-o', 'b.o', 'stat_b.c'], work)
-        rc, log = run(arkcc, ARM + ['-O1', '-fno-opt-fold', '--ipo', '-S', '-o', 'ord1.s',
+        run(arkcc, ARM + ['-O1', '-fno-opt-all', '-c', '--obj-ir', '-o', 'a.o', 'stat_a.c'], work)
+        run(arkcc, ARM + ['-O1', '-fno-opt-all', '-c', '--obj-ir', '-o', 'b.o', 'stat_b.c'], work)
+        rc, log = run(arkcc, ARM + ['-O1', '-fno-opt-all', '--ipo', '-S', '-o', 'ord1.s',
                                     'stat_a.c', 'stat_b.c'], work)
-        rc2, log2 = run(arkcc, ARM + ['-O1', '-fno-opt-fold', '--lto', '-link', 'a.o', 'b.o',
-                                      '-O1', '-fno-opt-fold', '-S', '-o', 'ord2.s'], work)
+        rc2, log2 = run(arkcc, ARM + ['-O1', '-fno-opt-all', '--lto', '-link', 'a.o', 'b.o',
+                                      '-O1', '-fno-opt-all', '-S', '-o', 'ord2.s'], work)
         check(rc == 0 and rc2 == 0 and
               digest(os.path.join(work, 'ord1.s')) ==
               digest(os.path.join(work, 'ord2.s')),
@@ -310,7 +310,7 @@ def main():
             write_bytes(p, data)
             out = os.path.join(work, name + '.bin')
             rc, log = run(arkcc, ARM + ['--lto', '-link', name, 'inl_lib.o',
-                                        '-O1', '-fno-opt-fold', '-o', name + '.bin'], work)
+                                        '-O1', '-fno-opt-all', '-o', name + '.bin'], work)
             check(rc != 0 and not os.path.exists(out) and want in log,
                   want, 'rc=%d %s' % (rc, log.strip().replace('\n', ' ')[:150]))
 
@@ -327,13 +327,13 @@ def main():
 
         # an object built without --obj-ir is refused by --lto, named
         rc, log = run(arkcc, ARM + ['--lto', '-link', 'inl_main_plain.o',
-                                    'inl_lib.o', '-O1', '-fno-opt-fold', '-o', 'nop.bin'], work)
+                                    'inl_lib.o', '-O1', '-fno-opt-all', '-o', 'nop.bin'], work)
         check(rc != 0 and 'no IR payload' in log,
               'an object without a payload is refused by name',
               'rc=%d %s' % (rc, log.strip()[:150]))
 
         # a non-object file is refused as such
-        rc, log = run(arkcc, ARM + ['--lto', '-link', 'inl_main.c', '-O1', '-fno-opt-fold',
+        rc, log = run(arkcc, ARM + ['--lto', '-link', 'inl_main.c', '-O1', '-fno-opt-all',
                                     '-o', 'notobj.bin'], work)
         check(rc != 0 and 'not an ARKOBJ2 object' in log,
               'a source file given to --lto is refused as not an object',
@@ -342,13 +342,13 @@ def main():
         # ------------------------ 7. the payload does not disturb plain -link
         # (an object pair with no Reset_Handler: the plain linker wants a
         # vector table when one is present, which is a different rule.)
-        rc, log = run(arkcc, ARM + ['-O1', '-fno-opt-fold', '-c', '-o', 'sa_np.o', 'stat_a.c'],
+        rc, log = run(arkcc, ARM + ['-O1', '-fno-opt-all', '-c', '-o', 'sa_np.o', 'stat_a.c'],
                       work)
-        rc, log = run(arkcc, ARM + ['-O1', '-fno-opt-fold', '-c', '-o', 'sb_np.o', 'stat_b.c'],
+        rc, log = run(arkcc, ARM + ['-O1', '-fno-opt-all', '-c', '-o', 'sb_np.o', 'stat_b.c'],
                       work)
-        rc, log = run(arkcc, ARM + ['-O1', '-fno-opt-fold', '-link', 'a.o', 'b.o',
+        rc, log = run(arkcc, ARM + ['-O1', '-fno-opt-all', '-link', 'a.o', 'b.o',
                                     '-o', 'pl1.bin'], work)
-        rc2, log2 = run(arkcc, ARM + ['-O1', '-fno-opt-fold', '-link', 'sa_np.o', 'sb_np.o',
+        rc2, log2 = run(arkcc, ARM + ['-O1', '-fno-opt-all', '-link', 'sa_np.o', 'sb_np.o',
                                       '-o', 'pl2.bin'], work)
         check(rc == 0 and rc2 == 0 and
               digest(os.path.join(work, 'pl1.bin')) ==
@@ -357,7 +357,7 @@ def main():
               'rc=%d/%d %s' % (rc, rc2, (log or log2).strip()[:120]))
 
         # ------------------------------------------- 8. option refusals
-        run(arkcc, ARM + ['-O1', '-fno-opt-fold', '-c', '--obj-ir', '-o', 'p.o', 'plain.c'], work)
+        run(arkcc, ARM + ['-O1', '-fno-opt-all', '-c', '--obj-ir', '-o', 'p.o', 'plain.c'], work)
         refusals = [
             (['--lto', '-link', 'p.o', '-c', '-o', 'x.o'], '-c'),
             (['--lto', '-link', 'p.o', '-E', '-o', 'x.i'], '-E'),
@@ -371,11 +371,11 @@ def main():
         check(rc != 0 and 'no -o' in log,
               '--lto refuses a link without an output name',
               'rc=%d %s' % (rc, log.strip()[:150]))
-        rc, log = run(arkcc, ARM + ['--lto', '-link', '-O1', '-fno-opt-fold', '-o', 'x.bin'], work)
+        rc, log = run(arkcc, ARM + ['--lto', '-link', '-O1', '-fno-opt-all', '-o', 'x.bin'], work)
         check(rc != 0 and 'at least one object' in log,
               '--lto refuses a link with no inputs',
               'rc=%d %s' % (rc, log.strip()[:150]))
-        rc, log = run(arkcc, ARM + ['-O1', '-fno-opt-fold', '-c', '--obj-ir', '-o', 'x.o',
+        rc, log = run(arkcc, ARM + ['-O1', '-fno-opt-all', '-c', '--obj-ir', '-o', 'x.o',
                                     'thing.s'], work)
         check(rc != 0 and 'needs a C source' in log,
               '--obj-ir refuses an assembly input',
@@ -392,12 +392,12 @@ def main():
         if not trimmed:
             skip('a build without the feature refuses --obj-ir / --lto', why)
         else:
-            rc, log = run(trimmed, ARM + ['-O1', '-fno-opt-fold', '-c', '--obj-ir', '-o', 'n.o',
+            rc, log = run(trimmed, ARM + ['-O1', '-fno-opt-all', '-c', '--obj-ir', '-o', 'n.o',
                                           'plain.c'], work)
             check(rc != 0 and 'not compiled into this build' in log,
                   'a build without the feature refuses --obj-ir',
                   'rc=%d %s' % (rc, log.strip()[:140]))
-            rc, log = run(trimmed, ARM + ['--lto', '-link', 'p.o', '-O1', '-fno-opt-fold', '-o',
+            rc, log = run(trimmed, ARM + ['--lto', '-link', 'p.o', '-O1', '-fno-opt-all', '-o',
                                           'n.bin'], work)
             check(rc != 0 and 'not compiled into this build' in log,
                   'and it refuses --lto',
@@ -411,10 +411,10 @@ def main():
                 base = os.path.basename(src)
                 stamp = ['--build-date', 'Jan  1 2026',
                          '--build-time', '00:00:00']
-                rc1, _ = run(arkcc, ARM + ['-O2', '-fno-opt-fold'] + stamp +
+                rc1, _ = run(arkcc, ARM + ['-O2', '-fno-opt-all'] + stamp +
                              ['-c', '-o', os.path.join(work, 'a.o'), src],
                              os.getcwd())
-                rc2, _ = run(trimmed, ARM + ['-O2', '-fno-opt-fold'] + stamp +
+                rc2, _ = run(trimmed, ARM + ['-O2', '-fno-opt-all'] + stamp +
                              ['-c', '-o', os.path.join(work, 'b.o'), src],
                              os.getcwd())
                 if rc1 != 0 or rc2 != 0:

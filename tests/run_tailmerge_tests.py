@@ -192,9 +192,9 @@ def read(path):
 
 
 ARM = ['-target', 'arm', '--cpu', 'Cortex-M7']
-ASM = ARM + ['-O2', '-fno-opt-fold', '-S']
-OBJ = ARM + ['-O2', '-fno-opt-fold', '-c']
-IMG = ARM + ['-O2', '-fno-opt-fold', '--vector-table']
+ASM = ARM + ['-O2', '-fno-opt-all', '-S']
+OBJ = ARM + ['-O2', '-fno-opt-all', '-c']
+IMG = ARM + ['-O2', '-fno-opt-all', '--vector-table']
 
 
 def as_body_lines(text):
@@ -389,10 +389,10 @@ def main():
 
         # (c) the stage table tells the truth: it is listed, names its switch,
         # and without a -O level says the level is what blocks it.
-        rc, log = run(arkcc, ARM + ['-O2', '-fno-opt-fold', '--print-pipeline'], work)
+        rc, log = run(arkcc, ARM + ['-O2', '-fno-opt-all', '--print-pipeline'], work)
         check(rc == 0 and 'ir.tailmerge' in log and '--tailmerge' in log,
               'a skipped stage names --tailmerge', log.strip()[:80])
-        rc, log = run(arkcc, ARM + ['-O2', '-fno-opt-fold', '--print-pipeline', '--tailmerge'], work)
+        rc, log = run(arkcc, ARM + ['-O2', '-fno-opt-all', '--print-pipeline', '--tailmerge'], work)
         check(rc == 0 and 'ir.tailmerge' in log and
               any(ln.strip().startswith('run') and 'ir.tailmerge' in ln
                   for ln in log.splitlines()),
@@ -411,7 +411,7 @@ def main():
         # (d) the ini key works as well as the command line.
         write(os.path.join(work, 'tm.cfg'), '[features]\ntailmerge=1\n')
         rc, log = run(arkcc, ['-config', 'tm.cfg'] + ARM +
-                      ['-O2', '-fno-opt-fold', '--print-pipeline'], work)
+                      ['-O2', '-fno-opt-all', '--print-pipeline'], work)
         check(rc == 0 and 'ir.tailmerge' in log and
               'off (--tailmerge)' not in log,
               'tailmerge=1 in a config file switches the pass on')

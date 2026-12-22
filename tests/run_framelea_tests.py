@@ -47,8 +47,8 @@ except Exception:                                        # pragma: no cover
     STARTUP, run_image, HAVE_UNICORN = '', None, False
 
 INC = os.path.join(ROOT, 'stdlib', 'include')
-ASM_ARM = ['-target', 'arm', '-O2', '-fno-opt-fold', '-mcpu', 'Cortex-M4', '-S']
-IMG_ARM = ['-target', 'arm', '--vector-table', '-O2', '-fno-opt-fold', '-mcpu', 'Cortex-M4']
+ASM_ARM = ['-target', 'arm', '-O2', '-fno-opt-all', '-mcpu', 'Cortex-M4', '-S']
+IMG_ARM = ['-target', 'arm', '--vector-table', '-O2', '-fno-opt-all', '-mcpu', 'Cortex-M4']
 VALUE_FORM = ['-fopt-bot2']
 
 PIPELINE = ['-fopt-bot2', '-fopt-chainfold', '-fopt-pushpop', '-fopt-addrfold',

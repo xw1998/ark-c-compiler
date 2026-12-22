@@ -1538,8 +1538,19 @@ static int cp_is_boundary(const cp_ins *o) {
         !strcmp(m, "STMIA") || !strcmp(m, "CPS") || !strcmp(m, "BKPT"))
         return 1;
     if (m[0] == 'I' && m[1] == 'T') return 1;      /* IT, ITE, ITT, ITTE, ... */
+    /* CBZ/CBNZ branch on a register value: the copy before one can still be
+     * read at the target, so it is a boundary exactly like BEQ.  Missing
+     * them let copyprop drop `MOV rD, rS` when the fall-through alone
+     * overwrote rD. */
+    if (!strcmp(m, "CBZ") || !strcmp(m, "CBNZ")) return 1;
     if (m[0] == 'B' && m[2] && !m[3] && strchr("NEGTLOSH", m[1]))
         return 1;                                   /* BNE BEQ BGT BGE BLT BLE BLO BHI BHS BLS */
+    if (m[0] == 'B' && m[2] && !m[3] && !strcmp(m + 1, "CS")) return 1;
+    if (m[0] == 'B' && m[2] && !m[3] && !strcmp(m + 1, "CC")) return 1;
+    if (m[0] == 'B' && m[2] && !m[3] && !strcmp(m + 1, "MI")) return 1;
+    if (m[0] == 'B' && m[2] && !m[3] && !strcmp(m + 1, "PL")) return 1;
+    if (m[0] == 'B' && m[2] && !m[3] && !strcmp(m + 1, "VS")) return 1;
+    if (m[0] == 'B' && m[2] && !m[3] && !strcmp(m + 1, "VC")) return 1;
     return 0;
 }
 
@@ -4183,7 +4194,16 @@ static int lv_pass(AsmBuffer *b, int from, unsigned retmask, int af_only, int ke
                     if (kd[k] != 1) continue;
                     for (v = 0; v < iv[k].nops; v++)
                         if (cp_mentions(iv[k].op[v], oldr)) ment = 1;
-                    if (ment && !lv_same(b, ls, ll, &iv[k], k)) bad = 1;
+                    if (!ment) continue;
+                    /* S206 (exposed when the full -O2 preset enables cbz and
+                     * vreg together): CBZ/CBNZ only encode r0-r7, so a
+                     * coalescing rename of the compared register into a high
+                     * register would leave an unencodable CBZ r8-r15.  The
+                     * pair is simply not coalesced here. */
+                    if (newr > 7 &&
+                        (!strcmp(iv[k].mn, "CBZ") || !strcmp(iv[k].mn, "CBNZ")))
+                        bad = 1;
+                    else if (!lv_same(b, ls, ll, &iv[k], k)) bad = 1;
                 }
                 if (bad) continue;
             }
@@ -17439,6 +17459,8 @@ static void ark_cmat_function(AsmBuffer *b, int from) {
     /* 2. one unit per line; MOVW+MOVT of the same register fused into one,
      *    because neither half is meaningful on its own. */
     for (i = 0; i < n; i++) cm_owner[i] = -1;
+    {
+    int prev_reloc = 0;   /* S206: a `.arkdata[.sym][w]` marker precedes this unit */
     for (i = 0; i < n; i++) {
         CmUnit *cu;
         char mn2[CM_MN_LEN], ops2[CM_OPS_LEN];
@@ -17455,6 +17477,19 @@ static void ark_cmat_function(AsmBuffer *b, int from) {
         cu->ops[0] = 0;
         if (cm_trim(b->buf + cm_linestart[i], cm_linelen[i], t, sizeof t) < 0)
             return;                        /* a long line: do not touch it */
+        /* S206: the MOVW/MOVT pair under a .arkdata/.arkdatasym marker is a
+         * relocatable address the linker patches.  M3 (the dead-write rule
+         * below) must never drop it: the marker line is not a unit, so
+         * deleting the pair would leave a marker aimed at the next
+         * instruction and the linker rejects the object ("not a MOVW/MOVT
+         * pair").  With the full -O2 preset the pair can look dead after
+         * the passes above shorten its consumer, so the marker is carried
+         * to the pair and turns its neutral bit off. */
+        if (strncmp(t, ".arkdata", 8) == 0 ||
+            strncmp(t, ".arkdatasym", 11) == 0) {
+            prev_reloc = 1;
+            continue;
+        }
         if (!cm_split(t, cu->mn, sizeof cu->mn, cu->ops, sizeof cu->ops)) {
             int tl = (int)strlen(t);
             /* A label starts a new block.  Comments and directives do not:
@@ -17493,7 +17528,8 @@ static void ark_cmat_function(AsmBuffer *b, int from) {
                 rd == rd2) {
                 cu->nlines = 2;
                 cu->dst = rd;
-                cu->neutral = 1;
+                cu->neutral = prev_reloc ? 0 : 1;
+                prev_reloc = 0;
                 cm_owner[i] = (short)nu;
                 cm_owner[i + 1] = (short)nu;
                 nu++;
@@ -17507,8 +17543,10 @@ static void ark_cmat_function(AsmBuffer *b, int from) {
             if (cm_first_reg(cu->ops, &r, &rest)) cu->dst = (signed char)r;
         }
         cu->neutral = (unsigned char)cm_neutral(cu->mn, cu->ops);
+        prev_reloc = 0;
         cm_owner[i] = (short)nu;
         nu++;
+    }
     }
 
     /* 3. per-block walk: M1, M2, M4, M5 and M6 rewrite, and the constant state
@@ -27702,6 +27740,68 @@ static int rg_flags_dead_after(RFunc *f, int idx)
 
 #if ARKCC_FEATURE_OPT_REG16
 
+/* Recompute liveness with r0..r3 (return value / tail-call argument set)
+ * live out of every terminal block.  rg_analyse leaves all registers dead
+ * at POP {pc} / BX lr / tail B, so rules A-D below could hand a live return
+ * register (r0) to a temporary web (S206). */
+static void rg_live_exits(RFunc *f, unsigned rm)
+{
+    int nb = f->nb, i;
+    int *use, *defs, *lin, *lout, changed = 1;
+    if (nb <= 0 || !f->ins || !f->blks) return;
+    use = (int *)calloc((size_t)(nb + 1), sizeof(int));
+    defs = (int *)calloc((size_t)(nb + 1), sizeof(int));
+    lin = (int *)calloc((size_t)(nb + 1), sizeof(int));
+    lout = (int *)calloc((size_t)(nb + 1), sizeof(int));
+    if (!use || !defs || !lin || !lout) {
+        free(use); free(defs); free(lin); free(lout); return;
+    }
+    for (i = 0; i < nb; i++) {
+        int a0 = f->blks[i].a, b0 = f->blks[i].b, u = 0, d = 0, p;
+        for (p = a0; p < b0; p++) {
+            u |= f->ins[p].rd & ~d;
+            d |= f->ins[p].wr;
+        }
+        use[i] = u; defs[i] = d;
+    }
+    while (changed) {
+        changed = 0;
+        for (i = nb - 1; i >= 0; i--) {
+            int out = 0, inb, s0;
+            for (s0 = 0; s0 < f->blks[i].ns; s0++)
+                out |= lin[f->blks[i].s[s0]];
+            if (f->blks[i].ns == 0) {
+                int rm2 = (int)rm;
+                RgIns *last = &f->ins[f->blks[i].b - 1];
+                if (!strcmp(last->mn, "B")) {
+                    char tgt[96];
+                    int lj, found = 0;
+                    rg_target_label(last->ops, tgt, sizeof tgt);
+                    for (lj = 0; lj < f->nlab; lj++)
+                        if (!strcmp(f->labs[lj].name, tgt)) { found = 1; break; }
+                    if (!found) rm2 = 0xF; /* tail call: args r0..r3 */
+                } else if (!strcmp(last->mn, "BX") && !rg_ieq(last->ops, "lr")) {
+                    rm2 = 0xF;
+                }
+                out |= rm2;
+            }
+            inb = use[i] | (out & ~defs[i]);
+            if (out != lout[i] || inb != lin[i]) {
+                lout[i] = out; lin[i] = inb; changed = 1;
+            }
+        }
+    }
+    for (i = 0; i < nb; i++) {
+        int live = lout[i], p;
+        for (p = f->blks[i].b - 1; p >= f->blks[i].a; p--) {
+            f->ins[p].la = live;
+            live = (live & ~f->ins[p].wr) | f->ins[p].rd;
+            f->ins[p].lb = live;
+        }
+    }
+    free(use); free(defs); free(lin); free(lout);
+}
+
 /* ---------------- stage A: high-register web demotion ---------------- */
 
 static void rg_apply_A(RgLines *L, int *changed)
@@ -27714,6 +27814,7 @@ static void rg_apply_A(RgLines *L, int *changed)
     int *pops_has_all = 0;
 
     rg_analyse(L, &f);
+    rg_live_exits(&f, 0xFu);
     if (f.n == 0) { rg_func_free(&f); return; }
     for (i = 0; i < f.n; i++) {
         if (!strcmp(f.ins[i].mn, "PUSH")) rg_scan_reg_tokens(f.ins[i].ops, &pushed);
@@ -27975,6 +28076,7 @@ static void rg_apply_B(RgLines *L, int *changed)
     int i, any = 0;
 
     rg_analyse(L, &f);
+    rg_live_exits(&f, 0xFu);
     if (f.n == 0) { rg_func_free(&f); return; }
     repl = (char **)calloc((size_t)(L->n + 1), sizeof(char *));
     if (!repl) { rg_func_free(&f); return; }
@@ -28135,6 +28237,7 @@ static void rg_apply_C(RgLines *L, int *changed)
     int i, any = 0;
 
     rg_analyse(L, &f);
+    rg_live_exits(&f, 0xFu);
     if (f.n == 0) { rg_func_free(&f); return; }
     repl = (char **)calloc((size_t)(L->n + 1), sizeof(char *));
     if (!repl) { rg_func_free(&f); return; }
@@ -28248,6 +28351,7 @@ static void rg_apply_D(RgLines *L, int *changed)
     int k;
 
     rg_analyse(L, &f);
+    rg_live_exits(&f, 0xFu);
     if (f.n == 0) { rg_func_free(&f); return; }
     for (i = 0; i < f.n; i++) {
         if (!strcmp(f.ins[i].mn, "PUSH")) rg_scan_reg_tokens(f.ins[i].ops, &pushed);
