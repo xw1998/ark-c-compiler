@@ -103,7 +103,21 @@ struct AstNode {
         struct { char *name; AstNode *stmt; } label_stmt;
         struct { AstNode **items; int item_count; int item_capacity; } init_list;       /* AST_INIT_LIST */
         struct { char *field; int index; int has_field; int has_index; AstNode *value; } init_field; /* AST_INIT_FIELD */
-        struct { char *text; char *outputs; char *inputs; char *clobbers; int is_volatile; } asm_stmt;
+        struct {
+            char *text; char *outputs; char *inputs; char *clobbers; int is_volatile;
+            /* S207: structured extended-asm operands.  outputs/inputs above
+             * stay as the raw token-spliced text the non-ARM backends have
+             * always seen; these hold each "constraint"(expr) item parsed
+             * into a constraint string and an expression, so irgen can
+             * evaluate the inputs and store the outputs (the ARM backend used
+             * to drop every operand: mrs/mrc/ldrex wrote into a register the
+             * compiler immediately overwrote, and inputs were never loaded). */
+            int n_outs, n_ins;
+            char *out_cons[8];
+            char *in_cons[8];
+            AstNode *out_exprs[8];
+            AstNode *in_exprs[8];
+        } asm_stmt;
         struct { Type *lit_type; AstNode *init; } compound_lit;      /* AST_COMPOUND_LITERAL */
         /* AST_GENERIC (C11 6.5.1.1).  The controlling expression is kept as an
          * expression because its type is unknown until sema runs; sema picks the

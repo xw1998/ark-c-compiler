@@ -738,6 +738,50 @@ static long long parse_primary(void) {
     if (*expr_p == '-') { expr_p++; return -parse_primary(); }
     if (*expr_p == '+') { expr_p++; return parse_primary(); }
     if (*expr_p == '~') { expr_p++; return ~parse_primary(); }
+    if (*expr_p == '\'') {
+        /* S207: C99 6.10.1 规定 #if 里允许字符常量，按执行字符集（ASCII）
+         * 取值。此前缺这一支：`'A'` 被当成 0 且不消费引号，导致
+         * `(defined(__ARM_ARCH_PROFILE) && (__ARM_ARCH_PROFILE == 'A'))`
+         * 这类条件整条被静默判假（arkrtos_svc_call.h 的 A-profile 分支
+         * 因此选错，SVC 包装丢了 lr 保存）。多字符常量取最后一个字节
+         * （实现定义，够用即可）。 */
+        int c = 0;
+        expr_p++;
+        v = 0;
+        while (*expr_p && *expr_p != '\'') {
+            if (*expr_p == '\\' && expr_p[1]) {
+                expr_p++;
+                if (*expr_p >= '0' && *expr_p <= '7') {
+                    int k = 0;
+                    c = 0;
+                    while (k < 3 && *expr_p >= '0' && *expr_p <= '7') {
+                        c = c * 8 + (*expr_p - '0'); expr_p++; k++;
+                    }
+                } else if (*expr_p == 'x') {
+                    expr_p++;
+                    c = 0;
+                    while (is_hex(*expr_p)) { c = c * 16 + hex_val(*expr_p); expr_p++; }
+                } else {
+                    switch (*expr_p) {
+                        case 'n': c = '\n'; break;
+                        case 't': c = '\t'; break;
+                        case 'r': c = '\r'; break;
+                        case 'a': c = '\a'; break;
+                        case 'b': c = '\b'; break;
+                        case 'f': c = '\f'; break;
+                        case 'v': c = '\v'; break;
+                        default:  c = (unsigned char)*expr_p; break;
+                    }
+                    expr_p++;
+                }
+            } else {
+                c = (unsigned char)*expr_p++;
+            }
+            v = c;
+        }
+        if (*expr_p == '\'') expr_p++;
+        return v;
+    }
     if (is_digit(*expr_p)) {
         /* C99 integer literal: 0x hex / 0 octal / decimal.
          * We use long long arithmetic and assume INTMAX_MAX range per

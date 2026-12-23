@@ -37,6 +37,11 @@ void irgen_set_slot64_ptrs(int enabled);
  * convention cannot carry them. */
 void irgen_set_complex_words(int words);
 
+/* S207: bind extended inline asm operands (evaluate inputs, store outputs)
+ * when the selected backend is the ARM one.  Off for every other target,
+ * which keeps the old text-only IR byte-identical. */
+void irgen_set_asm_operands(int enabled);
+
 /* Words one parameter occupies on the wire for the current target, or -1 when
  * the IR inline expansion cannot reproduce the transfer.  Two shapes answer
  * -1: a composite (or _Complex) wider than 8 bytes travels as one *address*

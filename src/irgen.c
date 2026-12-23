@@ -935,6 +935,7 @@ static void irgen_expr(IrGen *g, AstNode *node);
 static void irgen_lvalue_addr(IrGen *g, AstNode *node);
 static void irgen_cond_to_bool(IrGen *g, AstNode *cond);
 static void irgen_cond_branch(IrGen *g, AstNode *cond, int label, int on_true);
+static int irgen_global_aux(Type *t);
 static void irgen_float_to_bool(IrGen *g, int is_dbl);
 static void irgen_bool_norm_top(IrGen *g, Type *t);
 static Type *irgen_expr_type(AstNode *e);
@@ -993,6 +994,15 @@ static int g_irgen_complex_words = 4;
 
 void irgen_set_complex_words(int words) {
     g_irgen_complex_words = (words > 0) ? words : 1;
+}
+
+/* S207: extended inline asm operands.  Only the ARM backend binds %0..%3 to
+ * r0..r3 and pops/pushes operand values; every other backend keeps the old
+ * text-only behaviour, so the operand IR is emitted only for ARM. */
+static int g_irgen_asm_operands = 0;
+
+void irgen_set_asm_operands(int enabled) {
+    g_irgen_asm_operands = enabled ? 1 : 0;
 }
 
 /* Parameter width in IR stack words, mirroring the slot accounting in the
@@ -2410,6 +2420,76 @@ static void irgen_store_small_agg(IrGen *g, int off, int sz) {
     }
 }
 
+/* S207: does an extended-asm constraint string carry `ch` ('+' read-write,
+ * '&' earlyclobber)?  Plain scan -- the constraint text is tiny. */
+static int irgen_asm_cons_has(const char *c, char ch) {
+    if (!c) return 0;
+    while (*c) {
+        if (*c == ch) return 1;
+        c++;
+    }
+    return 0;
+}
+
+/* S207: store the value the ARM backend left on top of the IR stack (one
+ * output register of an extended asm) into the operand's lvalue.  Mirrors
+ * the AST_VAR / global / indexed store paths of AST_ASSIGN, minus the
+ * expression-result reload a statement does not need. */
+static void irgen_asm_store_output(IrGen *g, AstNode *e) {
+    if (!e) {
+        ir_emit(g->fn, IR_POP, 0, 0, 0);
+        return;
+    }
+    if (e->kind == AST_VAR) {
+        Symbol *s = sym_find(e->u.name);
+        if (s && s->reg_name) {
+            const char *nm = sreg_builtin_name(s->reg_name, 1);
+            if (nm) {
+                ir_emit(g->fn, IR_CALL, 1, nm, 0);
+                return;
+            }
+        }
+        if (s && s->kind == SYM_GLOBAL) {
+            const char *gname = e->u.name;
+            if (s->is_static) gname = static_local_name(g->fn->name, e->u.name);
+            ir_emit(g->fn, IR_STORE_GLOBAL, 0, gname, irgen_global_aux(s->type));
+            return;
+        }
+        if (s) {
+            int store_aux = 0;
+            if (s->type) {
+                switch (s->type->kind) {
+                    case TYPE_CHAR:   store_aux = 1; break;
+                    case TYPE_SHORT:  store_aux = 2; break;
+                    case TYPE_INT:
+                    case TYPE_ENUM:   store_aux = 4; break;
+                    case TYPE_LLONG:  store_aux = 8; break;
+                    case TYPE_DOUBLE: store_aux = 8; break;
+                    case TYPE_PTR:
+                        store_aux = (type_size(s->type) > 4)
+                                    ? (8 | IR_AUX_SLOT64) : 0;
+                        break;
+                    default:          store_aux = 0; break;
+                }
+                if (s->type->is_volatile) store_aux |= IR_AUX_VOLATILE;
+            }
+            ir_emit(g->fn, IR_STORE, s->offset, e->u.name, store_aux);
+            return;
+        }
+    }
+    {
+        /* Any other lvalue (array element, dereference, member): park the
+         * value in a temp, take the address, then do an indexed store. */
+        int tmp = alloc_local(g, 4);
+        int esz = (e->type && type_size(e->type) > 0 && type_size(e->type) <= 8)
+                  ? type_size(e->type) : 4;
+        ir_emit(g->fn, IR_STORE, tmp, 0, 0);
+        irgen_lvalue_addr(g, e);
+        ir_emit(g->fn, IR_PUSH_VAR, tmp, 0, 0);
+        ir_emit(g->fn, IR_STORE_IDX, esz, 0, 0);
+    }
+}
+
 static void irgen_stmt(IrGen *g, AstNode *node) {
     if (!node) return;
     g_ir_cur_line = node->line;
@@ -3137,13 +3217,64 @@ static void irgen_stmt(IrGen *g, AstNode *node) {
             /* Extended inline assembly: glue the template and the three operand
              *   "asm_text" : outputs : inputs : clobbers
              * sections into a complete C expression string. The C backend passes it
-             * through to gcc for operand handling; the ARM backend ignores operands.
+             * through to gcc for operand handling.
              * A leading '@' marks the "full extended form"; without it the name is the
              * plain asm text. */
             const char *text = node->u.asm_stmt.text ? node->u.asm_stmt.text : "";
             const char *outs = node->u.asm_stmt.outputs;
             const char *ins  = node->u.asm_stmt.inputs;
             const char *clb  = node->u.asm_stmt.clobbers;
+            int n_outs = node->u.asm_stmt.n_outs;
+            int n_ins  = node->u.asm_stmt.n_ins;
+            if (g_irgen_asm_operands && (n_outs + n_ins) > 0) {
+                /* S207: ARM operand binding.  Operand index N maps to rN
+                 * (outputs first, then inputs), the same numbering the
+                 * template's %N placeholders use.  Evaluate every input and
+                 * every read-write output, let IR_ASM carry the counts in
+                 * val and the '+' mask in aux, then store the outputs back.
+                 * More than four operands cannot fit r0..r3: report it
+                 * instead of silently dropping operands. */
+                if (n_outs + n_ins > 4) {
+                    diag_tool(DIAG_SEV_ERROR, "arkcc",
+                              "extended asm has more than 4 operands; the ARM backend binds at most 4 (r0-r3)",
+                              0,0,0,0,0,0);
+                    g_irgen_errors++;
+                    break;
+                }
+                {
+                    int k, out_flags = 0;
+                    StrBuf sb;
+                    for (k = 0; k < n_outs; k++) {
+                        if (irgen_asm_cons_has(node->u.asm_stmt.out_cons[k], '+'))
+                            out_flags |= (1 << k);
+                    }
+                    /* Push in reverse register order so the lowest-numbered
+                     * operand ends up on top of the stack; the backend pops
+                     * r0, r1, ... in ascending order. */
+                    for (k = n_ins - 1; k >= 0; k--) {
+                        AstNode *e = node->u.asm_stmt.in_exprs[k];
+                        if (e) irgen_expr(g, e);
+                        else ir_emit(g->fn, IR_PUSH_INT, 0, 0, 0);
+                    }
+                    for (k = n_outs - 1; k >= 0; k--) {
+                        if (out_flags & (1 << k)) {
+                            AstNode *e = node->u.asm_stmt.out_exprs[k];
+                            if (e) irgen_expr(g, e);
+                            else ir_emit(g->fn, IR_PUSH_INT, 0, 0, 0);
+                        }
+                    }
+                    sb_init(&sb);
+                    sb_putc(&sb, '@');
+                    sb_putstr_lit(&sb, text);
+                    ir_emit(g->fn, IR_ASM,
+                            (long long)(n_outs | (n_ins << 8)), sb.data, out_flags);
+                    /* The backend pushes the output registers in reverse
+                     * order, so r0 is on top: store outputs ascending. */
+                    for (k = 0; k < n_outs; k++)
+                        irgen_asm_store_output(g, node->u.asm_stmt.out_exprs[k]);
+                }
+                break;
+            }
             if (outs || ins || clb) {
                 /* Build the extended form with a leading '@'. */
                 StrBuf sb; sb_init(&sb);

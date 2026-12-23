@@ -3212,6 +3212,17 @@ static int lv_pass(AsmBuffer *b, int from, unsigned retmask, int af_only, int ke
         /* --- pool labels whose next line is `.word <number>` ------------- */
         for (i2 = 0; i2 < nlab; i2++) {
             if (strncmp(lab[i2], ".Llit", 5)) continue;
+            /* S207: 同上（keep_only==4）：带 .arkdata* 标记的符号池字不按值分组。 */
+            {
+                int mk = labline[i2] - 1, mbad = 0;
+                for (; mk >= 0; mk--) {
+                    if (pp_trim(b->buf + ls[mk], ll[mk], tx, sizeof tx) < 0) { mbad = 1; break; }
+                    if (!tx[0] || tx[0] == ';' || tx[0] == '@') continue;
+                    break;
+                }
+                if (mbad) continue;
+                if (mk >= 0 && strncmp(tx, ".arkdata", 8) == 0) continue;
+            }
             for (j2 = labline[i2] + 1; j2 < n; j2++) {
                 if (pp_trim(b->buf + ls[j2], ll[j2], tx, sizeof tx) < 0) break;
                 if (!tx[0] || tx[0] == ';' || tx[0] == '@') continue;
@@ -3663,6 +3674,20 @@ static int lv_pass(AsmBuffer *b, int from, unsigned retmask, int af_only, int ke
         /* --- pool labels whose next line is `.word <number>` ------------ */
         for (i = 0; i < nlab; i++) {
             if (strncmp(lab[i], ".Llit", 5)) continue;
+            /* S207: 标签上方若有 .arkdata* 标记（.arkdatasymw name 等），
+             * 该池字只是符号地址的占位（值恒为 0），不是普通数值常量；
+             * 按值分组会把两个不同符号合并成一个（与 lp_group_scan 的
+             * 池身份 (value,kind,name) 相违），因此跳过。 */
+            {
+                int mk = labline[i] - 1, mbad = 0;
+                for (; mk >= 0; mk--) {
+                    if (pp_trim(b->buf + ls[mk], ll[mk], ptx, sizeof ptx) < 0) { mbad = 1; break; }
+                    if (!ptx[0] || ptx[0] == ';' || ptx[0] == '@') continue;
+                    break;
+                }
+                if (mbad) continue;
+                if (mk >= 0 && strncmp(ptx, ".arkdata", 8) == 0) continue;
+            }
             for (j = labline[i] + 1; j < n; j++) {
                 if (pp_trim(b->buf + ls[j], ll[j], ptx, sizeof ptx) < 0) break;
                 if (!ptx[0] || ptx[0] == ';' || ptx[0] == '@') continue;
@@ -9792,8 +9817,15 @@ static void rme_constprep(RmeFn *F, int *kid, int *kuse, int *kisconst,
              * address and once for the value.  Refusing the fold here (rather
              * than at emission) matters: the folded definition is skipped, so
              * a late refusal would leave the store reading a register nobody
-             * wrote and silently drop it (S89: `g_a=11` vanished). */
-            if (!(F->leafplan && r->op == RM_STORE && r->name) && r->nsrc > 0 &&
+             * wrote and silently drop it (S89: `g_a=11` vanished).
+             * S207: the wide pool (S145) has the same single scratch, and a
+             * function with a call is not a leaf but can still be allocated
+             * into that pool -- the leaf plan alone does not rule the fold
+             * out, so the widepool switch must be checked here too or the
+             * emitter's late refusal drops the store (`s_switch_ready = 1`
+             * vanished from the A7 switch-enable path). */
+            if (!((F->leafplan || g_config.enable_opt_widepool) &&
+                  r->op == RM_STORE && r->name) && r->nsrc > 0 &&
                 rme_foldable_const(kid, kuse, kisconst, kval, nv, r->src[0], &cvv))
                 skip[kid[r->src[0]]] = 1;
         }
@@ -36459,6 +36491,35 @@ static void ark_lastfold_text(AsmBuffer *b);
 static void ark_trimfold_text(AsmBuffer *b);
 #endif
 
+/* S207: write the quoted template of an extended-asm IR_ASM name (the '@'
+ * prefix already skipped) to the output, turning \n \t \\ \" escapes into
+ * their characters and %0..%3 into r0..r3.  Shared by the operand-bound path
+ * and the plain text path. */
+static void arm_emit_asm_template(AsmBuffer *buf, const char *s) {
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s != '"') return;
+    s++;
+    asmbuf_puts(buf, "    ");
+    while (*s && *s != '"') {
+        if (*s == '\\' && s[1]) {
+            if (s[1] == 'n') { asmbuf_putc(buf, '\n'); asmbuf_puts(buf, "    "); }
+            else if (s[1] == 't') asmbuf_putc(buf, '\t');
+            else if (s[1] == '\\') asmbuf_putc(buf, '\\');
+            else if (s[1] == '"') asmbuf_putc(buf, '"');
+            else asmbuf_putc(buf, s[1]);
+            s += 2;
+        } else if (*s == '%' && s[1] >= '0' && s[1] <= '3') {
+            asmbuf_putc(buf, 'r');
+            asmbuf_putc(buf, s[1]);
+            s += 2;
+        } else {
+            asmbuf_putc(buf, *s);
+            s++;
+        }
+    }
+    asmbuf_putc(buf, '\n');
+}
+
 static char *codegen_arm(IrProgram *prog) {
     AsmBuffer buf;
     int fi;
@@ -38761,46 +38822,50 @@ static char *codegen_arm(IrProgram *prog) {
                     break;
                     }
                 }
-                case IR_ASM:
+                case IR_ASM: {
+                    /* S207: val = n_outs | (n_ins << 8), aux bit i = output i
+                     * is read-write ('+').  Operand index N binds to rN
+                     * (outputs 0..n_outs-1, inputs n_outs..).  irgen pushed
+                     * the operand values in reverse register order, so pop
+                     * ascending, run the template, then push the outputs in
+                     * reverse order for irgen's stores.  Without operands
+                     * (or for another target's plain text) the template is
+                     * written out as before. */
+                    int n_outs = (int)(I->val & 0xFF);
+                    int n_ins  = (int)((I->val >> 8) & 0xFF);
+                    int out_flags = I->aux;
                     fn_user_asm = 1;
-                    /* Inline assembly written out as-is.
-                     * Extended form with '@' prefix (assembled by irgen): skip past the quote and write the template,
-                     * ignoring outputs/inputs/clobbers; also replace %0/%1/... with
-                     * r0/r1/... (AAPCS operand index maps to register, armcc-style substitution). */
                     if (I->name && I->name[0] == '@') {
-                        const char *s = I->name + 1;
-                        /* Skip whitespace to find the first '"' */
-                        while (*s == ' ' || *s == '\t') s++;
-                        if (*s == '"') {
-                            s++;
-                            asmbuf_puts(&buf, "    ");
-                            /* Copy template content (handle \n / \t escapes), stop at an unescaped '"' */
-                            while (*s && *s != '"') {
-                                if (*s == '\\' && s[1]) {
-                                    if (s[1] == 'n') { asmbuf_putc(&buf, '\n'); asmbuf_puts(&buf, "    "); }
-                                    else if (s[1] == 't') asmbuf_putc(&buf, '\t');
-                                    else if (s[1] == '\\') asmbuf_putc(&buf, '\\');
-                                    else if (s[1] == '"') asmbuf_putc(&buf, '"');
-                                    else asmbuf_putc(&buf, s[1]);
-                                    s += 2;
-                                } else if (*s == '%' && s[1] >= '0' && s[1] <= '3') {
-                                    /* Extended inline asm operand substitution: %0 -> r0, %1 -> r1, ... */
-                                    asmbuf_putc(&buf, 'r');
-                                    asmbuf_putc(&buf, s[1]);
-                                    s += 2;
-                                } else {
-                                    asmbuf_putc(&buf, *s);
-                                    s++;
+                        if (n_outs + n_ins > 0) {
+                            int k;
+                            for (k = 0; k < n_outs; k++) {
+                                if (out_flags & (1 << k)) {
+                                    asmbuf_puts(&buf, "    POP {r");
+                                    asmbuf_int(&buf, k);
+                                    asmbuf_puts(&buf, "}\n");
                                 }
                             }
-                            asmbuf_putc(&buf, '\n');
+                            for (k = 0; k < n_ins; k++) {
+                                asmbuf_puts(&buf, "    POP {r");
+                                asmbuf_int(&buf, n_outs + k);
+                                asmbuf_puts(&buf, "}\n");
+                            }
+                            arm_emit_asm_template(&buf, I->name + 1);
+                            for (k = n_outs - 1; k >= 0; k--) {
+                                asmbuf_puts(&buf, "    PUSH {r");
+                                asmbuf_int(&buf, k);
+                                asmbuf_puts(&buf, "}\n");
+                            }
+                            break;
                         }
+                        arm_emit_asm_template(&buf, I->name + 1);
                     } else if (I->name) {
                         asmbuf_puts(&buf, "    ");
                         asmbuf_puts(&buf, I->name);
                         asmbuf_putc(&buf, '\n');
                     }
                     break;
+                }
                 case IR_CALL: {
                     /* AAPCS: first 4 args go in r0-r3, args 5+ go on the stack.
                      * The stack-based IR pushes all args onto the stack (arg0 on top); here we pop the first 4
@@ -41160,6 +41225,48 @@ static int mrs_msr_which_a(const char *mn) {
         if (strieq_a(mn + 3, cc[i])) return kind;
     return 0;
 }
+/* `CPSR` / `SPSR` / `CPSR_<fields>` / `SPSR_<fields>` for MRS/MSR on the
+ * A-profile (ARMv7-A/R).  *is_spsr selects the SPSR spelling; *mask is the
+ * MSR field mask (c=1, x=2, s=4, f=8) and is 0xF when the spelling carries no
+ * field list (`MSR CPSR, Rn` names all four, as in A32).  Returns 0 when the
+ * text is none of these, so the M-profile sysm names keep their old path. */
+static int cpsr_spsr_a(const char *nm, int *is_spsr, int *mask) {
+    int i, m = 0, is_s;
+    if (my_toupper_a(nm[0]) == 'C' && my_toupper_a(nm[1]) == 'P' &&
+        my_toupper_a(nm[2]) == 'S' && my_toupper_a(nm[3]) == 'R')
+        is_s = 0;
+    else if (my_toupper_a(nm[0]) == 'S' && my_toupper_a(nm[1]) == 'P' &&
+             my_toupper_a(nm[2]) == 'S' && my_toupper_a(nm[3]) == 'R')
+        is_s = 1;
+    else
+        return 0;
+    if (nm[4] == 0) { *is_spsr = is_s; *mask = 0xF; return 1; }
+    if (nm[4] != '_') return 0;
+    for (i = 5; nm[i]; i++) {
+        char c = (char)my_toupper_a(nm[i]);
+        if      (c == 'C') m |= 1;
+        else if (c == 'X') m |= 2;
+        else if (c == 'S') m |= 4;
+        else if (c == 'F') m |= 8;
+        else return 0;
+    }
+    if (m == 0) return 0;
+    *is_spsr = is_s;
+    *mask = m;
+    return 1;
+}
+
+/* Plain decimal operand for the CP15 group (`p15`, `c14`, opc1, opc2): skips
+ * leading spaces and reads digits.  Returns -1 when no digit is present, so
+ * a malformed operand cannot silently assemble as 0. */
+static void skip_space_a(const char **p);
+static int parse_plain_a(const char **p) {
+    int v = 0, digits = 0;
+    skip_space_a(p);
+    while (**p >= '0' && **p <= '9') { v = v * 10 + (**p - '0'); (*p)++; digits++; }
+    return digits ? v : -1;
+}
+
 static int starts_with_a(const char *s, const char *prefix) {
     while (*prefix) {
         if (*s != *prefix) return 0;
@@ -41966,6 +42073,12 @@ static int op_size_a(const char *op) {
      * Thumb-2 only. */
     if (strieq_a(op, "LDREX") || strieq_a(op, "STREX") ||
         strieq_a(op, "CLREX")) return 4;
+    /* CP15 transfers, mode changes and exception return are Thumb-2 only. */
+    if (strieq_a(op, "MRC") || strieq_a(op, "MCR") ||
+        strieq_a(op, "MRRC") || strieq_a(op, "MCRR") ||
+        strieq_a(op, "CPS") || strieq_a(op, "SRSDB") ||
+        strieq_a(op, "SRSIA") || strieq_a(op, "RFEIA") ||
+        strieq_a(op, "RFEDB")) return 4;
     /* #1 FIX: VFP instructions are all 32-bit (two 16-bit halfwords).
      * Without this, pass1 counts 2 bytes but pass2 emits 4, causing
      * all subsequent labels/branches to be off by 2 bytes per VFP instr. */
@@ -58614,6 +58727,24 @@ static void pass2_a(ArmAsm *a) {
             }
             {
                 const char *nm = is_mrs ? sp1 : sp2;
+                int is_spsr = 0, fmask = 0;
+                /* A-profile: MRS Rd, CPSR/SPSR and MSR CPSR_<fields>, Rn.
+                 * Encodings (measured with arm-none-eabi-as -mcpu=cortex-a7):
+                 *   MRS r0, CPSR = F3EF 8000   MRS r3, SPSR = F3FF 8300
+                 *   MSR CPSR_c, r0 = F380 8100  MSR SPSR_fsxc, r1 = F391 8F00
+                 * The SPSR spelling sets bit 4 of the first halfword and the
+                 * field mask sits in bits 11..8 of the second.  The M-profile
+                 * sysm names below keep the old encoding unchanged. */
+                if (cpsr_spsr_a(nm, &is_spsr, &fmask)) {
+                    if (is_mrs) {
+                        out16(a, is_spsr ? 0xF3FFu : 0xF3EFu);
+                        out16(a, 0x8000u | (unsigned)((rd & 0xF) << 8));
+                    } else {
+                        out16(a, (is_spsr ? 0xF390u : 0xF380u) | (unsigned)(rd & 0xF));
+                        out16(a, 0x8000u | (unsigned)((fmask & 0xF) << 8));
+                    }
+                    goto mrs_msr_done_a;
+                }
                 if (strieq_a(nm, "APSR"))           sysm = 0;
                 else if (strieq_a(nm, "XPSR"))      sysm = 3;
                 else if (strieq_a(nm, "IPSR"))      sysm = 5;
@@ -58640,6 +58771,7 @@ static void pass2_a(ArmAsm *a) {
                 out16(a, 0xF380u | (unsigned)(rd & 0xF));
                 out16(a, 0x8800u | (unsigned)sysm);
             }
+        mrs_msr_done_a: ;
         }
         else if (strieq_a(first, "UBFX")) {
             /* UBFX Rd, Rn, #lsb, #width.  S142's `(x & M) >> n` rewrite emits
@@ -59686,6 +59818,11 @@ static void pass2_a(ArmAsm *a) {
             else if (strieq_a(first, "WFE")) out16(a, 0xBF20);
             else                             out16(a, 0xBF30);  /* WFI */
         }
+        else if (strieq_a(first, "YIELD")) {
+            /* 16-bit hint T1: YIELD = 0xBF10.  Used by the A-profile port's
+             * spin-wait loop (arkrtos_port.c).  Pass 1 counts 2 by default. */
+            out16(a, 0xBF10);
+        }
         else if (strieq_a(first, "REV") || strieq_a(first, "REV16") || strieq_a(first, "REVSH")) {
             /* T1 16-bit: 1011 1010 op Rm Rd, where op=00(REV),01(REV16),11(REVSH).
              *   REV=0xBA00, REV16=0xBA40, REVSH=0xBAC0. */
@@ -60197,6 +60334,160 @@ static void pass2_a(ArmAsm *a) {
         else if (strieq_a(first, "CLREX")) {
             out16(a, 0xF3BF);
             out16(a, 0x8F2F);
+        }
+        else if (strieq_a(first, "MRC") || strieq_a(first, "MCR")) {
+            /* CP15 register transfer (Thumb-2 T1, always 32-bit):
+             *   MRC p15, opc1, Rt, CRn, CRm{, opc2}
+             *   first  = 0xEE00 | (is_mrc ? 0x10 : 0) | opc1<<5 | CRn
+             *   second = Rt<<12 | 0xF00 | opc2<<5 | 0x10 | CRm
+             * Verified against arm-none-eabi-as -mcpu=cortex-a7:
+             *   mrc p15,0,r0,c14,c0,0 = EE1E 0F10
+             *   mrc p15,0,r0,c0,c0,5  = EE10 0FB0
+             *   mcr p15,0,r1,c14,c2,0 = EE0E 1F12
+             *   mrc p15,3,r0,c1,c2,7  = EE71 0FF2
+             * The A-profile port reads/writes SCTLR/TTBR/CNTFRQ/CNTP through
+             * these (arkrtos_port.c, arkrtos_a7_platform.c).  Only coprocessor
+             * 15 is accepted: any other number would need an encoding this
+             * assembler has no business inventing. */
+            int is_mrc = strieq_a(first, "MRC");
+            int coproc = -1, opc1 = -1, rt = -1, crn = -1, crm = -1, opc2 = 0;
+            skip_space_a(&p);
+            if (*p == 'p' || *p == 'P') { p++; coproc = parse_plain_a(&p); }
+            eat_comma_a(&p); opc1 = parse_plain_a(&p);
+            eat_comma_a(&p); rt = parse_reg_a(&p);
+            eat_comma_a(&p);
+            if (*p == 'c' || *p == 'C') p++;
+            crn = parse_plain_a(&p);
+            eat_comma_a(&p);
+            if (*p == 'c' || *p == 'C') p++;
+            crm = parse_plain_a(&p);
+            skip_space_a(&p);
+            if (*p == ',') { p++; opc2 = parse_plain_a(&p); }
+            if (coproc != 15 || opc1 < 0 || opc1 > 7 || rt < 0 ||
+                crn < 0 || crn > 15 || crm < 0 || crm > 15 ||
+                opc2 < 0 || opc2 > 7) {
+                diag_tool(DIAG_SEV_ERROR, "arkcc",
+                          "MRC/MCR wants p15, opc1 (0-7), Rt, CRn, CRm[, opc2 (0-7)]",
+                          0,0,0,0,0,0);
+                a->hard_errors++;
+                out16(a, 0xBF00);
+                out16(a, 0xBF00);
+            } else {
+                out16(a, (unsigned)(0xEE00 | (is_mrc ? 0x10 : 0) |
+                                    (opc1 << 5) | crn));
+                out16(a, (unsigned)(((rt & 0xF) << 12) | 0xF00 |
+                                    (opc2 << 5) | 0x10 | crm));
+            }
+        }
+        else if (strieq_a(first, "MRRC") || strieq_a(first, "MCRR")) {
+            /* Two-register CP15 transfer (Thumb-2 T1, 32-bit):
+             *   MRRC p15, opc1, Rt, Rt2, CRm
+             *   first  = 0xEC50 | Rt2          (MCRR: 0xEC40 | Rt2)
+             *   second = Rt<<12 | 0xF00 | opc1<<4 | CRm
+             * Verified: mrrc p15,0,r0,r1,c14 = EC51 0F0E,
+             *           mrrc p15,1,r2,r3,c14 = EC53 2F1E,
+             *           mcrr p15,2,r4,r5,c7  = EC45 4F27.
+             * The port reads the 64-bit physical counter with
+             * `mrrc p15, 0, lo, hi, c14`. */
+            int is_mrrc = strieq_a(first, "MRRC");
+            int coproc = -1, opc1 = -1, rt = -1, rt2 = -1, crm = -1;
+            skip_space_a(&p);
+            if (*p == 'p' || *p == 'P') { p++; coproc = parse_plain_a(&p); }
+            eat_comma_a(&p); opc1 = parse_plain_a(&p);
+            eat_comma_a(&p); rt = parse_reg_a(&p);
+            eat_comma_a(&p); rt2 = parse_reg_a(&p);
+            eat_comma_a(&p);
+            if (*p == 'c' || *p == 'C') p++;
+            crm = parse_plain_a(&p);
+            if (coproc != 15 || opc1 < 0 || opc1 > 15 || rt < 0 || rt2 < 0 ||
+                crm < 0 || crm > 15) {
+                diag_tool(DIAG_SEV_ERROR, "arkcc",
+                          "MRRC/MCRR wants p15, opc1 (0-15), Rt, Rt2, CRm",
+                          0,0,0,0,0,0);
+                a->hard_errors++;
+                out16(a, 0xBF00);
+                out16(a, 0xBF00);
+            } else {
+                out16(a, (unsigned)((is_mrrc ? 0xEC50 : 0xEC40) | (rt2 & 0xF)));
+                out16(a, (unsigned)(((rt & 0xF) << 12) | 0xF00 |
+                                    ((opc1 & 0xF) << 4) | (crm & 0xF)));
+            }
+        }
+        else if (strieq_a(first, "CPS")) {
+            /* CPS T1 32-bit immediate form `cps #mode` (imod = 0b10, i.e. only
+             * the mode field changes; cpsid/cpsie are the 16-bit forms above):
+             *   0xF3AF 0x8100 | mode
+             * Verified: cps #0x13 = F3AF 8113, cps #0x1F = F3AF 811F.
+             * The A-profile exception entry/exit switches between SVC and
+             * System/User banks with this. */
+            skip_space_a(&p);
+            if (*p != '#') {
+                diag_tool(DIAG_SEV_ERROR, "arkcc",
+                          "CPS wants an immediate mode: cps #0x13", 0,0,0,0,0,0);
+                a->hard_errors++;
+                out16(a, 0xF3AF);
+                out16(a, 0x8113);
+            } else {
+                int mode = parse_imm_a(&p);
+                if (mode < 0 || mode > 0x1F) {
+                    diag_tool(DIAG_SEV_ERROR, "arkcc",
+                              "CPS mode must be 0-31", 0,0,0,0,0,0);
+                    a->hard_errors++;
+                    mode = 0x13;
+                }
+                out16(a, 0xF3AF);
+                out16(a, (unsigned)(0x8100 | (mode & 0x1F)));
+            }
+        }
+        else if (strieq_a(first, "SRSDB") || strieq_a(first, "SRSIA")) {
+            /* SRSDB sp!, #mode / SRSIA sp!, #mode (Thumb-2 T1, 32-bit):
+             *   0xE82D 0xC000|mode   (SRSDB)
+             *   0xE9AD 0xC000|mode   (SRSIA)
+             * Verified against GNU as: srsdb sp!, #0x13 = E82D C013,
+             * srsia sp!, #0x1F = E9AD C01F.
+             * Only the `sp!, #mode` shape exists in Thumb, which is the one
+             * the exception entry uses to push LR/SPSR onto the SVC stack. */
+            int is_ia = strieq_a(first, "SRSIA");
+            int mode = -1;
+            skip_space_a(&p);
+            if ((*p == 's' || *p == 'S') && (p[1] == 'p' || p[1] == 'P')) p += 2;
+            skip_space_a(&p);
+            if (*p == '!') p++;
+            eat_comma_a(&p);
+            if (*p == '#') mode = parse_imm_a(&p);
+            if (mode < 0 || mode > 0x1F) {
+                diag_tool(DIAG_SEV_ERROR, "arkcc",
+                          "SRSDB/SRSIA wants sp!, #mode (0-31)", 0,0,0,0,0,0);
+                a->hard_errors++;
+                out16(a, 0xBF00);
+                out16(a, 0xBF00);
+            } else {
+                out16(a, is_ia ? 0xE9ADu : 0xE82Du);
+                out16(a, (unsigned)(0xC000 | (mode & 0x1F)));
+            }
+        }
+        else if (strieq_a(first, "RFEIA") || strieq_a(first, "RFEDB")) {
+            /* RFEIA sp! / RFEDB sp! (Thumb-2 T1, 32-bit):
+             *   0xE9BD 0xC000   (RFEIA)
+             *   0xE83D 0xC000   (RFEDB)
+             * Verified against GNU as: rfeia sp! = E9BD C000,
+             * rfedb sp! = E83D C000.
+             * Exception return: loads PC/CPSR from [sp] and [sp+4] and adds 8
+             * to sp, restoring the mode and instruction set of the frame. */
+            int is_db = strieq_a(first, "RFEDB");
+            int ok = 1;
+            skip_space_a(&p);
+            if ((*p == 's' || *p == 'S') && (p[1] == 'p' || p[1] == 'P')) p += 2;
+            else ok = 0;
+            skip_space_a(&p);
+            if (*p == '!') p++; else ok = 0;
+            if (!ok) {
+                diag_tool(DIAG_SEV_ERROR, "arkcc",
+                          "RFEIA/RFEDB wants sp!", 0,0,0,0,0,0);
+                a->hard_errors++;
+            }
+            out16(a, is_db ? 0xE83Du : 0xE9BDu);
+            out16(a, 0xC000);
         }
         else if (strieq_a(first, "CLZ")) {
             /* CLZ Rd, Rm: 32-bit T1 111110101011 Rm 1111 1000 Rd 0000.

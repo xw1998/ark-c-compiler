@@ -2256,6 +2256,9 @@ int ark_frontend_unit(const ArkOptions *opts, IrProgram *shared,
     /* The C backend stores a complex value in one 8-byte slot; the machine
      * backends carry four 32-bit words on the expression stack. */
     irgen_set_complex_words(ark_streq(be->name, "c") ? 1 : 4);
+    /* S207: only the ARM backend binds %0..%3 to r0..r3 with real operand
+     * loads/stores; the other backends keep the text-only asm path. */
+    irgen_set_asm_operands(ark_streq(be->name, "arm"));
     /* #pragma pack is applied by the lexer at the position it appears, so the
      * parser must start from the default alignment no matter what the
      * preprocessor (or a previous translation unit) left behind. */

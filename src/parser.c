@@ -828,18 +828,91 @@ void ark_infer_array_size_from_init(Type *t, AstNode *init) {
     }
 }
 
-/* asm ("template" : outs : ins : clobbers) ;
- * Extended inline asm: capture template and three segments (outputs/inputs/clobbers) as raw strings.
- * Segments separated by top-level ':', whole thing ends with ')'. Each segment rebuilt as string from token spellings. */
+/* Concatenate adjacent string-literal tokens (GCC merges "a" "b") into a
+ * freshly allocated NUL-terminated string. */
+static char *parse_asm_concat_strings(Parser *p) {
+    char *buf = 0;
+    int blen = 0;
+    while (lexer_peek(p->lex).kind == TOK_STR) {
+        const char *s = lexer_peek(p->lex).str ? lexer_peek(p->lex).str : "";
+        int sl = ark_strlen(s);
+        char *nb = (char *)mem_pool_alloc(blen + sl + 1);
+        int i;
+        for (i = 0; i < blen; i++) nb[i] = buf[i];
+        for (i = 0; i < sl; i++) nb[blen + i] = s[i];
+        nb[blen + sl] = 0;
+        buf = nb;
+        blen += sl;
+        lexer_advance(p->lex);
+    }
+    return buf ? buf : mem_strdup("");
+}
+
+/* S207: parse one extended-asm operand list, "constraint"(expr) {, ...},
+ * stopping at the next top-level ':' or ')'.  The constraint string and the
+ * expression AST are kept separately; the old code only spliced the whole
+ * segment into one text blob and the ARM backend dropped it, so every output
+ * operand stayed uninitialised and every input read a stale register. */
+static void parse_asm_operand_list(Parser *p, AstNode *n, int is_out) {
+    while (lexer_peek(p->lex).kind != TOK_EOF &&
+           lexer_peek(p->lex).kind != TOK_COLON &&
+           lexer_peek(p->lex).kind != TOK_RPAREN) {
+        if (lexer_peek(p->lex).kind == TOK_COMMA) {
+            lexer_advance(p->lex);
+            continue;
+        }
+        if (lexer_peek(p->lex).kind != TOK_STR) {
+            /* Unknown token inside an operand list: skip it rather than loop. */
+            lexer_advance(p->lex);
+            continue;
+        }
+        {
+            char *cons = parse_asm_concat_strings(p);
+            AstNode *expr = 0;
+            if (lexer_peek(p->lex).kind == TOK_LPAREN) {
+                lexer_advance(p->lex);
+                expr = parse_assign_expr(p);
+                if (lexer_peek(p->lex).kind == TOK_RPAREN) lexer_advance(p->lex);
+            }
+            if (is_out) {
+                if (n->u.asm_stmt.n_outs < 8) {
+                    int k = n->u.asm_stmt.n_outs++;
+                    n->u.asm_stmt.out_cons[k] = cons;
+                    n->u.asm_stmt.out_exprs[k] = expr;
+                }
+            } else {
+                if (n->u.asm_stmt.n_ins < 8) {
+                    int k = n->u.asm_stmt.n_ins++;
+                    n->u.asm_stmt.in_cons[k] = cons;
+                    n->u.asm_stmt.in_exprs[k] = expr;
+                }
+            }
+        }
+    }
+}
+
+/* asm [volatile] ("template" [: outputs [: inputs [: clobbers]]]) ;
+ * The template is the concatenation of its string literals.  Outputs and
+ * inputs are parsed into structured operands (constraint + expression); the
+ * clobber list is kept as raw token text. */
 static AstNode *parse_asm_statement(Parser *p) {
     int line = lexer_peek(p->lex).line;
     AstNode *n = ast_new(AST_ASM, line);
     int is_vol = 0;
+    int k;
     n->u.asm_stmt.text = 0;
     n->u.asm_stmt.outputs = 0;
     n->u.asm_stmt.inputs = 0;
     n->u.asm_stmt.clobbers = 0;
     n->u.asm_stmt.is_volatile = 0;
+    n->u.asm_stmt.n_outs = 0;
+    n->u.asm_stmt.n_ins = 0;
+    for (k = 0; k < 8; k++) {
+        n->u.asm_stmt.out_cons[k] = 0;
+        n->u.asm_stmt.in_cons[k] = 0;
+        n->u.asm_stmt.out_exprs[k] = 0;
+        n->u.asm_stmt.in_exprs[k] = 0;
+    }
     lexer_advance(p->lex); /* asm */
     while (lexer_peek(p->lex).kind == TOK_VOLATILE ||
            lexer_peek(p->lex).kind == TOK_CONST ||
@@ -850,129 +923,45 @@ static AstNode *parse_asm_statement(Parser *p) {
     n->u.asm_stmt.is_volatile = is_vol;
     if (lexer_peek(p->lex).kind != TOK_LPAREN) return n;
     lexer_advance(p->lex);
-    /* Template string (may be multi-segment concatenation, merged by lexer) */
-    {
-        char *buf = 0;
-        int blen = 0;
-        while (lexer_peek(p->lex).kind == TOK_STR) {
-            const char *s = lexer_peek(p->lex).str;
-            int sl = ark_strlen(s);
-            int nl = blen + sl;
-            char *nb = (char *)mem_pool_alloc(nl + 1);
-            int i;
-            for (i = 0; i < blen; i++) nb[i] = buf[i];
-            for (i = 0; i < sl; i++) nb[blen + i] = s[i];
-            nb[nl] = 0;
-            buf = nb;
-            blen = nl;
+    n->u.asm_stmt.text = parse_asm_concat_strings(p);
+    if (lexer_peek(p->lex).kind == TOK_COLON) {
+        lexer_advance(p->lex);
+        parse_asm_operand_list(p, n, 1);
+        if (lexer_peek(p->lex).kind == TOK_COLON) {
             lexer_advance(p->lex);
-        }
-        n->u.asm_stmt.text = buf ? buf : mem_strdup("");
-    }
-    /* Extended asm operand segments: split by ':' to capture outputs / inputs / clobbers.
-     * Each segment ends at ':' or ')', rebuilt from token spellings. */
-    {
-        int section = -1;  /* After first ':', becomes 0=outputs, 1=inputs, 2=clobbers */
-        while (lexer_peek(p->lex).kind != TOK_EOF &&
-               lexer_peek(p->lex).kind != TOK_RPAREN) {
-            /* Skip section separator ':': each colon increments section number, tokens go to that section */
+            parse_asm_operand_list(p, n, 0);
             if (lexer_peek(p->lex).kind == TOK_COLON) {
                 lexer_advance(p->lex);
-                section++;
-                if (section > 2) section = 2;
-                continue;
-            }
-            /* Collect current segment until top-level ':' or ')' */
-            {
-                char *buf = 0;
-                int blen = 0;
-                int depth = 0;
-                while (lexer_peek(p->lex).kind != TOK_EOF) {
-                    Token t = lexer_peek(p->lex);
-                    TokenKind k = t.kind;
-                    const char *sp = 0;
-                    char numbuf[16];
-                    if (depth == 0 && (k == TOK_COLON || k == TOK_RPAREN)) break;
-                    /* Append token spelling */
-                    if (blen > 0) {
-                        char *nb = (char *)mem_pool_alloc(blen + 2);
-                        int i; for (i = 0; i < blen; i++) nb[i] = buf[i];
-                        nb[blen] = ' '; nb[blen + 1] = 0;
-                        buf = nb; blen = blen + 1;
-                    }
-                    switch (k) {
-                        case TOK_STR: {
-                            /* String literal: rebuild with quotes */
-                            int sl = ark_strlen(t.str ? t.str : "");
-                            char *nb = (char *)mem_pool_alloc(blen + sl + 3);
+                /* Clobber list: raw token text up to the closing ')'. */
+                {
+                    char *buf = 0;
+                    int blen = 0;
+                    while (lexer_peek(p->lex).kind != TOK_EOF &&
+                           lexer_peek(p->lex).kind != TOK_RPAREN) {
+                        Token t = lexer_peek(p->lex);
+                        const char *sp = 0;
+                        if (t.kind == TOK_IDENT) sp = t.str ? t.str : "";
+                        else if (t.kind == TOK_STR) sp = t.str ? t.str : "";
+                        else if (t.kind == TOK_COMMA) sp = ",";
+                        if (sp && sp[0]) {
+                            int sl = ark_strlen(sp);
+                            char *nb = (char *)mem_pool_alloc(blen + sl + (blen ? 1 : 0) + 1);
                             int i, j = 0;
                             for (i = 0; i < blen; i++) nb[j++] = buf[i];
-                            nb[j++] = '"';
-                            for (i = 0; i < sl; i++) nb[j++] = t.str[i];
-                            nb[j++] = '"';
+                            if (blen) nb[j++] = ' ';
+                            for (i = 0; i < sl; i++) nb[j++] = sp[i];
                             nb[j] = 0;
-                            buf = nb; blen = j;
-                            break;
+                            buf = nb;
+                            blen = j;
                         }
-                        case TOK_NUM: {
-                            /* Integer literal */
-                            int v = t.value;
-                            int neg = 0; int m = 0; unsigned u;
-                            if (v < 0) { neg = 1; u = (unsigned)(-v); } else u = (unsigned)v;
-                            if (u == 0) numbuf[m++] = '0';
-                            while (u) { numbuf[m++] = (char)('0' + (int)(u % 10)); u /= 10; }
-                            {
-                                char *nb = (char *)mem_pool_alloc(blen + m + neg + 1);
-                                int i, j = 0;
-                                for (i = 0; i < blen; i++) nb[j++] = buf[i];
-                                if (neg) nb[j++] = '-';
-                                for (i = m - 1; i >= 0; i--) nb[j++] = numbuf[i];
-                                nb[j] = 0;
-                                buf = nb; blen = j;
-                            }
-                            break;
-                        }
-                        case TOK_IDENT: sp = t.str ? t.str : ""; break;
-                        case TOK_LPAREN: depth++; sp = "("; break;
-                        case TOK_RPAREN: depth--; sp = ")"; break;
-                        case TOK_COMMA:  sp = ","; break;
-                        case TOK_MINUS:  sp = "-"; break;
-                        case TOK_PLUS:   sp = "+"; break;
-                        case TOK_MUL:    sp = "*"; break;
-                        case TOK_BAND:   sp = "&"; break;
-                        case TOK_ASSIGN: sp = "="; break;
-                        case TOK_DOT:    sp = "."; break;
-                        case TOK_ARROW:  sp = "->"; break;
-                        case TOK_LBRACKET: sp = "["; break;
-                        case TOK_RBRACKET: sp = "]"; break;
-                        case TOK_LBRACE: sp = "{"; break;
-                        case TOK_RBRACE: sp = "}"; break;
-                        default:         sp = ""; break;
+                        lexer_advance(p->lex);
                     }
-                    if (sp) {
-                        int sl = ark_strlen(sp);
-                        char *nb = (char *)mem_pool_alloc(blen + sl + 1);
-                        int i, j = 0;
-                        for (i = 0; i < blen; i++) nb[j++] = buf[i];
-                        for (i = 0; i < sl; i++) nb[j++] = sp[i];
-                        nb[j] = 0;
-                        buf = nb; blen = j;
-                    }
-                    lexer_advance(p->lex);
-                }
-                /* Write to corresponding segment (section determined by preceding ':'; <0 means no colon after template, ignore) */
-                {
-                    char *sec = buf ? buf : mem_strdup("");
-                    if (section < 0) {
-                        /* Non-colon token after template: ignore to avoid mis-write */
-                    } else if (section == 0)      n->u.asm_stmt.outputs = sec;
-                    else if (section == 1)       n->u.asm_stmt.inputs = sec;
-                    else                         n->u.asm_stmt.clobbers = sec;
+                    n->u.asm_stmt.clobbers = buf ? buf : mem_strdup("");
                 }
             }
         }
-        if (lexer_peek(p->lex).kind == TOK_RPAREN) lexer_advance(p->lex);
     }
+    if (lexer_peek(p->lex).kind == TOK_RPAREN) lexer_advance(p->lex);
     if (lexer_peek(p->lex).kind == TOK_SEMICOLON) lexer_advance(p->lex);
     return n;
 }
