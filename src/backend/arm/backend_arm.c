@@ -36490,6 +36490,12 @@ static void ark_lastfold_text(AsmBuffer *b);
 #if ARKCC_FEATURE_OPT_TRIMFOLD
 static void ark_trimfold_text(AsmBuffer *b);
 #endif
+#if ARKCC_FEATURE_OPT_DEADLOAD
+static void ark_deadload_text(AsmBuffer *b);
+#endif
+#if ARKCC_FEATURE_OPT_RELOAD
+static void ark_reload_text(AsmBuffer *b);
+#endif
 
 /* S207: write the quoted template of an extended-asm IR_ASM name (the '@'
  * prefix already skipped) to the output, turning \n \t \\ \" escapes into
@@ -41051,6 +41057,12 @@ arm_skip_frame_opts:
 #if ARKCC_FEATURE_OPT_TRIMFOLD
     if (g_config.enable_opt_trimfold && buf.len > 0) ark_trimfold_text(&buf);
 #endif
+#if ARKCC_FEATURE_OPT_DEADLOAD
+    if (g_config.enable_opt_deadload && buf.len > 0) ark_deadload_text(&buf);
+#endif
+#if ARKCC_FEATURE_OPT_RELOAD
+    if (g_config.enable_opt_reload && buf.len > 0) ark_reload_text(&buf);
+#endif
     return buf.buf;
 }
 
@@ -42661,6 +42673,9 @@ static void pass1_a(ArmAsm *a) {
                     if (rn < 0) rn = rd;                       /* two-operand form */
                     if (rd == 13 && rn == 13)                  /* ADD/SUB sp, #imm7*4 */
                         pc += (imm >= 0 && imm <= 508 && (imm & 3) == 0) ? 2 : 4;
+                    else if (strieq_a(first, "ADD") && rn == 13 &&
+                             rd >= 0 && rd <= 7 && imm >= 0 && imm <= 255)
+                        pc += 2;                               /* ADD Rd, sp, #imm8 */
                     else if (rd == rn && rd >= 0 && rd <= 7 &&
                              imm >= 0 && imm <= 255) pc += 2;  /* rd, #imm8 */
                     else if (imm >= 0 && imm <= 7 && rd >= 0 && rd <= 7 && rn >= 0 && rn <= 7)
@@ -57609,6 +57624,1515 @@ cleanup:
 
 #endif /* ARKCC_FEATURE_OPT_TRIMFOLD */
 
+#if ARKCC_FEATURE_OPT_DEADLOAD
+
+/* ============ S208 -fopt-deadload: dead load/definition elimination =====
+ *
+ * Text-layer pass over the finished Thumb-2 assembly of one translation
+ * unit, run after ark_trimfold_text (it re-splits the buffer, so it always
+ * sees the current text).  Per function, using the exact register and flag
+ * liveness of tlf_analyze, one plain instruction is deleted when every
+ * register it writes is dead in its live-out and its flags are dead when it
+ * writes them.  Whitelist only:
+ *   A  LDR rX, .L...              (literal-pool load)
+ *   B  LDR rX, [sp] / [sp, #off]  (stack load)
+ *   C  pure register writes (MOV/MOVS/MOVW/MOVT/MVN/MVNS/ADR/ALU/...)
+ * Never deleted: LDR [rB, #off] (possibly volatile/MMIO), STR/PUSH/POP/LDM/
+ * STM, BL/BX, conditional instructions, IT blocks, instructions writing
+ * sp/lr/pc/ip, label targets.  One pass, no iteration.
+ */
+
+static int dl_mn_pure(const char *mn) {
+    static const char *const ok[] = {
+        "MOV", "MOVS", "MOVW", "MOVT", "MVN", "MVNS", "ADR",
+        "ADD", "ADDS", "SUB", "SUBS", "AND", "ANDS", "ORR", "ORRS",
+        "BIC", "BICS", "EOR", "EORS", "LSL", "LSLS", "LSR", "LSRS",
+        "ASR", "ASRS", "MUL", "MULS", "RSB", "RSBS", "NEG", "NEGS",
+        "UXTB", "UXTH", "SXTB", "SXTH", "CLZ", "REV", "REV16", "REVSH",
+        "UBFX", "SBFX", 0
+    };
+    int i;
+    for (i = 0; ok[i]; i++)
+        if (strcmp(mn, ok[i]) == 0) return 1;
+    return 0;
+}
+
+static int dl_candidate(const TlfItem *x) {
+    int off = 0;
+    if (x->kind != 0) return 0;
+    if (strcmp(x->mn, "LDR") == 0) {
+        if (x->ops.n != 2) return 0;
+        if (strncmp(x->ops.v[1], ".L", 2) == 0) return 1;  /* literal pool */
+        if (tlf_sp_off(x->ops.v[1], &off)) return 1;       /* [sp, #off] */
+        return 0;
+    }
+    return dl_mn_pure(x->mn);
+}
+
+/* Per-function fallback: identical to the first S208 pass.  Used only when
+ * the translation unit cannot be analysed as one global CFG (IT blocks or a
+ * function that failed to parse). */
+static void dl_apply_local(TlfCtx *c) {
+    int fi, i;
+    for (fi = 0; fi < c->nfn; fi++) {
+        TlfFn *fn = &c->fns[fi];
+        if (!fn->parsed_ok || fn->has_it || fn->n <= 0) continue;
+        if (tf_fn_has_ext_branch(fn)) continue;
+        if (tf_lab_cross_referred(c->fns, c->nfn, fi)) continue;
+        for (i = 0; i < fn->n; i++) {
+            TlfItem *x = &fn->it[i];
+            int is_lab = 0, k;
+            unsigned W;
+            if (!dl_candidate(x)) continue;
+            if (x->line < 0 || x->line >= c->nlines) continue;
+            if (c->edited[x->line]) continue;
+            for (k = 0; k < fn->nlab; k++)
+                if (fn->labs[k].idx == i) { is_lab = 1; break; }
+            if (is_lab) continue;
+            W = x->W;
+            if (!W) continue;
+            if (W & (((unsigned)1u << 13) | ((unsigned)1u << 14) |
+                     ((unsigned)1u << 15))) continue;
+            if (W & fn->lo[i]) continue;
+            if (x->wf && fn->flo[i]) continue;
+            tlf_set_line(c->cur, x->line, "");
+            c->edited[x->line] = 1;
+        }
+    }
+}
+
+/* Global CFG pass: all functions of the unit are laid out as one node
+ * table, so a branch into a shared tail (.Lepi_x/.Ltail_x defined inside
+ * another function) resolves to its real target instead of forcing the
+ * whole function to be skipped.  A target that cannot be resolved leaves
+ * the unit (live-out includes r0-r3, r12, lr).  Returns 0 when the unit has
+ * to fall back to the per-function pass. */
+#define DL_FLAG (1u << 16)
+#define DL_EXIT (0xFu | (1u << 12) | (1u << 13))
+
+typedef struct {
+    int nsucc;
+    int succ[2];
+    int exits;
+    int is_lab;
+    int opaque;         /* inside a function with IT blocks: never entered */
+    unsigned W, R;
+} DlNode;
+
+typedef struct {
+    char name[128];
+    int node;
+    int amb;
+} DlLab;
+
+static int dl_lab_find(const DlLab *t, int n, const char *name) {
+    int i;
+    for (i = 0; i < n; i++)
+        if (strcmp(t[i].name, name) == 0)
+            return t[i].amb ? -1 : t[i].node;
+    return -1;
+}
+
+static int dl_lab_add(DlLab **pt, int *pn, int *pcap, const char *name,
+                      int node) {
+    DlLab *t = *pt;
+    int i, nc;
+    for (i = 0; i < *pn; i++) {
+        if (strcmp(t[i].name, name) == 0) {
+            if (t[i].node != node) t[i].amb = 1;
+            return 1;
+        }
+    }
+    if (*pn >= *pcap) {
+        nc = *pcap ? *pcap * 2 : 64;
+        t = (DlLab *)realloc(t, (size_t)nc * sizeof(DlLab));
+        if (!t) return 0;
+        *pt = t;
+        *pcap = nc;
+    }
+    df_copy_n(t[*pn].name, sizeof t[*pn].name, name);
+    t[*pn].node = node;
+    t[*pn].amb = 0;
+    (*pn)++;
+    return 1;
+}
+
+static int dl_apply_global(TlfCtx *c) {
+    int nf = c->nfn, fi, i, k, N = 0, nl = 0, lcap = 0, rc = 0;
+    int *base = 0;
+    DlNode *nd = 0;
+    DlLab *labs = 0;
+    unsigned *li = 0, *lo = 0;
+    if (nf <= 0) return 0;
+    for (fi = 0; fi < nf; fi++) {
+        TlfFn *fn = &c->fns[fi];
+        if (!fn->parsed_ok || fn->n <= 0) return 0;
+    }
+    base = (int *)malloc((size_t)nf * sizeof(int));
+    if (!base) return 0;
+    for (fi = 0; fi < nf; fi++) {
+        base[fi] = N;
+        N += c->fns[fi].n;
+    }
+    nd = (DlNode *)calloc((size_t)N, sizeof(DlNode));
+    li = (unsigned *)calloc((size_t)N, sizeof(unsigned));
+    lo = (unsigned *)calloc((size_t)N, sizeof(unsigned));
+    if (!nd || !li || !lo) goto done;
+    for (fi = 0; fi < nf; fi++) {
+        TlfFn *fn = &c->fns[fi];
+        for (k = 0; k < fn->nlab; k++) {
+            int idx = fn->labs[k].idx;
+            if (idx < 0 || idx >= fn->n) continue;
+            if (!dl_lab_add(&labs, &nl, &lcap, fn->labs[k].name,
+                            base[fi] + idx)) goto done;
+            nd[base[fi] + idx].is_lab = 1;
+        }
+    }
+    for (fi = 0; fi < nf; fi++) {
+        TlfFn *fn = &c->fns[fi];
+        for (i = 0; i < fn->n; i++) nd[base[fi] + i].opaque = fn->has_it;
+    }
+    for (fi = 0; fi < nf; fi++) {
+        TlfFn *fn = &c->fns[fi];
+        for (i = 0; i < fn->n; i++) {
+            TlfItem *x = &fn->it[i];
+            DlNode *d = &nd[base[fi] + i];
+            int gi = base[fi] + i;
+            unsigned W = x->W, R = tlf_R2(x);
+            if (x->wf) W |= DL_FLAG;
+            if (x->rf) R |= DL_FLAG;
+            d->W = W;
+            d->R = R;
+            if (d->opaque) continue;   /* IT-block function: never entered */
+            if (x->kind == 1) {
+                if (x->tgt[0]) {
+                    int t = dl_lab_find(labs, nl, x->tgt);
+                    if (t >= 0 && !nd[t].opaque) d->succ[d->nsucc++] = t;
+                }
+            } else if (x->kind == 2 || x->kind == 3) {
+                if (i + 1 < fn->n) {
+                    if (nd[gi + 1].opaque) d->exits = 1;
+                    else d->succ[d->nsucc++] = gi + 1;
+                }
+                if (x->tgt[0]) {
+                    int t = dl_lab_find(labs, nl, x->tgt);
+                    if (t >= 0 && !nd[t].opaque) d->succ[d->nsucc++] = t;
+                    else d->exits = 1;
+                } else d->exits = 1;
+            } else if (x->kind == 5) {
+                /* RET: no successors */
+            } else {
+                if (i + 1 < fn->n) {
+                    if (nd[gi + 1].opaque) d->exits = 1;
+                    else d->succ[d->nsucc++] = gi + 1;
+                }
+            }
+        }
+    }
+    for (k = 0; k < 400; k++) {
+        int changed = 0;
+        for (i = N - 1; i >= 0; i--) {
+            DlNode *d = &nd[i];
+            unsigned l = 0, r;
+            int j;
+            for (j = 0; j < d->nsucc; j++) l |= li[d->succ[j]];
+            if (d->nsucc == 0 || d->exits) l |= DL_EXIT;
+            r = (l & ~d->W) | d->R;
+            if (l != lo[i] || r != li[i]) {
+                changed = 1;
+                lo[i] = l;
+                li[i] = r;
+            }
+        }
+        if (!changed) break;
+    }
+    if (k >= 400) goto done;
+    for (fi = 0; fi < nf; fi++) {
+        TlfFn *fn = &c->fns[fi];
+        for (i = 0; i < fn->n; i++) {
+            TlfItem *x = &fn->it[i];
+            DlNode *d = &nd[base[fi] + i];
+            unsigned W;
+            if (d->opaque) continue;
+            if (!dl_candidate(x)) continue;
+            if (x->line < 0 || x->line >= c->nlines) continue;
+            if (c->edited[x->line]) continue;
+            W = x->W;
+            if (!W) continue;
+            if (W & (((unsigned)1u << 13) | ((unsigned)1u << 14) |
+                     ((unsigned)1u << 15))) continue;
+            if (W & lo[base[fi] + i]) continue;
+            if (x->wf && (lo[base[fi] + i] & DL_FLAG)) continue;
+            tlf_set_line(c->cur, x->line, "");
+            c->edited[x->line] = 1;
+        }
+    }
+    rc = 1;
+done:
+    free(base);
+    free(nd);
+    free(labs);
+    free(li);
+    free(lo);
+    return rc;
+}
+
+static void dl_apply(TlfCtx *c) {
+    int g = dl_apply_global(c);
+    if (!g) dl_apply_local(c);
+}
+
+static void ark_deadload_text(AsmBuffer *b) {
+    DfLines L;
+    TlfCtx c;
+    int *rec = 0;
+    int nlines, i, olen = 0, pending = -1;
+    char *joined = 0;
+    memset(&L, 0, sizeof L);
+    memset(&c, 0, sizeof c);
+    if (!b || !b->buf || b->len <= 0) return;
+    if (!df_lines_split(b->buf, b->len, &L)) return;
+    nlines = L.n;
+    c.nlines = nlines;
+    c.L = &L;
+    c.cur = (char **)calloc((size_t)nlines, sizeof(char *));
+    c.edited = (unsigned char *)calloc((size_t)nlines, 1);
+    c.ln_fn = (int *)malloc((size_t)nlines * sizeof(int));
+    c.ln_ii = (int *)malloc((size_t)nlines * sizeof(int));
+    rec = (int *)calloc((size_t)nlines, sizeof(int));
+    if (!c.cur || !c.edited || !c.ln_fn || !c.ln_ii || !rec) goto cleanup;
+    for (i = 0; i < nlines; i++) {
+        c.cur[i] = df_strdup(L.v[i]);
+        if (!c.cur[i]) goto cleanup;
+        c.ln_fn[i] = -1;
+        c.ln_ii[i] = -1;
+    }
+    joined = df_lines_join(&L, &olen);
+    if (!joined) goto cleanup;
+    df_layout_text(joined, rec, nlines);
+    free(joined);
+    joined = 0;
+    for (i = 0; i < nlines; i++) {
+        if (strstr(L.v[i], ".cfi_startproc")) {
+            pending = i;
+        } else if (strstr(L.v[i], ".cfi_endproc")) {
+            if (pending >= 0) {
+                if (c.nfn >= c.fncap) {
+                    int nc = c.fncap ? c.fncap * 2 : 32;
+                    TlfFn *nf = (TlfFn *)realloc(c.fns,
+                                         (size_t)nc * sizeof(TlfFn));
+                    if (!nf) { pending = -1; break; }
+                    c.fns = nf;
+                    c.fncap = nc;
+                }
+                if (tlf_parse_fn(&L, rec, pending, i, &c.fns[c.nfn])) {
+                    TlfFn *fn = &c.fns[c.nfn];
+                    fn->parsed_ok = 1;
+                    if (!fn->has_it) {
+                        if (!tlf_analyze(fn)) fn->parsed_ok = 0;
+                    }
+                    if (fn->parsed_ok && !fn->has_it) {
+                        int j;
+                        for (j = 0; j < fn->n; j++) {
+                            int ln = fn->it[j].line;
+                            if (ln >= 0 && ln < nlines) {
+                                c.ln_fn[ln] = c.nfn;
+                                c.ln_ii[ln] = j;
+                            }
+                        }
+                    }
+                    c.nfn++;
+                }
+            }
+            pending = -1;
+        }
+    }
+    dl_apply(&c);
+    {
+        DfLines out;
+        char *obuf;
+        memset(&out, 0, sizeof out);
+        for (i = 0; i < nlines; i++) {
+            char *cp = df_strdup(c.cur[i]);
+            if (!cp || !df_lines_push(&out, cp)) {
+                if (cp) free(cp);
+                break;
+            }
+        }
+        obuf = df_lines_join(&out, &olen);
+        if (obuf) {
+            if (olen != b->len || memcmp(obuf, b->buf, (size_t)olen) != 0) {
+                asmbuf_reserve(b, olen);
+                memcpy(b->buf, obuf, (size_t)olen);
+                b->len = olen;
+                b->buf[olen] = 0;
+            }
+            free(obuf);
+        }
+        df_lines_free(&out);
+    }
+cleanup:
+    if (joined) free(joined);
+    for (i = 0; i < c.nfn; i++) tlf_fn_free(&c.fns[i]);
+    free(c.fns);
+    free(c.pool);
+    if (c.cur) {
+        for (i = 0; i < nlines; i++) free(c.cur[i]);
+    }
+    free(c.cur);
+    free(c.edited);
+    free(c.ln_fn);
+    free(c.ln_ii);
+    if (c.inslab) {
+        for (i = 0; i < nlines; i++) free(c.inslab[i]);
+    }
+    free(c.inslab);
+    free(rec);
+    df_lines_free(&L);
+}
+
+#endif /* ARKCC_FEATURE_OPT_DEADLOAD */
+
+#if ARKCC_FEATURE_OPT_RELOAD
+
+/* ============ S208 -fopt-reload: redundant reload elimination ===========
+ *
+ * Text-layer pass over the finished Thumb-2 assembly of one translation
+ * unit, run after ark_deadload_text.  Per function, a forward dataflow over
+ * the function's CFG tracks which registers hold M[base + off] for a base
+ * register and a small constant offset:
+ *   D  LDR rd, [rb, #off] when rd already holds M[rb + off]  -> delete
+ *   C  LDR rd, [rb, #off] when another register rx still holds the same
+ *      value and rd is dead/redefined before rx is clobbered -> delete the
+ *      load and rewrite the uses of rd (same block) to rx
+ *   N  MOVW rd, #imm with imm 0..255, rd in r0-r7 and flags dead after ->
+ *      MOVS rd, #imm (16-bit, same value, flags dead)
+ * Loads whose base register is known to hold a constant address (literal
+ * pool load, MOVW/MOVT) are never deleted or propagated: they may be
+ * volatile MMIO reads.  Functions containing IT blocks or branches to
+ * labels outside the function are skipped.  Alias model: a store through
+ * base register rb invalidates only tracked values whose base is rb;
+ * stores through another register are treated as disjoint objects (the
+ * same assumption a typed alias analysis makes, and it is what makes the
+ * repeated `LDR rX, [rHandle, #0]` reloads in the HAL visible).  Whole pass
+ * is off unless g_config.enable_opt_reload.
+ */
+
+#define RL_NREG 16
+
+typedef struct {
+    signed char base[RL_NREG];   /* reg holds M[base, off]; -1 = unknown */
+    int off[RL_NREG];
+    unsigned constmask;          /* regs holding a known constant address */
+} RlState;
+
+typedef struct {
+    int item;
+    signed char from, to;
+    unsigned char src_only;
+} RlSub;
+
+typedef struct {
+    RlSub *v;
+    int n, cap;
+} RlSubList;
+
+typedef struct {
+    unsigned char *del;
+    RlSubList subs;
+} RlEdits;
+
+typedef struct {
+    int ls, le;
+    int succ[2], nsucc;
+    RlState in, out;
+    int in_valid, out_valid;
+} RlBlk;
+
+static void rl_clear_state(RlState *s) {
+    int i;
+    for (i = 0; i < RL_NREG; i++) { s->base[i] = -1; s->off[i] = 0; }
+    s->constmask = 0;
+}
+
+static void rl_kill_reg(RlState *s, int r) {
+    int i;
+    for (i = 0; i < RL_NREG; i++)
+        if (s->base[i] == r) { s->base[i] = -1; s->off[i] = 0; }
+    s->base[r] = -1;
+    s->off[r] = 0;
+    s->constmask &= ~(1u << r);
+}
+
+static int rl_state_eq(const RlState *a, const RlState *b) {
+    int i;
+    if (a->constmask != b->constmask) return 0;
+    for (i = 0; i < RL_NREG; i++)
+        if (a->base[i] != b->base[i]) return 0;
+    for (i = 0; i < RL_NREG; i++)
+        if (a->base[i] != -1 && a->off[i] != b->off[i]) return 0;
+    return 1;
+}
+
+/* r0-r12 / sp / lr / pc -> 0..15, anything else -1 */
+static int rl_regnum(const char *t) {
+    if (!t || !*t) return -1;
+    if (strcmp(t, "sp") == 0) return 13;
+    if (strcmp(t, "lr") == 0) return 14;
+    if (strcmp(t, "pc") == 0) return 15;
+    if (t[0] == 'r' && t[1]) {
+        const char *p = t + 1;
+        int v = 0;
+        while (*p >= '0' && *p <= '9') {
+            v = v * 10 + (*p - '0');
+            p++;
+            if (v > 15) return -1;
+        }
+        if (*p == 0) return v;
+    }
+    return -1;
+}
+
+/* "[rB]" or "[rB, #off]" (whitespace allowed); base must be r0-r13 */
+static int rl_parse_mem(const char *s, int *pb, int *po) {
+    char buf[128], tok[16];
+    size_t n, i = 0, o = 0;
+    const char *p;
+    int base, neg = 0, nd = 0;
+    long v = 0;
+    if (!s) return 0;
+    while (*s && df_is_ws(*s)) s++;
+    n = strlen(s);
+    while (n > 0 && df_is_ws(s[n - 1])) n--;
+    if (n == 0 || n >= sizeof buf) return 0;
+    memcpy(buf, s, n);
+    buf[n] = 0;
+    p = buf;
+    if (*p != '[') return 0;
+    p++;
+    while (*p && df_is_ws(*p)) p++;
+    while (*p && *p != ',' && *p != ']' && !df_is_ws(*p)) {
+        if (o + 1 >= sizeof tok) return 0;
+        tok[o++] = *p++;
+    }
+    tok[o] = 0;
+    base = rl_regnum(tok);
+    if (base < 0 || base > 13) return 0;
+    while (*p && df_is_ws(*p)) p++;
+    if (*p == ']') {
+        p++;
+        while (*p && df_is_ws(*p)) p++;
+        if (*p) return 0;
+        *pb = base; *po = 0;
+        return 1;
+    }
+    if (*p != ',') return 0;
+    p++;
+    while (*p && df_is_ws(*p)) p++;
+    if (*p != '#') return 0;
+    p++;
+    if (*p == '-') { neg = 1; p++; }
+    while (*p >= '0' && *p <= '9') {
+        v = v * 10 + (*p - '0');
+        if (v > 100000L) return 0;
+        p++; nd++;
+    }
+    if (!nd) return 0;
+    while (*p && df_is_ws(*p)) p++;
+    if (*p != ']') return 0;
+    p++;
+    while (*p && df_is_ws(*p)) p++;
+    if (*p) return 0;
+    *pb = base;
+    *po = (int)(neg ? -v : v);
+    return 1;
+}
+
+static int rl_mn_in(const char *mn, const char *const *l) {
+    int i;
+    for (i = 0; l[i]; i++)
+        if (strcmp(mn, l[i]) == 0) return 1;
+    return 0;
+}
+
+static int rl_is_unary(const char *mn) {
+    static const char *const l[] = {
+        "MOV", "MOVS", "MOVW", "MOVT", "MVN", "MVNS", "ADR", "CLZ",
+        "REV", "REV16", "REVSH", "UXTB", "UXTH", "SXTB", "SXTH",
+        "UBFX", "SBFX", 0
+    };
+    return rl_mn_in(mn, l);
+}
+
+static int rl_is_alu(const char *mn) {
+    static const char *const l[] = {
+        "ADD", "ADDS", "SUB", "SUBS", "AND", "ANDS", "ORR", "ORRS",
+        "EOR", "EORS", "BIC", "BICS", "LSL", "LSLS", "LSR", "LSRS",
+        "ASR", "ASRS", "MUL", "MULS", "RSB", "RSBS", "NEG", "NEGS",
+        "UDIV", "SDIV", 0
+    };
+    return rl_mn_in(mn, l);
+}
+
+/* Plain data instructions that do not touch the flags and have no side
+ * effects: their result can be dropped when the destination is dead. */
+static int rl_is_pure_nf(const char *mn) {
+    static const char *const l[] = {
+        "MOV", "ADD", "SUB", "AND", "ORR", "EOR", "BIC", "LSL", "LSR",
+        "ASR", "MVN", "UXTB", "UXTH", "SXTB", "SXTH", "CLZ", "REV",
+        "REV16", "REVSH", "MUL", 0
+    };
+    return rl_mn_in(mn, l);
+}
+
+/* Precise register reads/writes of a plain (kind 0) instruction.
+ * Returns 0 for anything not modelled (branch, call, push/pop, IT, ...). */
+static int rl_rw(const TlfItem *x, unsigned *preads, unsigned *pwrites) {
+    const char *mn = x->mn;
+    unsigned R = 0, W = 0;
+    char rest[1024];
+    int n = x->ops.n;
+    *preads = 0;
+    *pwrites = 0;
+    if (x->kind != 0) return 0;
+    if (strcmp(mn, "LDR") == 0 || strcmp(mn, "LDRB") == 0 ||
+        strcmp(mn, "LDRH") == 0 || strcmp(mn, "LDRSB") == 0 ||
+        strcmp(mn, "LDRSH") == 0) {
+        if (n < 1) return 0;
+        W = s199_tok_bit_exact(x->ops.v[0]);
+        if (!W) return 0;
+        if (!tlf_join_ops(&x->ops, 1, rest, sizeof rest)) return 0;
+        *preads = s199_regs_of(rest);
+        *pwrites = W;
+        return 1;
+    }
+    if (strncmp(mn, "STR", 3) == 0) {
+        if (!tlf_join_ops(&x->ops, 0, rest, sizeof rest)) return 0;
+        *preads = s199_regs_of(rest);
+        *pwrites = 0;
+        return 1;
+    }
+    if (strcmp(mn, "CMP") == 0 || strcmp(mn, "CMN") == 0 ||
+        strcmp(mn, "TST") == 0 || strcmp(mn, "TEQ") == 0 ||
+        strcmp(mn, "NOP") == 0 || strcmp(mn, "DSB") == 0 ||
+        strcmp(mn, "DMB") == 0 || strcmp(mn, "ISB") == 0 ||
+        strcmp(mn, "WFE") == 0 || strcmp(mn, "WFI") == 0) {
+        if (!tlf_join_ops(&x->ops, 0, rest, sizeof rest)) return 0;
+        *preads = s199_regs_of(rest);
+        *pwrites = 0;
+        return 1;
+    }
+    if (rl_is_unary(mn)) {
+        if (n < 1) return 0;
+        W = s199_tok_bit_exact(x->ops.v[0]);
+        if (!W) return 0;
+        if (!tlf_join_ops(&x->ops, 1, rest, sizeof rest)) return 0;
+        *preads = s199_regs_of(rest);
+        *pwrites = W;
+        return 1;
+    }
+    if (rl_is_alu(mn)) {
+        if (n < 1) return 0;
+        W = s199_tok_bit_exact(x->ops.v[0]);
+        if (!W) return 0;
+        if (n == 2) {
+            R = W;
+            if (rl_regnum(x->ops.v[1]) >= 0)
+                R |= s199_tok_bit_exact(x->ops.v[1]);
+        } else {
+            if (!tlf_join_ops(&x->ops, 1, rest, sizeof rest)) return 0;
+            R = s199_regs_of(rest);
+        }
+        *preads = R;
+        *pwrites = W;
+        return 1;
+    }
+    return 0;
+}
+
+static int rl_sub_add(RlSubList *l, int item, int from, int to, int src_only) {
+    if (l->n >= l->cap) {
+        int nc = l->cap ? l->cap * 2 : 32;
+        RlSub *nv = (RlSub *)realloc(l->v, (size_t)nc * sizeof(RlSub));
+        if (!nv) return 0;
+        l->v = nv;
+        l->cap = nc;
+    }
+    l->v[l->n].item = item;
+    l->v[l->n].from = (signed char)from;
+    l->v[l->n].to = (signed char)to;
+    l->v[l->n].src_only = (unsigned char)src_only;
+    l->n++;
+    return 1;
+}
+
+/* Copy propagation check: after the load at item idx, can every use of rd
+ * in this block (up to rd's redefinition / block end) be rewritten to rx
+ * before rx is clobbered?  Appends the substitutions to subs. */
+static int rl_cp_check(TlfFn *fn, int idx, int le, int rd, int rx,
+                       RlSubList *subs) {
+    int j, startn = subs->n;
+    for (j = idx + 1; j < le; j++) {
+        TlfItem *x = &fn->it[j];
+        unsigned R, W;
+        int r_rd, w_rd, w_rx;
+        if (x->kind != 0) {
+            if (x->kind == 1) {
+                if (fn->lo[j] & (1u << rd)) { subs->n = startn; return 0; }
+                return 1;
+            }
+            subs->n = startn;
+            return 0;
+        }
+        if (!rl_rw(x, &R, &W)) { subs->n = startn; return 0; }
+        r_rd = (R >> rd) & 1;
+        w_rd = (W >> rd) & 1;
+        w_rx = (W >> rx) & 1;
+        if (w_rd) {
+            if (r_rd) {
+                if (x->ops.n >= 3) {
+                    if (!rl_sub_add(subs, j, rd, rx, 1)) {
+                        subs->n = startn;
+                        return 0;
+                    }
+                    return 1;
+                }
+                subs->n = startn;
+                return 0;
+            }
+            return 1;
+        }
+        if (r_rd) {
+            if (!rl_sub_add(subs, j, rd, rx, 0)) {
+                subs->n = startn;
+                return 0;
+            }
+        }
+        if (w_rx) {
+            if (r_rd) {
+                if (fn->lo[j] & (1u << rd)) { subs->n = startn; return 0; }
+                return 1;
+            }
+            subs->n = startn;
+            return 0;
+        }
+    }
+    if (fn->lo[le - 1] & (1u << rd)) { subs->n = startn; return 0; }
+    return 1;
+}
+
+/* Unique id of a label in fn->labs (array index, NOT the resolved
+ * instruction index: adjacent .word pool labels share one idx). */
+static int rl_lab_id(const TlfFn *fn, const char *name) {
+    int k;
+    for (k = 0; k < fn->nlab; k++)
+        if (strcmp(fn->labs[k].name, name) == 0) return k;
+    return -1;
+}
+
+/* Forward transfer over one block.  ed != NULL collects edits; otherwise
+ * the same decisions are taken on a scratch substitution list. */
+static void rl_transfer(TlfFn *fn, int ls, int le, RlState *st,
+                        RlEdits *ed, RlSubList *scratch) {
+    int i;
+    for (i = ls; i < le; i++) {
+        TlfItem *x = &fn->it[i];
+        const char *mn = x->mn;
+        int n = x->ops.n, rd, rb, off, rx, r;
+        if (x->kind == 1 || x->kind == 2 || x->kind == 3 || x->kind == 6)
+            continue;   /* B / Bcc / CBZ / barrier: no register written */
+        if (x->kind != 0) { rl_clear_state(st); continue; }
+        if (strcmp(mn, "UXTB") == 0 && n == 2 && i + 1 < le &&
+            fn->it[i + 1].kind == 0 && fn->it[i + 1].ops.n >= 1 &&
+            strcmp(fn->it[i + 1].mn, "STRB") == 0) {
+            /* UXTB rd, rs immediately before STRB rd: the store keeps only
+             * the low byte, so the zero-extension is redundant when rd is
+             * dead after the store. */
+            int ud = rl_regnum(x->ops.v[0]);
+            int us = rl_regnum(x->ops.v[1]);
+            int ub = rl_regnum(fn->it[i + 1].ops.v[0]);
+            if (ud >= 0 && ud <= 12 && ud == ub && us >= 0 && us <= 12 &&
+                (fn->lo[i + 1] & (1u << ud)) == 0) {
+                if (ed) ed->del[i] = 1;
+                rl_kill_reg(st, ud);
+                st->base[ud] = st->base[us];
+                if (st->base[ud] != -1) st->off[ud] = st->off[us];
+                if (st->constmask & (1u << us)) st->constmask |= 1u << ud;
+                else st->constmask &= ~(1u << ud);
+                continue;
+            }
+        }
+        if (strcmp(mn, "LDR") == 0 && n == 2 && x->ops.v[1][0] == '.') {
+            int lid;
+            rd = rl_regnum(x->ops.v[0]);
+            if (rd < 0) { rl_clear_state(st); continue; }
+            lid = rl_lab_id(fn, x->ops.v[1]);
+            if (lid < 0) {
+                rl_kill_reg(st, rd);
+                st->constmask |= 1u << rd;
+                continue;
+            }
+            rx = -1;
+            for (r = 0; r < 13; r++)
+                if (st->base[r] == -2 && st->off[r] == lid) { rx = r; break; }
+            if (rx == rd) {
+                if (ed) ed->del[i] = 1;
+                continue;
+            }
+            if (rx >= 0) {
+                RlSubList *sl = ed ? &ed->subs : scratch;
+                int ok;
+                if (!ed) scratch->n = 0;
+                ok = rl_cp_check(fn, i, le, rd, rx, sl);
+                if (ok) {
+                    if (ed) ed->del[i] = 1;
+                    rl_kill_reg(st, rd);
+                    continue;
+                }
+            }
+            rl_kill_reg(st, rd);
+            st->base[rd] = -2;
+            st->off[rd] = lid;
+            st->constmask |= 1u << rd;
+            continue;
+        }
+        if ((strcmp(mn, "MOVW") == 0 || strcmp(mn, "MOVT") == 0) && n >= 1) {
+            rd = rl_regnum(x->ops.v[0]);
+            if (rd >= 0) {
+                rl_kill_reg(st, rd);
+                st->constmask |= 1u << rd;
+            }
+            continue;
+        }
+        if (strncmp(mn, "STR", 3) == 0) {
+            if (n >= 2 && rl_parse_mem(x->ops.v[1], &rb, &off)) {
+                for (r = 0; r < RL_NREG; r++)
+                    if (st->base[r] == rb) { st->base[r] = -1; st->off[r] = 0; }
+            } else {
+                rl_clear_state(st);
+            }
+            continue;
+        }
+        if (strcmp(mn, "LDR") == 0) {
+            if (n != 2) { rl_clear_state(st); continue; }
+            rd = rl_regnum(x->ops.v[0]);
+            if (rd < 0 || rd > 12 || !rl_parse_mem(x->ops.v[1], &rb, &off)) {
+                rl_clear_state(st);
+                continue;
+            }
+            if (st->constmask & (1u << rb)) {
+                /* possibly volatile MMIO load: never delete or propagate */
+                rl_kill_reg(st, rd);
+                continue;
+            }
+            if ((fn->lo[i] & (1u << rd)) == 0) {
+                /* dead load through a non-volatile base: result unused */
+                if (ed) ed->del[i] = 1;
+                rl_kill_reg(st, rd);
+                continue;
+            }
+            rx = -1;
+            for (r = 0; r < 13; r++)
+                if (st->base[r] == rb && st->off[r] == off) { rx = r; break; }
+            if (rx == rd) {
+                if (ed) ed->del[i] = 1;
+                continue;
+            }
+            if (rx >= 0) {
+                RlSubList *sl = ed ? &ed->subs : scratch;
+                int ok;
+                if (!ed) scratch->n = 0;
+                ok = rl_cp_check(fn, i, le, rd, rx, sl);
+                if (ok) {
+                    if (ed) ed->del[i] = 1;
+                    rl_kill_reg(st, rd);
+                    continue;
+                }
+            }
+            rl_kill_reg(st, rd);
+            if (rd != rb) {
+                st->base[rd] = (signed char)rb;
+                st->off[rd] = off;
+            }
+            continue;
+        }
+        if (strcmp(mn, "LDRB") == 0 || strcmp(mn, "LDRH") == 0 ||
+            strcmp(mn, "LDRSB") == 0 || strcmp(mn, "LDRSH") == 0) {
+            rd = n >= 1 ? rl_regnum(x->ops.v[0]) : -1;
+            if (rd >= 0 && n == 2 && rl_parse_mem(x->ops.v[1], &rb, &off) &&
+                !(st->constmask & (1u << rb)) &&
+                (fn->lo[i] & (1u << rd)) == 0) {
+                /* dead narrow load through a non-volatile base */
+                if (ed) ed->del[i] = 1;
+                rl_kill_reg(st, rd);
+                continue;
+            }
+            if (rd >= 0) rl_kill_reg(st, rd);
+            else rl_clear_state(st);
+            continue;
+        }
+        {
+            unsigned R, W;
+            if (rl_rw(x, &R, &W)) {
+                if (W && (W & ~0x1FFFu) == 0 && (W & fn->lo[i]) == 0 &&
+                    !fn->flo[i] && rl_is_pure_nf(mn)) {
+                    /* dead result of a flag-neutral, side-effect-free op */
+                    if (ed) ed->del[i] = 1;
+                    continue;
+                }
+                for (r = 0; r < RL_NREG; r++)
+                    if (W & (1u << r)) rl_kill_reg(st, r);
+                continue;
+            }
+        }
+        rl_clear_state(st);
+    }
+}
+
+/* Tail blocks emitted by -fopt-tailfold are shared suffixes of the form
+ * ".Ltailfold_N:" followed by straight-line instructions and a return
+ * (BX lr or POP {..., pc}).  When a function exits through "B .Ltailfold_N"
+ * into another function's tail, the plain intra-function liveness analysis
+ * sees no successor at the branch and computes an empty live set, which is
+ * unsound (the tail may read callee-saved registers or the arguments).  The
+ * helpers below compute the exact live-in set of such a tail (registers and
+ * flags) and re-seed the liveness fixed point of the referring function, so
+ * the reload pass may safely optimise functions that branch to a shared tail
+ * and functions whose own tail is entered from another function. */
+
+/* Live-in set (registers and flags) at the label whose first instruction is
+ * index j of tf.  Returns 1 only for a straight-line tail that ends in a
+ * return instruction; plive/pflag receive the live-in values. */
+static int rl_tail_live_in(const TlfFn *tf, int j, unsigned *plive, int *pflag) {
+    int k;
+    unsigned live = 0;
+    int f = 0;
+    if (j < 0 || j >= tf->n) return 0;
+    for (k = j; k < tf->n; k++) {
+        const TlfItem *x = &tf->it[k];
+        if (k < tf->n - 1) {
+            if (x->kind != 0) return 0;
+        } else {
+            if (x->kind != 5) return 0;
+        }
+    }
+    for (k = tf->n - 1; k >= j; k--) {
+        const TlfItem *x = &tf->it[k];
+        unsigned loreg = live;
+        int ff = f;
+        if (x->kind == 5) loreg |= 0xFu | ((unsigned)1u << 13);
+        live = (loreg & ~x->W) | x->R;
+        f = ((ff && !x->wf) || x->rf) ? 1 : 0;
+    }
+    *plive = live;
+    *pflag = f;
+    return 1;
+}
+
+/* Re-run the backward liveness fixed point with per-instruction extra
+ * live-out seeds extlo/extfl (may be 0 for a plain re-run). */
+static void rl_reseed_liveness(TlfFn *fn, const unsigned *extlo,
+                               const unsigned char *extfl) {
+    int n = fn->n, i, k, changed, pass;
+    for (pass = 0; pass < 2; pass++) {
+        unsigned *li = pass ? fn->li2 : fn->li;
+        unsigned *lo = pass ? fn->lo2 : fn->lo;
+        unsigned char *fli = pass ? fn->fli2 : fn->fli;
+        unsigned char *flo = pass ? fn->flo2 : fn->flo;
+        for (k = 0; k < 200; k++) {
+            changed = 0;
+            for (i = n - 1; i >= 0; i--) {
+                TlfItem *x = &fn->it[i];
+                unsigned loreg = extlo ? extlo[i] : 0;
+                int f = (extfl && extfl[i]) ? 1 : 0, fi_, j;
+                unsigned l_li, rset;
+                for (j = 0; j < x->nsucc; j++) {
+                    int s = x->succ[j];
+                    loreg |= li[s];
+                    if (fli[s]) f = 1;
+                }
+                if (x->kind == 5) loreg |= 0xFu | ((unsigned)1u << 13);
+                rset = pass ? tlf_R2(x) : x->R;
+                l_li = (loreg & ~x->W) | rset;
+                fi_ = ((f && !x->wf) || x->rf) ? 1 : 0;
+                if (loreg != lo[i] || l_li != li[i] ||
+                    f != (int)flo[i] || fi_ != (int)fli[i]) changed = 1;
+                lo[i] = loreg;
+                li[i] = l_li;
+                flo[i] = (unsigned char)f;
+                fli[i] = (unsigned char)fi_;
+            }
+            if (!changed) break;
+        }
+    }
+}
+
+/* Resolve every external branch of fn that targets a ".Ltailfold_N" label of
+ * another function.  On success fills seed_lo/seed_fl for those branches and
+ * returns 1; returns 0 when an external branch cannot be resolved safely. */
+static int rl_resolve_tail_exits(TlfCtx *c, int fi, unsigned *seed_lo,
+                                 unsigned char *seed_fl) {
+    TlfFn *fn = &c->fns[fi];
+    int i, k;
+    for (i = 0; i < fn->n; i++) {
+        const TlfItem *x = &fn->it[i];
+        int t, found = -1, j;
+        if (x->kind != 1 && x->kind != 2 && x->kind != 3) continue;
+        if (!x->tgt[0]) return 0;
+        if (s199_find_lab(fn->labs, fn->nlab, x->tgt) >= 0) continue;
+        if (strncmp(x->tgt, ".Ltailfold_", 11) != 0) return 0;
+        for (k = 0; k < c->nfn && found < 0; k++) {
+            if (k == fi) continue;
+            j = s199_find_lab(c->fns[k].labs, c->fns[k].nlab, x->tgt);
+            if (j >= 0) found = k;
+        }
+        if (found < 0) return 0;
+        {
+            unsigned live = 0;
+            int fl = 0;
+            if (!rl_tail_live_in(&c->fns[found], j, &live, &fl)) return 0;
+            seed_lo[i] |= live;
+            if (fl) seed_fl[i] = 1;
+        }
+    }
+    return 1;
+}
+
+/* 1 iff every branch from another function into fn's labels targets a
+ * resolvable ".Ltailfold_N" tail inside fn. */
+static int rl_cross_refs_resolve_ok(TlfCtx *c, int fi) {
+    int k, i;
+    TlfFn *fn = &c->fns[fi];
+    for (k = 0; k < c->nfn; k++) {
+        TlfFn *o = &c->fns[k];
+        if (k == fi) continue;
+        for (i = 0; i < o->n; i++) {
+            TlfItem *x = &o->it[i];
+            int j;
+            unsigned live = 0;
+            int fl = 0;
+            if (x->kind != 1 && x->kind != 2 && x->kind != 3) continue;
+            if (!x->tgt[0]) continue;
+            if (s199_find_lab(o->labs, o->nlab, x->tgt) >= 0) continue;
+            j = s199_find_lab(fn->labs, fn->nlab, x->tgt);
+            if (j < 0) continue;
+            if (strncmp(x->tgt, ".Ltailfold_", 11) != 0) return 0;
+            if (!rl_tail_live_in(fn, j, &live, &fl)) return 0;
+        }
+    }
+    return 1;
+}
+
+static int rl_has_succ(const RlBlk *b, int to) {
+    int j;
+    for (j = 0; j < b->nsucc; j++)
+        if (b->succ[j] == to) return 1;
+    return 0;
+}
+
+/* A register read no more after `from` on the straight-line fall-through
+ * path before a redefinition is dead.  At a return (kind 5) the AAPCS lets
+ * only r0/r1 carry a result (64-bit returns use r0:r1; larger aggregates go
+ * through an sret pointer), so r2-r12 are dead there unless the returning
+ * instruction itself writes them (a POP restore). */
+static int rl_dead_tail(const TlfFn *fn, int n, int from, int rt) {
+    int j;
+    for (j = from; j < n; j++) {
+        unsigned R, W;
+        if (fn->it[j].kind == 5) {
+            W = fn->it[j].W;
+            if (W & (1u << rt)) return 1;
+            return rt >= 2;
+        }
+        if (fn->it[j].kind != 0) return 0;
+        if (!rl_rw(&fn->it[j], &R, &W)) return 0;
+        if (R & (1u << rt)) return 0;
+        if (W & (1u << rt)) return 1;
+    }
+    return 0;
+}
+
+static void rl_apply_fn(TlfCtx *c, TlfFn *fn, int fi, int ext_ok, int cross_ok) {
+    int n = fn->n, i, k, b, nb = 0, iter;
+    unsigned char *islead = 0, *is_lab = 0;
+    int *lead = 0, *blkof = 0;
+    RlBlk *blk = 0;
+    RlEdits ed;
+    RlSubList scratch;
+    memset(&ed, 0, sizeof ed);
+    memset(&scratch, 0, sizeof scratch);
+    if (!fn->parsed_ok || fn->has_it || n <= 0) return;
+    if (tf_fn_has_ext_branch(fn) && !ext_ok) return;
+    if (tf_lab_cross_referred(c->fns, c->nfn, fi) && !cross_ok) return;
+    islead = (unsigned char *)calloc((size_t)n, 1);
+    is_lab = (unsigned char *)calloc((size_t)n, 1);
+    lead = (int *)malloc((size_t)n * sizeof(int));
+    blkof = (int *)malloc((size_t)n * sizeof(int));
+    ed.del = (unsigned char *)calloc((size_t)n, 1);
+    if (!islead || !is_lab || !lead || !blkof || !ed.del) goto done;
+    for (k = 0; k < fn->nlab; k++) {
+        int idx = fn->labs[k].idx;
+        if (idx >= 0 && idx < n) { is_lab[idx] = 1; islead[idx] = 1; }
+    }
+    islead[0] = 1;
+    for (i = 0; i + 1 < n; i++)
+        if (fn->it[i].kind != 0) islead[i + 1] = 1;
+    for (i = 0; i < n; i++)
+        if (islead[i]) lead[nb++] = i;
+    if (nb <= 0) goto done;
+    for (b = 0; b < nb; b++) {
+        int ls = lead[b], le = (b + 1 < nb) ? lead[b + 1] : n, j;
+        for (j = ls; j < le; j++) blkof[j] = b;
+    }
+    blk = (RlBlk *)calloc((size_t)nb, sizeof(RlBlk));
+    if (!blk) goto done;
+    for (b = 0; b < nb; b++) {
+        int ls = lead[b], le = (b + 1 < nb) ? lead[b + 1] : n;
+        TlfItem *x = &fn->it[le - 1];
+        int fall = (b + 1 < nb) ? b + 1 : -1;
+        blk[b].ls = ls;
+        blk[b].le = le;
+        blk[b].nsucc = 0;
+        if (x->kind == 1) {
+            int t = x->tgt[0] ? s199_find_lab(fn->labs, fn->nlab, x->tgt) : -1;
+            if (t >= 0 && t < n) blk[b].succ[blk[b].nsucc++] = blkof[t];
+        } else if (x->kind == 2 || x->kind == 3) {
+            int t = x->tgt[0] ? s199_find_lab(fn->labs, fn->nlab, x->tgt) : -1;
+            if (fall >= 0) blk[b].succ[blk[b].nsucc++] = fall;
+            if (t >= 0 && t < n && blkof[t] != fall)
+                blk[b].succ[blk[b].nsucc++] = blkof[t];
+        } else if (x->kind == 5) {
+            /* RET: no successor */
+        } else {
+            if (fall >= 0) blk[b].succ[blk[b].nsucc++] = fall;
+        }
+    }
+    for (iter = 0; iter < 200; iter++) {
+        int changed = 0;
+        for (b = 0; b < nb; b++) {
+            RlState st, o;
+            int p, first = 1;
+            if (b == 0) {
+                rl_clear_state(&st);
+            } else {
+                for (p = 0; p < nb; p++) {
+                    if (!blk[p].out_valid || !rl_has_succ(&blk[p], b)) continue;
+                    if (first) {
+                        st = blk[p].out;
+                        first = 0;
+                    } else {
+                        for (i = 0; i < RL_NREG; i++) {
+                            if (st.base[i] != blk[p].out.base[i] ||
+                                (st.base[i] != -1 &&
+                                 st.off[i] != blk[p].out.off[i])) {
+                                st.base[i] = -1;
+                                st.off[i] = 0;
+                            }
+                        }
+                        st.constmask &= blk[p].out.constmask;
+                    }
+                }
+                if (first) {
+                    blk[b].in_valid = 0;
+                    blk[b].out_valid = 0;
+                    continue;
+                }
+            }
+            blk[b].in = st;
+            blk[b].in_valid = 1;
+            o = st;
+            rl_transfer(fn, blk[b].ls, blk[b].le, &o, 0, &scratch);
+            if (!blk[b].out_valid || !rl_state_eq(&o, &blk[b].out)) {
+                blk[b].out = o;
+                blk[b].out_valid = 1;
+                changed = 1;
+            }
+        }
+        if (!changed) break;
+    }
+    for (b = 0; b < nb; b++) {
+        RlState st;
+        if (!blk[b].in_valid) continue;
+        st = blk[b].in;
+        rl_transfer(fn, blk[b].ls, blk[b].le, &st, &ed, &scratch);
+    }
+    /* Apply deletions. */
+    for (i = 0; i < n; i++) {
+        int ln;
+        if (!ed.del[i]) continue;
+        ln = fn->it[i].line;
+        if (ln < 0 || ln >= c->nlines || c->edited[ln]) continue;
+        tlf_set_line(c->cur, ln, "");
+        c->edited[ln] = 1;
+    }
+    /* Apply copy-propagation substitutions per instruction. */
+    if (ed.subs.n > 0) {
+        for (i = 0; i < n; i++) {
+            int j, hit = 0, ln;
+            S199Ops ops;
+            char out[1024];
+            if (ed.del[i]) continue;
+            for (j = 0; j < ed.subs.n; j++)
+                if (ed.subs.v[j].item == i) { hit = 1; break; }
+            if (!hit) continue;
+            ln = fn->it[i].line;
+            if (ln < 0 || ln >= c->nlines || c->edited[ln]) continue;
+            ops = fn->it[i].ops;
+            for (j = 0; j < ed.subs.n; j++) {
+                RlSub *s = &ed.subs.v[j];
+                int q, from = s->src_only ? 1 : 0;
+                char fnm[8], tnm[8], tmp[256];
+                if (s->item != i) continue;
+                snprintf(fnm, sizeof fnm, "r%d", (int)s->from);
+                snprintf(tnm, sizeof tnm, "r%d", (int)s->to);
+                for (q = from; q < ops.n; q++) {
+                    if (!s199_subst_buf(ops.v[q], fnm, tnm, tmp, sizeof tmp))
+                        continue;
+                    df_copy_n(ops.v[q], sizeof ops.v[q], tmp);
+                }
+            }
+            if (!tf_fmt(out, sizeof out, fn->it[i].mn, &ops)) continue;
+            tlf_set_line(c->cur, ln, out);
+            c->edited[ln] = 1;
+        }
+    }
+    /* Rule N: MOVW rd, #imm8 (low rd, flags dead) -> MOVS rd, #imm8. */
+    for (i = 0; i < n; i++) {
+        TlfItem *x = &fn->it[i];
+        long long v;
+        S199Ops ops;
+        char out[1024];
+        int rd, ln;
+        if (x->kind != 0 || strcmp(x->mn, "MOVW") != 0 || x->ops.n != 2)
+            continue;
+        if (ed.del[i]) continue;
+        rd = rl_regnum(x->ops.v[0]);
+        if (rd < 0 || rd > 7) continue;
+        if (!s199_parse_hash_imm(x->ops.v[1], &v) || v < 0 || v > 255)
+            continue;
+        if (fn->flo[i]) continue;
+        ln = x->line;
+        if (ln < 0 || ln >= c->nlines || c->edited[ln]) continue;
+        ops = x->ops;
+        if (!tf_fmt(out, sizeof out, "MOVS", &ops)) continue;
+        tlf_set_line(c->cur, ln, out);
+        c->edited[ln] = 1;
+    }
+    /* Rule E: dead zero-extension feeding a narrowing store.
+     * `UXTB rT, rS ; STRB rT, [base]` (and UXTH/STRH) stores the low 8/16
+     * bits of rS either way; when rT is low (T1 store source), the store
+     * base is not rT, rS is low, and the fall-through path after the store
+     * redefines rT before reading it with no branch, call, return or
+     * unparsed instruction in between, the extend is deleted and the store
+     * reads rS directly.  T1 UXTB/UXTH do not touch flags. */
+    for (i = 0; i + 1 < n; i++) {
+        TlfItem *x = &fn->it[i], *y = &fn->it[i + 1];
+        const char *store;
+        int rt, rs, rb, ro, j, ok = 0, ln;
+        S199Ops ops;
+        char out[1024];
+        if (x->kind != 0 || x->ops.n != 2 || ed.del[i] || ed.del[i + 1])
+            continue;
+        if (islead[i + 1]) continue; /* a label sits between x and y */
+        if (strcmp(x->mn, "UXTB") == 0) store = "STRB";
+        else if (strcmp(x->mn, "UXTH") == 0) store = "STRH";
+        else continue;
+        rt = rl_regnum(x->ops.v[0]);
+        rs = rl_regnum(x->ops.v[1]);
+        if (rt < 0 || rt > 7 || rs < 0 || rs > 7) continue;
+        if (y->kind != 0 || y->ops.n != 2 || strcmp(y->mn, store) != 0)
+            continue;
+        if (rl_regnum(y->ops.v[0]) != rt) continue;
+        if (!rl_parse_mem(y->ops.v[1], &rb, &ro) || rb == rt) continue;
+        (void)j;
+        ok = rl_dead_tail(fn, n, i + 2, rt);
+        if (!ok) continue;
+        if (x->line < 0 || x->line >= c->nlines || c->edited[x->line])
+            continue;
+        if (y->line < 0 || y->line >= c->nlines || c->edited[y->line])
+            continue;
+        ops = y->ops;
+        snprintf(ops.v[0], sizeof ops.v[0], "r%d", rs);
+        if (!tf_fmt(out, sizeof out, y->mn, &ops)) continue;
+        ln = x->line;
+        tlf_set_line(c->cur, ln, "");
+        c->edited[ln] = 1;
+        ln = y->line;
+        tlf_set_line(c->cur, ln, out);
+        c->edited[ln] = 1;
+    }
+    /* Rule E2: mask feeding a zero-extension.  `AND rT, rS, #imm` with
+     * imm in 0..255 already leaves a value that fits in 8 bits, so
+     * `UXTB rD, rT` right after it is just `MOV rD, rT`; when rT is dead
+     * on the fall-through path the AND writes rD directly and the UXTB is
+     * deleted.  Both forms set N/Z from the same result, so flags are
+     * preserved. */
+    for (i = 0; i + 1 < n; i++) {
+        TlfItem *x = &fn->it[i], *y = &fn->it[i + 1];
+        int rt, rd, ln;
+        long long imm;
+        S199Ops ops;
+        char out[1024];
+        if (x->kind != 0 || x->ops.n != 3 || ed.del[i] || ed.del[i + 1])
+            continue;
+        if (islead[i + 1]) continue; /* a label sits between x and y */
+        if (strcmp(x->mn, "AND") != 0 && strcmp(x->mn, "ANDS") != 0)
+            continue;
+        if (y->kind != 0 || y->mn[0] != 'U' || y->ops.n != 2)
+            continue;
+        if (strcmp(y->mn, "UXTB") != 0) continue;
+        rt = rl_regnum(x->ops.v[0]);
+        rd = rl_regnum(y->ops.v[0]);
+        if (rt < 0 || rt > 7 || rd < 0 || rd > 7) continue;
+        if (rl_regnum(x->ops.v[1]) < 0) continue;
+        if (rl_regnum(y->ops.v[1]) != rt) continue;
+        if (!s199_parse_hash_imm(x->ops.v[2], &imm) || imm < 0 || imm > 255)
+            continue;
+        if (!rl_dead_tail(fn, n, i + 2, rt)) continue;
+        if (x->line < 0 || x->line >= c->nlines || c->edited[x->line])
+            continue;
+        if (y->line < 0 || y->line >= c->nlines || c->edited[y->line])
+            continue;
+        ops = x->ops;
+        snprintf(ops.v[0], sizeof ops.v[0], "r%d", rd);
+        if (!tf_fmt(out, sizeof out, x->mn, &ops)) continue;
+        ln = x->line;
+        tlf_set_line(c->cur, ln, out);
+        c->edited[ln] = 1;
+        ln = y->line;
+        tlf_set_line(c->cur, ln, "");
+        c->edited[ln] = 1;
+    }
+done:
+    free(islead);
+    free(is_lab);
+    free(lead);
+    free(blkof);
+    free(ed.del);
+    free(ed.subs.v);
+    free(scratch.v);
+    free(blk);
+}
+
+/* After a reload deletion a plain "B .Lx" can find its target label right
+ * after the branch: the intervening instruction was removed and labels are
+ * zero-width.  The branch is then a no-op (taken or not, the next executed
+ * instruction is the one at .Lx) and can be deleted.  Same conservative
+ * scanner as -fopt-brclean: only inside a function, only "B .Lx" with a
+ * single local-label operand, skipping blanks, comments, labels and
+ * code-free directives; a real instruction, a data directive or the end of
+ * the function ends the search.  An IT mnemonic also ends the search. */
+static void ark_brnext_sweep_text(AsmBuffer *b) {
+    DfLines L, out;
+    int i, j, n, in_fn = 0, ndel = 0, olen = 0;
+    unsigned char *del;
+    char *obuf = 0;
+    if (!b || !b->buf || b->len <= 0) return;
+    if (!df_lines_split(b->buf, b->len, &L)) return;
+    n = L.n;
+    del = (unsigned char *)calloc((size_t)n, 1);
+    if (!del) { df_lines_free(&L); return; }
+    for (i = 0; i < n; i++) {
+        char t[256], tgt[128];
+        int k, q, hit = 0, ok = 1;
+        size_t tl;
+        if (pp_trim(L.v[i], (int)strlen(L.v[i]), t, sizeof t) < 0) continue;
+        if (!strncmp(t, ".cfi_startproc", 14)) { in_fn = 1; continue; }
+        if (!strncmp(t, ".cfi_endproc", 12)) { in_fn = 0; continue; }
+        if (!in_fn) continue;
+        if (strncmp(t, "B ", 2) != 0 && strncmp(t, "B\t", 2) != 0) continue;
+        k = 2;
+        while (t[k] == ' ' || t[k] == '\t') k++;
+        tl = strlen(t);
+        if (tl <= (size_t)k + 1) continue;
+        if (t[k] != '.' || (t[k + 1] != 'L' && t[k + 1] != 'l')) continue;
+        q = 0;
+        while (t[k]) {
+            if (t[k] == ' ' || t[k] == '\t') break;
+            if (q >= (int)sizeof tgt - 1) { ok = 0; break; }
+            tgt[q++] = t[k++];
+        }
+        tgt[q] = 0;
+        if (!ok || q < 3) continue;
+        while (t[k] == ' ' || t[k] == '\t') k++;
+        if (t[k]) continue;                        /* trailing operands: no */
+        for (j = i + 1; j < n; j++) {
+            char tj[256];
+            if (pp_trim(L.v[j], (int)strlen(L.v[j]), tj, sizeof tj) < 0)
+                break;
+            if (!tj[0] || tj[0] == ';' || tj[0] == '@') continue;
+            if (strstr(tj, ".cfi_endproc") || strstr(tj, ".cfi_startproc"))
+                break;
+            if (tj[0] == '.') {
+                int lt = (int)strlen(tj);
+                if (lt > 1 && tj[lt - 1] == ':') {
+                    tj[lt - 1] = 0;
+                    if (strcmp(tj, tgt) == 0) { hit = 1; break; }
+                    continue;                      /* another label */
+                }
+                if (db_thru_dir(tj) || db_mark_dir(tj)) continue;
+                break;                             /* data or unknown directive */
+            }
+            break;                                 /* a real instruction */
+        }
+        if (hit) { del[i] = 1; ndel++; }
+    }
+    if (ndel <= 0) { free(del); df_lines_free(&L); return; }
+    memset(&out, 0, sizeof out);
+    for (i = 0; i < n; i++) {
+        char *cp;
+        if (del[i]) continue;
+        cp = df_strdup(L.v[i]);
+        if (!cp || !df_lines_push(&out, cp)) { if (cp) free(cp); break; }
+    }
+    obuf = df_lines_join(&out, &olen);
+    if (obuf) {
+        if (olen != b->len || memcmp(obuf, b->buf, (size_t)olen) != 0) {
+            asmbuf_reserve(b, olen);
+            memcpy(b->buf, obuf, (size_t)olen);
+            b->len = olen;
+            b->buf[olen] = 0;
+        }
+        free(obuf);
+    }
+    df_lines_free(&out);
+    free(del);
+    df_lines_free(&L);
+}
+
+static void ark_reload_text(AsmBuffer *b) {
+    DfLines L;
+    TlfCtx c;
+    int *rec = 0;
+    int nlines, i, olen = 0, pending = -1, fi;
+    char *joined = 0;
+    memset(&L, 0, sizeof L);
+    memset(&c, 0, sizeof c);
+    if (!b || !b->buf || b->len <= 0) return;
+    if (!df_lines_split(b->buf, b->len, &L)) return;
+    nlines = L.n;
+    c.nlines = nlines;
+    c.L = &L;
+    c.cur = (char **)calloc((size_t)nlines, sizeof(char *));
+    c.edited = (unsigned char *)calloc((size_t)nlines, 1);
+    c.ln_fn = (int *)malloc((size_t)nlines * sizeof(int));
+    c.ln_ii = (int *)malloc((size_t)nlines * sizeof(int));
+    rec = (int *)calloc((size_t)nlines, sizeof(int));
+    if (!c.cur || !c.edited || !c.ln_fn || !c.ln_ii || !rec) goto cleanup;
+    for (i = 0; i < nlines; i++) {
+        c.cur[i] = df_strdup(L.v[i]);
+        if (!c.cur[i]) goto cleanup;
+        c.ln_fn[i] = -1;
+        c.ln_ii[i] = -1;
+    }
+    joined = df_lines_join(&L, &olen);
+    if (!joined) goto cleanup;
+    df_layout_text(joined, rec, nlines);
+    free(joined);
+    joined = 0;
+    for (i = 0; i < nlines; i++) {
+        if (strstr(L.v[i], ".cfi_startproc")) {
+            pending = i;
+        } else if (strstr(L.v[i], ".cfi_endproc")) {
+            if (pending >= 0) {
+                if (c.nfn >= c.fncap) {
+                    int nc = c.fncap ? c.fncap * 2 : 32;
+                    TlfFn *nf = (TlfFn *)realloc(c.fns,
+                                         (size_t)nc * sizeof(TlfFn));
+                    if (!nf) { pending = -1; break; }
+                    c.fns = nf;
+                    c.fncap = nc;
+                }
+                if (tlf_parse_fn(&L, rec, pending, i, &c.fns[c.nfn])) {
+                    TlfFn *fn = &c.fns[c.nfn];
+                    fn->parsed_ok = 1;
+                    if (!fn->has_it) {
+                        if (!tlf_analyze(fn)) fn->parsed_ok = 0;
+                    }
+                    c.nfn++;
+                }
+            }
+            pending = -1;
+        }
+    }
+    {
+        unsigned char *extok = 0, *crossok = 0;
+        extok = (unsigned char *)calloc((size_t)c.nfn, 1);
+        crossok = (unsigned char *)calloc((size_t)c.nfn, 1);
+        if (extok && crossok) {
+            for (fi = 0; fi < c.nfn; fi++) {
+                TlfFn *fn = &c.fns[fi];
+                unsigned *slo = 0;
+                unsigned char *sfl = 0;
+                int any = 0, i;
+                if (!fn->parsed_ok || !fn->lo) continue;
+                slo = (unsigned *)calloc((size_t)fn->n, sizeof(unsigned));
+                sfl = (unsigned char *)calloc((size_t)fn->n, 1);
+                if (!slo || !sfl) { free(slo); free(sfl); continue; }
+                if (rl_resolve_tail_exits(&c, fi, slo, sfl)) {
+                    extok[fi] = 1;
+                    for (i = 0; i < fn->n; i++)
+                        if (slo[i] || sfl[i]) { any = 1; break; }
+                    if (any) rl_reseed_liveness(fn, slo, sfl);
+                }
+                free(slo);
+                free(sfl);
+                if (rl_cross_refs_resolve_ok(&c, fi)) crossok[fi] = 1;
+            }
+        }
+        for (fi = 0; fi < c.nfn; fi++)
+            rl_apply_fn(&c, &c.fns[fi], fi, extok ? extok[fi] : 0,
+                        crossok ? crossok[fi] : 0);
+        free(extok);
+        free(crossok);
+    }
+    {
+        DfLines out;
+        char *obuf;
+        memset(&out, 0, sizeof out);
+        for (i = 0; i < nlines; i++) {
+            char *cp = df_strdup(c.cur[i]);
+            if (!cp || !df_lines_push(&out, cp)) {
+                if (cp) free(cp);
+                break;
+            }
+        }
+        obuf = df_lines_join(&out, &olen);
+        if (obuf) {
+            if (olen != b->len || memcmp(obuf, b->buf, (size_t)olen) != 0) {
+                asmbuf_reserve(b, olen);
+                memcpy(b->buf, obuf, (size_t)olen);
+                b->len = olen;
+                b->buf[olen] = 0;
+            }
+            free(obuf);
+        }
+        df_lines_free(&out);
+    }
+    ark_brnext_sweep_text(b);
+cleanup:
+    if (joined) free(joined);
+    for (i = 0; i < c.nfn; i++) tlf_fn_free(&c.fns[i]);
+    free(c.fns);
+    free(c.pool);
+    if (c.cur) {
+        for (i = 0; i < nlines; i++) free(c.cur[i]);
+    }
+    free(c.cur);
+    free(c.edited);
+    free(c.ln_fn);
+    free(c.ln_ii);
+    if (c.inslab) {
+        for (i = 0; i < nlines; i++) free(c.inslab[i]);
+    }
+    free(c.inslab);
+    free(rec);
+    df_lines_free(&L);
+}
+
+#endif /* ARKCC_FEATURE_OPT_RELOAD */
+
+
 #endif /* ARKCC_FEATURE_OPT_SLIMARM */
 #endif /* ARKCC_FEATURE_OPT_DEEPFOLD (S199 SLIMARM lives inside this guard) */
 
@@ -58407,6 +59931,8 @@ static void pass2_a(ArmAsm *a) {
                 if (rn < 0) rn = rd;      /* "ADD r0, #5" == "ADD r0, r0, #5" */
                 if (rd == 13 && rn == 13 && imm >= 0 && imm <= 508 && (imm & 3) == 0)
                     out16(a, 0xB000 | (imm >> 2));            /* ADD sp, #imm7*4 */
+                else if (rn == 13 && rd >= 0 && rd <= 7 && imm >= 0 && imm <= 255)
+                    out16(a, 0xA800 | ((rd & 7) << 8) | (imm & 0xFF)); /* ADD Rd, sp, #imm8 */
                 else if (rd == rn && rd >= 0 && rd <= 7 && imm >= 0 && imm <= 255)
                     out16(a, 0x3000 | ((rd & 7) << 8) | imm);  /* ADDS rdn, #imm8 */
                 else if (imm >= 0 && imm <= 7 && rd >= 0 && rd <= 7 && rn >= 0 && rn <= 7)

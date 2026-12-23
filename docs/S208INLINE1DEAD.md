@@ -213,12 +213,165 @@ S207 ON 完整旗标链（`BASE` 33 个 + `BASE_ARGS` 45 个 + `-fopt-trimfold`�
 
 ## 5. 实测结果（实现后回填，不改 §2 判据）
 
-待实现后回填。
+### 5.1 四臂总表（95 TU，`-c` 代码字节 / `-S` 文本字符 / 指令数）
+
+| 臂 | 在上一臂基础上新增的旗标 | 指令 | 代码字节 | 文本字符 | 相对上一臂 |
+|---|---|---:|---:|---:|---:|
+| A0 | —（S207 ON 79 旗标链） | 5,167 | 12,740 | 228,080 | — |
+| A1 | `-fopt-inline1` | 5,116 | 12,636 | 224,226 | −104 B |
+| A2 | `-fopt-deadload` | 5,095 | 12,588 | 223,771 | −48 B |
+| A3 | `-fopt-reload`（偏离旗标，见 5.5） | 5,056 | 12,512 | 223,018 | −76 B |
+
+- 对 GCC ARM Thumb-2 `-O2` `.text*` 合计 **12,524 B**：A3 **低 12 B**（0.9990×）。
+- 对 armcc `-O2` 基线 **13,920 B**：A3 低 **1,408 B**（0.8989×）。
+- 任何单元代码字节不增长，指令数单调下降（5,167 → 5,056）；A2（§2.1 冻结的
+  ON 臂定义）仍高于 GCC 64 B，A3 才越过门槛。
+- **达标依赖 §2.1 ON 臂之外新增的第三个旗标 `-fopt-reload`**（§2 数字与门槛
+  均未放松），如实记为偏离，见 5.5。
+
+### 5.2 `-fopt-inline1`（A0 → A1）
+
+- 代码字节变化的 3 个单元（其余 92 个不变，总计 −104 B）：
+
+| 单元 | A0 | A1 | 变化 |
+|---|---:|---:|---:|
+| `stm32f4xx_hal_cortex.c` | 812 | 800 | −12 |
+| `stm32f4xx_hal_flash_ex.c` | 996 | 936 | −60 |
+| `stm32f4xx_ll_utils.c` | 724 | 692 | −32 |
+
+- 文本变化的 4 个单元（字符数 A0 → A1）：`stm32f4xx_hal_cortex.c`
+  14,091 → 12,933、`stm32f4xx_hal_flash.c` 13,044 → 13,052（代码字节不变，
+  仅内联点改写文本）、`stm32f4xx_hal_flash_ex.c` 14,646 → 13,174、
+  `stm32f4xx_ll_utils.c` 12,392 → 11,160。
+- 被丢弃的单调用 static 函数共 **20 个**（`cortex.c` 7、`flash_ex.c` 7、
+  `ll_utils.c` 6）：
+  - `stm32f4xx_hal_cortex.c`：`SysTick_Config`、`__NVIC_ClearPendingIRQ`、
+    `__NVIC_DisableIRQ`、`__NVIC_EnableIRQ`、`__NVIC_SetPendingIRQ`、
+    `__NVIC_SetPriorityGrouping`、`__NVIC_SystemReset`；
+  - `stm32f4xx_hal_flash_ex.c`：`FLASH_OB_BOR_LevelConfig`、
+    `FLASH_OB_DisablePCROP`、`FLASH_OB_DisableWRP`、`FLASH_OB_EnablePCROP`、
+    `FLASH_OB_EnableWRP`、`FLASH_OB_GetRDP`、`FLASH_OB_RDP_LevelConfig`；
+  - `stm32f4xx_ll_utils.c`：`LL_FLASH_SetLatency`、`LL_InitTick`、
+    `LL_RCC_SetAHBPrescaler`、`LL_RCC_SetAPB1Prescaler`、
+    `LL_RCC_SetAPB2Prescaler`、`LL_RCC_SetSysClkSource`。
+- 标签只在这 3 个内联单元内因展开重编号，其余 92 个单元标签集不变。
+- 夹具（可执行，Unicorn）：0 参 / 1 参 / 4 参单调用 static 函数都内联且原函数
+  从文本消失，返回值、512 B SRAM 快照与 sp 两臂一致；两处调用、取地址
+  （`IR_PUSH_FUNC`）、递归、超 32 条 IR 指令 4 个负例两臂逐字节相同。
+
+### 5.3 `-fopt-deadload`（A1 → A2）
+
+- 代码字节变化的 2 个单元（其余 93 个不变，总计 −48 B）：
+  `stm32f4xx_hal_dma_ex.c` 1,508 → 1,464（−44）、`stm32f4xx_hal_gpio.c`
+  880 → 876（−4）。
+- 文本变化的 3 个单元（字符数 A1 → A2）：`stm32f4xx_hal_dma.c`
+  28,219 → 28,204、`stm32f4xx_hal_dma_ex.c` 40,843 → 40,424、
+  `stm32f4xx_hal_gpio.c` 10,407 → 10,386。
+- 清空行形态分类：共 **21 行** = 池加载 19 + 栈加载 1 + 死纯定义 1；全部为
+  整行置空，不删标签/伪指令/函数/池字。
+- §3.2 的静态扫描估计（−100~−130 B）落空为 **−48 B**：inline1 先改写了语料，
+  且按精确 CFG 活跃扫描后，多数池加载的寄存器在后续路径仍活跃，不能删。
+- 夹具：死池加载、死栈加载、flags 死的死 ALU 定义三例各删掉恰好一条对应
+  类别指令，返回值/快照/sp 一致；volatile 读、`STR`、flags 后续活跃三例两臂
+  逐字节相同。标签目标负例在自然 C 下不可达，测试以 `skip` 记录（pass 仍
+  检查 `fn->labs`，语料形态分类器验证不触碰任何标签行）。
+
+### 5.4 `-fopt-reload`（A2 → A3，偏离旗标）
+
+- 规则（按实现）：逐函数对 CFG 做前向数据流，跟踪各寄存器持有的
+  `M[base + off]`：
+  - **Rule D**：`LDR rd, [rb, #off]` 且 rd 已持有同一值 → 删加载；
+  - **Rule C**：同一值仍在另一寄存器 rx 中、rd 在 rx 被破坏前死亡/重定义 →
+    删加载并把块内对 rd 的使用改写为 rx；
+  - **Rule N**：`MOVW rd, #imm`（imm 0..255、低寄存器、flags 死）→ `MOVS`；
+  - **Rule E**：`UXTB/UXTH rT, rS ; STRB/STRH rT, [base]` 且 rT 在 fall-through
+    尾部死亡 → 删 extend，直接存 rS；
+  - **Rule E2**：`AND/ANDS rT, rS, #imm(0..255) ; UXTB rD, rT` 且 rT 尾部死亡 →
+    结果改写目的为 rD，删 UXTB；
+  - 收尾 `ark_brnext_sweep_text`：删除后落空的 `B .Lx`（目标标签是下一条无码行）
+    是空操作，删除。
+  - 守卫：以已知常量地址（池字、`MOVW/MOVT`）为基址的加载永不删/不传播
+    （可能 volatile MMIO）；别名模型只让以同一 base 为基址的跟踪失效；store
+    经 base rb 失效；带 `islead` 标签守卫；函数尾部活性按 AAPCS（r0/r1 保守
+    活、r2–r12 在 return 处死）；IT 函数与跨函数分支跳过。
+- 代码字节变化的 6 个单元（其余 89 个不变，总计 −76 B）：
+
+| 单元 | A2 | A3 | 变化 |
+|---|---:|---:|---:|
+| `stm32f4xx_hal_dma.c` | 1,904 | 1,876 | −28 |
+| `stm32f4xx_hal_dma_ex.c` | 1,464 | 1,456 | −8 |
+| `stm32f4xx_hal_exti.c` | 572 | 568 | −4 |
+| `stm32f4xx_hal_flash.c` | 836 | 828 | −8 |
+| `stm32f4xx_hal_flash_ex.c` | 936 | 912 | −24 |
+| `stm32f4xx_hal_gpio.c` | 876 | 872 | −4 |
+
+- 文本变化的 7 个单元（字符数 A2 → A3）：上述 6 个加
+  `stm32f4xx_hal_rcc.c` 26,195 → 26,175（代码字节不变）；其余 6 个为
+  `dma.c` 28,204 → 27,941、`dma_ex.c` 40,424 → 40,328、`exti.c`
+  8,656 → 8,616、`flash.c` 13,052 → 12,956、`flash_ex.c` 13,174 → 12,997、
+  `gpio.c` 10,386 → 10,325。
+- 文本编辑形态（39 处）：`del_load` 24、`del_sub` 5、`del_b` 1、`del_uxt` 1、
+  `e` 1、`e2` 7。函数集、标签集、raw 标签行 95 单元全部不变。
+- **Rule N 在 95 TU 语料 0 命中**（没有低寄存器 `MOVW` 带 8 位立即数活到
+  reload；codegen 直接给 `MOVS`）。Rule N 正例与 `islead` 标签夹在成对指令
+  之间的负例在自然 C 下不可构造，测试以 `skip` 如实记录；实现保留这两条
+  守卫。可执行夹具覆盖 Rule C（重复加载删除 + 使用改写）、Rule E（删
+  `UXTB` 直存）、Rule E2（`AND` 改写目的 + 删 `UXTB`），以及 volatile 重复
+  加载、store 后重载两个负例，均两臂一致。
+
+### 5.5 偏离记录（不改 §2 冻结数字）
+
+1. **OFF 臂 pin**：§2 冻结 12,748 B，工作臂实测 12,740 B（汇编器对
+   `ADD sp` 的布局修正，已在 S207 侧记录 12,748 → 12,740 的 8 B 偏差）；
+   本批沿用 12,740，不回改 §2。
+2. **函数/标签集合**：§2.1/§2.3 写「函数集合不变；既有标签集合不变」，与
+   §1.2 的 inline1「丢弃原 static 函数体」及内联展开重编号标签相矛盾。按
+   §1.2 语义执行，测试双向钉住：只允许那 20 个单调用 static 函数被删、只在
+   这 3 个单元标签变化，其余单元不变。
+3. **达标通道**：§2.1 的 ON 臂 = OFF + inline1 + deadload，实测 **12,588 B**
+   （高于 GCC 64 B）；本批在冻结后新增第三个文本层旗标 `-fopt-reload`
+   （12,512 B）才越过 12,524 B。§2 的门槛与数字未放松，新旗标同样默认关、
+   opt-in、不纳入 `-O2`/`-fopt-all`。
+4. **覆盖扩展**：§2.4 夹具与 §2.6 测试/Makefile 覆盖扩展到 reload，新增
+   `tests/run_reload_tests.py` 与 `test-reload`。
+5. **不可达负例**：deadload 的 label-target 负例、reload 的 Rule N 正例与
+   islead 负例在自然 C 下不可构造，测试用 `skip` 记录原因而非伪造命中。
 
 ## 6. 门禁与回归（实现后回填）
 
-待实现后回填。
+- **构建**：宿主 `make` 退出码 0，警告数 103（与基线 103 相同，**0 新增**）。
+- **新增测试**：`tests/run_inline1_tests.py`、`tests/run_deadload_tests.py`、
+  `tests/run_reload_tests.py`；`Makefile` 新增 `test-inline1`、`test-deadload`、
+  `test-reload` 并入 `test` 列表（位于 `test-trimfold` 之后）。
+- **运行结果**（带 Unicorn 夹具与 gcc 裁剪构建的解释器环境）：
+  - `run_inline1_tests.py`：all checks passed（0 skip）——OFF IS OFF、OFF pin
+    12,740、ON pin 5,116/12,636/224,226、逐单元 pin 与无增长、4 单元文本
+    sha256、20 个被删函数、3 单元标签、7 个夹具、裁剪 `C3900U` 与无旗标一致；
+  - `run_deadload_tests.py`：all checks passed（1 skip：label-target 负例）——
+    OFF pin 12,636、ON pin 5,095/12,588/223,771、3 单元文本 sha256、21 行清空
+    分类（pool 19 / stack 1 / def 1）、3 个正例 + 3 个负例夹具、裁剪；
+  - `run_reload_tests.py`：all checks passed（2 skip：Rule N 正例、islead 负例）
+    ——OFF pin 5,095/12,588/223,771、ON pin 5,056/12,512/223,018、门槛与
+    armcc 倍率断言、6 单元代码 pin、7 单元文本 sha256、39 处形态分类（e=1、
+    e2=7）、3 个正例 + 2 个负例夹具、裁剪。
+- **裁剪构建**：`-DARKCC_FEATURE_OPT_INLINE1=0`、`-DARKCC_FEATURE_OPT_DEADLOAD=0`、
+  `-DARKCC_FEATURE_OPT_RELOAD=0` 时对应 `-fopt-*` 均按名报 `C3900U`，
+  `-fno-opt-*` 仍接受，且关闭时 `-S`/`-c` 产物与全量构建逐字节相同。
+- **未跑全量 `make test`**：按用户门禁纪律（不自行跑全量门禁），留待明确许可；
+  三旗标默认关且在 `-O2`/`-O1`/`-O0`/`-fopt-all` 之外，既有 pin 不变。
 
 ## 7. 收尾总结（实现后回填）
 
-待实现后回填。
+本批按「先冻结 §2 判据、再实现、读数后不改判据」推进。三个文本/IR 层 opt-in
+通道合计把 95 TU 代码字节从 12,740 B 压到 **12,512 B**：比 GCC ARM Thumb-2
+`-O2` 的 12,524 B 低 12 B，比 armcc `-O2` 的 13,920 B 低 1,408 B，目标达成；
+指令数 5,167 → 5,056，文本字符 228,080 → 223,018，没有任何单元代码字节增长。
+
+如实保留的记录：① OFF pin 的 8 B 汇编器偏差；② inline1 删 20 个单调用
+static 函数并重编号 3 单元标签（与 §2 字面冲突，按 §1.2 语义执行并双向
+钉住）；③ A2（冻结 ON 臂）12,588 B 未达门槛，达标依赖冻结后新增的第三个
+旗标 `-fopt-reload`；④ deadload 实际只省 48 B（静态估计 100~130 B 落空）；
+⑤ Rule N 在语料 0 命中、三处不可达负例以 skip 记录。
+
+三旗标均默认关、可按名裁剪、不进入任何 `-O` 预设或 `-fopt-all`；既有 79
+旗标语义与所有既有 pin 未改。

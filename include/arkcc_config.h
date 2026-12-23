@@ -1421,6 +1421,37 @@
 #   define ARKCC_FEATURE_OPT_TRIMFOLD 1
 # endif
 #endif
+/* ARKCC_FEATURE_OPT_INLINE1: -fopt-inline1, S208 single-call-site static
+ * inlining with direct argument stores into the callee parameter slots (IR
+ * layer, inside opt_inline).  Shares the S200/S202 fold chain, so it is
+ * cropped together with TRIMFOLD. */
+#ifndef ARKCC_FEATURE_OPT_INLINE1
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_SSA_EMIT || !ARKCC_FEATURE_OPT_DEEPFOLD || !ARKCC_FEATURE_OPT_SLIMARM || !ARKCC_FEATURE_OPT_TAILFOLD || !ARKCC_FEATURE_OPT_LASTFOLD || !ARKCC_FEATURE_OPT_TRIMFOLD
+#   define ARKCC_FEATURE_OPT_INLINE1 0
+# else
+#   define ARKCC_FEATURE_OPT_INLINE1 1
+# endif
+#endif
+/* ARKCC_FEATURE_OPT_DEADLOAD: -fopt-deadload, S208 text-layer dead
+ * load/definition elimination.  Shares the S200 Tlf helpers and the S202
+ * guards, so it is cropped together with TRIMFOLD. */
+#ifndef ARKCC_FEATURE_OPT_DEADLOAD
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_SSA_EMIT || !ARKCC_FEATURE_OPT_DEEPFOLD || !ARKCC_FEATURE_OPT_SLIMARM || !ARKCC_FEATURE_OPT_TAILFOLD || !ARKCC_FEATURE_OPT_LASTFOLD || !ARKCC_FEATURE_OPT_TRIMFOLD
+#   define ARKCC_FEATURE_OPT_DEADLOAD 0
+# else
+#   define ARKCC_FEATURE_OPT_DEADLOAD 1
+# endif
+#endif
+/* ARKCC_FEATURE_OPT_RELOAD: -fopt-reload, S208 text-layer redundant reload
+ * elimination + copy propagation + MOVW->MOVS narrowing.  Shares the S200
+ * Tlf helpers and the S202 guards, so it is cropped together with TRIMFOLD. */
+#ifndef ARKCC_FEATURE_OPT_RELOAD
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_SSA_EMIT || !ARKCC_FEATURE_OPT_DEEPFOLD || !ARKCC_FEATURE_OPT_SLIMARM || !ARKCC_FEATURE_OPT_TAILFOLD || !ARKCC_FEATURE_OPT_LASTFOLD || !ARKCC_FEATURE_OPT_TRIMFOLD
+#   define ARKCC_FEATURE_OPT_RELOAD 0
+# else
+#   define ARKCC_FEATURE_OPT_RELOAD 1
+# endif
+#endif
 /* ARKCC_FEATURE_OPT_POOLSHARE: -fopt-poolshare, S181 TU-wide literal pool
  * sharing.  One pass over the finished TU text merges every function's
  * literal pool into one shared pool at the end of the unit, one word per

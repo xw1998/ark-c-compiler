@@ -76,6 +76,9 @@ typedef struct {
     int enable_opt_tailfold;        /* -fopt-tailfold: 尾折叠（栈重载消除/逻辑收窄/三操作数临时合并/位测试/分支反转/MOV 拷贝消除/零池与重复池合并/公共尾合并）（S200） */
     int enable_opt_lastfold;        /* -fopt-lastfold: 末折叠（可交换三寄存器短形式/零值寄存器取反折叠）（S201） */
     int enable_opt_trimfold;        /* -fopt-trimfold: 裁折叠（结果前送/拷贝前送/逻辑立即数链合并/叶函数帧消除）（S202） */
+    int enable_opt_inline1;         /* -fopt-inline1: 单调用 static 内联 + 参数直存 callee 槽（S208） */
+    int enable_opt_deadload;        /* -fopt-deadload: 文本层死加载/死定义消除（S208） */
+    int enable_opt_reload;          /* -fopt-reload: 文本层冗余重载消除/复制传播/MOVW 收窄（S208） */
     int enable_opt_spill;           /* -fopt-spill: 删跨块的栈往返（各臂 PUSH、汇合点 POP 的同一寄存器） */
     int enable_opt_ldhoist;         /* -fopt-ldhoist: 同一地址的重复装载提升到专用寄存器（S12-1） */
     int enable_opt_stackframe;      /* -fopt-stackframe: 删帧基址 MOV r6,sp/MOV sp,r6，改走 sp（S13） */

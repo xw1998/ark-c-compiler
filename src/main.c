@@ -920,6 +920,30 @@ int main(int argc, char **argv) {
             return 1;
         }
 #endif
+#if !ARKCC_FEATURE_OPT_INLINE1
+        else if (strcmp(a, "-fopt-inline1") == 0) {
+            fprintf(stderr,
+                    "Fatal error: C3900U: -fopt-inline1 is not compiled into "
+                    "this build (rebuild with -DARKCC_FEATURE_OPT_INLINE1=1)\n");
+            return 1;
+        }
+#endif
+#if !ARKCC_FEATURE_OPT_DEADLOAD
+        else if (strcmp(a, "-fopt-deadload") == 0) {
+            fprintf(stderr,
+                    "Fatal error: C3900U: -fopt-deadload is not compiled into "
+                    "this build (rebuild with -DARKCC_FEATURE_OPT_DEADLOAD=1)\n");
+            return 1;
+        }
+#endif
+#if !ARKCC_FEATURE_OPT_RELOAD
+        else if (strcmp(a, "-fopt-reload") == 0) {
+            fprintf(stderr,
+                    "Fatal error: C3900U: -fopt-reload is not compiled into "
+                    "this build (rebuild with -DARKCC_FEATURE_OPT_RELOAD=1)\n");
+            return 1;
+        }
+#endif
 #if !ARKCC_FEATURE_OPT_WIDEPOOL
         else if (strcmp(a, "-fopt-widepool") == 0) {
             fprintf(stderr,

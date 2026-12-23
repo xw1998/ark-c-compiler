@@ -1153,6 +1153,11 @@ static int inline_param_words(IrFunc *f) {
     return total;
 }
 
+/* S208 -fopt-inline1: a static function with exactly one call site and no
+ * address-taken reference is expanded even when it is above the normal inline
+ * threshold, up to this many IR instructions. */
+#define ARK_INLINE1_MAX_INSTS 32
+
 void opt_inline(IrProgram *prog) {
     int i, j, k;
     InlineCandidate *cands;
@@ -1186,6 +1191,35 @@ void opt_inline(IrProgram *prog) {
             cands[i].can_inline = 1;  /* forceinline bypasses the size limit */
         } else if (cnt <= ark_inline_threshold()) {
             cands[i].can_inline = 1;
+        }
+    }
+
+    /* S208 -fopt-inline1: a static function with exactly one call site and
+     * no address-taken reference is always worth expanding. */
+    if (g_config.enable_opt_inline1) {
+        int ci, cj;
+        for (ci = 0; ci < prog->func_count; ci++) {
+            IrFunc *f = prog->funcs[ci];
+            int ncall = 0, naddr = 0, selfcall = 0;
+            if (!f->is_static || f->is_used || f->is_unused || f->is_weak) continue;
+            if (f->alias_target) continue;
+            if (cands[ci].can_inline) continue;
+            if (cands[ci].inst_count > ARK_INLINE1_MAX_INSTS) continue;
+            for (cj = 0; cj < prog->func_count; cj++) {
+                IrFunc *g = prog->funcs[cj];
+                int q;
+                for (q = 0; q < g->code_count; q++) {
+                    IrInst *J = &g->code[q];
+                    if (J->op == IR_CALL && J->name && ark_streq(J->name, f->name)) {
+                        ncall++;
+                        if (cj == ci) selfcall = 1;
+                    } else if (J->op == IR_PUSH_FUNC && J->name &&
+                               ark_streq(J->name, f->name)) {
+                        naddr++;
+                    }
+                }
+            }
+            if (ncall == 1 && naddr == 0 && !selfcall) cands[ci].can_inline = 1;
         }
     }
 
@@ -1303,30 +1337,64 @@ void opt_inline(IrProgram *prog) {
                 continue;
             }
 
-            /* a. Store the arguments into the temporary word area: argument j
-             * owns words [base, base+w).  The IR pushes an argument's words low
-             * first (the high word ends up on top of the stack), so the stores
-             * walk q from w-1 down to 0 and land the low word at the lower
-             * offset -- the layout IR_GETARG and the backends expect. */
-            {
-                int base = 0;
-                int aj;
-                for (aj = 0; aj < n_args; aj++) {
-                    int w = irgen_param_slots(callee->param_types[aj]);
-                    int q;
-                    if (w < 0) w = 1;
-                    for (q = w - 1; q >= 0; q--) {
-                        IrInst *s = &new_code[new_count++];
-                        s->op = IR_STORE;
-                        s->val = L0 + (base + q) * 4;
-                        s->name = 0;
-                        s->aux = 0;
-                        s->line = I->line;
+            if (g_config.enable_opt_inline1) {
+                /* a. S208: store each argument word straight into the callee's
+                 * parameter slot; the GETARG at the head of the body then has
+                 * nothing left to copy. */
+                {
+                    int poff[8], pok = 1, aj, base = 0;
+                    for (aj = 0; aj < 8; aj++) poff[aj] = -1;
+                    for (k = body_begin; k < body_end; k++) {
+                        IrInst *src = &callee->code[k];
+                        if (src->op == IR_GETARG) {
+                            int jj = src->aux & 0xFF;
+                            if (jj < 8 && poff[jj] < 0) poff[jj] = src->val;
+                            else pok = 0;
+                        }
                     }
-                    base += w;
+                    for (aj = 0; aj < n_args; aj++)
+                        if (poff[aj] < 0) pok = 0;
+                    if (!pok) { new_code[new_count++] = *I; continue; }
+                    for (aj = 0; aj < n_args; aj++) {
+                        int w = irgen_param_slots(callee->param_types[aj]);
+                        int q;
+                        if (w < 0) w = 1;
+                        for (q = w - 1; q >= 0; q--) {
+                            IrInst *s = &new_code[new_count++];
+                            s->op = IR_STORE;
+                            s->val = L1 + poff[aj] + q * 4;
+                            s->name = 0;
+                            s->aux = 0;
+                            s->line = I->line;
+                        }
+                        base += w;
+                    }
+                }
+            } else {
+                /* a. Store the arguments into the temporary word area: argument j
+                 * owns words [base, base+w).  The IR pushes an argument's words low
+                 * first (the high word ends up on top of the stack), so the stores
+                 * walk q from w-1 down to 0 and land the low word at the lower
+                 * offset -- the layout IR_GETARG and the backends expect. */
+                {
+                    int base = 0;
+                    int aj;
+                    for (aj = 0; aj < n_args; aj++) {
+                        int w = irgen_param_slots(callee->param_types[aj]);
+                        int q;
+                        if (w < 0) w = 1;
+                        for (q = w - 1; q >= 0; q--) {
+                            IrInst *s = &new_code[new_count++];
+                            s->op = IR_STORE;
+                            s->val = L0 + (base + q) * 4;
+                            s->name = 0;
+                            s->aux = 0;
+                            s->line = I->line;
+                        }
+                        base += w;
+                    }
                 }
             }
-
             /* b. Copy the body, remapping frame offsets / labels / GETARG / RETURN. */
             for (k = body_begin; k < body_end; k++) {
                 IrInst *src = &callee->code[k];
@@ -1339,46 +1407,55 @@ void opt_inline(IrProgram *prog) {
                     case IR_LOCAL_ALLOC:
                         dst->val = src->val + L1;
                         break;
-                    case IR_GETARG: {
-                        /* GETARG r{j} targets callee frame offset off; copy the
-                         * value from temp slot arg_j into L1+off.
-                         * aux low 8 bits = word slot, high 24 bits = the
-                         * parameter's size.  A size above 4 means two words
-                         * (long long, double, a 5..8-byte composite); sizes
-                         * above 8 (payload carried by address) were refused
-                         * when the candidate was marked, so 1 or 2 words is
-                         * the only shape that reaches this code. */
-                        int callee_off = src->val;
-                        int arg_j = src->aux & 0xFF;
-                        int nwords = ((src->aux >> 8) > 4) ? 2 : 1;
-                        int q;
-                        for (q = 0; q < nwords; q++) {
-                            IrInst *pv;
-                            IrInst *st;
-                            if (q == 0) {
-                                dst->op = IR_PUSH_VAR;
-                                dst->val = L0 + arg_j * 4;
-                                dst->name = 0;
-                                dst->aux = 0;
-                                pv = dst;
-                            } else {
-                                pv = &new_code[new_count++];
-                                pv->op = IR_PUSH_VAR;
-                                pv->val = L0 + (arg_j + q) * 4;
-                                pv->name = 0;
-                                pv->aux = 0;
-                                pv->line = src->line;
+                    case IR_GETARG:
+                        if (g_config.enable_opt_inline1) {
+                            /* S208: the call site already stored the argument
+                             * words into the callee's parameter slots. */
+                            dst->op = IR_NOP;
+                            dst->val = 0;
+                            dst->name = 0;
+                            dst->aux = 0;
+                        } else {
+                            /* GETARG r{j} targets callee frame offset off; copy the
+                             * value from temp slot arg_j into L1+off.
+                             * aux low 8 bits = word slot, high 24 bits = the
+                             * parameter's size.  A size above 4 means two words
+                             * (long long, double, a 5..8-byte composite); sizes
+                             * above 8 (payload carried by address) were refused
+                             * when the candidate was marked, so 1 or 2 words is
+                             * the only shape that reaches this code. */
+                            int callee_off = src->val;
+                            int arg_j = src->aux & 0xFF;
+                            int nwords = ((src->aux >> 8) > 4) ? 2 : 1;
+                            int q;
+                            for (q = 0; q < nwords; q++) {
+                                IrInst *pv;
+                                IrInst *st;
+                                if (q == 0) {
+                                    dst->op = IR_PUSH_VAR;
+                                    dst->val = L0 + arg_j * 4;
+                                    dst->name = 0;
+                                    dst->aux = 0;
+                                    pv = dst;
+                                } else {
+                                    pv = &new_code[new_count++];
+                                    pv->op = IR_PUSH_VAR;
+                                    pv->val = L0 + (arg_j + q) * 4;
+                                    pv->name = 0;
+                                    pv->aux = 0;
+                                    pv->line = src->line;
+                                }
+                                (void)pv;
+                                st = &new_code[new_count++];
+                                st->op = IR_STORE;
+                                st->val = L1 + callee_off + q * 4;
+                                st->name = 0;
+                                st->aux = 0;
+                                st->line = src->line;
                             }
-                            (void)pv;
-                            st = &new_code[new_count++];
-                            st->op = IR_STORE;
-                            st->val = L1 + callee_off + q * 4;
-                            st->name = 0;
-                            st->aux = 0;
-                            st->line = src->line;
+                            break;
                         }
                         break;
-                    }
                     case IR_RETURN:
                         /* IR_RETURN: the return value (if any) is already on the stack,
                          * so replace it with IR_JMP(end_label). */
