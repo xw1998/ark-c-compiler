@@ -21,22 +21,22 @@ What this gate pins:
 
   1. OFF IS OFF.  All 95 translation units of the corpus, with the switch
      off, come out byte-identical to the same build with
-     `-fno-opt-pushpop`, and still total 10,106 instructions / 371,771 bytes.
+     `-fno-opt-pushpop`, and still total 9,792 instructions / 359,866 bytes.
   2. IT FIRES, AND ONLY BY THE RULE.  The switch-on text is compared against
      `tests/pp_oracle.py` -- a second implementation of the rule that shares
      no code and no constants with the compiler -- and comes out
-     byte-identical for all 95 units: 10,061 / 371,358, 33 sites, 12 of them
-     deleting both halves and 21 re-materialising the value at the `POP`.
+     byte-identical for all 95 units: 9,754 / 359,579, 31 sites, 7 of them
+     deleting both halves and 24 re-materialising the value at the `POP`.
   3. EVERY SITE IS RE-PROVED FROM THE SWITCH-ON TEXT.  Walking the two texts
      with a cursor: the definition line survives, the span between the
      `PUSH` and the `POP` is untouched, the `PUSH` line is gone, and the
      `POP` line is either gone (`rY == rX`, `rX` untouched) or reads exactly
      the definition again with the `POP`'s destination register -- same
      mnemonic, same operand text.  The sites are disjoint and ordered, and
-     exactly one single-register `PUSH` disappears per site (202 -> 169).
+     exactly one single-register `PUSH` disappears per site (182 -> 151).
   4. IT DECLINES WHEN IT MUST.  Every single-register `PUSH` in the corpus is
-     classified from the switch-off text (33 sites, 141 without a
-     re-buildable definition, 13 with a nested `PUSH` first, 8 with `sp`
+     classified from the switch-off text (31 sites, 122 without a
+     re-buildable definition, 14 with a nested `PUSH` first, 8 with `sp`
      named in the span, 5 with a call in the span, 2 whose literal-pool word
      sits at or before the `POP`) and the reasons are pinned.  Five
      hand-written texts that each break one guard (definition that cannot be
@@ -96,9 +96,9 @@ NOFLAG = ['-fno-opt-pushpop']
 # is no longer in the instruction stream.  The pins below are re-measured
 # on that build; the shift is not a change in what this pass does.
 WANT_OFF_INSNS = 9792
-WANT_OFF_BYTES = 368676
+WANT_OFF_BYTES = 359866
 WANT_ON_INSNS = 9754
-WANT_ON_BYTES = 368389
+WANT_ON_BYTES = 359579
 
 WANT_SITES = 31
 WANT_PAIR = 7

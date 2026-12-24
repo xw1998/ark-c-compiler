@@ -76,17 +76,17 @@ BEST = ['-fopt-bot2', '-fopt-chainfold', '-fopt-pushpop', '-fopt-addrfold',
         '-fopt-spill', '-fopt-logbranch', '-fopt-isel2', '-fopt-boolfold',
         '-fopt-split', '-fopt-arghint', '-fopt-widepool']
 
-PIN_OFF = (6936, 276840)
-PIN_ON = (6916, 276542)
+PIN_OFF = (6939, 268964)
+PIN_ON = (6920, 268681)
 
 # unit: (off, on) instruction counts.  Every one of them falls.
 CHANGED = {
     'gpio.c':                        (45, 44),
     'stm32f4xx_hal_dma_ex.c':        (1239, 1236),
-    'stm32f4xx_hal_flash.c':         (518, 506),
+    'stm32f4xx_hal_flash.c':         (518, 507),
     'stm32f4xx_hal_flash_ex.c':      (470, 466),
 }
-WANT_DELETED = 20          # net instruction drop == copies removed
+WANT_DELETED = 19          # net instruction drop == copies removed
 
 MOV_REG = re.compile(r'^MOV\s+r(\d+)\s*,\s*r(\d+)\s*$')
 LIST = re.compile(r'^(PUSH|POP)\s+\{(.*)\}\s*$')

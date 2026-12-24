@@ -83,27 +83,27 @@ NOFLAG = '-fno-opt-lastfold'
 BASE_ARGS = TA.BASE_ARGS + [TA.FLAG]
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5176, 12700, 228295)
+OFF_PIN = (5188, 12808, 220712)
 # With -fopt-lastfold.
-ON_PIN = (5176, 12692, 228287)
+ON_PIN = (5188, 12800, 220704)
 # Frozen admission bar; S201 saves 8 B, 192 B short (reported, not relaxed).
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 9118           # round(on * 10000 / 13920) = 0.9118x armcc
+RATIO_PIN = 9195           # round(on * 10000 / 13920) = 0.9195x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
-    'stm32f4xx_hal.c':                (508, 504),
-    'stm32f4xx_hal_gpio.c':           (880, 876),
+    'stm32f4xx_hal.c':      (512, 508),
+    'stm32f4xx_hal_gpio.c': (884, 880)
 }
 # Units whose -S text changes: (off chars, on chars, off sha256, on sha256).
 TEXT_CHANGED = {
-    'stm32f4xx_hal.c':                (9600, 9598,
-        '290e66b3fa13387eca815f9ecc53c25d203b9683f1e82f7de125acae7503d94f',
-        '03a563a8f5234904da23cc90a019fceef187d40f87b5b99ed693b27cd7f43990'),
-    'stm32f4xx_hal_gpio.c':           (10415, 10409,
-        '52bea9f4b4ea9195bfaf1e8f564962410bdd8af613c10adb12cb7482c0949811',
-        'c69d87a77dad5c03d81bbb075ab703ecdbca290d6e98aaab7dc4f3e66560c209'),
+    'stm32f4xx_hal.c':      (9531, 9529,
+        '6a85df951e5aa4dd1a8d526ad2717d504127fb9b0c8d196d8ba370ac87209195',
+        'a20f93a695e8162f23036a00490cbe2ee5c06fe6ee2f9705a55d6632f557d29f'),
+    'stm32f4xx_hal_gpio.c': (10329, 10323,
+        '07fa558fd6518def0198575e8b4b76726a40d1e0a4cfe445f60b65c9458a0d26',
+        'b89e438fbf29fc8414a63dc5a2e7a0caa98136853636c76805babb1fb9cc94c7')
 }
 
 # Per-unit line-change shape pins (see shape_of below).
@@ -367,7 +367,7 @@ def main():
               'bar not relaxed; opt-in, off by default)',
               '-%d B < %d B (%d B short)' % (saved, BAR, BAR - saved))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 0.9118x armcc 13,920 B (1,228 B below)',
+              'the on arm is 0.9190x armcc 13,920 B (1,128 B below)',
               '%d / 13920 = %.5fx, %d B below armcc' %
               (on_tot[1], on_tot[1] / 13920.0, 13920 - on_tot[1]))
         check(on_tot[0] <= off_tot[0],

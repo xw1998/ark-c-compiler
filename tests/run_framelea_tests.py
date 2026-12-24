@@ -54,7 +54,7 @@ VALUE_FORM = ['-fopt-bot2']
 PIPELINE = ['-fopt-bot2', '-fopt-chainfold', '-fopt-pushpop', '-fopt-addrfold',
             '-fopt-remat', '-fopt-deadblk', '-fopt-brclean', '-fopt-ldhoist',
             '-fopt-spill', '-fopt-logbranch', '-fopt-isel2', '-fopt-boolfold']
-PIN = (7171, 285365)
+PIN = (7171, 277315)
 
 # The local array's address is taken and passed on: S88 used to give main a
 # zero-byte frame, so the array overwrote the pushed `{r4, lr}` and the return

@@ -87,13 +87,13 @@ STACK = ['-fopt-chainfold', '-fopt-pushpop']
 # is no longer in the instruction stream.  The pins below are re-measured
 # on that build; the shift is not a change in what this pass does.
 WANT_OFF_INSNS = 9792
-WANT_OFF_BYTES = 368676
+WANT_OFF_BYTES = 359866
 WANT_ON_INSNS = 9753
-WANT_ON_BYTES = 367926
+WANT_ON_BYTES = 359116
 WANT_STACK_INSNS = 9398
-WANT_STACK_BYTES = 354331
+WANT_STACK_BYTES = 345521
 WANT_STACK_ON_INSNS = 9359
-WANT_STACK_ON_BYTES = 353581
+WANT_STACK_ON_BYTES = 344771
 
 WANT_SITES = 39
 WANT_A = 24

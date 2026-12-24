@@ -238,6 +238,31 @@ def func_body(text, name):
             out.append(ln)
     return '\n'.join(out)
 
+def func_body_full(text, name):
+    """func_body plus any shared tail block the body branches to (`B .L...`).
+
+    Under the -O2 preset -fopt-tailfold merges identical tails into a shared
+    .L label, so the instructions a marker looks for may live there instead of
+    inside the function's own range.  Following the branch keeps the marker
+    assertion about the sequence that runs, not about where it was placed."""
+    body = func_body(text, name)
+    for ln in body.splitlines():
+        t = ln.strip()
+        if t.startswith('B .L'):
+            lab = t[2:].strip()
+            lines = text.splitlines()
+            for i, l in enumerate(lines):
+                if l.strip() == lab + ':':
+                    for l2 in lines[i + 1:]:
+                        if l2 and not l2[0].isspace():
+                            tt = l2.strip()
+                            if tt.startswith('.size') or (tt.endswith(':') and
+                                                         not tt.startswith('.L')):
+                                break
+                        body += '\n' + l2
+                    break
+    return body
+
 def build_arkcc(where, defines, name):
     cc = os.environ.get('CC', 'gcc')
     if not shutil.which(cc):
@@ -304,23 +329,24 @@ def main():
         # per-shape markers: each family must be visible in the body
         shapes = [
             ('d3',   ['UMULL r2, r3, r0, r1'], 'the add form (m >= 2^32) for /3'),
-            ('m3',   ['UMULL r2, r3, r0, r1', 'MUL r0, r0, r2', 'SUB r0, r1, r0'],
+            ('m3',   ['UMULL r2, r3, r0, r1', 'MUL r0, r2', 'SUB r0, r1, r0'],
                      'remainder from q*d'),
             ('d8',   ['LSR r0, r0, #3'], '/8 is a shift'),
-            ('m8',   ['LSR r0, r0, #3', 'MUL r0, r0, r2', 'SUB r0, r1, r0'],
+            ('m8',   ['LSR r0, r0, #3', 'MUL r0, r2', 'SUB r0, r5, r0'],
                      'signed %8 is q*d subtracted (a mask would be wrong for negatives)'),
             ('ud8',  ['LSR r0, r0, #3'], 'unsigned /8 is a shift'),
             ('um8',  ['AND r0, r0, #7'], 'unsigned %8 is a mask'),
             ('ud7',  ['UMULL r2, r3, r0, r1'], 'unsigned /7 uses a magic number'),
             ('dn5',  ['ASR r1, r0, #31', 'MVN r1, r1', 'PUSH {r1}', 'POP {r1}'],
                      'a negative divisor flips the sign register'),
-            ('mn5',  ['MUL r0, r0, r2'], 'the remainder uses the real divisor'),
+            ('mn5',  ['MUL r0, r2', 'SUB r0, r1, r0'],
+                     'the remainder uses the real divisor'),
             ('udb',  ['LSR r0, r2, #31'],
                      'a divisor above 2^31 uses the L == 32 add form'),
             ('d256', ['LSR r0, r0, #8'], '/256 is a shift'),
         ]
         for fn, markers, why in shapes:
-            body = func_body(on, fn)
+            body = func_body_full(on, fn)
             check(all(m in body for m in markers),
                   '%s: %s' % (fn, why),
                   '' if all(m in body for m in markers) else
@@ -356,8 +382,8 @@ def main():
             for fn, op in (('r_d0', 'SDIV'), ('r_d1', 'SDIV'), ('r_dn1', 'SDIV'),
                            ('r_dmin', 'SDIV'), ('r_mmin', 'SDIV'),
                            ('r_ud1', 'UDIV'), ('r_um1', 'UDIV')):
-                check(op in func_body(b, fn), 'refused shape still uses %s (%s)'
-                      % (op, fn))
+                check(op in func_body_full(b, fn),
+                      'refused shape still uses %s (%s)' % (op, fn))
         else:
             check(False, 'the refused-shape file could be built', 'rc=%d/%d'
                   % (rc, rc2))

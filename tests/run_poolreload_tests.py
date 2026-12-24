@@ -19,13 +19,13 @@ What this gate pins:
   1. OFF IS OFF.  All 95 corpus units on the Best 15, Best 15 + fullir +
      mem2reg, recommended-12 and best-stack arms are byte-identical with
      and without `-fno-opt-poolreload`; the off totals are the pinned
-     6,937 / 276,870, 6,603 / 266,933, 7,172 / 285,395 and 6,340 / 261,705.
-  2. WHAT IT IS WORTH.  On Best 15 the switch drops the corpus to 6,811
-     instructions / 274,165 bytes (-126, 1.82%); on Best 15 + fullir + mem2reg
-     to 6,491 / 264,506 (-112, 1.70%); on recommended-12 to 7,053 / 282,766
-     (-119); on best-stack to 6,276 / 260,284 (-64).  Every arm stays below
+     6,939 / 268,964, 6,605 / 259,027, 7,171 / 277,315 and 6,343 / 253,814.
+  2. WHAT IT IS WORTH.  On Best 15 the switch drops the corpus to 6,841
+     instructions / 266,907 bytes (-98, 1.41%); on Best 15 + fullir + mem2reg
+     to 6,512 / 257,072 (-93, 1.41%); on recommended-12 to 7,080 / 275,316
+     (-91); on best-stack to 6,281 / 252,441 (-62).  Every arm stays below
      the 200 bar, so the switch is opt-in.  Even the best stack is
-     6,276 = 1.116x armcc's 5,625 (651 instructions over).
+     6,281 = 1.117x armcc's 5,625 (656 instructions over).
   3. PER-UNIT PINS, NO UNIT GROWS.  On each arm exactly the listed units
      change and no unit's instruction count grows; every other unit is
      byte-identical.  The function set of every changed unit is unchanged.
@@ -77,58 +77,56 @@ STACK = BEST + ['-fopt-vregir', '-fopt-3addr', '-fopt-keep', '-fopt-coal2',
 
 # (off instructions, off bytes), (on instructions, on bytes)
 ARMS = {
-    'best':     (BEST,     (6936, 276840), (6810, 274135)),
-    'rec12':    (REC12,    (7171, 285365), (7052, 282736)),
-    'fullmem':  (FULLMEM,  (6602, 266903), (6490, 264476)),
-    'stack':    (STACK,    (6339, 261675), (6275, 260254)),
+    'best':     (BEST,     (6939, 268964), (6841, 266907)),
+    'rec12':    (REC12,    (7171, 277315), (7080, 275316)),
+    'fullmem':  (FULLMEM,  (6605, 259027), (6512, 257072)),
+    'stack':    (STACK,    (6343, 253814), (6281, 252441)),
 }
 
 # unit: (off, on) instruction counts.  No unit grows.
 CHANGED = {
     'best': {
-        'stm32f4xx_hal_cortex.c':        (390, 389),
-        'stm32f4xx_hal_dma_ex.c':        (1239, 1182),
-        'stm32f4xx_hal_exti.c':          (270, 266),
-        'stm32f4xx_hal_flash.c':         (518, 497),
-        'stm32f4xx_hal_flash_ex.c':      (470, 464),
-        'stm32f4xx_hal_gpio.c':          (457, 454),
-        'stm32f4xx_hal_pwr.c':           (185, 182),
-        'stm32f4xx_hal_rcc.c':           (943, 929),
-        'stm32f4xx_hal_rcc_ex.c':        (423, 419),
-        'stm32f4xx_ll_utils.c':          (363, 356),
-        'system_stm32f4xx.c':            (111, 105),
+        'stm32f4xx_hal_cortex.c':         (390, 389),
+        'stm32f4xx_hal_dma_ex.c':         (1239, 1182),
+        'stm32f4xx_hal_exti.c':           (270, 266),
+        'stm32f4xx_hal_flash.c':          (518, 516),
+        'stm32f4xx_hal_flash_ex.c':       (470, 466),
+        'stm32f4xx_hal_gpio.c':           (457, 454),
+        'stm32f4xx_hal_pwr.c':            (185, 182),
+        'stm32f4xx_hal_rcc.c':            (943, 929),
+        'stm32f4xx_hal_rcc_ex.c':         (426, 422),
+        'stm32f4xx_ll_utils.c':           (363, 359),
+        'system_stm32f4xx.c':             (111, 109),
     },
     'rec12': {
-        'stm32f4xx_hal.c':               (223, 222),
-        'stm32f4xx_hal_cortex.c':        (409, 408),
-        'stm32f4xx_hal_dma_ex.c':        (1245, 1188),
-        'stm32f4xx_hal_exti.c':          (274, 270),
-        'stm32f4xx_hal_flash.c':         (524, 503),
-        'stm32f4xx_hal_flash_ex.c':      (486, 483),
-        'stm32f4xx_hal_gpio.c':          (495, 493),
-        'stm32f4xx_hal_pwr.c':           (186, 181),
-        'stm32f4xx_hal_rcc.c':           (988, 980),
-        'stm32f4xx_hal_rcc_ex.c':        (425, 422),
-        'stm32f4xx_ll_utils.c':          (384, 380),
-        'system_stm32f4xx.c':            (112, 102),
+        'stm32f4xx_hal_cortex.c':         (409, 408),
+        'stm32f4xx_hal_dma_ex.c':         (1245, 1188),
+        'stm32f4xx_hal_exti.c':           (274, 270),
+        'stm32f4xx_hal_flash.c':          (524, 522),
+        'stm32f4xx_hal_flash_ex.c':       (486, 485),
+        'stm32f4xx_hal_gpio.c':           (495, 493),
+        'stm32f4xx_hal_pwr.c':            (186, 181),
+        'stm32f4xx_hal_rcc.c':            (988, 980),
+        'stm32f4xx_hal_rcc_ex.c':         (425, 422),
+        'stm32f4xx_ll_utils.c':           (384, 380),
+        'system_stm32f4xx.c':             (112, 108),
     },
     'fullmem': {
-        'gpio.c':                        (36, 34),
-        'main.c':                        (77, 76),
-        'stm32f4xx_hal_cortex.c':        (385, 384),
-        'stm32f4xx_hal_dma_ex.c':        (1239, 1182),
-        'stm32f4xx_hal_exti.c':          (261, 257),
-        'stm32f4xx_hal_flash.c':         (424, 414),
-        'stm32f4xx_hal_flash_ex.c':      (467, 461),
-        'stm32f4xx_hal_gpio.c':          (423, 422),
-        'stm32f4xx_hal_pwr.c':           (172, 170),
-        'stm32f4xx_hal_rcc.c':           (920, 905),
-        'stm32f4xx_ll_utils.c':          (363, 356),
-        'system_stm32f4xx.c':            (111, 105),
+        'gpio.c':                         (36, 34),
+        'main.c':                         (77, 76),
+        'stm32f4xx_hal_cortex.c':         (385, 384),
+        'stm32f4xx_hal_dma_ex.c':         (1239, 1182),
+        'stm32f4xx_hal_exti.c':           (261, 257),
+        'stm32f4xx_hal_flash_ex.c':       (467, 463),
+        'stm32f4xx_hal_gpio.c':           (423, 422),
+        'stm32f4xx_hal_pwr.c':            (172, 170),
+        'stm32f4xx_hal_rcc.c':            (920, 905),
+        'stm32f4xx_ll_utils.c':           (363, 359),
+        'system_stm32f4xx.c':             (111, 109),
     },
     'stack': {
-        'stm32f4xx_hal_dma_ex.c':        (1236, 1179),
-        'stm32f4xx_hal_rcc.c':           (848, 841),
+        'stm32f4xx_hal_dma_ex.c':         (1236, 1179),
+        'stm32f4xx_hal_rcc.c':            (848, 843),
     },
 }
 
@@ -347,16 +345,16 @@ def main():
             check(all(base[k] == onf[k] for k in other),
                   'the other %s units are byte-identical' % name,
                   '%d units' % len(other))
-        check(ARMS['best'][2][0] == 6810 and
-              ARMS['best'][1][0] - ARMS['best'][2][0] == 126 and
-              ARMS['fullmem'][1][0] - ARMS['fullmem'][2][0] == 112 and
-              ARMS['rec12'][1][0] - ARMS['rec12'][2][0] == 119 and
-              ARMS['stack'][1][0] - ARMS['stack'][2][0] == 64,
+        check(ARMS['best'][2][0] == 6841 and
+              ARMS['best'][1][0] - ARMS['best'][2][0] == 98 and
+              ARMS['fullmem'][1][0] - ARMS['fullmem'][2][0] == 93 and
+              ARMS['rec12'][1][0] - ARMS['rec12'][2][0] == 91 and
+              ARMS['stack'][1][0] - ARMS['stack'][2][0] == 62,
               'every drop is below the 200 bar (opt-in)',
-              'best -126, fullmem -112, rec12 -119, stack -64')
-        check(ARMS['stack'][2][0] - 5625 == 650,
-              'best stack stays 650 instructions over armcc (1.116x)',
-              '6,275 vs 5,625')
+              'best -98, fullmem -93, rec12 -91, stack -62')
+        check(ARMS['stack'][2][0] - 5625 == 656,
+              'best stack stays 656 instructions over armcc (1.117x)',
+              '6,281 vs 5,625')
 
         # --- 3. the function set is unchanged ------------------------------
         lost = []

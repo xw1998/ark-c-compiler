@@ -87,64 +87,65 @@ NOFLAG = '-fno-opt-trimfold'
 BASE_ARGS = TA.BASE_ARGS + [TA.FLAG, LF.FLAG]
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5176, 12692, 228287)
+OFF_PIN = (5188, 12800, 220704)
 # With -fopt-trimfold.
-ON_PIN = (5157, 12644, 227829)
+ON_PIN = (5170, 12748, 220270)
 # Frozen admission bar; S202 saves 48 B, 152 B short (reported, not relaxed).
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 9083           # round(on * 10000 / 13920) = 0.9083x armcc
+RATIO_PIN = 9158           # round(on * 10000 / 13920) = 0.9158x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
-    'stm32f4xx_hal_cortex.c':         (820, 804),
-    'stm32f4xx_hal_dma.c':            (1900, 1896),
-    'stm32f4xx_hal_flash.c':          (828, 824),
-    'stm32f4xx_hal_flash_ex.c':       (1000, 992),
-    'stm32f4xx_hal_pwr.c':            (392, 388),
-    'stm32f4xx_hal_rcc_ex.c':         (928, 920),
-    'stm32f4xx_ll_utils.c':           (728, 724),
+    'main.c':                   (184, 180),
+    'stm32f4xx_hal_cortex.c':   (828, 812),
+    'stm32f4xx_hal_dma.c':      (1908, 1904),
+    'stm32f4xx_hal_flash.c':    (840, 836),
+    'stm32f4xx_hal_flash_ex.c': (1004, 996),
+    'stm32f4xx_hal_pwr.c':      (400, 396),
+    'stm32f4xx_hal_rcc_ex.c':   (940, 932),
+    'stm32f4xx_ll_utils.c':     (736, 732)
 }
 # Units whose -S text changes: (off chars, on chars, off sha256, on sha256).
 TEXT_CHANGED = {
-    'main.c':                         (2259, 2242,
-        '783a672a007b03d7a2b4f3709931cbccb5fa5e29a8d0c5340b211546b82a59b7',
-        'ba584403ed3c3c0af3cfc76d8cfea5430b6a8892437c44b9f3b4c3997ea8fb47'),
-    'stm32f4xx_hal_cortex.c':         (14199, 14038,
-        '4bf433be9847dfd94876982712b50aefeb2297339c88293ddcd7048a54e698f4',
-        'e6d3a1f121ffbef45dd0777c48ee1c8b019122a6241f538bce3bde6bd7230d6d'),
-    'stm32f4xx_hal_dma.c':            (28155, 28117,
-        'e0de47f2ed894dbe65c0ae9ba5ad49e8afc6904582133c59f89eb293ffe5fb68',
-        '2dc2f37c59a3985d77cf5f9219df32048992d707da24b9d5263f5b7c279acd64'),
-    'stm32f4xx_hal_flash.c':          (13029, 13009,
-        '8aa70e0d2ab85916c011672ac5234c226058f2641fb977614d264f408d1b5cd7',
-        '76bae06f5230ba09aa7295f7d430c242eae6e86d61bdd9a321e1ea997104621a'),
-    'stm32f4xx_hal_flash_ex.c':       (14690, 14648,
-        '7737fdf8d60b06daa8d90c44c25b3e96b91616ea48f8b625b65d10a03710a67d',
-        'd2cb670d3d7f8589c913ea9c5527b1f4987be87b88200bde7fa4015fb809ed44'),
-    'stm32f4xx_hal_pwr.c':            (7302, 7254,
-        '0a446b304073863f719cb2e16c9ed36201c1a634623939bf9353fc9b854af114',
-        'b49ce60b53f5a9ddd72d76914740a0d1f632d646db1a54241e7ab5280b7bf3f6'),
-    'stm32f4xx_hal_rcc_ex.c':         (12641, 12581,
-        'b70905b197f5e088c1700d6f6f1a8fad288eb42c7b67c641c16fa80c15dab4b1',
-        '964b640f7bd86db5893f5b3beffea692e2358124ad3c6d2e595c0a3326bac941'),
-    'stm32f4xx_ll_utils.c':           (12451, 12379,
-        '33db8763c6ee9170d1ab62b80006a29c601767e14ba1ebab72a52ea4287275e3',
-        'f134d54b8b9f8010de1946540439c69bb3b0b451e8604322f5e1d93b6a347a0a'),
+    'main.c':                   (2197, 2180,
+        '83fe8726b50009b2c517c9db79916fa2bcabedae6b1afb9483bbd0e2b9c80380',
+        '537012009667f63daeec4f8bbe5ff6a0f53d42dec923b360cbfd39aedefc8d1f'),
+    'stm32f4xx_hal_cortex.c':   (14168, 14007,
+        '2e6a3d1b02a73eb3b197341260b3e74368928fc5fd03fb7940a430c19fcace0e',
+        '820e5e3c925dee95d691259f791704c62aba3fdd25175e9716cc424c65621986'),
+    'stm32f4xx_hal_dma.c':      (28149, 28135,
+        'dc032852fa748d80cc908b273f91a9a8724ddfd320550313d46275179167b437',
+        'e1431f658da104a4f6bd043376e0b9de9eba87f9ca478d9eb5897783f160ea04'),
+    'stm32f4xx_hal_flash.c':    (12980, 12960,
+        'fd6160fcfd9266008d7cbeeff74f2505cf20cc8a573866874e5809003df13ad2',
+        '1ebaf6ac4323853e33e7ec0f1c32d355dbe0e218764b9bee2e9825c783f918bb'),
+    'stm32f4xx_hal_flash_ex.c': (14604, 14562,
+        '17eb0b853729adedff25469e88888b2d4104c301f5403c406e61cdc2ff816a09',
+        'b7edb7b4395d3f1a16881440bf7217791b5cd892be444321bea84b5cbc049f04'),
+    'stm32f4xx_hal_pwr.c':      (7247, 7199,
+        '0509119dcba4c1e1e69276015e7cc114e7522687b765c1a8533805f82a24a224',
+        'e70a894113a7e15614f08907ac8c0a926c4a7168fac3ce66a305947f40041604'),
+    'stm32f4xx_hal_rcc_ex.c':   (12687, 12627,
+        '0f5a8719d19bef413b97fa27a306639c426e4bae67692829530aabaf4c982d24',
+        '01bc3b9a0062580a85f46f29bda4644cc1245984f3d5bdcc02764d134ed7257e'),
+    'stm32f4xx_ll_utils.c':     (12430, 12358,
+        'b848a25352fc0f8f25c420fae442ba54d35951e74a5837df725a1536f116251e',
+        '7fa44533cb04f5af7010a4e089ea0cec4a00e67cdc015946d866b78d49363041')
 }
 
 # Per-unit line-change shape pins (see shape_of below).
 SHAPE_PINS = {
     'main.c':                         { 't4': 1 },
     'stm32f4xx_hal_cortex.c':         { 't4': 7 },
-    'stm32f4xx_hal_dma.c':            { 't3': 1, 't4': 1 },
+    'stm32f4xx_hal_dma.c':            { 't3': 1 },
     'stm32f4xx_hal_flash.c':          { 't1': 1 },
     'stm32f4xx_hal_flash_ex.c':       { 't1': 2 },
     'stm32f4xx_hal_pwr.c':            { 't4': 2 },
     'stm32f4xx_hal_rcc_ex.c':         { 't4': 1, 't1': 1 },
     'stm32f4xx_ll_utils.c':           { 't4': 2 },
 }
-SHAPE_TOTAL = { 't1': 4, 't2': 0, 't3': 1, 't4': 14 }
+SHAPE_TOTAL = { 't1': 4, 't2': 0, 't3': 1, 't4': 13 }
 
 # --- fixtures --------------------------------------------------------------
 
@@ -717,7 +718,7 @@ def main():
               'bar not relaxed; opt-in, off by default)',
               '-%d B < %d B (%d B short)' % (saved, BAR, BAR - saved))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 0.9083x armcc 13,920 B (1,276 B below)',
+              'the on arm is 0.9152x armcc 13,920 B (1,180 B below)',
               '%d / 13920 = %.5fx, %d B below armcc' %
               (on_tot[1], on_tot[1] / 13920.0, 13920 - on_tot[1]))
         check(on_tot[0] <= off_tot[0],

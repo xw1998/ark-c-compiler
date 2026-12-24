@@ -77,9 +77,9 @@ BEST = ['-fopt-bot2', '-fopt-chainfold', '-fopt-pushpop', '-fopt-addrfold',
 # is no longer in the instruction stream.  The pins below are re-measured
 # on that build; the shift is not a change in what this pass does.
 WANT_OFF_INSNS = 7517
-WANT_OFF_BYTES = 294394
+WANT_OFF_BYTES = 285584
 WANT_ON_INSNS = 7467
-WANT_ON_BYTES = 293634
+WANT_ON_BYTES = 284824
 
 # S134: six `AND / CMP #0 / BEQ` sites now read CBZ before this pass sees
 # them (the `.arkdata` line that used to sit between the branch and its

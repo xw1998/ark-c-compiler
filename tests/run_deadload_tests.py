@@ -72,26 +72,26 @@ NOFLAG = '-fno-opt-deadload'
 BASE_ARGS = T.BASE_ARGS + [T.FLAG, '-fopt-inline1']
 
 # (instructions, code bytes, text chars).
-OFF_PIN = (5116, 12636, 224226)
-ON_PIN = (5095, 12588, 223771)
+OFF_PIN = (5119, 12640, 216416)
+ON_PIN = (5098, 12592, 215961)
 GCC_PIN = 12524
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
-    'stm32f4xx_hal_dma_ex.c':         (1508, 1464),
-    'stm32f4xx_hal_gpio.c':           (880, 876),
+    'stm32f4xx_hal_dma_ex.c': (1508, 1464),
+    'stm32f4xx_hal_gpio.c':   (880, 876)
 }
 # Units whose -S text changes: (off chars, on chars, off sha256, on sha256).
 TEXT_CHANGED = {
-    'stm32f4xx_hal_dma.c': (28219, 28204,
-        'cac9b05083ba3f05923e180fb876dd90cafc607eff6b841690cf40bbef3ecf2d',
-        '5665c8c4e06c90a9e786d824196e5d4fb9ea3282f23ce113b0456abd7e99719f'),
-    'stm32f4xx_hal_dma_ex.c': (40843, 40424,
-        '074ee7831c9d3c457887cc43140e3f787e809eac809c6ebb94222b33495f5367',
-        '62c9e5c2ed5d9fbf329490d57a75a6890f9bddfa888c3bc9991dd2878777c3a6'),
-    'stm32f4xx_hal_gpio.c': (10407, 10386,
-        '0ccfc8fec093ae42ff71ab2eea922f47375725cee1abcb92b9fefa655bab456e',
-        '3e259494a4c27dc81fcf09d7bdf0632f147f78223a5c653fc6d74a7d20fedf58'),
+    'stm32f4xx_hal_dma.c':    (28135, 28120,
+        'e1431f658da104a4f6bd043376e0b9de9eba87f9ca478d9eb5897783f160ea04',
+        'bdf4209091c321084c485047d646348196b4e243d48e121cf889eb640489f510'),
+    'stm32f4xx_hal_dma_ex.c': (40759, 40340,
+        'a240108a3f4ed1d3d1e65972fd30a17143b7d5767f28f8b04ce0cbfcad02bab5',
+        '8ef281ce83bdaf36de532291c5c9369f12e4fe532ba4aa54a27090af839c849c'),
+    'stm32f4xx_hal_gpio.c':   (10323, 10302,
+        'b89e438fbf29fc8414a63dc5a2e7a0caa98136853636c76805babb1fb9cc94c7',
+        '82bb46a205fb2c1cca918a5bda177717038f632e5cd8e84c55acc234bb96509e')
 }
 
 # --- line-level shape classifier -------------------------------------------

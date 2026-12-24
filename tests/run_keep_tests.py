@@ -77,8 +77,8 @@ BEST = ['-fopt-bot2', '-fopt-chainfold', '-fopt-pushpop', '-fopt-addrfold',
         '-fopt-spill', '-fopt-logbranch', '-fopt-isel2', '-fopt-boolfold',
         '-fopt-split', '-fopt-arghint', '-fopt-widepool']
 
-PIN_OFF = (6936, 276840)
-PIN_ON = (6876, 275777)
+PIN_OFF = (6939, 268964)
+PIN_ON = (6879, 267901)
 
 # unit: (off, on) instruction counts.  Every one of them falls.
 CHANGED = {
@@ -91,7 +91,7 @@ CHANGED = {
     'stm32f4xx_hal_pwr.c':      (185, 180),
     'stm32f4xx_hal_pwr_ex.c':   (161, 160),
     'stm32f4xx_hal_rcc.c':      (943, 938),
-    'stm32f4xx_hal_rcc_ex.c':   (423, 415),
+    'stm32f4xx_hal_rcc_ex.c':   (426, 418),
     'stm32f4xx_ll_utils.c':     (363, 353),
 }
 WANT_DELETED = 60          # net instruction drop == retained-load count

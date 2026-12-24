@@ -78,11 +78,11 @@ STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 # stream, so both pins move (9,374 -> 9,280 instructions, 352,130 ->
 # 351,951 bytes off; the switch-on arm shifts by the same pass).
 WANT_OFF_INSNS = 9280
-WANT_OFF_BYTES = 351951
+WANT_OFF_BYTES = 343141
 
 # 2. the switch given: the pinned (worse) measurement.
 WANT_ON_INSNS = 8731
-WANT_ON_BYTES = 330471
+WANT_ON_BYTES = 321661
 
 # 3. the emitter's own accounting over the corpus.
 WANT_TAKEN = 147

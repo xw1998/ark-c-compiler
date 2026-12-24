@@ -84,44 +84,46 @@ NOFLAG = '-fno-opt-bytefold'
 BASE_ARGS = LF.BASE_ARGS + ['-fopt-latefold', '-fopt-widthfold']
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5908, 14996, 241805)
+OFF_PIN = (5910, 15204, 234170)
 # With -fopt-bytefold.
-ON_PIN = (5878, 14900, 241325)
+ON_PIN = (5880, 15100, 233675)
 # Frozen admission bar; S191 is BELOW it (-96 B) and still ships opt-in,
 # off by default with the shortfall reported.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 10704          # round(on * 10000 / 13920) = 1.0704x armcc
+RATIO_PIN = 10848          # round(on * 10000 / 13920) = 1.0848x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
-    'stm32f4xx_hal_cortex.c':    (884, 876),
-    'stm32f4xx_hal_dma.c':       (2004, 2000),
-    'stm32f4xx_hal_rcc.c':       (2112, 2104),
-    'stm32f4xx_ll_utils.c':      (908, 836),
-    'system_stm32f4xx.c':        (252, 248),
+    'stm32f4xx_hal_cortex.c':  (892, 880),
+    'stm32f4xx_hal_gpio.c':    (1076, 1072),
+    'stm32f4xx_hal_rcc.c':     (2128, 2116),
+    'stm32f4xx_ll_utils.c':    (908, 836),
+    'system_stm32f4xx.c':      (252, 248),
 }
 # Units whose -S text changes, with their (off, on) text byte lengths.
 # dma_ex.c changes one dead copy inside an aligned function so its code
 # bytes stay equal.
 TEXT_CHANGED = {
-    'stm32f4xx_hal_cortex.c':    (14561, 14521),
-    'stm32f4xx_hal_dma.c':       (28767, 28762),
-    'stm32f4xx_hal_dma_ex.c':    (47340, 47325),
-    'stm32f4xx_hal_rcc.c':       (27961, 27901),
-    'stm32f4xx_ll_utils.c':      (13175, 12834),
-    'system_stm32f4xx.c':        (2847, 2828),
+    'stm32f4xx_hal_cortex.c':  (14501, 14455),
+    'stm32f4xx_hal_dma.c':     (28705, 28700),
+    'stm32f4xx_hal_dma_ex.c':  (47354, 47339),
+    'stm32f4xx_hal_gpio.c':    (10762, 10759),
+    'stm32f4xx_hal_rcc.c':     (27982, 27916),
+    'stm32f4xx_ll_utils.c':    (13093, 12752),
+    'system_stm32f4xx.c':      (2785, 2766),
 }
 # Per-unit rule tally.
 SHAPE_PINS = {
-    'stm32f4xx_hal_cortex.c':    {'B2': 2, 'B4': 2},
+    'stm32f4xx_hal_cortex.c':    {'B2': 2, 'B4': 2, 'B5': 2},
     'stm32f4xx_hal_dma.c':       {'B2': 1},
     'stm32f4xx_hal_dma_ex.c':    {'B4': 1},
-    'stm32f4xx_hal_rcc.c':       {'B4': 4},
+    'stm32f4xx_hal_gpio.c':      {'B5': 1},
+    'stm32f4xx_hal_rcc.c':       {'B4': 4, 'B5': 2},
     'stm32f4xx_ll_utils.c':      {'B1': 6, 'B5': 1},
     'system_stm32f4xx.c':        {'B3': 1},
 }
-SHAPE_TOTAL = {'B1': 6, 'B2': 3, 'B3': 1, 'B4': 7, 'B5': 1}
+SHAPE_TOTAL = {'B1': 6, 'B2': 3, 'B3': 1, 'B4': 7, 'B5': 6}
 SHAPE_KEYS = ('B1', 'B2', 'B3', 'B4', 'B5')
 
 CF_RE = re.compile(r'\.Lcf_\d+_(\d+)')
@@ -619,7 +621,7 @@ def main():
               'relaxed)',
               '-%d B < %d B (still opt-in, off by default)' % (saved, BAR))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 1.0704x armcc 13,920 B (not beaten)',
+              'the on arm is 1.0848x armcc 13,920 B (not beaten)',
               '%d / 13920 = %.4fx' % (on_tot[1], on_tot[1] / 13920.0))
         changed = sorted(k for k in offb if offb[k] != onb[k])
         check(changed == sorted(CHANGED),
@@ -633,14 +635,14 @@ def main():
         check(not grew, 'no unit grows', ', '.join(grew) if grew else 'none')
         tch = sorted(k for k in off if off[k] != on[k])
         check(tch == sorted(TEXT_CHANGED),
-              'exactly the pinned 6 units change text',
+              'exactly the pinned 7 units change text',
               '%d units' % len(tch))
         tbad = ['%s (%d,%d)' % (k, len(off[k]), len(on[k]))
                 for k in TEXT_CHANGED
                 if (len(off.get(k, '')), len(on.get(k, ''))) !=
                 TEXT_CHANGED[k]]
         check(not tbad, 'each unit text moves by its pinned byte count',
-              ', '.join(tbad[:3]) if tbad else '6 units')
+              ', '.join(tbad[:3]) if tbad else '7 units')
         other = [k for k in off if k not in TEXT_CHANGED]
         check(all(off[k] == on[k] and offb[k] == onb[k] for k in other),
               'the other 89 units are byte-identical in text and code',
@@ -678,8 +680,8 @@ def main():
                 continue
             pairs[base] = (t0, t1)
         check(len(pairs) == len(TEXT_CHANGED) and not build_bad,
-              'the 6 changed units build in both arms with matching -c bytes',
-              '; '.join(build_bad[:3]) if build_bad else '6 units')
+              'the 7 changed units build in both arms with matching -c bytes',
+              '; '.join(build_bad[:3]) if build_bad else '7 units')
         shape_bad = []
         tot = Counter()
         for base in sorted(pairs):

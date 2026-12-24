@@ -13,14 +13,14 @@ What this gate pins:
 
   1. OFF IS OFF.  The recommended pipeline without the switch and the same
      pipeline with -fno-opt-widepool are byte-identical on all 95 corpus
-     units, totals 7,172 instructions / 285,395 bytes.
-  2. WHAT IT IS WORTH, HONESTLY.  Alone the switch is worth -3 instructions:
-     7,169 / 284,053 bytes, fifteen units change and THREE OF THEM GROW
-     (main.c +1, flash_ex +1, ll_utils +3).  The bytes fall because a value
-     in r2 prints one character shorter than in r10 -- a text metric, not a
-     code metric.  Combined with -fopt-arghint the wide pool is what lets an
-     argument be hinted into r2/r3: 7,141 -> 7,106 instructions, fifteen
-     units change and none grows.
+     units, totals 7,171 instructions / 277,315 bytes.
+  2. WHAT IT IS WORTH, HONESTLY.  Alone the switch is worth 0 instructions
+     in count but -1,168 bytes: 7,171 / 276,147 bytes, fifteen units change
+     and THREE OF THEM GROW (main.c +1, flash_ex +1, ll_utils +3).  The bytes
+     fall because a value in r2 prints one character shorter than in r10 --
+     a text metric, not a code metric.  Combined with -fopt-arghint the wide
+     pool is what lets an argument be hinted into r2/r3: 7,140 -> 7,108
+     instructions, fifteen units change and none grows.
   3. FIXTURES.  A loop whose values fit in the wide pool drops two pushes
      and returns the same value on the emulator; a function that spills
      keeps the old pool and its text is byte-identical.
@@ -65,9 +65,9 @@ BOTH = PIPELINE + [FLAG]
 WITHHINT = PIPELINE + [HINT]
 ALL = PIPELINE + [HINT, FLAG]
 
-PIN_OFF = (7171, 285365)     # PIPELINE
-PIN_ON = (7168, 284023)      # PIPELINE + FLAG: -3 instructions / -1342 bytes
-PIN_BOTH = (7105, 282596)    # PIPELINE + HINT + FLAG: -35 against 7,141
+PIN_OFF = (7171, 277315)     # PIPELINE
+PIN_ON = (7171, 276147)      # PIPELINE + FLAG: 0 instructions / -1168 bytes
+PIN_BOTH = (7108, 274720)    # PIPELINE + HINT + FLAG: -32 against 7,140
 CHANGED = {                  # unit: (off, on) instruction counts, alone
     'main.c':                   (92, 93),     # grows: one more MOV
     'stm32f4xx_hal.c':          (223, 222),
@@ -81,7 +81,7 @@ CHANGED = {                  # unit: (off, on) instruction counts, alone
     'stm32f4xx_hal_pwr.c':      (186, 186),
     'stm32f4xx_hal_pwr_ex.c':   (161, 161),
     'stm32f4xx_hal_rcc.c':      (988, 988),
-    'stm32f4xx_hal_rcc_ex.c':   (425, 422),
+    'stm32f4xx_hal_rcc_ex.c':   (425, 425),
     'stm32f4xx_ll_utils.c':     (384, 387),   # grows: three more MOVs
     'system_stm32f4xx.c':       (112, 111),
 }
@@ -98,7 +98,7 @@ CHANGED_BOTH = {             # with the hint on both arms
     'stm32f4xx_hal_pwr.c':      (185, 185),
     'stm32f4xx_hal_pwr_ex.c':   (161, 161),
     'stm32f4xx_hal_rcc.c':      (984, 984),
-    'stm32f4xx_hal_rcc_ex.c':   (425, 422),
+    'stm32f4xx_hal_rcc_ex.c':   (425, 425),
     'stm32f4xx_ll_utils.c':     (384, 377),
     'system_stm32f4xx.c':       (112, 111),
 }

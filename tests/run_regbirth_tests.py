@@ -120,7 +120,7 @@ WANT_TU = {TU_DMA: (1435, 44, 1, 45),
            TU_CORTEX: (570, 1, 0, 1)}
 
 WANT_OFF_INSNS = 9962       # S134: -fopt-litpool pools address constants
-WANT_OFF_BYTES = 371294
+WANT_OFF_BYTES = 362484
 WANT_A = 153
 WANT_B = 17
 WANT_BOTH = 170

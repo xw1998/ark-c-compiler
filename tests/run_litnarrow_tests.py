@@ -66,32 +66,32 @@ COMBO = BEST + ['-fopt-vregir', '-fopt-3addr', '-fopt-keep', '-fopt-coal2',
 BASE_ARGS = COMBO + ['-fopt-poolshare']
 
 # Baseline (COMBO + -fopt-poolshare) arm pins: (insns, code, text).
-OFF_PIN = (6155, 17256, 247934)
+OFF_PIN = (6161, 17272, 240143)
 # With -fopt-litnarrow.
-ON_PIN = (6155, 16672, 247934)
+ON_PIN = (6161, 16684, 240143)
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
-    'gpio.c':                   (100, 96),
-    'main.c':                   (208, 204),
-    'stm32f4xx_hal.c':          (688, 636),
-    'stm32f4xx_hal_cortex.c':   (1060, 996),
-    'stm32f4xx_hal_dma.c':      (2228, 2224),
-    'stm32f4xx_hal_dma_ex.c':   (2964, 2924),
-    'stm32f4xx_hal_exti.c':     (700, 660),
-    'stm32f4xx_hal_flash.c':    (1020, 968),
-    'stm32f4xx_hal_flash_ex.c': (1192, 1152),
-    'stm32f4xx_hal_gpio.c':     (1248, 1212),
-    'stm32f4xx_hal_msp.c':      (44, 40),
-    'stm32f4xx_hal_pwr.c':      (488, 440),
-    'stm32f4xx_hal_pwr_ex.c':   (428, 396),
-    'stm32f4xx_hal_rcc.c':      (2396, 2352),
-    'stm32f4xx_hal_rcc_ex.c':   (1140, 1076),
-    'stm32f4xx_ll_utils.c':     (1004, 960),
-    'system_stm32f4xx.c':       (324, 312),
+    'gpio.c':                    (96, 92),
+    'main.c':                    (204, 200),
+    'stm32f4xx_hal.c':           (688, 636),
+    'stm32f4xx_hal_cortex.c':    (1060, 996),
+    'stm32f4xx_hal_dma.c':       (2228, 2224),
+    'stm32f4xx_hal_dma_ex.c':    (2964, 2924),
+    'stm32f4xx_hal_exti.c':      (700, 660),
+    'stm32f4xx_hal_flash.c':     (1020, 968),
+    'stm32f4xx_hal_flash_ex.c':  (1192, 1152),
+    'stm32f4xx_hal_gpio.c':      (1248, 1212),
+    'stm32f4xx_hal_msp.c':       (44, 40),
+    'stm32f4xx_hal_pwr.c':       (488, 440),
+    'stm32f4xx_hal_pwr_ex.c':    (428, 396),
+    'stm32f4xx_hal_rcc.c':       (2404, 2360),
+    'stm32f4xx_hal_rcc_ex.c':    (1156, 1088),
+    'stm32f4xx_ll_utils.c':      (1004, 960),
+    'system_stm32f4xx.c':        (324, 312),
 }
 
-NARROW_PIN = 289
+NARROW_PIN = 291
 
 # --- fixtures --------------------------------------------------------------
 

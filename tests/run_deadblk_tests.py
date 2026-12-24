@@ -62,9 +62,9 @@ NOFLAG = ['-fno-opt-deadblk']
 # is no longer in the instruction stream.  The pins below are re-measured
 # on that build; the shift is not a change in what this pass does.
 WANT_OFF_INSNS = 9792
-WANT_OFF_BYTES = 368676
+WANT_OFF_BYTES = 359866
 WANT_ON_INSNS = 9390
-WANT_ON_BYTES = 361126
+WANT_ON_BYTES = 352316
 WANT_DEL = 402
 
 # The 9 translation units the pass touches: insns off -> on.

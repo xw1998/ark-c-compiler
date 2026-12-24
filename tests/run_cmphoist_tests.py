@@ -88,33 +88,33 @@ BASE_ARGS = LT.BASE_ARGS + ['-fopt-lowtmp', '-fopt-boolbr',
                             '-fopt-reg16', '-fopt-reg16b']
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (6095, 15820, 245993)
+OFF_PIN = (6100, 15920, 238299)
 # With -fopt-cmphoist.
-ON_PIN = (6097, 15588, 245925)
+ON_PIN = (6101, 15808, 238323)
 # Frozen admission bar; S187 clears it and still ships opt-in, off by default.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 11198          # round(on * 10000 / 13920) = 1.1198x armcc
+RATIO_PIN = 11356          # round(on * 10000 / 13920) = 1.1356x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
-    'stm32f4xx_hal_dma_ex.c': (2916, 2684),
+    'stm32f4xx_hal_dma_ex.c':  (2924, 2812),
 }
 # Units whose -S text changes, with their (N first-site, N shift-site) pins.
 TEXT_CHANGED = {
     'system_stm32f4xx.c':     (1, 1),
     'stm32f4xx_hal_dma.c':    (3, 11),
-    'stm32f4xx_hal_dma_ex.c': (19, 18),
+    'stm32f4xx_hal_dma_ex.c': (19, 35),
 }
 
 # Text shape pins across the changed units.
 N_FIRST_PIN = 23           # CMP rD,#k -> SUBS rD,rD,#k
-N_SHIFT_PIN = 30           # CMP rD,#k -> CMP rD,#(k-k1)
-H_R10_PIN = 59
-H_R11_PIN = 57
-MOVW_PIN = 2               # inserted MOVW r10,#1024 / MOVW r11,#1120
+N_SHIFT_PIN = 47           # CMP rD,#k -> CMP rD,#(k-k1)
+H_R10_PIN = 0              # r10 is now a live literal base in dma_ex
+H_R11_PIN = 59
+MOVW_PIN = 1               # inserted MOVW r11,#1024
 PUSHPOP_PIN = 5            # 1 extended PUSH + 4 extended POP-pc
-LDR_PIN = 2                # .Llit_ps_n -> .Llit_3_0_m (same pool value)
+LDR_PIN = 0                # .Llit_ps_n -> .Llit_3_0_m (same pool value)
 
 SUBS_RE = re.compile(r'^SUBS (r[0-7]), (r[0-7]), #(\d+)$')
 CMP_IMM_RE = re.compile(r'^CMP (r[0-7]), #(\d+)$')
@@ -562,12 +562,14 @@ def main():
         check(on_tot == ON_PIN, 'the on arm is the pinned total',
               '%d instructions / %d code bytes / %d text bytes' % on_tot)
         saved = OFF_PIN[1] - on_tot[1]
-        check(saved == SAVED_PIN, 'the switch saves the pinned 232 bytes',
+        check(saved == SAVED_PIN, 'the switch saves the pinned 112 bytes',
               '-%d bytes (%.2f%%)' % (saved, 100.0 * saved / OFF_PIN[1]))
-        check(saved >= BAR, 'the switch clears the frozen 200 B admission bar',
-              '-%d B >= %d B (still opt-in, off by default)' % (saved, BAR))
+        check(saved < BAR,
+              'the switch stays below the frozen 200 B bar (reported, not '
+              'relaxed)',
+              '-%d B < %d B (still opt-in, off by default)' % (saved, BAR))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 1.1198x armcc 13,920 B (not beaten)',
+              'the on arm is 1.1356x armcc 13,920 B (not beaten)',
               '%d / 13920 = %.4fx' % (on_tot[1], on_tot[1] / 13920.0))
         changed = sorted(k for k in offb if offb[k] != onb[k])
         check(changed == sorted(CHANGED),

@@ -66,31 +66,31 @@ NOFLAG = '-fno-opt-inline1'
 BASE_ARGS = T.BASE_ARGS + [T.FLAG]
 
 # (instructions, code bytes, text chars).
-OFF_PIN = (5167, 12740, 228080)
-ON_PIN = (5116, 12636, 224226)
+OFF_PIN = (5170, 12748, 220270)
+ON_PIN = (5119, 12640, 216416)
 GCC_PIN = 12524
 ARMCC_PIN = 13920
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
-    'stm32f4xx_hal_cortex.c':         (812, 800),
-    'stm32f4xx_hal_flash_ex.c':       (996, 936),
-    'stm32f4xx_ll_utils.c':           (724, 692),
+    'stm32f4xx_hal_cortex.c':   (812, 800),
+    'stm32f4xx_hal_flash_ex.c': (996, 936),
+    'stm32f4xx_ll_utils.c':     (732, 696)
 }
 # Units whose -S text changes: (off chars, on chars, off sha256, on sha256).
 TEXT_CHANGED = {
-    'stm32f4xx_hal_cortex.c': (14091, 12933,
-        'e6c294555e54be465f6e1c5dcbed4384b233ee1d5ccda9eccd73a1d2c46e6a7b',
-        'ab1b960f230534571c26caba7ea8c94d53ac74b7f1064c7ee66c5030c1c2db6d'),
-    'stm32f4xx_hal_flash.c': (13044, 13052,
-        '1f16ca1544246298935d8cab7ce0332e6290d377861d13be1b93c6e9c99d5335',
-        'cb867ceb21b3cbc8938a76c34c3ab68ba5dcb1265647cb5e86a6b557c9bd9443'),
-    'stm32f4xx_hal_flash_ex.c': (14646, 13174,
-        '436ecadb1a3f231cc5455611153032530689aa850c9863d3050a9c5e04fef0f8',
-        '23241aa16846a5ef2c9ae503fe1db9ec8dc80a09dd9d8cbf1ba8e9fa0099a50f'),
-    'stm32f4xx_ll_utils.c': (12392, 11160,
-        '3fef15f02fd06be29808951390d37b7ef147d40d76bf3615d17c8c6336fdd152',
-        '2890fbe059870cc225715ad175279848d9d3e78cbb92ebdda8193a5e9abd3fb3'),
+    'stm32f4xx_hal_cortex.c':   (14007, 12849,
+        '820e5e3c925dee95d691259f791704c62aba3fdd25175e9716cc424c65621986',
+        '0445012e8bc75ff5e7b601514c513cee47c38a4aa4687ff7246f8972c1f356a0'),
+    'stm32f4xx_hal_flash.c':    (12960, 12968,
+        '1ebaf6ac4323853e33e7ec0f1c32d355dbe0e218764b9bee2e9825c783f918bb',
+        'e9d6abcc14c78544393262a9b3dc73fd8a9a621240d1d18aaf529637488576a4'),
+    'stm32f4xx_hal_flash_ex.c': (14562, 13090,
+        'b7edb7b4395d3f1a16881440bf7217791b5cd892be444321bea84b5cbc049f04',
+        'ea26f6a5ed1245429c3fd0bea1f51115d9ccdb666c2ff068973da7c0a1d898d3'),
+    'stm32f4xx_ll_utils.c':     (12358, 11126,
+        '7fa44533cb04f5af7010a4e089ea0cec4a00e67cdc015946d866b78d49363041',
+        '7ecf431a6f9afcaf0721f18b1af39dfa53d97b244b365afccadab6295e376d96')
 }
 # Static functions the pass drops (all single-call, above the old threshold).
 FUNC_REMOVED = {
@@ -359,7 +359,7 @@ def main():
         check(on_tot == ON_PIN, 'the on arm is the pinned total',
               '%d instructions / %d code bytes / %d text bytes' % on_tot)
         saved = off_tot[1] - on_tot[1]
-        check(saved == 104, 'inline1 alone saves the pinned 104 bytes',
+        check(saved == 108, 'inline1 alone saves the pinned 108 bytes',
               '-%d bytes (%.2f%%)' % (saved, 100.0 * saved / off_tot[1]))
         check(on_tot[1] > GCC_PIN and on_tot[1] < ARMCC_PIN,
               'inline1 alone is still above GCC 12,524 B but below armcc '

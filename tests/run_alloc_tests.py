@@ -69,7 +69,7 @@ STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 # arm of this gate loses 94 instructions and 179 bytes: 9,374/352,130
 # -> 9,280/351,951 on the S17 stack.
 WANT_INSNS = 9280
-WANT_BYTES = 351951
+WANT_BYTES = 343141
 
 # 2. the routing census over the 95 units (measured, see 43.8).
 WANT_FUNCS = 212

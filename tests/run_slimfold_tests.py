@@ -94,47 +94,47 @@ BASE_ARGS = LF.BASE_ARGS + ['-fopt-latefold', '-fopt-widthfold',
                             '-fopt-bytefold']
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5878, 14900, 241325)
+OFF_PIN = (5880, 15100, 233675)
 # With -fopt-slimfold.
-ON_PIN = (5861, 14732, 241058)
+ON_PIN = (5862, 14940, 233393)
 # Frozen admission bar; S192 is BELOW it (-168 B) and still ships opt-in,
 # off by default with the shortfall reported.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 10583          # round(on * 10000 / 13920) = 1.0583x armcc
+RATIO_PIN = 10733          # round(on * 10000 / 13920) = 1.0733x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
-    'stm32f4xx_hal_cortex.c':    (876, 860),
-    'stm32f4xx_hal_dma_ex.c':    (2492, 2488),
-    'stm32f4xx_hal_exti.c':      (588, 580),
-    'stm32f4xx_hal_flash.c':     (936, 924),
-    'stm32f4xx_hal_flash_ex.c':  (1072, 1064),
-    'stm32f4xx_hal_gpio.c':      (1036, 980),
-    'stm32f4xx_hal_pwr_ex.c':    (364, 356),
-    'stm32f4xx_hal_rcc.c':       (2104, 2088),
-    'stm32f4xx_ll_utils.c':      (836, 804),
-    'system_stm32f4xx.c':        (248, 240),
+    'stm32f4xx_hal_cortex.c':   (880, 860),
+    'stm32f4xx_hal_dma_ex.c':   (2616, 2612),
+    'stm32f4xx_hal_exti.c':     (588, 580),
+    'stm32f4xx_hal_flash.c':    (936, 928),
+    'stm32f4xx_hal_flash_ex.c': (1076, 1068),
+    'stm32f4xx_hal_gpio.c':     (1072, 1020),
+    'stm32f4xx_hal_pwr_ex.c':   (364, 356),
+    'stm32f4xx_hal_rcc.c':      (2116, 2100),
+    'stm32f4xx_ll_utils.c':     (836, 808),
+    'system_stm32f4xx.c':       (248, 240)
 }
 # Units whose -S text changes, with their (off, on) text byte lengths.
 # dma_ex/exti/flash_ex/gpio/pwr_ex/ll_utils change code bytes by
 # sub-2-byte text edits that get absorbed by function alignment, so their
 # text lengths are unchanged.
 TEXT_CHANGED = {
-    'stm32f4xx_hal_cortex.c':    (14521, 14416),
-    'stm32f4xx_hal_dma_ex.c':    (47325, 47325),
-    'stm32f4xx_hal_exti.c':      (8694, 8694),
-    'stm32f4xx_hal_flash.c':     (13772, 13732),
-    'stm32f4xx_hal_flash_ex.c':  (15019, 15019),
-    'stm32f4xx_hal_gpio.c':      (10845, 10845),
-    'stm32f4xx_hal_pwr_ex.c':    (7172, 7172),
-    'stm32f4xx_hal_rcc.c':       (27901, 27819),
-    'stm32f4xx_ll_utils.c':      (12834, 12834),
-    'system_stm32f4xx.c':        (2828, 2788),
+    'stm32f4xx_hal_cortex.c':   (14455, 14335),
+    'stm32f4xx_hal_dma_ex.c':   (47339, 47339),
+    'stm32f4xx_hal_exti.c':     (8612, 8612),
+    'stm32f4xx_hal_flash.c':    (13701, 13661),
+    'stm32f4xx_hal_flash_ex.c': (14933, 14933),
+    'stm32f4xx_hal_gpio.c':     (10759, 10759),
+    'stm32f4xx_hal_pwr_ex.c':   (7086, 7086),
+    'stm32f4xx_hal_rcc.c':      (27916, 27834),
+    'stm32f4xx_ll_utils.c':     (12752, 12752),
+    'system_stm32f4xx.c':       (2766, 2726)
 }
 # Per-unit rule tally (R3 fired on no corpus unit).
 SHAPE_PINS = {
-    'stm32f4xx_hal_cortex.c':    {'R1': 1, 'R5': 1, 'R6': 3},
+    'stm32f4xx_hal_cortex.c':    {'R1': 2, 'R5': 1, 'R6': 3},
     'stm32f4xx_hal_dma_ex.c':    {'R5': 1},
     'stm32f4xx_hal_exti.c':      {'R5': 2},
     'stm32f4xx_hal_flash.c':     {'R4': 1, 'R5': 1, 'R6': 1},
@@ -145,7 +145,7 @@ SHAPE_PINS = {
     'stm32f4xx_ll_utils.c':      {'R4': 2, 'R5': 3},
     'system_stm32f4xx.c':        {'R5': 1, 'R6': 1},
 }
-SHAPE_TOTAL = {'R1': 5, 'R2': 2, 'R4': 6, 'R5': 11, 'R6': 5}
+SHAPE_TOTAL = {'R1': 6, 'R2': 2, 'R4': 6, 'R5': 11, 'R6': 5}
 SHAPE_KEYS = ('R1', 'R2', 'R4', 'R5', 'R6')
 
 CF_RE = re.compile(r'\.Lcf_\d+_(\d+)')
@@ -237,15 +237,16 @@ int main(void){ ga[0]=4; return (int)neg4b(ga); }
 """
 
 R5_POS_FIXTURE = r"""
-__attribute__((noinline)) u32 t3(volatile u32 *p){
-  u32 v0=p[0]; u32 v1=p[1]; u32 s = 0;
-  for (u32 i=0;i<4;i++){
-    u32 b = (p[i+8] & 2u) == 2u;
-    if (b == 1u) s += p[i+12];
-  }
-  return s;
+__attribute__((noinline)) void t3(volatile u32 *a, volatile u32 *b,
+                                  u32 pr, u32 grp){
+  u32 p, s, g = grp & 7u;
+  if (7u - g > 4u) p = 4u; else p = 7u - g;
+  if (g + 4u < 7u) s = 0u; else s = g - 3u;
+  *a = (pr >> s) & ((1u << p) - 1u);
+  *b = pr & ((1u << s) - 1u);
 }
-int main(void){ ga[8]=2; ga[12]=5; return (int)t3(ga); }
+int main(void){ t3(&ga[0], &ga[1], 0x1234u, 5u);
+                return (int)(ga[0] + ga[1]); }
 """
 
 R6_POS_FIXTURE = r"""
@@ -872,7 +873,7 @@ def main():
               'relaxed)',
               '-%d B < %d B (still opt-in, off by default)' % (saved, BAR))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 1.0583x armcc 13,920 B (not beaten)',
+              'the on arm is 1.0730x armcc 13,920 B (not beaten)',
               '%d / 13920 = %.4fx' % (on_tot[1], on_tot[1] / 13920.0))
         changed = sorted(k for k in offb if offb[k] != onb[k])
         check(changed == sorted(CHANGED),
@@ -1052,13 +1053,15 @@ def main():
                 b1 = function_block(got['on']['text'], 'r4b')
                 body1 = '\n'.join(ln for ln in b1.splitlines()
                                   if not ln.strip().startswith(('PUSH', 'POP')))
-                ok = ('LDR r10, [r1, #4]' in b0 and
-                      'LDR r6, [r1, #4]' in b1 and
-                      'r10' not in body1 and
-                      'LDR r6, [r1, #4]' not in b0)
+                ok = ('MOV r8, r0' in b0 and
+                      'MOV r6, r0' in b1 and
+                      'LDR r10, [r8, #4]' in b0 and
+                      'LDR r10, [r6, #4]' in b1 and
+                      'r8' not in body1 and
+                      'LDR r10, [r6, #4]' not in b0)
                 check(ok, 'the R4 positive fixture renames the high '
                       'register to an unused low one',
-                      'r10 -> r6 throughout the body; code %d -> %d bytes' %
+                      'r8 -> r6 throughout the body; code %d -> %d bytes' %
                       (len(got['off']['code']), len(got['on']['code'])))
                 p0 = 'PUSH {r5, r6, r7, r8, r9, r10, r11, lr}' in b0
                 p1 = ('PUSH {r5, r6, r7, r8, r9, r10, r11, lr}' in b1 and
@@ -1095,9 +1098,9 @@ def main():
             else:
                 b0 = function_block(got['off']['text'], 't3')
                 b1 = function_block(got['on']['text'], 't3')
-                ok = ('PUSH {r4, r5, r6, r7, r8, r9, lr}' in b0 and
-                      'PUSH {r2, r3, r4, r5, r6, r7, lr}' in b1 and
-                      'POP {r2, r3, r4, r5, r6, r7, pc}' in b1 and
+                ok = ('PUSH {r4, r5, r6, r7, r8, lr}' in b0 and
+                      'PUSH {r2, r4, r5, r6, r7, lr}' in b1 and
+                      'POP {r2, r4, r5, r6, r7, pc}' in b1 and
                       'r8' not in b1 and 'r9' not in b1)
                 check(ok, 'the R5 positive fixture replaces unused high '
                       'registers with low placeholders',

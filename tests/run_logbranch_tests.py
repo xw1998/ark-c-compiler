@@ -105,9 +105,9 @@ ONARM = OFFARM + [FLAG]
 # S140: -fopt-strength (in BASE) now emits LSL for `x * 2^k`, so both arms
 # lose four instructions/bytes in stm32f4xx_hal_exti.c; the 184 saving stands.
 WANT_OFF_INSNS = 7467
-WANT_OFF_BYTES = 293634
+WANT_OFF_BYTES = 284824
 WANT_ON_INSNS = 7283
-WANT_ON_BYTES = 288699
+WANT_ON_BYTES = 279889
 WANT_SAVED = 184
 WANT_ITE_OFF = 40
 WANT_ITE_ON = 10

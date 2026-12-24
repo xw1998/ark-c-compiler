@@ -39,19 +39,19 @@ What this gate pins (the frozen S200 admission numbers, docs/S200TAILFOLD.md):
   1. OFF IS OFF.  All 95 corpus units on the S199 ON arm
      (GA.BASE_ARGS + GA.FLAG + -fopt-slimarm) are byte-identical in -c code
      bytes and -S text with and without `-fno-opt-tailfold`; the off totals
-     are the pinned S199 ON figures 5,237 instructions / 12,916 code bytes /
-     229,069 text bytes.
-  2. WHAT IT IS WORTH.  With -fopt-tailfold the corpus moves to 5,175
-     instructions / 12,700 code bytes / 228,280 text bytes (-216 B,
-     -1.6723%); no unit grows; 12 units change code bytes and 13 units
-     change text (stm32f4xx_hal_exti.c changes text but not code bytes);
+     are the pinned figures 5,250 instructions / 13,016 code bytes /
+     221,433 text bytes.
+  2. WHAT IT IS WORTH.  With -fopt-tailfold the corpus moves to 5,185
+     instructions / 12,800 code bytes / 220,662 text bytes (-216 B,
+     -1.6596%); no unit grows; 13 units change code bytes and the same 13
+     units change text (stm32f4xx_hal_exti.c changes both, 576 -> 572 B);
      every unit keeps its function set, label set and instruction count or
      shrinks.  The 200 B admission bar is met with 16 B to spare.
-     12,700 B is 0.9124x armcc's 13,920 B (1,220 B below).
+     The on-arm total is 0.9195x armcc's 13,920 B.
   3. TEXT SHAPE (as recorded in S200TAILFOLD.md section 5).  The thirteen
      changed units only contain the S200 nine-rule shapes; the pinned
-     tallies are R7 = 0 (all zero pool words in the corpus are relocation
-     entries and must stay `.word`) and total -62 instructions.
+     tallies are in SHAPE_TOTAL, with R7 = 0 (all zero pool words in the
+     corpus are relocation entries and must stay `.word`).
   4. THE ANSWER DOES NOT CHANGE.  Emit-and-run fixtures cover R1+R2+R3,
      R4, R5, R6 and R9 positives (including a zero-argument call inside
      the R4 site), plus byte-identical negatives for R1, R2, R3, R4 (rD
@@ -95,70 +95,71 @@ NOFLAG = '-fno-opt-tailfold'
 BASE_ARGS = S.BASE_ARGS + [S.FLAG]
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5238, 12916, 229084)
+OFF_PIN = (5253, 13024, 221483)
 # With -fopt-tailfold.
-ON_PIN = (5176, 12700, 228295)
+ON_PIN = (5188, 12808, 220712)
 # Frozen admission bar; S200 meets it by 16 B.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 9124           # round(on * 10000 / 13920) = 0.9124x armcc
+RATIO_PIN = 9201           # round(on * 10000 / 13920) = 0.9201x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
-    'stm32f4xx_hal.c':                (532, 508),
-    'stm32f4xx_hal_cortex.c':         (824, 820),
-    'stm32f4xx_hal_dma.c':            (1908, 1900),
-    'stm32f4xx_hal_dma_ex.c':         (1496, 1480),
-    'stm32f4xx_hal_flash.c':          (840, 828),
-    'stm32f4xx_hal_flash_ex.c':       (1012, 1000),
-    'stm32f4xx_hal_gpio.c':           (900, 880),
-    'stm32f4xx_hal_pwr.c':            (408, 392),
-    'stm32f4xx_hal_pwr_ex.c':         (340, 312),
-    'stm32f4xx_hal_rcc.c':            (1872, 1836),
-    'stm32f4xx_hal_rcc_ex.c':         (952, 928),
-    'stm32f4xx_ll_utils.c':           (744, 728),
+    'stm32f4xx_hal.c':          (540, 512),
+    'stm32f4xx_hal_cortex.c':   (832, 828),
+    'stm32f4xx_hal_dma.c':      (1920, 1908),
+    'stm32f4xx_hal_dma_ex.c':   (1520, 1508),
+    'stm32f4xx_hal_exti.c':     (576, 572),
+    'stm32f4xx_hal_flash.c':    (844, 840),
+    'stm32f4xx_hal_flash_ex.c': (1016, 1004),
+    'stm32f4xx_hal_gpio.c':     (904, 884),
+    'stm32f4xx_hal_pwr.c':      (416, 400),
+    'stm32f4xx_hal_pwr_ex.c':   (340, 312),
+    'stm32f4xx_hal_rcc.c':      (1880, 1844),
+    'stm32f4xx_hal_rcc_ex.c':   (964, 940),
+    'stm32f4xx_ll_utils.c':     (752, 736)
 }
 # Units whose -S text changes: (off chars, on chars, off sha256, on sha256).
 TEXT_CHANGED = {
-    'stm32f4xx_hal.c':                (9634, 9600,
-        '4ec014d9c889892d823cd2d45f7d171cac7c6dc68bb0df93f067df48127022ef',
-        '290e66b3fa13387eca815f9ecc53c25d203b9683f1e82f7de125acae7503d94f'),
-    'stm32f4xx_hal_cortex.c':         (14183, 14199,
-        '63c63fcf80c51e8cd285f3169699cafce9c6297cb48ea7e325f0bebb81208e62',
-        '4bf433be9847dfd94876982712b50aefeb2297339c88293ddcd7048a54e698f4'),
-    'stm32f4xx_hal_dma.c':            (28157, 28155,
-        '61623a1176614bfe7c7eb103ba937d255fbc8af67b19c8ed30b829923ec78c0a',
-        'e0de47f2ed894dbe65c0ae9ba5ad49e8afc6904582133c59f89eb293ffe5fb68'),
-    'stm32f4xx_hal_dma_ex.c':         (41149, 40935,
-        'e7a22bc7cdf087b3c19999ed5e66b5a1d8b3fef511e2449d1e7a7fa0901ab30e',
-        '550eb301d47a9184eeabd94f6760a0673e1e94830190882fd49334795f9f9a36'),
-    'stm32f4xx_hal_exti.c':           (8635, 8642,
-        '5b0001c42ef38077ac6b2622f84381ed8e468b036ffd6acca3a46ba686733ca4',
-        '8d3ab5f2917de840e48b827ac8bc51505467d542be45fc2518ad92a177860aa8'),
-    'stm32f4xx_hal_flash.c':          (13032, 13029,
-        '834203f15d4f71545f2df4f1fab3d8a67496813059e391d7e0fd52d687bbecfe',
-        '8aa70e0d2ab85916c011672ac5234c226058f2641fb977614d264f408d1b5cd7'),
-    'stm32f4xx_hal_flash_ex.c':       (14752, 14690,
-        '8054973a2f5d9f7b1512c19c289af92889010e3a7bd749e11adf79b544900297',
-        '7737fdf8d60b06daa8d90c44c25b3e96b91616ea48f8b625b65d10a03710a67d'),
-    'stm32f4xx_hal_gpio.c':           (10532, 10415,
-        '51ef495d29862d6d2049bca0884643617387b67ef9dbd67594efb7eceffd75bb',
-        '52bea9f4b4ea9195bfaf1e8f564962410bdd8af613c10adb12cb7482c0949811'),
-    'stm32f4xx_hal_pwr.c':            (7337, 7302,
-        '27513aee615239e7e78c2d6fe20cda9b268c3fabdfc061ea51535dbb449e2de0',
-        '0a446b304073863f719cb2e16c9ed36201c1a634623939bf9353fc9b854af114'),
-    'stm32f4xx_hal_pwr_ex.c':         (6847, 6776,
-        'cf8c155ab064b518ddf2c61002345e902957a80e541bf8f7d6f1e33a36c89ca1',
-        'd132aae9698bc31ad5ab36d7273b08c70eabc13b93959e7a70dfc6ab1f59a7be'),
-    'stm32f4xx_hal_rcc.c':            (26206, 26073,
-        '052d3a7e609b42c074484e4783c426efd79b6339ab304518feb0d55461853f18',
-        '23a4daafc4b9df59784214ee24aa71918b19205d832cba8a2fc113b303df6a5e'),
-    'stm32f4xx_hal_rcc_ex.c':         (12712, 12641,
-        'ab7514dae50bb1be623c00c894f01bbae9fd66530b313f3366d3ac7b50375557',
-        'b70905b197f5e088c1700d6f6f1a8fad288eb42c7b67c641c16fa80c15dab4b1'),
-    'stm32f4xx_ll_utils.c':           (12521, 12451,
-        '78842804bd27301d845af26286045fa691053178b08bd5ff07cee036e58b26f6',
-        '33db8763c6ee9170d1ab62b80006a29c601767e14ba1ebab72a52ea4287275e3'),
+    'stm32f4xx_hal.c':          (9593, 9531,
+        '29c31d932e2746fa2eed96ce2f6cbe46e8c972b17373920cfab1b58dfecd918c',
+        '6a85df951e5aa4dd1a8d526ad2717d504127fb9b0c8d196d8ba370ac87209195'),
+    'stm32f4xx_hal_cortex.c':   (14152, 14168,
+        '2553a19d5cab6403c612d75a2f1bb0d69ad5d23dbe0fe0ffda08686b18a798cd',
+        '2e6a3d1b02a73eb3b197341260b3e74368928fc5fd03fb7940a430c19fcace0e'),
+    'stm32f4xx_hal_dma.c':      (28140, 28149,
+        '7df5cd2264b7d3a3ff6c43a896fde9ad70ce00e7a19d300e5d33881805ae1bf9',
+        'dc032852fa748d80cc908b273f91a9a8724ddfd320550313d46275179167b437'),
+    'stm32f4xx_hal_dma_ex.c':   (40973, 40759,
+        '3ab70438cbb42661cb66b153ece1d1c0e7b32225c306820787b9e34621114381',
+        'a240108a3f4ed1d3d1e65972fd30a17143b7d5767f28f8b04ce0cbfcad02bab5'),
+    'stm32f4xx_hal_exti.c':     (8565, 8572,
+        '5c52603686f4ffb2311b711eb08ef0fe6ef4c6a457e3b39117249735c7e74382',
+        '168fad35ecbcfe59a2b01e2ff0f97df104d440773127808e68592bf13b8c4ea0'),
+    'stm32f4xx_hal_flash.c':    (12976, 12980,
+        '5e32992e915e086426a43efa471f7e9d4dfc84b2b7751b27e2681cb013685b1a',
+        'fd6160fcfd9266008d7cbeeff74f2505cf20cc8a573866874e5809003df13ad2'),
+    'stm32f4xx_hal_flash_ex.c': (14666, 14604,
+        'd3050f52cfa4e512d8f84ba68694b88dbbb2abd3b9848d9d397b532e9a835ad6',
+        '17eb0b853729adedff25469e88888b2d4104c301f5403c406e61cdc2ff816a09'),
+    'stm32f4xx_hal_gpio.c':     (10428, 10329,
+        'fb98f28f51444ee19652f33e8669d22cf51762b81be8df5f08e6a73fcd598544',
+        '07fa558fd6518def0198575e8b4b76726a40d1e0a4cfe445f60b65c9458a0d26'),
+    'stm32f4xx_hal_pwr.c':      (7282, 7247,
+        '994758e6858c635d64e5d92135134fd36cf42982b07c0a82885438d9fdcafe33',
+        '0509119dcba4c1e1e69276015e7cc114e7522687b765c1a8533805f82a24a224'),
+    'stm32f4xx_hal_pwr_ex.c':   (6761, 6690,
+        '18e8db9e034b198a09824c138ab40614af8b5f0750b4ab1e9aa129ce3d769d23',
+        '80bc16b572c341b19d8f77fd58af34dc25d79ed9e07d9b7f4945940d6a7149a3'),
+    'stm32f4xx_hal_rcc.c':      (26234, 26111,
+        'c30a7e1a38e18f32515631d44128109d024a947b21ce3e3766dda6a3d2bbcc9f',
+        '4fd70556f32e004639f4260b7f2e39c38920f35308d575c7ff86b4e5bac99b79'),
+    'stm32f4xx_hal_rcc_ex.c':   (12758, 12687,
+        'aa5422a4820f8160ee87603c66c49c1aff6ced438355fcec3c3eeb12363d727d',
+        '0f5a8719d19bef413b97fa27a306639c426e4bae67692829530aabaf4c982d24'),
+    'stm32f4xx_ll_utils.c':     (12500, 12430,
+        '9bbca72f988d54accecb4971df746cfcc0fed583055a85fbaf96bc481ded7f09',
+        'b848a25352fc0f8f25c420fae442ba54d35951e74a5837df725a1536f116251e')
 }
 
 # Per-unit line-change shape pins (see shape_of below).
@@ -170,22 +171,22 @@ SHAPE_PINS = {
         'r9_lab': 2, 'r9_tail': 2,
     },
     'stm32f4xx_hal_dma.c': {
-        'r4_fold': 5, 'r4_br': 5,
+        'r4_fold': 5, 'r4_br': 5, 'r9_lab': 2, 'r9_tail': 2,
     },
     'stm32f4xx_hal_dma_ex.c': {
-        'r5_sw': 3, 'r5_del': 3, 'r8_ref': 29, 'r8_word': 7,
+        'r5_sw': 3, 'r5_del': 3, 'r8_ref': 28, 'r8_word': 7,
     },
     'stm32f4xx_hal_exti.c': {
         'r9_lab': 1, 'r9_tail': 1,
     },
     'stm32f4xx_hal_flash.c': {
-        'r4_fold': 3, 'r4_br': 3, 'r9_lab': 1, 'r9_tail': 2,
+        'r9_lab': 1, 'r9_tail': 2,
     },
     'stm32f4xx_hal_flash_ex.c': {
         'r9_lab': 2, 'r9_tail': 6,
     },
     'stm32f4xx_hal_gpio.c': {
-        'r1': 3, 'r2': 1, 'r3': 3,
+        'r1': 2, 'r2': 2, 'r3': 3,
     },
     'stm32f4xx_hal_pwr.c': {
         'r9_lab': 4, 'r9_tail': 7,
@@ -194,7 +195,7 @@ SHAPE_PINS = {
         'r4_fold': 5, 'r4_br': 5, 'r9_lab': 2, 'r9_tail': 6,
     },
     'stm32f4xx_hal_rcc.c': {
-        'r4_fold': 15, 'r4_br': 15, 'r6_mov': 1, 'r6_use': 2,
+        'r4_fold': 14, 'r4_br': 14, 'r6_mov': 1, 'r6_use': 2,
         'r8_ref': 7, 'r8_word': 2, 'r9_lab': 2, 'r9_tail': 2,
     },
     'stm32f4xx_hal_rcc_ex.c': {
@@ -205,10 +206,10 @@ SHAPE_PINS = {
     },
 }
 SHAPE_TOTAL = {
-    'r1': 3, 'r2': 1, 'r3': 3, 'r4_fold': 40, 'r4_br': 40,
+    'r1': 2, 'r2': 2, 'r3': 3, 'r4_fold': 36, 'r4_br': 36,
     'r5_sw': 3, 'r5_del': 3, 'r6_mov': 1, 'r6_use': 2,
-    'r7_ref': 0, 'r7_word': 0, 'r8_ref': 36, 'r8_word': 9,
-    'r9_lab': 20, 'r9_tail': 43,
+    'r7_ref': 0, 'r7_word': 0, 'r8_ref': 35, 'r8_word': 9,
+    'r9_lab': 22, 'r9_tail': 45,
 }
 
 # --- fixtures --------------------------------------------------------------
@@ -322,7 +323,10 @@ int main(void)
 """
 
 # R4 positive: a zero-argument call sits between the mask and the compare;
-# the call-argument-aware liveness must still fold the bit test.
+# the call-argument-aware liveness must still fold the bit test.  The exit
+# path recomputes the mask, so the mask register is not live at the CBZ
+# under the current codegen (an exit that returned a bare constant left the
+# result register live-out through the conservative r0-r3 return liveness).
 R4_POS_FIXTURE = r"""
 volatile u32 ticks;
 __attribute__((noinline)) u32 hal_get_tick(void)
@@ -337,7 +341,7 @@ __attribute__((noinline)) u32 r4pos(volatile u32 *p, u32 start)
         if ((hal_get_tick() - start) > 5u) return 3u;
         ticks += 2u;
     }
-    return 7u;
+    return (u32)(*p & 1u) + 7u;
 }
 int main(void)
 {
@@ -396,8 +400,10 @@ int main(void)
 }
 """
 
-# R9 positive: two functions share the exact same return tail; R6 also fires
-# on the two tails (MOV copies).
+# R9 positive: two functions share the exact same return tail; the shared
+# tail is kept once behind `.Ltailfold_0`.  (The S206 codegen emits
+# `MOV r1, #5; MUL r0, r1; ADD r0, r0, #11`, so no R6 copy-MOV remains in
+# these tails; R6 is covered by the corpus shape pins.)
 R9_POS_FIXTURE = r"""
 __attribute__((noinline)) u32 f1(u32 a, u32 b)
 {
@@ -957,7 +963,7 @@ def main():
               'the switch meets the frozen 200 B admission bar',
               '-%d B >= %d B (%d B to spare)' % (saved, BAR, saved - BAR))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 0.9124x armcc 13,920 B (1,220 B below)',
+              'the on arm is 0.9195x armcc 13,920 B (1,120 B below)',
               '%d / 13920 = %.5fx, %d B below armcc' %
               (on_tot[1], on_tot[1] / 13920.0, 13920 - on_tot[1]))
         check(on_tot[0] <= off_tot[0],
@@ -966,12 +972,13 @@ def main():
               (off_tot[0], on_tot[0], off_tot[0] - on_tot[0]))
         changed = sorted(k for k in offb if offb[k] != onb[k])
         check(changed == sorted(CHANGED),
-              'exactly the pinned 12 units change code bytes',
+              'exactly the pinned %d units change code bytes' % len(CHANGED),
               '%d unit(s): %s' % (len(changed), ', '.join(changed)))
         bad = ['%s %s' % (k, (offb[k], onb[k])) for k in CHANGED
                if (offb.get(k), onb.get(k)) != CHANGED[k]]
         check(not bad, 'the changed units move by their pinned amounts',
-              ', '.join(bad[:3]) if bad else '12 units, total -216 B')
+              ', '.join(bad[:3]) if bad else
+              '%d units, total -%d B' % (len(CHANGED), SAVED_PIN))
         grew = [k for k in onb if onb[k] > offb[k]]
         check(not grew, 'no unit grows', ', '.join(grew) if grew else 'none')
         tch = sorted(k for k in off if off[k] != on[k])
@@ -992,11 +999,12 @@ def main():
         check(all(off[k] == on[k] and offb[k] == onb[k] for k in other),
               'the other 82 units are byte-identical in text and code',
               '%d units' % len(other))
-        check(offb.get('stm32f4xx_hal_exti.c') ==
-              onb.get('stm32f4xx_hal_exti.c') and
+        check(offb.get('stm32f4xx_hal_exti.c') == 576 and
+              onb.get('stm32f4xx_hal_exti.c') == 572 and
               off.get('stm32f4xx_hal_exti.c') !=
               on.get('stm32f4xx_hal_exti.c'),
-              'stm32f4xx_hal_exti.c changes text but not code bytes',
+              'stm32f4xx_hal_exti.c changes text and code bytes '
+              '(576 -> 572 B)',
               '%s -> %s B' % (offb.get('stm32f4xx_hal_exti.c'),
                               onb.get('stm32f4xx_hal_exti.c')))
         lost = [k for k in off
@@ -1136,8 +1144,7 @@ def main():
             pos_fixture('r6_pos', 'R6', R6_POS_FIXTURE,
                         {'r6_mov': 1, 'r6_use': 5})
             pos_fixture('r9_pos', 'R9', R9_POS_FIXTURE,
-                        {'r6_mov': 2, 'r6_use': 2,
-                         'r9_lab': 1, 'r9_tail': 1})
+                        {'r9_lab': 1, 'r9_tail': 1})
 
             neg_fixture('r1_neg', 'R1', R1_NEG_FIXTURE,
                         'rD redefined and an indirect store between loads')

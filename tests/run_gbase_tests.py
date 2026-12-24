@@ -67,8 +67,8 @@ PIPELINE = ['-fopt-bot2', '-fopt-chainfold', '-fopt-pushpop', '-fopt-addrfold',
             '-fopt-spill', '-fopt-logbranch', '-fopt-isel2', '-fopt-boolfold']
 BOTH = PIPELINE + [FLAG]
 
-PIN_OFF = (7171, 285365)     # PIPELINE (S140 total; `len`, not UTF-8 bytes)
-PIN_ON = (7160, 285050)      # PIPELINE + FLAG: -11 instructions / -315 bytes
+PIN_OFF = (7171, 277315)     # PIPELINE (S140 total; `len`, not UTF-8 bytes)
+PIN_ON = (7160, 277000)      # PIPELINE + FLAG: -11 instructions / -315 bytes
 CHANGED = {
     'stm32f4xx_hal.c':         (223, 217),
     'system_stm32f4xx.c':      (112, 107),

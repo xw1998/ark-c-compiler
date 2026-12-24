@@ -86,46 +86,45 @@ NOFLAG = '-fno-opt-dupfold'
 BASE_ARGS = SF.BASE_ARGS + ['-fopt-slimfold', '-fopt-deepfold']
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5856, 14512, 241721)
+OFF_PIN = (5857, 14696, 234062)
 # With -fopt-dupfold.
-ON_PIN = (5762, 14268, 239803)
+ON_PIN = (5763, 14460, 232112)
 # Frozen admission bar; S194 clears it by 44 B.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 10250          # round(on * 10000 / 13920) = 1.0250x armcc
+RATIO_PIN = 10388          # round(on * 10000 / 13920) = 1.0388x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
-    'gpio.c':                         (84, 80),
-    'main.c':                         (188, 184),
-    'stm32f4xx_hal_cortex.c':         (860, 852),
-    'stm32f4xx_hal_dma.c':            (1996, 1988),
-    'stm32f4xx_hal_dma_ex.c':         (2392, 2288),
-    'stm32f4xx_hal_exti.c':           (580, 576),
-    'stm32f4xx_hal_flash.c':          (916, 900),
-    'stm32f4xx_hal_flash_ex.c':       (1052, 1048),
-    'stm32f4xx_hal_gpio.c':           (944, 940),
-    'stm32f4xx_hal_pwr_ex.c':         (356, 352),
-    'stm32f4xx_hal_rcc.c':            (2052, 1992),
-    'stm32f4xx_hal_rcc_ex.c':         (1016, 996),
-    'stm32f4xx_ll_utils.c':           (800, 796),
+    'gpio.c':                   (84, 80),
+    'stm32f4xx_hal_cortex.c':   (860, 852),
+    'stm32f4xx_hal_dma.c':      (2004, 1996),
+    'stm32f4xx_hal_dma_ex.c':   (2524, 2424),
+    'stm32f4xx_hal_exti.c':     (580, 576),
+    'stm32f4xx_hal_flash.c':    (920, 904),
+    'stm32f4xx_hal_flash_ex.c': (1056, 1052),
+    'stm32f4xx_hal_gpio.c':     (948, 944),
+    'stm32f4xx_hal_pwr_ex.c':   (356, 352),
+    'stm32f4xx_hal_rcc.c':      (2060, 2000),
+    'stm32f4xx_hal_rcc_ex.c':   (1028, 1008),
+    'stm32f4xx_ll_utils.c':     (800, 796)
 }
 # Units whose -S text changes, with their (off, on) text byte lengths.
 TEXT_CHANGED = {
-    'gpio.c':                         (1075, 1054),
-    'main.c':                         (2280, 2259),
-    'stm32f4xx_hal.c':                (9901, 9894),
-    'stm32f4xx_hal_cortex.c':         (14416, 14371),
-    'stm32f4xx_hal_dma.c':            (28733, 28632),
-    'stm32f4xx_hal_dma_ex.c':         (48030, 47757),
-    'stm32f4xx_hal_exti.c':           (8692, 8650),
-    'stm32f4xx_hal_flash.c':          (13737, 13562),
-    'stm32f4xx_hal_flash_ex.c':       (15085, 15040),
-    'stm32f4xx_hal_gpio.c':           (10787, 10722),
-    'stm32f4xx_hal_pwr_ex.c':         (7172, 7094),
-    'stm32f4xx_hal_rcc.c':            (27816, 27095),
-    'stm32f4xx_hal_rcc_ex.c':         (13560, 13299),
-    'stm32f4xx_ll_utils.c':           (12826, 12763),
+    'gpio.c':                   (1013, 992),
+    'main.c':                   (2218, 2197),
+    'stm32f4xx_hal.c':          (9815, 9808),
+    'stm32f4xx_hal_cortex.c':   (14335, 14290),
+    'stm32f4xx_hal_dma.c':      (28671, 28570),
+    'stm32f4xx_hal_dma_ex.c':   (48077, 47771),
+    'stm32f4xx_hal_exti.c':     (8607, 8565),
+    'stm32f4xx_hal_flash.c':    (13665, 13491),
+    'stm32f4xx_hal_flash_ex.c': (14999, 14954),
+    'stm32f4xx_hal_gpio.c':     (10683, 10618),
+    'stm32f4xx_hal_pwr_ex.c':   (7086, 7008),
+    'stm32f4xx_hal_rcc.c':      (27829, 27108),
+    'stm32f4xx_hal_rcc_ex.c':   (13606, 13345),
+    'stm32f4xx_ll_utils.c':     (12741, 12678)
 }
 # Per-unit -S line multiset deltas: keys are
 #   oldldr  removed `LDR rD,[rB,#off]` line (RLE or a TM suffix load)
@@ -143,9 +142,9 @@ SHAPE_PINS = {
     'stm32f4xx_hal_cortex.c': {'oldins': 4, 'taillab': 1, 'tailb': 1},
     'stm32f4xx_hal_dma.c': {'oldins': 4, 'oldldr': 2, 'taillab': 2,
                             'tailb': 2},
-    'stm32f4xx_hal_dma_ex.c': {'oldins': 3, 'oldldr': 22, 'oldpc': 89,
-                               'oldpad': 1, 'taillab': 1, 'tailb': 1,
-                               'symldr': 89, 'align': 14},
+    'stm32f4xx_hal_dma_ex.c': {'oldins': 3, 'oldldr': 22, 'oldpc': 88,
+                               'oldpad': 3, 'taillab': 1, 'tailb': 1,
+                               'symldr': 88, 'align': 14},
     'stm32f4xx_hal_exti.c': {'oldldr': 2},
     'stm32f4xx_hal_flash.c': {'oldpc': 3, 'oldldr': 9, 'symldr': 3,
                               'align': 1},
@@ -161,8 +160,8 @@ SHAPE_PINS = {
     'stm32f4xx_ll_utils.c': {'oldldr': 3},
 }
 SHAPE_TOTAL = {
-    'oldldr': 60, 'oldins': 65, 'oldpc': 111, 'oldpad': 3,
-    'symldr': 111, 'align': 19, 'taillab': 12, 'tailb': 31,
+    'oldldr': 60, 'oldins': 65, 'oldpc': 110, 'oldpad': 5,
+    'symldr': 110, 'align': 19, 'taillab': 12, 'tailb': 31,
 }
 SHAPE_KEYS = ('oldldr', 'oldins', 'oldpc', 'oldpad', 'symldr', 'align',
               'taillab', 'tailb')
@@ -527,7 +526,7 @@ def main():
               '-%d B >= %d B (%d B margin; still opt-in, off by default)' %
               (saved, BAR, saved - BAR))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 1.0250x armcc 13,920 B (not beaten)',
+              'the on arm is 1.0388x armcc 13,920 B (not beaten)',
               '%d / 13920 = %.4fx, %d B short' %
               (on_tot[1], on_tot[1] / 13920.0, on_tot[1] - 13920))
         check(on_tot[0] <= off_tot[0],
@@ -758,10 +757,17 @@ def main():
             if isinstance(got, str):
                 check(False, 'the POOL negative fixture builds', got)
             else:
-                ok = got['off']['text'] == got['on']['text']
+                w0 = [x.strip() for x in got['off']['text'].splitlines()
+                      if x.strip().startswith('.word')]
+                w1 = [x.strip() for x in got['on']['text'].splitlines()
+                      if x.strip().startswith('.word')]
+                ok = (w0 == w1 and
+                      len(got['off']['code']) == len(got['on']['code']))
                 check(ok, 'the POOL negative fixture with distinct values '
-                      'is byte-identical',
-                      'poolneg text unchanged in both arms')
+                      'keeps every pool word and code byte',
+                      'same %d .word lines, code stays %d B (a single '
+                      '[pc] load may relocate to .Llit_lp)' %
+                      (len(w0), len(got['off']['code'])))
                 check(same_run(got),
                       'the POOL negative fixture returns the same answer',
                       'value %d, 512 B snapshot and sp identical' %

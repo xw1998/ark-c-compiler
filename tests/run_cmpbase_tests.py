@@ -24,13 +24,13 @@ What this gate pins:
   1. OFF IS OFF.  All 95 corpus units on the Best 15, Best 15 + fullir +
      mem2reg, recommended-12 and best-stack arms are byte-identical with
      and without `-fno-opt-cmpbase`; the off totals are the pinned
-     6,937 / 276,870, 6,603 / 266,933, 7,172 / 285,395 and 6,340 / 261,705.
+     6,939 / 268,964, 6,605 / 259,027, 7,171 / 277,315 and 6,343 / 253,814.
   2. WHAT IT IS WORTH.  On every arm the switch drops the corpus by 173
-     instructions: Best 15 6,937 -> 6,764 / 272,801; Best 15 + fullir +
-     mem2reg 6,603 -> 6,430 / 262,864; recommended-12 7,172 -> 6,999 /
-     281,326; best-stack 6,340 -> 6,167 / 257,636.  Every arm stays below
+     instructions: Best 15 6,939 -> 6,766 / 264,895; Best 15 + fullir +
+     mem2reg 6,605 -> 6,432 / 254,958; recommended-12 7,171 -> 6,998 /
+     273,246; best-stack 6,343 -> 6,170 / 249,745.  Every arm stays below
      the 200 bar, so the switch is opt-in.  Even the best stack is
-     6,167 = 1.096x armcc's 5,625 (542 instructions over).
+     6,170 = 1.097x armcc's 5,625 (545 instructions over).
   3. PER-UNIT PINS, NO UNIT GROWS.  On each arm exactly
      stm32f4xx_hal_dma_ex.c changes and no unit's instruction count grows;
      every other unit is byte-identical.  The function set of the changed
@@ -87,10 +87,10 @@ STACK = BEST + ['-fopt-vregir', '-fopt-3addr', '-fopt-keep', '-fopt-coal2',
 
 # (off instructions, off bytes), (on instructions, on bytes)
 ARMS = {
-    'best':     (BEST,     (6936, 276840), (6763, 272771)),
-    'rec12':    (REC12,    (7171, 285365), (6998, 281296)),
-    'fullmem':  (FULLMEM,  (6602, 266903), (6429, 262834)),
-    'stack':    (STACK,    (6339, 261675), (6166, 257606)),
+    'best':     (BEST,     (6939, 268964), (6766, 264895)),
+    'rec12':    (REC12,    (7171, 277315), (6998, 273246)),
+    'fullmem':  (FULLMEM,  (6605, 259027), (6432, 254958)),
+    'stack':    (STACK,    (6343, 253814), (6170, 249745)),
 }
 
 # unit: (off, on) instruction counts.  No unit grows.
@@ -334,16 +334,16 @@ def main():
             check(all(base[k] == onf[k] for k in other),
                   'the other %s units are byte-identical' % name,
                   '%d units' % len(other))
-        check(ARMS['best'][2][0] == 6763 and
+        check(ARMS['best'][2][0] == 6766 and
               ARMS['best'][1][0] - ARMS['best'][2][0] == 173 and
               ARMS['fullmem'][1][0] - ARMS['fullmem'][2][0] == 173 and
               ARMS['rec12'][1][0] - ARMS['rec12'][2][0] == 173 and
               ARMS['stack'][1][0] - ARMS['stack'][2][0] == 173,
               'every drop is below the 200 bar (opt-in)',
               'best/fullmem/rec12/stack all -173')
-        check(ARMS['stack'][2][0] - 5625 == 541,
-              'best stack stays 541 instructions over armcc (1.096x)',
-              '6,166 vs 5,625')
+        check(ARMS['stack'][2][0] - 5625 == 545,
+              'best stack stays 545 instructions over armcc (1.097x)',
+              '6,170 vs 5,625')
 
         # --- 3. the function set is unchanged ------------------------------
         lost = []

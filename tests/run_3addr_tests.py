@@ -69,8 +69,8 @@ BEST = ['-fopt-bot2', '-fopt-chainfold', '-fopt-pushpop', '-fopt-addrfold',
         '-fopt-spill', '-fopt-logbranch', '-fopt-isel2', '-fopt-boolfold',
         '-fopt-split', '-fopt-arghint', '-fopt-widepool']
 
-PIN_OFF = (6936, 276840)
-PIN_ON = (6732, 272774)
+PIN_OFF = (6939, 268964)
+PIN_ON = (6736, 264913)
 
 # unit: (off, on) instruction counts.  Every one of them falls.
 CHANGED = {
@@ -79,13 +79,13 @@ CHANGED = {
     'stm32f4xx_hal_cortex.c':        (390, 387),
     'stm32f4xx_hal_dma.c':           (1014, 1014),
     'stm32f4xx_hal_exti.c':          (270, 257),
-    'stm32f4xx_hal_flash.c':         (518, 502),
+    'stm32f4xx_hal_flash.c':         (518, 503),
     'stm32f4xx_hal_flash_ex.c':      (470, 456),
     'stm32f4xx_hal_gpio.c':          (457, 446),
     'stm32f4xx_hal_pwr.c':           (185, 178),
     'stm32f4xx_hal_pwr_ex.c':        (161, 158),
     'stm32f4xx_hal_rcc.c':           (943, 871),
-    'stm32f4xx_hal_rcc_ex.c':        (423, 398),
+    'stm32f4xx_hal_rcc_ex.c':        (426, 401),
     'stm32f4xx_ll_utils.c':          (363, 346),
     'system_stm32f4xx.c':            (111, 101),
 }

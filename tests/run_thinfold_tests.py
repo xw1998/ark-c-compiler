@@ -68,115 +68,109 @@ BASE_ARGS = SF.BASE_ARGS + ['-fopt-slimfold', '-fopt-deepfold',
                             '-fopt-dupfold']
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5762, 14268, 239803)
+OFF_PIN = (5763, 14460, 232112)
 # With -fopt-thinfold.
-ON_PIN = (5614, 13912, 236727)
+ON_PIN = (5632, 14140, 229304)
 # Frozen admission bar; S195 clears it by 156 B.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 9994           # round(on * 10000 / 13920) = 0.9994x armcc
+RATIO_PIN = 10158           # round(on * 10000 / 13920) = 1.0158x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
-    'stm32f4xx_hal.c':                (568, 556),
-    'stm32f4xx_hal_cortex.c':         (852, 840),
-    'stm32f4xx_hal_dma.c':            (1988, 1924),
-    'stm32f4xx_hal_dma_ex.c':         (2288, 2200),
-    'stm32f4xx_hal_exti.c':           (576, 572),
-    'stm32f4xx_hal_flash.c':          (900, 888),
-    'stm32f4xx_hal_flash_ex.c':       (1048, 1040),
-    'stm32f4xx_hal_gpio.c':           (940, 900),
-    'stm32f4xx_hal_pwr_ex.c':         (352, 340),
-    'stm32f4xx_hal_rcc.c':            (1992, 1940),
-    'stm32f4xx_hal_rcc_ex.c':         (996, 968),
-    'stm32f4xx_ll_utils.c':           (796, 780),
-    'system_stm32f4xx.c':             (236, 228),
+    'stm32f4xx_hal.c':          (576, 572),
+    'stm32f4xx_hal_cortex.c':   (852, 848),
+    'stm32f4xx_hal_dma.c':      (1996, 1940),
+    'stm32f4xx_hal_dma_ex.c':   (2424, 2332),
+    'stm32f4xx_hal_flash.c':    (904, 892),
+    'stm32f4xx_hal_flash_ex.c': (1052, 1044),
+    'stm32f4xx_hal_gpio.c':     (944, 904),
+    'stm32f4xx_hal_pwr_ex.c':   (352, 340),
+    'stm32f4xx_hal_rcc.c':      (2000, 1948),
+    'stm32f4xx_hal_rcc_ex.c':   (1008, 980),
+    'stm32f4xx_ll_utils.c':     (796, 788),
+    'system_stm32f4xx.c':       (240, 236)
 }
 # Units whose -S text changes: (off chars, on chars, off sha256, on sha256).
 TEXT_CHANGED = {
-    'stm32f4xx_hal.c':                (9894, 9810,
-        'cb58b16d90c72ac590b88fea561c4dbd39d465e9a4f4e1615d4af381a64cd812',
-        '96b24035f55df29eedee159e64e77c98704c018d464dfba1e9d26bcdb87557c8'),
-    'stm32f4xx_hal_cortex.c':         (14371, 14291,
-        'f01b8108d9400bcbcd46d13107b310fa9983a0d1f73b92afbb2b23a7a616aab4',
-        '44bfac5bb1a87233bda02c47600c683d2ce407117aa3b69cf76a3fe7ad757fd6'),
-    'stm32f4xx_hal_dma.c':            (28632, 28189,
-        '81b0bb09d517c6feb2b26fe47988a39b99043ef640400a37b8c4e8f70c4b3b5c',
-        'e81e21da5318cb92a31687a9aa476802b5b8e1c5d047d57a5bb85076af0d62ce'),
-    'stm32f4xx_hal_dma_ex.c':         (47757, 47047,
-        '695b9a97bfebab0f76d61af4d8f419d86ec483e21e04c99f80bf399c1c1cde2a',
-        'b78a54c2c19916a1720a25625bea059cd08bf28a435ac336202d0fd18c0974af'),
-    'stm32f4xx_hal_exti.c':           (8650, 8635,
-        '529f9dd06b42308cae2163f1dd9e9e3f27b28fc1478bf86c329b6dbd013b0db0',
-        '5b0001c42ef38077ac6b2622f84381ed8e468b036ffd6acca3a46ba686733ca4'),
-    'stm32f4xx_hal_flash.c':          (13562, 13433,
-        '2ef5c5d713d0d259ba953e597c8acc642d22de4ec77ef3d73a09c4548c19d5f0',
-        '683c3816c28307a7f78b75164f34cab0bccb47cde89c4addc511b1fe8bc3168f'),
-    'stm32f4xx_hal_flash_ex.c':       (15040, 15010,
-        'e72ffb56072de86f95f099969ebdc19bb7ef7e43638fa37eadc8117ce410005d',
-        '6a09f4a6ee88662b2a41512e26c7bc1cef33e65944c1adf2cb36331d2341a6cb'),
-    'stm32f4xx_hal_gpio.c':           (10722, 10518,
-        '211b66dca778dcea148e117286243427c2ceac93322e97a53565493dcedf8707',
-        '05c5aeaa5caec2ea10bfd45d1043d2f8827bc66bca42687eba9b83c16e99cc50'),
-    'stm32f4xx_hal_pwr_ex.c':         (7094, 6847,
-        '50f3016a7fd0a06824b1b7ee087fd9225947a588e9cacc91a76c470c05966ccd',
-        'cf8c155ab064b518ddf2c61002345e902957a80e541bf8f7d6f1e33a36c89ca1'),
-    'stm32f4xx_hal_rcc.c':            (27095, 26522,
-        '9ecb359abac3244731a9390c3a8caf662618718ed4baef00ad186c7f02fcaea6',
-        '876c933e0341063cd8008c7e3c3765971c947d4c26dfab58f8ca7266fe382ff9'),
-    'stm32f4xx_hal_rcc_ex.c':         (13299, 12864,
-        '49022f10ebfa57a639ba9ddc4941e4bde6c4f1275bd6c03d9be6d6c075af0c20',
-        '1efb300388dab08808f07f986cd38b62078d3b9a6a1d5fe0aebcb8b69df9a168'),
-    'stm32f4xx_ll_utils.c':           (12763, 12676,
-        '090edee40ecf188d6cf5fa30ec68b76fdbbf1d982651027d8c160ab51af47ab4',
-        'da4d1b284fcffdef618d267884c4d59fab6c7b95e8935acf656f9f7980ef7149'),
-    'system_stm32f4xx.c':             (2788, 2749,
-        '544f19593215e4a9e3c4b616e3416395e5e7ec48764287530f077f249a1073a4',
-        'f83eb83058febfad29cc93b360e98c91627f84ebc3f6827a0c16bf6a7675724d'),
+    'stm32f4xx_hal.c':          (9808, 9769,
+        '70fe495b1774ae82814c31f87aa25c29e1722606c2e2e05b0ca1a7ec5ff48633',
+        '15724dd8e4b55c76756402334b1907ab0cb184d8aa9f0c57c7200ee9578c41be'),
+    'stm32f4xx_hal_cortex.c':   (14290, 14260,
+        '5ee018047997afa4a2b30edb25c9f994f4aef5f0f328c1d799376fb56fb39693',
+        '5dd0c8cc2340b8962eeab51d10437e2c22cd5f28e7f6cade4283c9c3070b4b5b'),
+    'stm32f4xx_hal_dma.c':      (28570, 28172,
+        '7388537829402774528b2b4ef5b4753f777e9b577462bb57c0938aad3250d016',
+        'd5faeee0726f6fb0715fd1ede76705ba424a68a47fdd98ebb9f588f378ab0cdc'),
+    'stm32f4xx_hal_dma_ex.c':   (47771, 47080,
+        '86c6346ad215ad77fe4826160b331d9caa87f6919c0a7052b03b19a0777dcc29',
+        '46bc8c3d4237803f911cca53093d17610e066fd0698099ab01adc9a45fd1f6cc'),
+    'stm32f4xx_hal_flash.c':    (13491, 13377,
+        '84d6f22c6ce14b5361f7ac0da63cd29806318ceb615302f137e03aefc2657b5b',
+        'acb78115a4ed0f2dc9bbcf748d22849451ae643549447873fb8323a4a3d7d4e9'),
+    'stm32f4xx_hal_flash_ex.c': (14954, 14924,
+        'a240f0b7a6a80cef074d745d20c9f53857bd931700f4b26c84eba6ac1ed2c4bb',
+        'a99948e843ca98b293c5a8f0289fb761ac6038d7d15678105d2e82afee8abafb'),
+    'stm32f4xx_hal_gpio.c':     (10618, 10414,
+        'b9e265952685a46c9432d1f96ae84b32088aaf57701efc8bf8d9e0f8098c333d',
+        'd2c7065504f4d905f77d4d8cd30e7f9510e26e2d4e99bf94162f63940dd51615'),
+    'stm32f4xx_hal_pwr_ex.c':   (7008, 6761,
+        '7e9712c8068d99babc916fa2fe055cdecafe5dc85e147bf00c5a9d36daa8969f',
+        '18e8db9e034b198a09824c138ab40614af8b5f0750b4ab1e9aa129ce3d769d23'),
+    'stm32f4xx_hal_rcc.c':      (27108, 26550,
+        '950a9420d3b93750007f4f30867f26b16b740e0e98bc25ec2caf5b401317b144',
+        '0e464030ec6665402d2b414f10078e192d734f476c22df1103398034bf4f98e2'),
+    'stm32f4xx_hal_rcc_ex.c':   (13345, 12910,
+        '975989da5b8f22fd9dfff70deccc6434772ae311778cd5050daa5c9275a214f8',
+        '25cc17f2306ad2720fe0ea30f7c21ab96db3c1e5d2aa9fdc513184519b530549'),
+    'stm32f4xx_ll_utils.c':     (12678, 12655,
+        'fb81deff4be2dae30686d12278f0e8978678c97ee85b4914ccb3c75b5dbcb346',
+        'b5ef615e3c99b8f625a778c4a40ca6a7d36a44fd8928ca1202f69be938ad39d4'),
+    'system_stm32f4xx.c':       (2726, 2687,
+        '02b2b9c2fc29e2a67afcda8dc065433cda8ea42884aba5d7277d2aa2b1a08537',
+        '4832892f0110b86dae4e3a3164c0f7d46bf3e52fc03f51dc53fd69937c19a51b')
 }
 
 # Per-unit line-multiset shape pins (see shape_of below):
 #   thread, itmovs, pushpop, sadd, memrewrite, destrewrite, cmpcbz, bittest
 #   del:<MN>  removed instruction lines of that mnemonic
 SHAPE_PINS = {
-    'stm32f4xx_hal.c': {'thread': 1, 'destrewrite': 4, 'del:MOV': 4,
+    'stm32f4xx_hal.c': {'thread': 1, 'destrewrite': 1, 'del:MOV': 1,
                         'del:B': 1},
-    'stm32f4xx_hal_cortex.c': {'destrewrite': 2, 'del:MOVW': 1,
-                               'del:AND': 1, 'del:ORR': 1, 'del:MOV': 2},
+    'stm32f4xx_hal_cortex.c': {'destrewrite': 2, 'del:MOV': 2},
     'stm32f4xx_hal_dma.c': {'thread': 27, 'sadd': 8, 'cmpcbz': 3,
-                            'bittest': 6, 'destrewrite': 3, 'del:CMP': 8,
-                            'del:MOV': 7, 'del:BEQ': 2, 'del:B': 5,
+                            'bittest': 6, 'del:CMP': 8,
+                            'del:MOV': 4, 'del:BEQ': 2, 'del:B': 5,
                             'del:BNE': 1, 'del:MOVW': 1, 'del:MOVT': 1},
-    'stm32f4xx_hal_dma_ex.c': {'memrewrite': 16, 'pushpop': 1,
-                               'del:MOV': 11, 'del:ADD': 7, 'del:PUSH': 10,
+    'stm32f4xx_hal_dma_ex.c': {'memrewrite': 15, 'pushpop': 1,
+                               'del:MOV': 11, 'del:ADD': 6, 'del:PUSH': 10,
                                'del:POP': 11, 'del:LSL': 2},
     'stm32f4xx_hal_exti.c': {'del:MOV': 1},
-    'stm32f4xx_hal_flash.c': {'thread': 3, 'destrewrite': 1,
-                              'del:MOV': 6, 'del:B': 1},
+    'stm32f4xx_hal_flash.c': {'thread': 3,
+                              'del:MOV': 5, 'del:B': 1},
     'stm32f4xx_hal_flash_ex.c': {'thread': 2, 'memrewrite': 1,
                                  'del:CMP': 1, 'del:ADD': 1},
     'stm32f4xx_hal_gpio.c': {'destrewrite': 1, 'del:AND': 3, 'del:MOV': 2,
                              'del:LSL': 4, 'del:BIC': 1, 'del:ORR': 1},
     'stm32f4xx_hal_pwr_ex.c': {'thread': 6, 'del:B': 6},
-    'stm32f4xx_hal_rcc.c': {'thread': 21, 'destrewrite': 2, 'cmpcbz': 1,
+    'stm32f4xx_hal_rcc.c': {'thread': 21, 'destrewrite': 1, 'cmpcbz': 1,
                             'memrewrite': 3, 'del:AND': 2, 'del:B': 14,
-                            'del:MOV': 2, 'del:BNE': 1, 'del:ADD': 3},
+                            'del:MOV': 1, 'del:BNE': 1, 'del:ADD': 3},
     'stm32f4xx_hal_rcc_ex.c': {'thread': 14, 'memrewrite': 1,
                                'destrewrite': 2, 'del:B': 12,
                                'del:ADD': 1, 'del:MOV': 2},
     'stm32f4xx_ll_utils.c': {'cmpcbz': 2, 'thread': 1, 'itmovs': 2,
-                             'destrewrite': 1, 'del:ORR': 2, 'del:LSL': 1,
-                             'del:BEQ': 1, 'del:BNE': 1, 'del:MOV': 1},
+                             'del:BEQ': 1, 'del:BNE': 1},
     'system_stm32f4xx.c': {'del:UBFX': 1, 'del:MOV': 1},
 }
 SHAPE_TOTAL = {
-    'memrewrite': 21,     'thread': 75,     'destrewrite': 16,
+    'memrewrite': 20,     'thread': 75,     'destrewrite': 7,
     'sadd': 8,     'cmpcbz': 6,     'bittest': 6,
-    'itmovs': 2,     'pushpop': 1,     'del:MOV': 39,
-    'del:B': 39,     'del:ADD': 12,     'del:POP': 11,
-    'del:PUSH': 10,     'del:CMP': 9,     'del:LSL': 7,
-    'del:AND': 6,     'del:ORR': 4,     'del:BEQ': 3,
-    'del:BNE': 3,     'del:MOVW': 2,     'del:MOVT': 1,
+    'itmovs': 2,     'pushpop': 1,     'del:MOV': 29,
+    'del:B': 39,     'del:ADD': 11,     'del:POP': 11,
+    'del:PUSH': 10,     'del:CMP': 9,     'del:LSL': 6,
+    'del:AND': 5,     'del:ORR': 1,     'del:BEQ': 3,
+    'del:BNE': 3,     'del:MOVW': 1,     'del:MOVT': 1,
     'del:BIC': 1,     'del:UBFX': 1,
 }
 
@@ -189,13 +183,18 @@ REG_RE = re.compile(r'r\d+|sp|lr')
 
 # --- fixtures --------------------------------------------------------------
 
-# Natural-C movmerge positive: loads the volatile word into r1, then copies
-# r1 to the return register; the pass turns LDR r1+[MOV r0,r1] into LDR r0.
-# The address 0x20000100 is inside the fixture RAM map.
+# Natural-C movmerge positive: the sum of the indirect-call result and two
+# globals lands in r4 and is then copied to the return register r0; the pass
+# turns `ADD r4, r1, r0` + `MOV r0, r4` into `ADD r0, r1, r0`.  (A bare
+# `return UID;` no longer exercises the rule: S205's conservative return
+# liveness keeps r0-r3 live at the exit, so a copy-MOV into r0 whose source
+# is r1-r3 is refused there; r4 is outside that live-out set.)
 MOVMERGE_POS_FIXTURE = r"""
-#define UID (*(volatile u32*)0x20000100u)
-__attribute__((noinline)) u32 uid(void){ return UID; }
-int main(void){ return (int)uid(); }
+static u32 add1(u32 x){ return x + 1u; }
+u32 (*volatile fp)(u32) = 0;
+u32 g1 = 1u, g2 = 2u, g3 = 3u;
+__attribute__((noinline)) u32 uid(void){ return fp(g1) + g2 + g3; }
+int main(void){ fp = add1; return (int)uid(); }
 """
 
 # Movmerge negative: no adjacent result-to-return MOV exists.
@@ -547,7 +546,7 @@ def main():
               '-%d B >= %d B (%d B margin; opt-in, off by default)' %
               (saved, BAR, saved - BAR))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 0.9994x armcc 13,920 B (8 B below)',
+              'the on arm is 1.0152x armcc 13,920 B (not beaten)',
               '%d / 13920 = %.5fx, %d B below armcc' %
               (on_tot[1], on_tot[1] / 13920.0, 13920 - on_tot[1]))
         check(on_tot[0] <= off_tot[0],
@@ -669,10 +668,10 @@ def main():
             if isinstance(got, str):
                 check(False, 'the movmerge positive fixture builds', got)
             else:
-                b0 = function_block(got['off']['text'], 'uid')
-                b1 = function_block(got['on']['text'], 'uid')
-                ok = ('MOV r0, r1' in b0 and 'MOV r0, r1' not in b1 and
-                      'LDR r0, [r0, #0]' in b1)
+                b0 = function_block(got['off']['text'], 'main')
+                b1 = function_block(got['on']['text'], 'main')
+                ok = ('ADD r4, r1, r0' in b0 and 'MOV r0, r4' in b0 and
+                      'MOV r0, r4' not in b1 and 'ADD r0, r1, r0' in b1)
                 check(ok, 'the movmerge positive fixture merges the result '
                       'MOV into the load destination',
                       'code %d -> %d bytes' %

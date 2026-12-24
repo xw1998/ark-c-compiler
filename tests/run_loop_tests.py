@@ -97,7 +97,11 @@ int licm_taken(int n, int x, int y)
 int main(void) { return licm_taken(0, 3, 5); }
 '''
 
-# `x` is stored in the loop, so x*y is not invariant.
+# `x` is stored in the loop, so x*y is not invariant.  The store is `x = x + 1`
+# rather than `x = y`: with -O1's copy propagation the latter is rewritten to
+# "read y twice" and the store disappears before LICM sees the loop, which
+# makes the multiply genuinely invariant and turns this negative case into a
+# positive one.  A real in-loop write keeps x*y loop-variant at the pass.
 SRC_LICM_WRITTEN = '''\
 int licm_written(int n, int x, int y)
 {
@@ -105,7 +109,7 @@ int licm_written(int n, int x, int y)
     int s = 0;
     int i;
     for (i = 0; i < n; i++) {
-        x = y;
+        x = x + 1;
         t = x * y;
         s += t;
     }

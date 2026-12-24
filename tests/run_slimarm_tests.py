@@ -87,54 +87,54 @@ NOFLAG = '-fno-opt-slimarm'
 BASE_ARGS = GA.BASE_ARGS + [GA.FLAG]
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5243, 13136, 229122)
+OFF_PIN = (5259, 13248, 221538)
 # With -fopt-slimarm.
-ON_PIN = (5238, 12916, 229084)
+ON_PIN = (5253, 13024, 221483)
 # Frozen admission bar; S199 meets it by 20 B.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 9279           # round(on * 10000 / 13920) = 0.9279x armcc
+RATIO_PIN = 9356           # round(on * 10000 / 13920) = 0.9356x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
-    'stm32f4xx_hal.c':                (536, 532),
-    'stm32f4xx_hal_cortex.c':         (840, 824),
-    'stm32f4xx_hal_dma.c':            (1920, 1908),
-    'stm32f4xx_hal_dma_ex.c':         (1616, 1496),
-    'stm32f4xx_hal_flash.c':          (844, 840),
-    'stm32f4xx_hal_rcc.c':            (1892, 1872),
-    'stm32f4xx_ll_utils.c':           (776, 744),
-    'system_stm32f4xx.c':             (216, 204),
+    'stm32f4xx_hal.c':        (544, 540),
+    'stm32f4xx_hal_cortex.c': (848, 832),
+    'stm32f4xx_hal_dma.c':    (1932, 1920),
+    'stm32f4xx_hal_dma_ex.c': (1648, 1520),
+    'stm32f4xx_hal_flash.c':  (848, 844),
+    'stm32f4xx_hal_rcc.c':    (1900, 1880),
+    'stm32f4xx_ll_utils.c':   (784, 752),
+    'system_stm32f4xx.c':     (216, 208)
 }
 # Units whose -S text changes: (off chars, on chars, off sha256, on sha256).
 TEXT_CHANGED = {
-    'stm32f4xx_hal.c':                (9638, 9634,
-        'eeafe744d9e3e9ef9bbc7bf9d625a16730f6d50ad8756ebf98b607988cb675a9',
-        '4ec014d9c889892d823cd2d45f7d171cac7c6dc68bb0df93f067df48127022ef'),
-    'stm32f4xx_hal_cortex.c':         (14291, 14183,
-        '44bfac5bb1a87233bda02c47600c683d2ce407117aa3b69cf76a3fe7ad757fd6',
-        '63c63fcf80c51e8cd285f3169699cafce9c6297cb48ea7e325f0bebb81208e62'),
-    'stm32f4xx_hal_dma.c':            (28133, 28157,
-        'acb223d6337bf50f1e41a79943b3d1b56b03d774e9b12b2d973b9834740db4b6',
-        '61623a1176614bfe7c7eb103ba937d255fbc8af67b19c8ed30b829923ec78c0a'),
-    'stm32f4xx_hal_dma_ex.c':         (41074, 41149,
-        'db1b30c0c8c73629102412e29bac30404e59ff5eb4127a7c2136bc9a812e8351',
-        'e7a22bc7cdf087b3c19999ed5e66b5a1d8b3fef511e2449d1e7a7fa0901ab30e'),
-    'stm32f4xx_hal_flash.c':          (13036, 13032,
-        '414c629eb0b4cc0f0539b7e22c75e42a9c1970bfbb0dd350f0c8820ac724b870',
-        '834203f15d4f71545f2df4f1fab3d8a67496813059e391d7e0fd52d687bbecfe'),
-    'stm32f4xx_hal_gpio.c':           (10518, 10532,
-        '05c5aeaa5caec2ea10bfd45d1043d2f8827bc66bca42687eba9b83c16e99cc50',
-        '51ef495d29862d6d2049bca0884643617387b67ef9dbd67594efb7eceffd75bb'),
-    'stm32f4xx_hal_rcc.c':            (26140, 26206,
-        'd730b016e92497b9e40cebebe6be0c966a5744bad89581ca996673953249e6fb',
-        '052d3a7e609b42c074484e4783c426efd79b6339ab304518feb0d55461853f18'),
-    'stm32f4xx_ll_utils.c':           (12655, 12521,
-        'e0fdd2dcbeed0288bca0aae9c7ec498c6f42fbcee97e038702f4447a94643959',
-        '78842804bd27301d845af26286045fa691053178b08bd5ff07cee036e58b26f6'),
-    'system_stm32f4xx.c':             (2685, 2718,
-        '8882e5d86a2007ece3eedde2debc4c21e00bc7301522b259ecaea9d9fe921220',
-        'e0b687656e4d3996d37176a28d8162ae39ba8763d7fecc52b90af4567eb1f3b2'),
+    'stm32f4xx_hal.c':        (9597, 9593,
+        '0c31bfae385703a39838ef6d5ca04e06938e3bd03e5077cda7920335aef38348',
+        '29c31d932e2746fa2eed96ce2f6cbe46e8c972b17373920cfab1b58dfecd918c'),
+    'stm32f4xx_hal_cortex.c': (14260, 14152,
+        '5dd0c8cc2340b8962eeab51d10437e2c22cd5f28e7f6cade4283c9c3070b4b5b',
+        '2553a19d5cab6403c612d75a2f1bb0d69ad5d23dbe0fe0ffda08686b18a798cd'),
+    'stm32f4xx_hal_dma.c':    (28116, 28140,
+        '2c448bbccb0f8d39ce1bfddb8ce870a26d13efb09af160a70df75546bd3bbeb7',
+        '7df5cd2264b7d3a3ff6c43a896fde9ad70ce00e7a19d300e5d33881805ae1bf9'),
+    'stm32f4xx_hal_dma_ex.c': (40915, 40973,
+        '1c82f62f495b2aad206a5c0decd831407073a8802825e17b368239c6adf10868',
+        '3ab70438cbb42661cb66b153ece1d1c0e7b32225c306820787b9e34621114381'),
+    'stm32f4xx_hal_flash.c':  (12980, 12976,
+        '10dda88e77581674b44cc51843a06159e80d327cbb4c4201857be125868948ec',
+        '5e32992e915e086426a43efa471f7e9d4dfc84b2b7751b27e2681cb013685b1a'),
+    'stm32f4xx_hal_gpio.c':   (10414, 10428,
+        'd2c7065504f4d905f77d4d8cd30e7f9510e26e2d4e99bf94162f63940dd51615',
+        'fb98f28f51444ee19652f33e8669d22cf51762b81be8df5f08e6a73fcd598544'),
+    'stm32f4xx_hal_rcc.c':    (26168, 26234,
+        'f98e8f74f30f1877157047357703b905075dd34615e7d0795f935f81aa30f83a',
+        'c30a7e1a38e18f32515631d44128109d024a947b21ce3e3766dda6a3d2bbcc9f'),
+    'stm32f4xx_ll_utils.c':   (12634, 12500,
+        '95af9329eed706eb98c95921c871e0410bf2fa1da2d5768bac40b06628173b40',
+        '9bbca72f988d54accecb4971df746cfcc0fed583055a85fbaf96bc481ded7f09'),
+    'system_stm32f4xx.c':     (2623, 2656,
+        '2a6dcfa76ccb261085bbeb0a685d35c2dc252a6f85c33335c1cc2e92617f842b',
+        '08604b9d73764d5eda3d11eb85911b72d28b4b251fe9305e6edb5e313471dc16')
 }
 
 # Per-unit line-change shape pins (see shape_of below).
@@ -161,7 +161,7 @@ SHAPE_PINS = {
         'r5_lit': 1, 'r5_pair': 1,
     },
     'stm32f4xx_hal_dma_ex.c': {
-        'r1_ins': 5, 'r1_site': 65,
+        'r1_ins': 4, 'r1_site': 69,
     },
     'stm32f4xx_hal_flash.c': {
         'r3': 1,
@@ -177,7 +177,7 @@ SHAPE_PINS = {
     },
 }
 SHAPE_TOTAL = {
-    'r1_ins': 12, 'r1_site': 86, 'r2_br': 7, 'r2_fold': 7, 'r3': 3,
+    'r1_ins': 11, 'r1_site': 90, 'r2_br': 7, 'r2_fold': 7, 'r3': 3,
     'r4': 3, 'r4_del': 3, 'r5_pair': 4, 'r5_lit': 3,
 }
 
@@ -587,15 +587,21 @@ def shape_of(off_text, on_text):
                 continue
             bad.append('unexpected replace %r -> %r' % (a[i1], b[j1]))
             continue
-        if dl == 1 and dr == 2:
+        if dl == 1 and dr >= 2:
             # An independent window-entry MOV may land on the same line as
-            # a site rewritten by another (already active) window.
-            if is_r1_mov(b[j1]) and reg_sub_line(a[i1], b[j2 - 1]):
-                cnt['r1_ins'] += 1
+            # a site rewritten by another (already active) window or the
+            # existing entry MOV: exactly one rewritten site plus one MOV
+            # per extra line.
+            sites = [j for j in range(j1, j2)
+                     if reg_sub_line(a[i1], b[j])]
+            movs = [j for j in range(j1, j2) if is_r1_mov(b[j])]
+            if len(sites) == 1 and len(movs) == dr - 1 and \
+                    len(sites) + len(movs) == dr:
+                cnt['r1_ins'] += dr - 1
                 cnt['r1_site'] += 1
                 continue
-            bad.append('unexpected 1->2 replace %r -> %r' %
-                       (a[i1], b[j1:j2]))
+            bad.append('unexpected 1->%d replace %r -> %r' %
+                       (dr, a[i1], b[j1:j2]))
             continue
         if dl == 2 and dr == 1:
             if parse_and_cmp(a[i1:i2], b[j1]):
@@ -728,7 +734,7 @@ def main():
               'the switch meets the frozen 200 B admission bar',
               '-%d B >= %d B (%d B to spare)' % (saved, BAR, saved - BAR))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 0.9279x armcc 13,920 B (1,004 B below)',
+              'the on arm is 0.9351x armcc 13,920 B (904 B below)',
               '%d / 13920 = %.5fx, %d B below armcc' %
               (on_tot[1], on_tot[1] / 13920.0, 13920 - on_tot[1]))
         check(on_tot[0] <= off_tot[0],

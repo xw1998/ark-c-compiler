@@ -78,8 +78,8 @@ BEST = ['-fopt-bot2', '-fopt-chainfold', '-fopt-pushpop', '-fopt-addrfold',
         '-fopt-spill', '-fopt-logbranch', '-fopt-isel2', '-fopt-boolfold',
         '-fopt-split', '-fopt-arghint', '-fopt-widepool']
 
-PIN_OFF = (6936, 276840)
-PIN_ON = (6919, 276460)
+PIN_OFF = (6939, 268964)
+PIN_ON = (6922, 268584)
 
 # unit: (off, on) instruction counts.  Every one of them falls.
 CHANGED = {

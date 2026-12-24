@@ -66,8 +66,8 @@ BEST = ['-fopt-bot2', '-fopt-chainfold', '-fopt-pushpop', '-fopt-addrfold',
         '-fopt-spill', '-fopt-logbranch', '-fopt-isel2', '-fopt-boolfold',
         '-fopt-split', '-fopt-arghint', '-fopt-widepool']
 
-PIN_OFF = (6936, 276840)
-PIN_ON = (6714, 269928)
+PIN_OFF = (6939, 268964)
+PIN_ON = (6717, 262052)
 
 # unit: (off, on) instruction counts.  No unit grows; main.c changes text
 # without changing its count.

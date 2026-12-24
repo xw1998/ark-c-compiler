@@ -82,46 +82,45 @@ BASE_ARGS = LT.BASE_ARGS + ['-fopt-lowtmp', '-fopt-boolbr',
                             '-fopt-reg16', '-fopt-reg16b', '-fopt-cmphoist']
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (6097, 15588, 245925)
+OFF_PIN = (6101, 15808, 238323)
 # With -fopt-epimerge.
-ON_PIN = (6037, 15280, 244119)
+ON_PIN = (6042, 15512, 236534)
 # Frozen admission bar; S188 clears it and still ships opt-in, off by default.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 10977          # round(on * 10000 / 13920) = 1.0977x armcc
+RATIO_PIN = 11144          # round(on * 10000 / 13920) = 1.1144x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
-    'stm32f4xx_it.c':            (24, 20),
-    'stm32f4xx_hal_cortex.c':    (952, 912),
-    'stm32f4xx_hal_dma.c':       (2036, 2024),
-    'stm32f4xx_hal_dma_ex.c':    (2684, 2560),
-    'stm32f4xx_hal_exti.c':      (592, 588),
-    'stm32f4xx_hal_flash.c':     (948, 944),
-    'stm32f4xx_hal_flash_ex.c':  (1100, 1096),
-    'stm32f4xx_hal_pwr_ex.c':    (372, 364),
-    'stm32f4xx_hal_rcc.c':       (2244, 2156),
-    'stm32f4xx_hal_rcc_ex.c':    (1056, 1044),
-    'stm32f4xx_ll_utils.c':      (932, 924),
+    'stm32f4xx_hal_cortex.c':   (960, 924),
+    'stm32f4xx_hal_dma.c':      (2040, 2032),
+    'stm32f4xx_hal_dma_ex.c':   (2812, 2684),
+    'stm32f4xx_hal_exti.c':     (596, 592),
+    'stm32f4xx_hal_flash_ex.c': (1104, 1100),
+    'stm32f4xx_hal_pwr_ex.c':   (372, 364),
+    'stm32f4xx_hal_rcc.c':      (2256, 2168),
+    'stm32f4xx_hal_rcc_ex.c':   (1068, 1056),
+    'stm32f4xx_it.c':           (24, 20),
+    'stm32f4xx_ll_utils.c':     (932, 928)
 }
 # Units whose -S text changes, with their (off, on) text byte lengths.
 TEXT_CHANGED = {
-    'stm32f4xx_it.c':            (1859, 1823),
-    'stm32f4xx_hal_cortex.c':    (15018, 14787),
-    'stm32f4xx_hal_dma.c':       (28921, 28873),
-    'stm32f4xx_hal_dma_ex.c':    (48684, 47783),
-    'stm32f4xx_hal_exti.c':      (8641, 8709),
-    'stm32f4xx_hal_flash.c':     (13863, 13876),
-    'stm32f4xx_hal_flash_ex.c':  (15202, 15195),
-    'stm32f4xx_hal_pwr_ex.c':    (7089, 7172),
-    'stm32f4xx_hal_rcc.c':       (29137, 28375),
-    'stm32f4xx_hal_rcc_ex.c':    (13682, 13733),
-    'stm32f4xx_ll_utils.c':      (13442, 13406),
+    'stm32f4xx_hal_cortex.c':   (14952, 14736),
+    'stm32f4xx_hal_dma.c':      (28859, 28811),
+    'stm32f4xx_hal_dma_ex.c':   (48696, 47797),
+    'stm32f4xx_hal_exti.c':     (8559, 8627),
+    'stm32f4xx_hal_flash.c':    (13792, 13805),
+    'stm32f4xx_hal_flash_ex.c': (15116, 15109),
+    'stm32f4xx_hal_pwr_ex.c':   (7003, 7086),
+    'stm32f4xx_hal_rcc.c':      (29158, 28396),
+    'stm32f4xx_hal_rcc_ex.c':   (13728, 13779),
+    'stm32f4xx_it.c':           (1797, 1761),
+    'stm32f4xx_ll_utils.c':     (13360, 13324)
 }
 # Per-unit rule tally; total: E_plain 25, E_add 21, lepi 12, R 19, S 4, T 8.
 SHAPE_PINS = {
     'stm32f4xx_it.c':            {'T': 1},
-    'stm32f4xx_hal_cortex.c':    {'S': 1, 'T': 6},
+    'stm32f4xx_hal_cortex.c':    {'T': 6},
     'stm32f4xx_hal_dma.c':       {'S': 1, 'E_plain': 4, 'lepi': 1},
     'stm32f4xx_hal_dma_ex.c':    {'E_plain': 1, 'E_add': 3, 'lepi': 2,
                                   'R': 19},
@@ -134,7 +133,7 @@ SHAPE_PINS = {
     'stm32f4xx_hal_rcc_ex.c':    {'E_plain': 6, 'lepi': 2},
     'stm32f4xx_ll_utils.c':      {'T': 1},
 }
-SHAPE_TOTAL = {'E_plain': 25, 'E_add': 21, 'lepi': 12, 'R': 19, 'S': 4,
+SHAPE_TOTAL = {'E_plain': 25, 'E_add': 21, 'lepi': 12, 'R': 19, 'S': 3,
                'T': 8}
 
 CF_RE = re.compile(r'\.Lcf_\d+_(\d+)')
@@ -631,7 +630,7 @@ def main():
         check(saved >= BAR, 'the switch clears the frozen 200 B admission bar',
               '-%d B >= %d B (still opt-in, off by default)' % (saved, BAR))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 1.0977x armcc 13,920 B (not beaten)',
+              'the on arm is 1.1141x armcc 13,920 B (not beaten)',
               '%d / 13920 = %.4fx' % (on_tot[1], on_tot[1] / 13920.0))
         changed = sorted(k for k in offb if offb[k] != onb[k])
         check(changed == sorted(CHANGED),

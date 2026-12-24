@@ -79,43 +79,43 @@ NOFLAG = '-fno-opt-reload'
 BASE_ARGS = T.BASE_ARGS + [T.FLAG, '-fopt-inline1', '-fopt-deadload']
 
 # (instructions, code bytes, text chars).
-OFF_PIN = (5095, 12588, 223771)
-ON_PIN = (5056, 12512, 223018)
+OFF_PIN = (5098, 12592, 215961)
+ON_PIN = (5059, 12516, 215208)
 GCC_PIN = 12524
 ARMCC_PIN = 13920
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
-    'stm32f4xx_hal_dma.c':            (1904, 1876),
-    'stm32f4xx_hal_dma_ex.c':         (1464, 1456),
-    'stm32f4xx_hal_exti.c':           (572, 568),
-    'stm32f4xx_hal_flash.c':          (836, 828),
-    'stm32f4xx_hal_flash_ex.c':       (936, 912),
-    'stm32f4xx_hal_gpio.c':           (876, 872),
+    'stm32f4xx_hal_dma.c':      (1904, 1876),
+    'stm32f4xx_hal_dma_ex.c':   (1464, 1456),
+    'stm32f4xx_hal_exti.c':     (572, 568),
+    'stm32f4xx_hal_flash.c':    (836, 828),
+    'stm32f4xx_hal_flash_ex.c': (936, 912),
+    'stm32f4xx_hal_gpio.c':     (876, 872)
 }
 # Units whose -S text changes: (off chars, on chars, off sha256, on sha256).
 TEXT_CHANGED = {
-    'stm32f4xx_hal_dma.c': (28204, 27941,
-        '5665c8c4e06c90a9e786d824196e5d4fb9ea3282f23ce113b0456abd7e99719f',
-        '21d0685ea46d40d6b0cda79f6767307047b048f1cf101052a3eeed0a52d5beb0'),
-    'stm32f4xx_hal_dma_ex.c': (40424, 40328,
-        '62c9e5c2ed5d9fbf329490d57a75a6890f9bddfa888c3bc9991dd2878777c3a6',
-        '39437f86b0f7840640903fe62f8e0e3f3015abfcb04df9985951280a93a9e266'),
-    'stm32f4xx_hal_exti.c': (8656, 8616,
-        'd98f3c4c5ad4c3bea8dba3c8a0b71af5504bd625b9c0705aeb755296cab56560',
-        'cf87550345ce37faeedf64354324e734eb70ec7d7309f2a63414f5ce3b91caaa'),
-    'stm32f4xx_hal_flash.c': (13052, 12956,
-        'cb867ceb21b3cbc8938a76c34c3ab68ba5dcb1265647cb5e86a6b557c9bd9443',
-        '67686728e780ae5c8b2e6e31e7951f3238da430dba5f447226990b1a8788830c'),
-    'stm32f4xx_hal_flash_ex.c': (13174, 12997,
-        '23241aa16846a5ef2c9ae503fe1db9ec8dc80a09dd9d8cbf1ba8e9fa0099a50f',
-        '3389bed0e40e320510c060246766c1b7b33914a1bfdaa4f3cb9cf3f239a06fd0'),
-    'stm32f4xx_hal_gpio.c': (10386, 10325,
-        '3e259494a4c27dc81fcf09d7bdf0632f147f78223a5c653fc6d74a7d20fedf58',
-        '18d9c4e569a19c65a6ec5f60e87cb3b45d2ae17d4ed5d34ab3c4a28cc166c42b'),
-    'stm32f4xx_hal_rcc.c': (26195, 26175,
-        '1d9a5db0b9b9c8ac60caca02c2cce44d18fd7d21247d1a4672c427d121aff770',
-        '70b12018988b84197ade7b25aac67ed20ab9c28f4712b0a11d68a31c88f2c4fc'),
+    'stm32f4xx_hal_dma.c':      (28120, 27857,
+        'bdf4209091c321084c485047d646348196b4e243d48e121cf889eb640489f510',
+        '226453de16f4129e07926f9a3244c135f3594c49db34587929a4f18b27f7aa72'),
+    'stm32f4xx_hal_dma_ex.c':   (40340, 40244,
+        '8ef281ce83bdaf36de532291c5c9369f12e4fe532ba4aa54a27090af839c849c',
+        '34f910dafecbad0bd357b096fa6cb72deae033b2f82e0a5f65b660490580aae0'),
+    'stm32f4xx_hal_exti.c':     (8572, 8532,
+        '168fad35ecbcfe59a2b01e2ff0f97df104d440773127808e68592bf13b8c4ea0',
+        'f08f7d69ba1a7d29dd85714dc5b70090805babeeff3aff496753270ff3356ad7'),
+    'stm32f4xx_hal_flash.c':    (12968, 12872,
+        'e9d6abcc14c78544393262a9b3dc73fd8a9a621240d1d18aaf529637488576a4',
+        '1177df58cae6ed4943292890e5950daaa2ec0e7744b3f4b1c777503aa7414839'),
+    'stm32f4xx_hal_flash_ex.c': (13090, 12913,
+        'ea26f6a5ed1245429c3fd0bea1f51115d9ccdb666c2ff068973da7c0a1d898d3',
+        '7bb1339fc05470e11e67b9b64948b93b302ad95eca282978db33e30ef8b96d62'),
+    'stm32f4xx_hal_gpio.c':     (10302, 10241,
+        '82bb46a205fb2c1cca918a5bda177717038f632e5cd8e84c55acc234bb96509e',
+        'b9f64387b342fe9998333aba92cfb7f7708f83c5bf0977d43480db5351e20ddb'),
+    'stm32f4xx_hal_rcc.c':      (26111, 26091,
+        '4fd70556f32e004639f4260b7f2e39c38920f35308d575c7ff86b4e5bac99b79',
+        'ff7e082681a0d9b1ecc589f3ecee611b518bb6381aba761dbd8d548385d5ac6c')
 }
 
 # --- line-level shape classifier -------------------------------------------

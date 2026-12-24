@@ -22,10 +22,10 @@ What this gate pins:
 
   1. OFF IS OFF.  All 95 corpus units with the Best 15 arm, and with the
      Best 15 + fullir arm, are byte-identical with and without
-     `-fno-opt-mem2reg`; the totals are the pinned 6,937 / 276,870 and
-     6,715 / 269,958.
+     `-fno-opt-mem2reg`; the totals are the pinned 6,939 / 268,964 and
+     6,717 / 262,052.
   2. WHAT IT IS WORTH.  On the Best 15 + fullir arm the switch drops the
-     corpus to 6,603 instructions / 266,933 bytes: -112 instructions, 1.67%
+     corpus to 6,605 instructions / 259,027 bytes: -112 instructions, 1.67%
      (-3,025 bytes).  That is below the 200 bar, which is why the switch is
      opt-in and not in the recommended pipeline.  Ten units change; none
      grows; the other 85 are byte-identical.
@@ -69,9 +69,9 @@ BEST = ['-fopt-bot2', '-fopt-chainfold', '-fopt-pushpop', '-fopt-addrfold',
         '-fopt-split', '-fopt-arghint', '-fopt-widepool']
 BASE = BEST + ['-fopt-fullir']
 
-PIN_BEST = (6936, 276840)
-PIN_OFF = (6714, 269928)
-PIN_ON = (6602, 266903)
+PIN_BEST = (6939, 268964)
+PIN_OFF = (6717, 262052)
+PIN_ON = (6605, 259027)
 
 # unit: (off, on) instruction counts.  No unit grows.
 CHANGED = {
@@ -84,7 +84,7 @@ CHANGED = {
     'stm32f4xx_hal_pwr.c':           (180, 172),
     'stm32f4xx_hal_pwr_ex.c':        (161, 143),
     'stm32f4xx_hal_rcc.c':           (938, 920),
-    'stm32f4xx_hal_rcc_ex.c':        (423, 411),
+    'stm32f4xx_hal_rcc_ex.c':        (426, 414),
 }
 
 # --- fixtures --------------------------------------------------------------

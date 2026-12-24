@@ -65,26 +65,26 @@ COMBO = BEST + ['-fopt-vregir', '-fopt-3addr', '-fopt-keep', '-fopt-coal2',
                 '-fopt-poolreload', '-fopt-cmpbase']
 
 # COMBO arm pins: (instructions, code bytes, text bytes)
-OFF_PIN = (6155, 18206, 257397)
-ON_PIN = (6155, 17256, 247934)
+OFF_PIN = (6161, 18230, 249584)
+ON_PIN = (6161, 17272, 240143)
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
-    'stm32f4xx_hal_dma_ex.c':       (3156, 2964),
-    'stm32f4xx_hal.c':              (794, 688),
-    'stm32f4xx_hal_rcc.c':          (2482, 2396),
-    'stm32f4xx_hal_flash.c':        (1100, 1020),
-    'stm32f4xx_hal_flash_ex.c':     (1268, 1192),
-    'stm32f4xx_hal_pwr.c':          (564, 488),
-    'stm32f4xx_hal_cortex.c':       (1132, 1060),
-    'stm32f4xx_hal_rcc_ex.c':       (1200, 1140),
-    'stm32f4xx_ll_utils.c':         (1064, 1004),
-    'stm32f4xx_hal_exti.c':         (748, 700),
-    'stm32f4xx_hal_pwr_ex.c':       (472, 428),
-    'stm32f4xx_hal_gpio.c':         (1290, 1248),
-    'system_stm32f4xx.c':           (328, 324),
-    'main.c':                       (210, 208),
-    'stm32f4xx_hal_dma.c':          (2230, 2228),
+    'main.c':                    (206, 204),
+    'stm32f4xx_hal.c':           (794, 688),
+    'stm32f4xx_hal_cortex.c':    (1132, 1060),
+    'stm32f4xx_hal_dma.c':       (2230, 2228),
+    'stm32f4xx_hal_dma_ex.c':    (3156, 2964),
+    'stm32f4xx_hal_exti.c':      (748, 700),
+    'stm32f4xx_hal_flash.c':     (1104, 1020),
+    'stm32f4xx_hal_flash_ex.c':  (1268, 1192),
+    'stm32f4xx_hal_gpio.c':      (1290, 1248),
+    'stm32f4xx_hal_pwr.c':       (564, 488),
+    'stm32f4xx_hal_pwr_ex.c':    (472, 428),
+    'stm32f4xx_hal_rcc.c':       (2490, 2404),
+    'stm32f4xx_hal_rcc_ex.c':    (1220, 1156),
+    'stm32f4xx_ll_utils.c':      (1064, 1004),
+    'system_stm32f4xx.c':        (328, 324),
 }
 
 # two more units rewrite text (pool labels redirect) but their code bytes do

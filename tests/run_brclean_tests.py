@@ -56,9 +56,9 @@ NOFLAG = ['-fno-opt-brclean']
 # is no longer in the instruction stream.  The pins below are re-measured
 # on that build; the shift is not a change in what this pass does.
 WANT_OFF_INSNS = 9792
-WANT_OFF_BYTES = 368676
+WANT_OFF_BYTES = 359866
 WANT_ON_INSNS = 9599
-WANT_ON_BYTES = 362474
+WANT_ON_BYTES = 353664
 WANT_DEL = 193
 
 # The 14 translation units the pass touches: insns off -> on.

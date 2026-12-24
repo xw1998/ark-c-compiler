@@ -78,9 +78,9 @@ STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 # way `-fopt-cbz` reaches the `AND / CMP #0 / BEQ` first and writes `CBZ`
 # (one instruction shorter than R2's `ANDS / B`), so there is no R2 site left.
 WANT_OFF_INSNS = 9280
-WANT_OFF_BYTES = 351951
+WANT_OFF_BYTES = 343141
 WANT_ON_INSNS = 9142
-WANT_ON_BYTES = 350080
+WANT_ON_BYTES = 341270
 
 # S108: the complement fold deletes the register copy in six R3 sites.
 # S134: 144 -> 138 and R2 23 -> 17, see above; flash.c carries 4 sites now.

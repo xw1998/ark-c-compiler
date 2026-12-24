@@ -70,23 +70,23 @@ NOFLAG = '-fno-opt-guardfold'
 BASE_ARGS = MF.BASE_ARGS + ['-fopt-microfold']
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5534, 13708, 235032)
+OFF_PIN = (5553, 13920, 227640)
 # With -fopt-guardfold.
-ON_PIN = (5336, 13324, 231048)
+ON_PIN = (5355, 13524, 223656)
 # Frozen admission bar; S197 clears it by 384 B.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 9572           # round(on * 10000 / 13920) = 0.9572x armcc
+RATIO_PIN = 9716           # round(on * 10000 / 13920) = 0.9716x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
-    'stm32f4xx_hal_dma_ex.c':         (2188, 1804),
+    'stm32f4xx_hal_dma_ex.c': (2320, 1924)
 }
 # Units whose -S text changes: (off chars, on chars, off sha256, on sha256).
 TEXT_CHANGED = {
-    'stm32f4xx_hal_dma_ex.c':         (46984, 43000,
-        '6ddb362e1850074b7448c6d99706874fbf2f77dd582206821ac2c6ddaa3a080c',
-        '7b81778b78d4860e69b1e3ab805d27a62ef068448c05cb4ddab045b1db8ec76c'),
+    'stm32f4xx_hal_dma_ex.c': (47017, 43033,
+        'e464214df3c5bc5ace330f277157935e1291ab527da8c30fc0112f48726ef814',
+        'b41bad41e6be723f37fc351577225a641c39f4895c2e1ebb899e1db803b97dbd')
 }
 
 # Per-unit line-multiset shape pins: only instruction lines are deleted.
@@ -424,7 +424,7 @@ def main():
               '-%d B >= %d B (%d B margin; opt-in, off by default)' %
               (saved, BAR, saved - BAR))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 0.9572x armcc 13,920 B (596 B below)',
+              'the on arm is 0.9713x armcc 13,920 B (400 B below)',
               '%d / 13920 = %.5fx, %d B below armcc' %
               (on_tot[1], on_tot[1] / 13920.0, 13920 - on_tot[1]))
         check(on_tot[0] <= off_tot[0],

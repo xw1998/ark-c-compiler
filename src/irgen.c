@@ -3316,6 +3316,18 @@ static int irgen_subscript_swap(AstNode **pa, AstNode **pi) {
     return 1;
 }
 
+/* Record the size of the local object whose address was just pushed in the
+ * instruction's aux2.  The ARM backend's regalloc uses it to taint exactly
+ * the frame slots that lie inside the object: a pointer to an array or a
+ * struct can reach its elements, not the neighbouring locals above it. */
+static void irgen_note_addr_size(IrGen *g, Type *t) {
+    int n = g->fn->code_count;
+    if (n > 0 && g->fn->code[n - 1].op == IR_PUSH_ADDR) {
+        int sz = t ? type_size(t) : 0;
+        g->fn->code[n - 1].aux2 = (sz > 0) ? sz : 0;
+    }
+}
+
 static void irgen_lvalue_addr(IrGen *g, AstNode *node) {
     if (!node) return;
     if (node->kind == AST_VAR) {
@@ -3332,6 +3344,7 @@ static void irgen_lvalue_addr(IrGen *g, AstNode *node) {
             ir_emit(g->fn, IR_PUSH_GLOBAL_ADDR, 0, gname, 0);
         } else if (s) {
             ir_emit(g->fn, IR_PUSH_ADDR, s->offset, node->u.name, 0);
+            irgen_note_addr_size(g, s->type);
         } else {
             ir_emit(g->fn, IR_PUSH_INT, 0, 0, 0);
         }
@@ -3359,6 +3372,7 @@ static void irgen_lvalue_addr(IrGen *g, AstNode *node) {
             Symbol *s = sym_find(arr->u.name);
             if (s && s->type && s->type->kind == TYPE_ARRAY && s->kind != SYM_GLOBAL) {
                 ir_emit(g->fn, IR_PUSH_ADDR, s->offset, arr->u.name, 0);
+                irgen_note_addr_size(g, s->type);
             } else {
                 irgen_expr(g, arr);
             }
@@ -4232,6 +4246,7 @@ static void irgen_expr(IrGen *g, AstNode *node) {
                 ir_emit(g->fn, IR_PUSH_INT, s->enum_value, 0, 0);
             } else if (s->type && s->type->kind == TYPE_ARRAY) {
                 ir_emit(g->fn, IR_PUSH_ADDR, s->offset, node->u.name, 0);
+                irgen_note_addr_size(g, s->type);
             } else {
                 /* Encode the access width in aux. Narrow objects (e.g. the plain int
                  * written by remquo through an int*) are still passed in an 8-byte slot,

@@ -242,6 +242,17 @@ def label_set(text):
 def count_lines(text, needle):
     return sum(1 for ln in text.splitlines() if ln.strip().startswith(needle))
 
+def count_branches_to(text, label):
+    """Branches whose target is `label` -- B as well as the conditional forms
+    (BEQ/BNE/Bcc): the preset folds an unconditional branch into the compare
+    that feeds it, and both spellings are a branch to the shared block."""
+    n = 0
+    for ln in text.splitlines():
+        t = ln.strip().split()
+        if len(t) >= 2 and t[0][0] == 'B' and t[-1] == label:
+            n += 1
+    return n
+
 def build_arkcc(where, defines, name):
     cc = os.environ.get('CC', 'gcc')
     if not shutil.which(cc):
@@ -320,7 +331,7 @@ def main():
         check(len(merge_labels) >= 2,
               'a fresh label marks each shared block', ', '.join(merge_labels) or 'none')
         if merge_labels:
-            nb = sum(count_lines(on, 'B ' + nm) for nm in merge_labels)
+            nb = sum(count_branches_to(on, nm) for nm in merge_labels)
             check(nb >= 2, 'the dropped copies jump to the shared block',
                   '%d branch(es)' % nb)
         else:

@@ -87,59 +87,60 @@ NOFLAG = '-fno-opt-widthfold'
 BASE_ARGS = LF.BASE_ARGS + ['-fopt-latefold']
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5974, 15148, 243181)
+OFF_PIN = (5979, 15376, 235596)
 # With -fopt-widthfold.
-ON_PIN = (5908, 14996, 241805)
+ON_PIN = (5910, 15204, 234170)
 # Frozen admission bar; S190 is BELOW it (-152 B) and still ships opt-in,
 # off by default with the shortfall reported.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 10773          # round(on * 10000 / 13920) = 1.0773x armcc
+RATIO_PIN = 10922          # round(on * 10000 / 13920) = 1.0922x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
-    'stm32f4xx_hal.c':           (580, 576),
-    'stm32f4xx_hal_cortex.c':    (888, 884),
-    'stm32f4xx_hal_dma.c':       (2016, 2004),
-    'stm32f4xx_hal_dma_ex.c':    (2500, 2492),
-    'stm32f4xx_hal_flash.c':     (944, 936),
-    'stm32f4xx_hal_gpio.c':      (1060, 1036),
-    'stm32f4xx_hal_rcc.c':       (2148, 2112),
-    'stm32f4xx_hal_rcc_ex.c':    (1040, 1028),
-    'stm32f4xx_ll_utils.c':      (920, 908),
-    'system_stm32f4xx.c':        (284, 252),
+    'stm32f4xx_hal.c':        (580, 576),
+    'stm32f4xx_hal_cortex.c': (900, 892),
+    'stm32f4xx_hal_dma.c':    (2024, 2008),
+    'stm32f4xx_hal_dma_ex.c': (2624, 2616),
+    'stm32f4xx_hal_exti.c':   (592, 588),
+    'stm32f4xx_hal_flash.c':  (944, 936),
+    'stm32f4xx_hal_gpio.c':   (1108, 1076),
+    'stm32f4xx_hal_rcc.c':    (2160, 2128),
+    'stm32f4xx_hal_rcc_ex.c': (1052, 1040),
+    'stm32f4xx_ll_utils.c':   (924, 908),
+    'system_stm32f4xx.c':     (284, 252)
 }
 # Units whose -S text changes, with their (off, on) text byte lengths.
 # exti.c changes one MVN+AND -> BIC inside an aligned function so its code
 # bytes stay equal.
 TEXT_CHANGED = {
-    'stm32f4xx_hal.c':           (9922, 9901),
-    'stm32f4xx_hal_cortex.c':    (14595, 14561),
-    'stm32f4xx_hal_dma.c':       (28816, 28767),
-    'stm32f4xx_hal_dma_ex.c':    (47400, 47340),
-    'stm32f4xx_hal_exti.c':      (8709, 8694),
-    'stm32f4xx_hal_flash.c':     (13860, 13772),
-    'stm32f4xx_hal_gpio.c':      (10950, 10845),
-    'stm32f4xx_hal_rcc.c':       (28316, 27961),
-    'stm32f4xx_hal_rcc_ex.c':    (13717, 13573),
-    'stm32f4xx_ll_utils.c':      (13391, 13175),
-    'system_stm32f4xx.c':        (3136, 2847),
+    'stm32f4xx_hal.c':        (9836, 9815),
+    'stm32f4xx_hal_cortex.c': (14544, 14501),
+    'stm32f4xx_hal_dma.c':    (28754, 28705),
+    'stm32f4xx_hal_dma_ex.c': (47414, 47354),
+    'stm32f4xx_hal_exti.c':   (8627, 8612),
+    'stm32f4xx_hal_flash.c':  (13789, 13701),
+    'stm32f4xx_hal_gpio.c':   (10908, 10762),
+    'stm32f4xx_hal_rcc.c':    (28337, 27982),
+    'stm32f4xx_hal_rcc_ex.c': (13763, 13619),
+    'stm32f4xx_ll_utils.c':   (13309, 13093),
+    'system_stm32f4xx.c':     (3074, 2785)
 }
 # Per-unit rule tally.
 SHAPE_PINS = {
     'stm32f4xx_hal.c':           {'E': 1},
-    'stm32f4xx_hal_cortex.c':    {'A1': 2},
+    'stm32f4xx_hal_cortex.c':    {'A1': 2, 'C': 3},
     'stm32f4xx_hal_dma.c':       {'C': 6, 'E': 1},
     'stm32f4xx_hal_dma_ex.c':    {'I': 4},
     'stm32f4xx_hal_exti.c':      {'B': 1},
     'stm32f4xx_hal_flash.c':     {'F': 4},
-    'stm32f4xx_hal_gpio.c':      {'A1': 1, 'B': 6},
+    'stm32f4xx_hal_gpio.c':      {'A1': 1, 'B': 9},
     'stm32f4xx_hal_rcc.c':       {'A1': 6, 'A2': 3, 'E': 3, 'F': 3},
     'stm32f4xx_hal_rcc_ex.c':    {'A1': 2, 'A2': 2, 'E': 1},
     'stm32f4xx_ll_utils.c':      {'A1': 1, 'E': 4, 'K': 1, 'L': 1},
     'system_stm32f4xx.c':        {'A1': 3, 'A2': 2, 'F': 8},
 }
-SHAPE_TOTAL = {'A1': 15, 'A2': 7, 'B': 7, 'C': 6, 'D': 0, 'E': 10, 'F': 15,
+SHAPE_TOTAL = {'A1': 15, 'A2': 7, 'B': 10, 'C': 9, 'D': 0, 'E': 10, 'F': 15,
                'G': 0, 'H': 0, 'I': 4, 'K': 1, 'L': 1, 'M': 0}
 SHAPE_KEYS = ('A1', 'A2', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'K', 'L',
               'M')
@@ -331,12 +332,18 @@ def classify_function(name, off, on):
                     mb.group(3) == m1.group(3):
                 c['A1'] += 1
                 continue
-            # WF-B: MVN + AND -> BIC.
-            mv, ma, mb2 = MVN_RE.match(A[0]), AND3_RE.match(A[1]), \
-                BIC3_RE.match(B[0])
+            # WF-B: MVN + AND -> BIC (3-op AND or 2-op in-place AND).
+            mv, ma, ma2, mb2 = MVN_RE.match(A[0]), AND3_RE.match(A[1]), \
+                AND2_RE.match(A[1]), BIC3_RE.match(B[0])
             if mv and ma and mb2 and ma.group(3) == mv.group(1) and \
                     mb2.group(1) == ma.group(1) and \
                     mb2.group(2) == ma.group(2) and \
+                    mb2.group(3) == mv.group(2):
+                c['B'] += 1
+                continue
+            if mv and ma2 and mb2 and ma2.group(2) == mv.group(1) and \
+                    mb2.group(1) == ma2.group(1) and \
+                    mb2.group(2) == ma2.group(1) and \
                     mb2.group(3) == mv.group(2):
                 c['B'] += 1
                 continue
@@ -637,7 +644,7 @@ def main():
               'relaxed)',
               '-%d B < %d B (still opt-in, off by default)' % (saved, BAR))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 1.0773x armcc 13,920 B (not beaten)',
+              'the on arm is 1.0922x armcc 13,920 B (not beaten)',
               '%d / 13920 = %.4fx' % (on_tot[1], on_tot[1] / 13920.0))
         changed = sorted(k for k in offb if offb[k] != onb[k])
         check(changed == sorted(CHANGED),

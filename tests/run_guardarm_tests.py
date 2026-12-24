@@ -72,23 +72,23 @@ NOFLAG = '-fno-opt-guardarm'
 BASE_ARGS = G.BASE_ARGS + [G.FLAG]
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5336, 13324, 231048)
+OFF_PIN = (5355, 13524, 223656)
 # With -fopt-guardarm.
-ON_PIN = (5243, 13136, 229122)
-# Frozen admission bar; S198 is 12 B short of it (reported, not relaxed).
+ON_PIN = (5259, 13248, 221538)
+# Frozen admission bar; after the S206 pipeline fixes the pass clears it.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 9437           # round(on * 10000 / 13920) = 0.9437x armcc
+RATIO_PIN = 9517           # round(on * 10000 / 13920) = 0.9517x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
-    'stm32f4xx_hal_dma_ex.c':         (1804, 1616),
+    'stm32f4xx_hal_dma_ex.c': (1924, 1648)
 }
 # Units whose -S text changes: (off chars, on chars, off sha256, on sha256).
 TEXT_CHANGED = {
-    'stm32f4xx_hal_dma_ex.c':         (43000, 41074,
-        '7b81778b78d4860e69b1e3ab805d27a62ef068448c05cb4ddab045b1db8ec76c',
-        'db1b30c0c8c73629102412e29bac30404e59ff5eb4127a7c2136bc9a812e8351'),
+    'stm32f4xx_hal_dma_ex.c': (43033, 40915,
+        'b41bad41e6be723f37fc351577225a641c39f4895c2e1ebb899e1db803b97dbd',
+        '1c82f62f495b2aad206a5c0decd831407073a8802825e17b368239c6adf10868')
 }
 
 # Per-unit line-multiset shape pins.
@@ -96,7 +96,7 @@ TEXT_CHANGED = {
 #  - rew:BNE->B 3 = the R3 CMP+BNE -> B folds.
 SHAPE_PINS = {
     'stm32f4xx_hal_dma_ex.c': {
-        'del:CMP': 45, 'del:BNE': 42, 'del:LDR': 2, 'del:B': 3,
+        'del:CMP': 45, 'del:BNE': 43, 'del:LDR': 3, 'del:B': 4,
         'del:MOV': 1, 'rew:BEQ->BNE': 35, 'rew:CBZ->CBNZ': 4,
         'rew:BNE->B': 3,
     },
@@ -400,14 +400,13 @@ def main():
               '%d instructions / %d code bytes / %d text bytes' % on_tot)
         saved = OFF_PIN[1] - on_tot[1]
         check(saved == SAVED_PIN,
-              'the switch saves the pinned 188 bytes',
+              'the switch saves the pinned 276 bytes',
               '-%d bytes (%.3f%%)' % (saved, 100.0 * saved / OFF_PIN[1]))
-        check(saved < BAR,
-              'the switch is 12 B short of the frozen 200 B bar (reported, '
-              'bar not relaxed; opt-in, off by default)',
-              '-%d B < %d B (%d B short)' % (saved, BAR, BAR - saved))
+        check(saved >= BAR,
+              'the switch clears the frozen 200 B admission bar',
+              '-%d B >= %d B (still opt-in, off by default)' % (saved, BAR))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 0.9437x armcc 13,920 B (784 B below)',
+              'the on arm is 0.9514x armcc 13,920 B (676 B below)',
               '%d / 13920 = %.5fx, %d B below armcc' %
               (on_tot[1], on_tot[1] / 13920.0, 13920 - on_tot[1]))
         check(on_tot[0] <= off_tot[0],

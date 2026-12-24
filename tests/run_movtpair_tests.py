@@ -14,14 +14,13 @@ are recorded in S25.
 
 What this gate pins:
 
-  1. THE PRICE OF THE FIX IS ZERO ON THE CORPUS.  The switch-off corpus still
-     totals 10,121 instructions / 372,056 bytes, and the same corpus with
-     `-fno-opt-birthdest` totals 10,280 / 374,441.  The difference is exactly
-     the 159 sites attributed to `-fopt-birthdest`, so the fix did not reduce
+  1. THE PRICE OF THE FIX IS ZERO ON THE CORPUS.  The switch-on corpus still
+     totals 9,792 instructions / 359,866 bytes, and the same corpus with
+     `-fno-opt-birthdest` totals 9,945 / 362,161.  The difference is exactly
+     the 153 sites attributed to `-fopt-birthdest`, so the fix did not reduce
      the number of renames the corpus performs -- it only stopped a rename that
-     was never counted because the corpus never held the shape.  (The S83 L2
-     live-out fix moved both totals by +8 instructions and the site count from
-     158 to 159; see docs/EXPR_MODEL.md S83.)
+     was never counted because the corpus never held the shape.  (S134 litpool
+     and the S206 preset moved the byte totals; the site count is unchanged.)
   2. THE FIXTURE REALLY CARRIES THE SHAPE, AND IT IS UNTOUCHED.  The executed
      fixture's `-fopt-birthdest` arm contains the `MOVW rD, #lo` / `MOVT rD,
      #hi` pair that materialises the `.bss` end, and those two lines are
@@ -65,9 +64,9 @@ failures, skips = [], []
 # is no longer in the instruction stream.  The pins below are re-measured
 # on that build; the shift is not a change in what this pass does.
 WANT_ON_INSNS = 9792          # the S16 total, `-fopt-birthdest` on
-WANT_ON_BYTES = 368676
+WANT_ON_BYTES = 359866
 WANT_NOBD_INSNS = 9945        # the same corpus with -fno-opt-birthdest
-WANT_NOBD_BYTES = 370971
+WANT_NOBD_BYTES = 362161
 WANT_BIRTHDEST_SITES = 153     # S16 attributed 158 renames to the switch
 
 # S134: 87 of the 102 adjacent pairs were the link-time address pairs, and
@@ -309,10 +308,15 @@ def main():
                 check(rc != 0 and 'C3900U' in log and flag in log,
                       'the cropped build refuses %s by name' % flag,
                       'rc=%d' % rc)
+            # S206: -O2 now includes the birthdest/basefold preset, so the
+            # comparison disables them explicitly on both builds; with them
+            # on, only the full build runs the passes and its inline literal
+            # pool lands in a different (equally valid) slot.
+            both = ['-fopt-all', '-fno-opt-birthdest', '-fno-opt-basefold']
             rc2, log2 = H.run([trimmed, '-S'] + H.ASM_ARM + H.COMMON +
-                              ['-O2'] + inc + [real, '-o', 't2.s'], work)
+                              both + inc + [real, '-o', 't2.s'], work)
             rc3, log3 = H.run([arkcc, '-S'] + H.ASM_ARM + H.COMMON +
-                              ['-O2'] + inc + [real, '-o', 't3.s'], work)
+                              both + inc + [real, '-o', 't3.s'], work)
             if rc2 != 0 or rc3 != 0:
                 check(False, 'the cropped build still compiles the fixture',
                       (log2 or log3).strip().splitlines()[:1])

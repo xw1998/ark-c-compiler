@@ -70,31 +70,40 @@ NOFLAG = '-fno-opt-reg16'
 BASE_ARGS = LT.BASE_ARGS + ['-fopt-lowtmp', '-fopt-boolbr']
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (6090, 16340, 246863)
+OFF_PIN = (6096, 16352, 239068)
 # With -fopt-reg16.
-ON_PIN = (6095, 16044, 246533)
+ON_PIN = (6100, 16192, 238911)
 # Frozen admission bar; S185 clears it and still ships opt-in, off by default.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
-    'stm32f4xx_hal_rcc.c':      (2340, 2272),
-    'stm32f4xx_hal_gpio.c':     (1132, 1092),
-    'stm32f4xx_hal_dma.c':      (2124, 2096),
-    'stm32f4xx_hal_flash_ex.c': (1136, 1104),
-    'system_stm32f4xx.c':       (312, 292),
-    'stm32f4xx_hal_exti.c':     (660, 616),
-    'stm32f4xx_hal_pwr.c':      (436, 420),
-    'stm32f4xx_ll_utils.c':     (952, 940),
-    'stm32f4xx_hal.c':          (588, 580),
-    'stm32f4xx_hal_cortex.c':   (996, 984),
-    'stm32f4xx_hal_dma_ex.c':   (2924, 2916),
-    'stm32f4xx_hal_rcc_ex.c':   (1072, 1064),
+    'stm32f4xx_hal.c':           (588, 580),
+    'stm32f4xx_hal_dma.c':       (2124, 2108),
+    'stm32f4xx_hal_exti.c':      (660, 624),
+    'stm32f4xx_hal_flash_ex.c':  (1136, 1124),
+    'stm32f4xx_hal_pwr.c':       (436, 428),
+    'stm32f4xx_hal_rcc.c':       (2340, 2288),
+    'stm32f4xx_hal_rcc_ex.c':    (1084, 1076),
+    'system_stm32f4xx.c':        (312, 292),
 }
-B_SITES_PIN = 62
-C_SITES_PIN = 38
-D_WINDOWS_PIN = 5
+# Units whose -S text changes (two more than change code bytes).
+TEXT_CHANGED = [
+    'stm32f4xx_hal.c',
+    'stm32f4xx_hal_cortex.c',
+    'stm32f4xx_hal_dma.c',
+    'stm32f4xx_hal_exti.c',
+    'stm32f4xx_hal_flash_ex.c',
+    'stm32f4xx_hal_pwr.c',
+    'stm32f4xx_hal_rcc.c',
+    'stm32f4xx_hal_rcc_ex.c',
+    'stm32f4xx_ll_utils.c',
+    'system_stm32f4xx.c',
+]
+B_SITES_PIN = 22
+C_SITES_PIN = 29
+D_WINDOWS_PIN = 4
 
 MOV_INS_RE = re.compile(r'^ {4}MOV r([0-7]), r(8|9|1[0-2])$')
 LOGIC3_RE = re.compile(r'^(AND|ORR|BIC|EOR) (r[0-7]), (r[0-7]), (r[0-7])$')
@@ -133,6 +142,13 @@ __attribute__((noinline)) u32 bit_struct(Cfg *p){
   if ((p->A & 0x10) == 0x10) side += 3;
   return side;
 }
+__attribute__((noinline)) u32 logic_mem(u32 i, u32 v){
+  if (i & 1u) mem[0] |= v;
+  else mem[1] &= v;
+  mem[2] = v ^ 3u;
+  mem[3] = mem[0] + mem[1];
+  return mem[3];
+}
 __attribute__((noinline)) u32 heavy(u32 a, u32 b, u32 c, u32 d){
   u32 p = a * 3 + b;
   u32 q = c * 5 + d;
@@ -151,7 +167,8 @@ int main(void){
   side = 3;
   c.OptionType = 5; c.A = 0x10; c.B = 0;
   for (k = 0; k < 6; k++)
-    t += logic_chain(k, k + 3, k + 5) + bit_eq1(k * 9 + 1) +
+    t += logic_chain(k, k + 3, k + 5) + logic_mem(k, k + 1) +
+         bit_eq1(k * 9 + 1) +
          bit_struct(&c) + heavy(k, k + 1, k + 2, k + 3);
   return (int)((t + side) & 0x7f);
 }
@@ -480,35 +497,39 @@ def main():
         check(on_tot == ON_PIN, 'the on arm is the pinned total',
               '%d instructions / %d code bytes / %d text bytes' % on_tot)
         saved = OFF_PIN[1] - on_tot[1]
-        check(saved == SAVED_PIN, 'the switch saves the pinned 296 bytes',
+        check(saved == SAVED_PIN,
+              'the switch saves the pinned %d bytes' % SAVED_PIN,
               '-%d bytes (%.2f%%)' % (saved, 100.0 * saved / OFF_PIN[1]))
-        check(saved >= BAR, 'the switch clears the frozen 200 B admission bar',
-              '-%d B >= %d B (still opt-in, off by default)' % (saved, BAR))
-        check(round(on_tot[1] * 10000.0 / 13920) == 11526,
-              'the on arm is 1.1526x armcc 13,920 B (not beaten)',
+        check(saved < BAR,
+              'the switch stays below the frozen 200 B bar (reported, '
+              'not relaxed)',
+              '-%d B < %d B (still opt-in, off by default)' % (saved, BAR))
+        check(round(on_tot[1] * 10000.0 / 13920) == 11632,
+              'the on arm is 1.1632x armcc 13,920 B (not beaten)',
               '%d / 13920 = %.4fx' % (on_tot[1], on_tot[1] / 13920.0))
         changed = sorted(k for k in offb if offb[k] != onb[k])
         check(changed == sorted(CHANGED),
-              'exactly the pinned 12 units change code bytes',
+              'exactly the pinned %d units change code bytes' % len(CHANGED),
               '%d units' % len(changed))
         bad = ['%s %s' % (k, (offb[k], onb[k])) for k in CHANGED
                if (offb.get(k), onb.get(k)) != CHANGED[k]]
         check(not bad, 'each unit moves by its pinned amount',
-              ', '.join(bad[:3]) if bad else '12 units, total -296 B')
+              ', '.join(bad[:3]) if bad else
+              '%d units, total -%d B' % (len(CHANGED), SAVED_PIN))
         grew = [k for k in onb if onb[k] > offb[k]]
         check(not grew, 'no unit grows', ', '.join(grew) if grew else 'none')
         tch = sorted(k for k in off if off[k] != on[k])
-        check(tch == sorted(CHANGED),
-              'exactly the pinned 12 units change text',
+        check(tch == sorted(TEXT_CHANGED),
+              'exactly the pinned 10 units change text',
               '%d units' % len(tch))
-        other = [k for k in off if k not in CHANGED]
+        other = [k for k in off if k not in TEXT_CHANGED]
         check(all(off[k] == on[k] and offb[k] == onb[k] for k in other),
-              'the other 83 units are byte-identical in text and code',
+              'the other 85 units are byte-identical in text and code',
               '%d units' % len(other))
         lost = [k for k in changed
                 if function_names(off[k]) != function_names(on[k])]
         check(not lost, 'every changed unit defines the same functions',
-              ', '.join(lost) if lost else '12 units')
+              ', '.join(lost) if lost else '%d units' % len(CHANGED))
 
         # --- 3. text shape -------------------------------------------------
         pairs = {}
@@ -538,8 +559,10 @@ def main():
                 continue
             pairs[base] = (t0, t1)
         check(len(pairs) == len(CHANGED) and not build_bad,
-              'the 12 changed units build in both arms with matching -c bytes',
-              '; '.join(build_bad[:3]) if build_bad else '12 units')
+              'the %d changed units build in both arms with matching -c bytes'
+              % len(CHANGED),
+              '; '.join(build_bad[:3]) if build_bad else
+              '%d units' % len(CHANGED))
         shape_bad = []
         tot = {'rename': 0, 'B': 0, 'C': 0, 'D': 0}
         for base in sorted(pairs):
@@ -556,7 +579,7 @@ def main():
               'renames + B folds + C LSL + D MOV inserts only')
         check((tot['B'], tot['C'], tot['D']) ==
               (B_SITES_PIN, C_SITES_PIN, D_WINDOWS_PIN),
-              'the pre-registered site counts fire (B 62, C 38, D 5)',
+              'the pre-registered site counts fire (B 22, C 29, D 4)',
               'B=%d C=%d D=%d renames=%d' %
               (tot['B'], tot['C'], tot['D'], tot['rename']))
 

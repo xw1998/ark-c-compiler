@@ -92,41 +92,42 @@ BASE_ARGS = LT.BASE_ARGS + ['-fopt-lowtmp', '-fopt-boolbr',
                             '-fopt-epimerge']
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (6037, 15280, 244119)
+OFF_PIN = (6042, 15512, 236534)
 # With -fopt-latefold.
-ON_PIN = (5974, 15148, 243181)
+ON_PIN = (5979, 15376, 235596)
 # Frozen admission bar; S189 is BELOW it (-132 B) and still ships opt-in,
 # off by default with the shortfall reported.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 10882          # round(on * 10000 / 13920) = 1.0882x armcc
+RATIO_PIN = 11046          # round(on * 10000 / 13920) = 1.1046x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
-    'stm32f4xx_hal_cortex.c':    (912, 888),
-    'stm32f4xx_hal_dma.c':       (2024, 2016),
-    'stm32f4xx_hal_dma_ex.c':    (2560, 2500),
-    'stm32f4xx_hal_flash_ex.c':  (1096, 1072),
-    'stm32f4xx_hal_rcc.c':       (2156, 2148),
-    'stm32f4xx_hal_rcc_ex.c':    (1044, 1040),
-    'stm32f4xx_ll_utils.c':      (924, 920),
+    'stm32f4xx_hal_cortex.c':   (924, 900),
+    'stm32f4xx_hal_dma.c':      (2032, 2024),
+    'stm32f4xx_hal_dma_ex.c':   (2684, 2624),
+    'stm32f4xx_hal_flash.c':    (948, 944),
+    'stm32f4xx_hal_flash_ex.c': (1100, 1076),
+    'stm32f4xx_hal_rcc.c':      (2168, 2160),
+    'stm32f4xx_hal_rcc_ex.c':   (1056, 1052),
+    'stm32f4xx_ll_utils.c':     (928, 924)
 }
 # Units whose -S text changes, with their (off, on) text byte lengths.
 # flash.c / system_stm32f4xx.c change instructions but not aligned code
 # bytes; gpio.c / main.c change one 4 B -> 2 B ADD inside a 4-byte aligned
 # function so code bytes also stay equal.
 TEXT_CHANGED = {
-    'gpio.c':                    (1079, 1075),
-    'main.c':                    (2284, 2280),
-    'system_stm32f4xx.c':        (3152, 3136),
-    'stm32f4xx_hal_cortex.c':    (14787, 14595),
-    'stm32f4xx_hal_dma.c':       (28873, 28816),
-    'stm32f4xx_hal_dma_ex.c':    (47783, 47400),
-    'stm32f4xx_hal_flash.c':     (13876, 13860),
-    'stm32f4xx_hal_flash_ex.c':  (15195, 15019),
-    'stm32f4xx_hal_rcc.c':       (28375, 28316),
-    'stm32f4xx_hal_rcc_ex.c':    (13733, 13717),
-    'stm32f4xx_ll_utils.c':      (13406, 13391),
+    'gpio.c':                   (1017, 1013),
+    'main.c':                   (2222, 2218),
+    'stm32f4xx_hal_cortex.c':   (14736, 14544),
+    'stm32f4xx_hal_dma.c':      (28811, 28754),
+    'stm32f4xx_hal_dma_ex.c':   (47797, 47414),
+    'stm32f4xx_hal_flash.c':    (13805, 13789),
+    'stm32f4xx_hal_flash_ex.c': (15109, 14933),
+    'stm32f4xx_hal_rcc.c':      (28396, 28337),
+    'stm32f4xx_hal_rcc_ex.c':   (13779, 13763),
+    'stm32f4xx_ll_utils.c':     (13324, 13309),
+    'system_stm32f4xx.c':       (3090, 3074)
 }
 # Per-unit rule tally; total: A 30, D 2, E1 2, E2 2, F 8, G 21.
 SHAPE_PINS = {
@@ -671,7 +672,7 @@ def main():
               'relaxed)',
               '-%d B < %d B (still opt-in, off by default)' % (saved, BAR))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 1.0882x armcc 13,920 B (not beaten)',
+              'the on arm is 1.1043x armcc 13,920 B (not beaten)',
               '%d / 13920 = %.4fx' % (on_tot[1], on_tot[1] / 13920.0))
         changed = sorted(k for k in offb if offb[k] != onb[k])
         check(changed == sorted(CHANGED),

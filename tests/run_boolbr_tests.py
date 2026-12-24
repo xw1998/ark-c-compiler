@@ -77,18 +77,18 @@ NOFLAG = '-fno-opt-boolbr'
 BASE_ARGS = LT.BASE_ARGS + ['-fopt-lowtmp']
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (6155, 16544, 247870)
+OFF_PIN = (6161, 16556, 240075)
 # With -fopt-boolbr.
-ON_PIN = (6090, 16340, 246863)
+ON_PIN = (6096, 16352, 239068)
 # Frozen admission bar; S184 clears it and still ships opt-in, off by default.
 BAR = 200
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
-    'stm32f4xx_hal_dma.c':      (2224, 2124),
-    'stm32f4xx_hal_flash_ex.c': (1148, 1136),
-    'stm32f4xx_hal_gpio.c':     (1204, 1132),
-    'stm32f4xx_hal_pwr_ex.c':   (392, 372),
+    'stm32f4xx_hal_dma.c':       (2224, 2124),
+    'stm32f4xx_hal_flash_ex.c':  (1148, 1136),
+    'stm32f4xx_hal_gpio.c':      (1204, 1132),
+    'stm32f4xx_hal_pwr_ex.c':    (392, 372),
 }
 # unit: (sites, cmp+BEQ/BNE consumers, CBZ/CBNZ consumers).
 SITE_PINS = {
@@ -576,8 +576,8 @@ def main():
               '-%d bytes (%.2f%%)' % (saved, 100.0 * saved / OFF_PIN[1]))
         check(saved >= BAR, 'the switch clears the frozen 200 B admission bar',
               '-%d B >= %d B (still opt-in, off by default)' % (saved, BAR))
-        check(round(on_tot[1] * 10000.0 / 13920) == 11739,
-              'the on arm is 1.1739x armcc 13,920 B (not beaten)',
+        check(round(on_tot[1] * 10000.0 / 13920) == 11747,
+              'the on arm is 1.1747x armcc 13,920 B (not beaten)',
               '%d / 13920 = %.4fx' % (on_tot[1], on_tot[1] / 13920.0))
         check(OFF_PIN[0] - on_tot[0] == 65,
               'the switch removes the pinned 65 instructions',
@@ -699,7 +699,7 @@ def main():
             else:
                 s, sc, sz, bad = check_shape(got['off']['text'],
                                              got['on']['text'])
-                check(not bad and sz == 6 and sc == 0 and len(got['on']['code']) <
+                check(not bad and sz == 6 and sc == 1 and len(got['on']['code']) <
                       len(got['off']['code']),
                       'the CBZ-consumer fixture fires on all 6 loop conditions',
                       '%d sites (%d CMP, %d CBZ), code %d -> %d bytes' %

@@ -15502,15 +15502,43 @@ static void ark_regalloc_function(AsmBuffer *b, int from, IrFunc *f, int local_e
      * would swallow exactly the accesses the keyword exists to preserve.  The
      * IR knows, so ask it rather than guessing from the listing. */
     if (f) {
-        int k2;
+        int k2, esc_lo = -1, i2;
         for (k2 = 0; k2 < f->code_count; k2++) {
             IrInst *I2 = &f->code[k2];
             int s;
+            if (I2->op == IR_PUSH_ADDR) {
+                /* The address of a local object escaped: the slots that lie
+                 * inside that object can be reached through the pointer, even
+                 * when the listing only touches them as "[r6, #off]" loads
+                 * and stores (an array initialiser writes the elements
+                 * directly while a later loop reads them through a computed
+                 * address).  Those slots must stay in memory.  irgen records
+                 * the object's byte size in aux2, so the taint covers
+                 * [base, base + size) and does not spill over into unrelated
+                 * locals placed above it; an address whose size is unknown
+                 * (a compiler temporary) still taints everything at or above
+                 * its base. */
+                int off2 = (int)I2->val;
+                int sz2 = I2->aux2;
+                if (sz2 > 0) {
+                    for (i2 = 0; i2 < nslots; i2++)
+                        if (slots[i2].off >= off2 &&
+                            slots[i2].off < off2 + sz2)
+                            slots[i2].taint = 1;
+                } else if (esc_lo < 0 || off2 < esc_lo) {
+                    esc_lo = off2;
+                }
+                continue;
+            }
             if (!(I2->aux & IR_AUX_VOLATILE)) continue;
-            if (I2->op != IR_PUSH_VAR && I2->op != IR_STORE && I2->op != IR_PUSH_ADDR)
+            if (I2->op != IR_PUSH_VAR && I2->op != IR_STORE)
                 continue;
             s = ra_slot(slots, &nslots, (int)I2->val);
             if (s >= 0) slots[s].taint = 1;
+        }
+        if (esc_lo >= 0) {
+            for (i2 = 0; i2 < nslots; i2++)
+                if (slots[i2].off >= esc_lo) slots[i2].taint = 1;
         }
     }
 
@@ -28904,7 +28932,11 @@ static int rg16b_rename_ok(RFunc *f, int fi, int D, int S,
                 }
                 ren[nren++] = pp;
             }
-            if (wD || (wS && !Dlive)) continue;
+            /* wD && rD: the renamed instruction now writes S and the old D value
+             * is gone, so later reads of D (which in the original program
+             * saw this new value) must be renamed to S as well -- keep
+             * walking the web instead of stopping here. */
+            if (wS && !Dlive) continue;
         } else {
             if (wD) continue;
             if (!Dlive) continue;
@@ -32570,7 +32602,11 @@ static int bf_rename_ok(RFunc *f, int fi, int D, int S,
                 }
                 ren[nren++] = pp;
             }
-            if (wD || (wS && !Dlive)) continue;
+            /* wD && rD: the renamed instruction now writes S and the old D value
+             * is gone, so later reads of D (which in the original program
+             * saw this new value) must be renamed to S as well -- keep
+             * walking the web instead of stopping here. */
+            if (wS && !Dlive) continue;
         } else {
             if (wD) continue;
             if (!Dlive) continue;
@@ -36562,10 +36598,23 @@ static char *codegen_arm(IrProgram *prog) {
     asmbuf_puts(&buf, ".text\n\n");
 
 #if ARKCC_FEATURE_DWARF
-    /* DWARF: declare the source file for later .loc 1 <line> references */
+    /* DWARF: declare the source file for later .loc 1 <line> references.
+     * Emit a relative name: an input that is already relative is kept as
+     * written, an absolute host path is reduced to its last component so the
+     * listing does not embed machine-specific directories. */
     if (dbg && prog->source_file) {
+        const char *sf = prog->source_file;
+        int is_abs = (sf[0] == '/' || sf[0] == '\\' ||
+                      (sf[0] && sf[1] == ':'));
+        if (is_abs) {
+            const char *p = sf;
+            while (*p) {
+                if (*p == '/' || *p == '\\') sf = p + 1;
+                p++;
+            }
+        }
         asmbuf_puts(&buf, ".file 1 \"");
-        asmbuf_puts(&buf, prog->source_file);
+        asmbuf_puts(&buf, sf);
         asmbuf_puts(&buf, "\"\n");
     }
 #endif
@@ -36759,6 +36808,7 @@ static char *codegen_arm(IrProgram *prog) {
          * (g_ir_va_slot_region), so a variadic frame is just its locals. */
         int is_sret = 0;
         int fstart = 0;              /* where this function's text begins */
+        int divconst_used = 0;       /* this function has a --divconst rewrite */
 #if ARKCC_FEATURE_OPT_VEMIT
         int *vdep = 0;               /* S53 V-6: per-instruction stack depth */
 #endif
@@ -38978,8 +39028,11 @@ static char *codegen_arm(IrProgram *prog) {
                         ark_streq(I->name, "__ldrex") ||
                         ark_streq(I->name, "__strex") ||
                         ark_streq(I->name, "__arkcc_crit_save") ||
-                        ark_streq(I->name, "__arkcc_crit_restore") ||
-                        arkcc_is_sreg_builtin(I->name))) {
+                        ark_streq(I->name, "__arkcc_crit_restore")
+#if ARKCC_FEATURE_RM_EMIT
+                        || arkcc_is_sreg_builtin(I->name)
+#endif
+                        )) {
                         int reg_args = (real_args > 4) ? 4 : real_args;
                         int stack_args = (real_args > 4) ? (real_args - 4) : 0;
                         for (k = 0; k < reg_args; k++) {
@@ -39036,7 +39089,9 @@ static char *codegen_arm(IrProgram *prog) {
                         else if (ark_streq(I->name, "__arkcc_crit_restore")) {
                             asmbuf_puts(&buf, "    MSR PRIMASK, r0\n");
                         }
+#if ARKCC_FEATURE_RM_EMIT
                         else if (arkcc_emit_sreg(&buf, I->name)) { }
+#endif
                         emit_push_r0(&buf);
                         break;
                     }
@@ -39475,6 +39530,7 @@ static char *codegen_arm(IrProgram *prog) {
 #if ARKCC_FEATURE_DIVCONST
                     if (divconst_live) {
                         divconst_live = 0;
+                        divconst_used = 1;
                         divconst_emit(&buf, &divconst_st, 0);
                         break;
                     }
@@ -39488,6 +39544,7 @@ static char *codegen_arm(IrProgram *prog) {
 #if ARKCC_FEATURE_DIVCONST
                     if (divconst_live) {
                         divconst_live = 0;
+                        divconst_used = 1;
                         divconst_emit(&buf, &divconst_st, 1);
                         break;
                     }
@@ -40138,7 +40195,7 @@ arm_skip_text_opts:
          * and a tie on bytes keeps it, which makes the switch impossible to
          * regress against a build without it.  (A function the value form
          * refuses restores the incumbent byte for byte.) */
-        if (g_config.enable_opt_bot2 && !fn_user_asm) {
+        if (g_config.enable_opt_bot2 && !fn_user_asm && !divconst_used) {
             if (!bot2_tried) {
                 bot2_len = buf.len - fstart;
                 if (bot2_len > 0) {
@@ -59931,8 +59988,10 @@ static void pass2_a(ArmAsm *a) {
                 if (rn < 0) rn = rd;      /* "ADD r0, #5" == "ADD r0, r0, #5" */
                 if (rd == 13 && rn == 13 && imm >= 0 && imm <= 508 && (imm & 3) == 0)
                     out16(a, 0xB000 | (imm >> 2));            /* ADD sp, #imm7*4 */
-                else if (rn == 13 && rd >= 0 && rd <= 7 && imm >= 0 && imm <= 255)
-                    out16(a, 0xA800 | ((rd & 7) << 8) | (imm & 0xFF)); /* ADD Rd, sp, #imm8 */
+                else if (rn == 13 && rd >= 0 && rd <= 7 && imm >= 0 &&
+                         imm <= 1020 && (imm & 3) == 0)
+                    out16(a, 0xA800 | ((rd & 7) << 8) |
+                          ((imm >> 2) & 0xFF)); /* ADD Rd, sp, #imm8*4 */
                 else if (rd == rn && rd >= 0 && rd <= 7 && imm >= 0 && imm <= 255)
                     out16(a, 0x3000 | ((rd & 7) << 8) | imm);  /* ADDS rdn, #imm8 */
                 else if (imm >= 0 && imm <= 7 && rd >= 0 && rd <= 7 && rn >= 0 && rn <= 7)
