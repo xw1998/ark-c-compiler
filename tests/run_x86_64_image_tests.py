@@ -61,6 +61,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -722,6 +723,25 @@ def need(mod, what):
         return None
 
 
+def remove_file(path):
+    """Remove a scratch image, tolerating a transient external lock.
+
+    A freshly written image can still be held for a moment by an external
+    scanner; a bare os.remove then raises PermissionError and takes the whole
+    gate down even though every case passed.
+    """
+    for attempt in range(40):
+        try:
+            os.remove(path)
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError:
+            if attempt == 39:
+                raise
+            time.sleep(0.25)
+
+
 def build(arkcc, src_path, target, out_path):
     env = dict(os.environ)
     env['ARKCC_DUMP_SYMS'] = '1'
@@ -884,7 +904,7 @@ def main():
         with open(src, 'w', encoding='utf-8', newline='\n') as f:
             f.write(text)
         if os.path.exists(img64):
-            os.remove(img64)
+            remove_file(img64)
         rc, msg, _ = build(arkcc, src, 'x86_64', img64)
         left = os.path.exists(img64)
         if rc == 0:
@@ -930,7 +950,7 @@ def main():
             continue
         img = os.path.join(TMP, 'linked.bin')
         if os.path.exists(img):
-            os.remove(img)
+            remove_file(img)
         proc = subprocess.run([arkcc, '-target', 'x86_64', '-link'] + objs +
                               ['-o', img], capture_output=True)
         if proc.returncode != 0 or not os.path.exists(img):
@@ -970,7 +990,7 @@ def main():
         if ok32 and main32 is not None:
             img32 = os.path.join(TMP, 'linked32.bin')
             if os.path.exists(img32):
-                os.remove(img32)
+                remove_file(img32)
             proc = subprocess.run([arkcc, '-target', 'x86', '-link'] + objs32 +
                                   ['-o', img32], capture_output=True)
             if proc.returncode != 0 or not os.path.exists(img32):

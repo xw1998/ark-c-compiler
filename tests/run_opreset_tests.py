@@ -120,14 +120,17 @@ NOFOLD = vec(GROUP_A + GROUP_B)
 BOOLBR_ONLY = vec(['boolbr'])
 THIN_ONLY = vec(['thinfold'])
 
+# S209 refresh: `.file` carries the base name only (-7,870..-7,960 text bytes
+# per preset); the Thumb ADD sp T1 fix and the rename-web fix move O2/O3/O1all
+# by +1 instruction (+60/+64 code bytes) and O2nofold by +2 (+200).
 PINS = [
-    ('O0', ['-O0'], (67368, 148076, 1204625)),
-    ('O1', ['-O1'], (8656, 22694, 350261)),
-    ('O2', ['-O2'], (5169, 12688, 227922)),
-    ('O3', ['-O3'], (5169, 12688, 227922)),
-    ('O2noall', ['-O2', '-fno-opt-all'], (47386, 106620, 902025)),
-    ('O2nofold', ['-O2', '-fno-opt-fold'], (5878, 14900, 241135)),
-    ('O1all', ['-O1', '-fopt-all'], (5244, 12916, 231248)),
+    ('O0', ['-O0'], (67368, 148076, 1196765)),
+    ('O1', ['-O1'], (8656, 22694, 342401)),
+    ('O2', ['-O2'], (5170, 12748, 220270)),
+    ('O3', ['-O3'], (5170, 12748, 220270)),
+    ('O2noall', ['-O2', '-fno-opt-all'], (47386, 106620, 894165)),
+    ('O2nofold', ['-O2', '-fno-opt-fold'], (5880, 15100, 233675)),
+    ('O1all', ['-O1', '-fopt-all'], (5245, 12980, 223594)),
 ]
 
 KEY_UNITS = {'stm32f4xx_hal_dma.c', 'stm32f4xx_hal_dma_ex.c',

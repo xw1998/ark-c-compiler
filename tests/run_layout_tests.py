@@ -356,7 +356,10 @@ def main():
         else:
             print('ok   %-34s %s' % (what, detail))
 
-    with tempfile.TemporaryDirectory() as tmp:
+    # ignore_cleanup_errors: a freshly written image can stay locked for a
+    # moment by an external scanner; a cleanup failure must not turn a green
+    # gate red (the other gates already use rmtree(ignore_errors=True)).
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         # 1. sizes
         for label, decl, exprs in SIZE_CASES:
             if not exprs:

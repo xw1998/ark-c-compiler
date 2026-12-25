@@ -69,3 +69,18 @@ So editing one `run_*_tests.py` invalidates only the targets that call it, while
 - The runner only schedules the `make test` targets and does not change any gate's criteria.
 - Failed targets are retried by default on resume. If a failure is in a test fixture, fix the fixture and rerun the same command; targets that passed are not rerun unless a shared oracle changed.
 - The slow `arkcc` startup on this machine comes from the size of `.ark_buf` and is not addressed here. If that section is shrunk later, the suite gets much faster and every fingerprint invalidates automatically because the compiler binary changes.
+
+## 7. Full run (142/142)
+
+`tools/gate_resume.py` ran all 142 targets to completion on this host: 142
+passed, 0 failed, 0 stale (details in `docs/S209GATEFIX.en.md` section 6).
+Two operational findings:
+
+- An external scanner on this host locks freshly written files under
+  `C:\Windows\Temp` (`DeleteFileW failed (win32=5)` in the logs, and some
+  tests then hit `PermissionError` in cleanup).  Passing `TMP/TEMP/TMPDIR` with
+  the `env VAR=...` form pointing at `D:\AItools\tmp\gate_tmp` avoids it;
+  do not export `PATH` and these vars in the same shell command, or the vars do
+  not reach native Python children.
+- After an interruption, rerunning the same command resumes; this round used it
+  to finish the six targets whose pins had been fixed (~20 minutes).

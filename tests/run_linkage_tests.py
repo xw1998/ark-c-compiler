@@ -214,10 +214,16 @@ def main():
             f.write('\n'.join(ln for ln in sa.split('\n')
                               if ln.strip() != '.syntax unified'))
         rc, log = run([asm, '-o', 'nosyn.o', 'a_nosyn.s'], work)
-        check(rc != 0 and 'conditional execution' in log,
-              'without .syntax unified the IT block is rejected '
+        # With unified syntax the listing (after S209) carries a 3-operand MUL
+        # (`mul r1,r0,r2`) as well as the IT block; in the legacy syntax the
+        # assembler rejects whichever unified-only construct it meets first,
+        # so either diagnostic proves the directive is load-bearing.
+        unified_only = ('conditional execution' in log or
+                        'must overlap one source register' in log)
+        check(rc != 0 and unified_only,
+              'without .syntax unified the listing is rejected '
               '(the directive is not decoration)',
-              'rc=%d' % rc)
+              'rc=%d %s' % (rc, (log.strip().split('\n')[-1] or '')[:100]))
 
         # --- 7. the two units link: same-named statics stay apart ---------
         rc, log = run([ld, '-r', '-o', 'ab.o', 'a.gnu.o', 'b.gnu.o'], work)

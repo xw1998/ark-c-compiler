@@ -59,7 +59,9 @@ STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 # arm of this gate loses 94 instructions and 179 bytes: 9,374/352,130
 # -> 9,280/351,951 on the S17 stack.
 WANT_INSNS = 9280
-WANT_BYTES = 351951
+# S209: `.file` now carries the base name only, so the harness temp path is
+# gone from every unit (-8,810 bytes); instruction count is unchanged.
+WANT_BYTES = 343141
 
 # 2. routing census over the 95 units (pre-pass text: what the router sees).
 WANT_ELIG_FUNCS = 137

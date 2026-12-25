@@ -72,8 +72,10 @@ WANT_DEL = 20
 # S130: the digests move because the .s text gained one `.local <name>` line
 # per file-static function; instruction counts and oracle verdicts are
 # unchanged.
-WANT_SHA_ON = 'f4d6404fe261f0e5'
-WANT_SHA_OFF = 'b7e201a7f62597e8'
+# S209: the text digests move with the Thumb ADD sp encoding and rename-web
+# fixes; the instruction counts, byte total and oracle verdicts are unchanged.
+WANT_SHA_ON = '40b7ecc0aa308256'
+WANT_SHA_OFF = '465fe29067abe609'
 
 # Frame adjustments left in the switch-on text (S86 measured 49/92 as well on
 # the old emitter; the arm-to-arm delta is NOT a per-pass delta because the off

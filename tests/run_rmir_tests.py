@@ -136,7 +136,7 @@ WANT_INSNS = 9280
 # S130: every file-static function now starts with `.local <name>` instead of
 # nothing (the object writer needs the flag to give it a per-unit symbol name).
 # Same instructions, +1,144 bytes of text across the 95 units.
-WANT_BYTES = 351951
+WANT_BYTES = 343141
 
 # 2. the translation census over the 95 units (measured, see 55.5).
 WANT_FUNCS = 212

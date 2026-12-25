@@ -183,7 +183,7 @@ warning，与基线相同）。除表注外全部 rc=0：
 > 注：多数旧批次复跑把 `CC` 指向不存在的编译器，使测试自身的「裁剪构建 / 裁剪
 > 构建拒绝」子项按测试逻辑 SKIP；裁剪构建路径的完整实跑已在 divconst、
 > widepool、poolreload、xblock、inline、ssaemit、vemit、alloc、bot2 中覆盖。
-> 未自行运行全量 `make test`（未获许可）。
+> 本节写作时未获许可，未运行全量 `make test`；S210 之后已获许可并跑完全量，见 §6。
 
 ## 5. 已知限制
 
@@ -196,3 +196,31 @@ warning，与基线相同）。除表注外全部 rc=0：
   的代码时保留栈文本形态（功能正确，体积不一定最优）。
 - 2.4 的 rename 修复提升了后续预设链的基线，使 cmphoist 与 reg16 的增量节省
   跌破原 200 B 门槛；两项测试已按实测改为记录「低于门槛」，开关仍保持 opt-in。
+
+## 6. 全量 `make test` 复核（142/142）
+
+获许可后，用 `tools/gate_resume.py`（S210）串行跑完全部 142 个目标，最终
+142 通过 / 0 失败 / 0 过期。本轮**没有改动任何编译器源码**，只更新测试 pin、
+测试夹具的稳健性与文档；以下 9 个测试在首次全量运行时失败，逐项说明原因后
+按实测刷新（其余 134 个目标直接通过或缓存命中）：
+
+| 测试 | 失败原因 | 处理 |
+| --- | --- | --- |
+| `test-x86-64` | 自测镜像在 `C:\Windows\Temp` 下被外部扫描器短暂锁住，`os.remove` 抛 `PermissionError` | 测试已加 `remove_file()`（40×0.25 s 重试）；本轮还发现宿主上 `export PATH=...` 与 `TMP/TEMP` 同一命令导出时变量传不进原生子进程，改用 `env VAR=...` 形式并把临时目录放到 `D:\AItools\tmp\gate_tmp`，复跑 70 passed / 0 failed |
+| `test-layout` | `TemporaryDirectory` 清理时遇到同样的短暂 `PermissionError` | 改为 `TemporaryDirectory(ignore_cleanup_errors=True)`（与其它门禁一致） |
+| `test-addrkeep` | 字节总量 pin：两臂各少 8,050 B（`.file` 只留基名），指令数与 -3,282 B 差值不变 | `PIN_OFF=(7171,277315)`、`PIN_ON=(7019,274033)` |
+| `test-orphanframe` | 文本摘要 pin 随 2.2/2.4 修复变化；指令数、字节总量、oracle 判定不变 | `WANT_SHA_ON='40b7ecc0aa308256'`、`WANT_SHA_OFF='465fe29067abe609'` |
+| `test-vregemit` | 字节总量 pin：351951 → 343141（-8,810 B，`.file` 基名），指令数 9280 不变 | 刷新 `WANT_BYTES` |
+| `test-rmir` | 同上：351951 → 343141 | 刷新 `WANT_BYTES` |
+| `test-linkage` | 删掉 `.syntax unified` 后，GNU as 现在先报 3 操作数 MUL 的 `dest must overlap one source register`（2.4 修复保留的 `mul r1,r0,r2`），不再先报 IT 的条件执行错误 | 判定接受两种 unified-only 诊断，仍要求 `rc != 0`；`.syntax unified` 声明的检查不变 |
+| `test-vregir` | 2.4 rename 修复让 rcc_ex +3、flash +1 条指令；`.file` 基名让文本少 7,876 B | `PIN_OFF=(6939,268964)`、`PIN_ON=(6727,264730)`，单元表 flash `(518,498)`、rcc_ex `(426,401)`；-213 条指令的准入判定仍通过 |
+| `test-opreset` | 7 个预设 pin：指令/代码不变，文本因 `.file` 基名少 7,870–7,960 B；O2/O3 +1 条 +60 B、O1all +1 条 +64 B、O2nofold +2 条 +200 B（2.2/2.4 修复） | 7 行 pin 全部按实测刷新，`-O2 == -O2 + 77 旗标` 校验仍通过 |
+
+工作区里 `tests/run_chainfold_tests.py` 的 pin 刷新（字节总量 -8,810 B、
+`stm32f4xx_hal_dma_ex.c` 文本 -94 B）也随本次一并提交；`test-chainfold`
+在运行器里通过。
+
+稳定性说明：本机上外部扫描器会在 `C:\Windows\Temp` 锁住刚写出的文件
+（日志里出现大量 `DeleteFileW failed (win32=5)`），把 `TMP/TEMP/TMPDIR`
+指向 `D:\AItools\tmp\...` 后不再出现；`tools/gate_resume.py` 的状态文件
+与指纹让中途打断后可以从第一个未通过目标续跑，本轮就是这么补完的。

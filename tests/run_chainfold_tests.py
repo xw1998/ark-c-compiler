@@ -128,9 +128,9 @@ CORPUS_DIRS = ['examples/ark_test/Core/Src',
 # is no longer in the instruction stream.  The pins below are re-measured
 # on that build; the shift is not a change in what this pass does.
 WANT_OFF_INSNS = 9792
-WANT_OFF_BYTES = 368676
+WANT_OFF_BYTES = 359866
 WANT_ON_INSNS = 9436
-WANT_ON_BYTES = 354618
+WANT_ON_BYTES = 345808
 
 WANT_RUNS = 60
 WANT_REWRITE = 178
@@ -145,7 +145,7 @@ WANT_LAYERS = 249
 
 # The one translation unit the fold touches: insns / bytes, off -> on.
 TU_DMA = 'stm32f4xx_hal_dma_ex.c'
-WANT_TU = {TU_DMA: (1671, 70260, 1315, 56202)}
+WANT_TU = {TU_DMA: (1671, 70166, 1315, 56108)}
 
 WORKERS = 4
 

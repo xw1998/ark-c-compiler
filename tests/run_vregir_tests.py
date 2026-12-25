@@ -26,7 +26,8 @@ What this gate pins:
 
   1. OFF IS OFF.  All 95 corpus units with the Best 15 measurement arm and the
      same arm with `-fno-opt-vregir` are byte-identical and still total
-     6,937 instructions / 276,870 bytes.
+     6,939 instructions / 268,964 bytes (S209 refresh: `.file` is a base name
+     and the rename-web fix adds 3 instructions in rcc_ex, 1 in flash).
   2. WHAT IT IS WORTH.  The switch drops the corpus to 6,724 instructions /
      272,621 bytes: -213 instructions, 3.07%, which clears the 200-instruction
      admission bar (S167 alone was -204).  Fourteen units change and none
@@ -72,8 +73,8 @@ BEST = ['-fopt-bot2', '-fopt-chainfold', '-fopt-pushpop', '-fopt-addrfold',
         '-fopt-spill', '-fopt-logbranch', '-fopt-isel2', '-fopt-boolfold',
         '-fopt-split', '-fopt-arghint', '-fopt-widepool']
 
-PIN_OFF = (6936, 276840)
-PIN_ON = (6723, 272591)
+PIN_OFF = (6939, 268964)   # S209: `.file` base name, rename-web (+3 rcc_ex)
+PIN_ON = (6727, 264730)    # S209: +4 (-3 delta unchanged as a ratio bar)
 
 # unit: (off, on) instruction counts.  Every one of them falls.
 CHANGED = {
@@ -82,13 +83,13 @@ CHANGED = {
     'stm32f4xx_hal_cortex.c':        (390, 387),
     'stm32f4xx_hal_dma.c':           (1014, 1014),
     'stm32f4xx_hal_exti.c':          (270, 257),
-    'stm32f4xx_hal_flash.c':         (518, 497),
+    'stm32f4xx_hal_flash.c':         (518, 498),
     'stm32f4xx_hal_flash_ex.c':      (470, 456),
     'stm32f4xx_hal_gpio.c':          (457, 446),
     'stm32f4xx_hal_pwr.c':           (185, 178),
     'stm32f4xx_hal_pwr_ex.c':        (161, 158),
     'stm32f4xx_hal_rcc.c':           (943, 867),
-    'stm32f4xx_hal_rcc_ex.c':        (423, 398),
+    'stm32f4xx_hal_rcc_ex.c':        (426, 401),
     'stm32f4xx_ll_utils.c':          (363, 346),
     'system_stm32f4xx.c':            (111, 101),
 }

@@ -62,8 +62,11 @@ PIPELINE = ['-fopt-bot2', '-fopt-chainfold', '-fopt-pushpop', '-fopt-addrfold',
             '-fopt-spill', '-fopt-logbranch', '-fopt-isel2', '-fopt-boolfold']
 BOTH = PIPELINE + [FLAG]
 
-PIN_OFF = (7171, 285365)     # PIPELINE (S140 total; `len`, not UTF-8 bytes)
-PIN_ON = (7019, 282083)      # PIPELINE + FLAG: -152 instructions / -3,282 bytes
+# The byte totals dropped by 8,050 in both arms after S209 made `.file` carry
+# the file's base name only (the S140 total included the harness temp path);
+# instruction counts and the -3,282 byte delta are unchanged.
+PIN_OFF = (7171, 277315)     # PIPELINE (S140 total; `len`, not UTF-8 bytes)
+PIN_ON = (7019, 274033)      # PIPELINE + FLAG: -152 instructions / -3,282 bytes
 CHANGED = {
     'gpio.c':                  (45, 43),
     'main.c':                  (92, 77),

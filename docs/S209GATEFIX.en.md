@@ -206,7 +206,7 @@ errors, 103 pre-existing warnings, same as baseline).  All rc=0 unless noted:
 > tests' own "cropped build / cropped refusal" sub-checks SKIPped by test
 > logic.  Full cropped-build paths were really run in divconst, widepool,
 > poolreload, xblock, inline, ssaemit, vemit, alloc and bot2.  The full
-> `make test` suite was not run (not permitted).
+> The full `make test` suite was not run at the time of writing (not permitted); it was run after S210 with permission -- see §6.
 
 ## 5. Known limits
 
@@ -223,3 +223,33 @@ errors, 103 pre-existing warnings, same as baseline).  All rc=0 unless noted:
   incremental saving of cmphoist and reg16 fell below the original 200 B bar;
   both tests now record "below bar" as measured, and both switches stay
   opt-in.
+
+## 6. Full `make test` rerun (142/142)
+
+After permission was granted, `tools/gate_resume.py` (S210) ran all 142 targets
+serially: 142 passed, 0 failed, 0 stale.  **No compiler source changed in this
+round** -- only test pins, test robustness and docs.  Nine tests failed on the
+first full pass and were refreshed as measured after checking each cause (the
+other targets passed or were cached):
+
+| Test | Why it failed | Fix |
+| --- | --- | --- |
+| `test-x86-64` | a scratch image under `C:\Windows\Temp` was briefly held by an external scanner, so `os.remove` raised `PermissionError` | the test already retries (`remove_file()`, 40 x 0.25 s); also, on this host exporting `PATH` and `TMP/TEMP` in the same shell command drops those vars for native children -- passing them with `env VAR=...` and putting the temp dir on `D:\AItools\tmp\gate_tmp` made it pass 70/0 |
+| `test-layout` | the same transient `PermissionError` during `TemporaryDirectory` cleanup | `TemporaryDirectory(ignore_cleanup_errors=True)` (as other gates already do) |
+| `test-addrkeep` | byte totals: both arms -8,050 B (`.file` base name only); instruction counts and the -3,282 B delta unchanged | `PIN_OFF=(7171,277315)`, `PIN_ON=(7019,274033)` |
+| `test-orphanframe` | text digests moved with the 2.2/2.4 fixes; instruction counts, byte total and oracle verdicts unchanged | `WANT_SHA_ON='40b7ecc0aa308256'`, `WANT_SHA_OFF='465fe29067abe609'` |
+| `test-vregemit` | byte total pin 351951 -> 343141 (-8,810 B, `.file` base name), 9280 instructions unchanged | refresh `WANT_BYTES` |
+| `test-rmir` | same: 351951 -> 343141 | refresh `WANT_BYTES` |
+| `test-linkage` | without `.syntax unified`, GNU as now reports the 3-operand MUL first (`dest must overlap one source register`, the `mul r1,r0,r2` kept by fix 2.4) instead of the IT conditional-execution error | accept either unified-only diagnostic, still `rc != 0`; the `.syntax unified` presence check is unchanged |
+| `test-vregir` | fix 2.4 adds 3 instructions in rcc_ex and 1 in flash; `.file` base name removes 7,876 text bytes | `PIN_OFF=(6939,268964)`, `PIN_ON=(6727,264730)`, unit table flash `(518,498)`, rcc_ex `(426,401)`; the -213 instruction bar still passes |
+| `test-opreset` | seven preset pins: text -7,870..-7,960 B from `.file`; O2/O3 +1 insn +60 B, O1all +1 insn +64 B, O2nofold +2 insn +200 B (fixes 2.2/2.4) | all seven rows refreshed; `-O2 == -O2 + 77 flags` still passes |
+
+The `tests/run_chainfold_tests.py` pin refresh already in the working tree
+(totals -8,810 B, `stm32f4xx_hal_dma_ex.c` text -94 B) is committed here too;
+`test-chainfold` passes under the runner.
+
+Stability note: an external scanner on this host locks freshly written files
+under `C:\Windows\Temp` (many `DeleteFileW failed (win32=5)` lines); placing
+`TMP/TEMP/TMPDIR` under `D:\AItools\tmp\...` removes that.  The runner's
+state file and fingerprints let an interrupted run resume at the first target
+that has not passed -- which is how this round was completed.
