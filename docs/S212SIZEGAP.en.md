@@ -38,7 +38,7 @@ separate pre-registration document.
 | Arm | Insns | Code bytes | `.s` text bytes | Bytes per insn |
 |---|---:|---:|---:|---:|
 | **arkcc `-O2`** (HEAD) | **5,170** | **12,748** | 220,270 | 2.47 |
-| **armcc `-O2`** | 5,625 | 13,920 | — | 2.48 |
+| **armcc `-O2`** | 5,625 | 13,920 | — | 2.47 |
 | **gcc `-O2`** | **4,469** | **12,220** | 172,410 | 2.73 |
 | gcc `-Os` (reference) | 4,303 | 11,544 | 167,968 | 2.68 |
 
@@ -158,7 +158,7 @@ reloads and early-exit branch layout, not in instruction width (§3.3).
 
 ### 3.3 Why the byte gap is smaller than the instruction gap
 
-Bytes per instruction: arkcc **2.47**, armcc 2.48, gcc **2.73**. arkcc squeezes
+Bytes per instruction: arkcc **2.47**, armcc 2.47, gcc **2.73**. arkcc squeezes
 more instructions into 16-bit forms (the direction of the S192–S201 text-layer
 series), so 15.7% more instructions cost only 4.3% more bytes. Consequence:
 **byte-only squeezing has little room left; to close the gap to gcc, the
