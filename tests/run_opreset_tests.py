@@ -4,12 +4,14 @@
 S203 folded the 11 S192-S202 fold passes into the `-O` levels; the other 66
 flags of the recommended chain (S16 base chain 33 + S202 recommended chain
 B1-B3 33) still had to be spelled out by hand.  S206 folds all 77 flags into
-the `-O` levels:
+the `-O` levels; S213 (docs/S213O2PRESET.md) adds the three S208 passes
+(inline1, deadload, reload) to -O2/-O3 only:
 
-  -O0   all 77 off
+  -O0   all 77 off (the three S208 passes off)
   -O1   group A 33 + the first five folds (slimfold..microfold)      = 38
-  -O2   all 77 on        (-O3 is clamped to -O2, so the same)
-  -O3   all 77 on
+  -O2   all 77 + inline1 + deadload + reload = 80 on  (-O3 is clamped to
+        -O2, so the same)
+  -O3   all 80 on
 
 An explicit per-pass `-fopt-*` / `-fno-opt-*` anywhere on the command line
 puts the driver in manual mode: `-O` then does NOT expand the preset.  The
@@ -39,18 +41,19 @@ What this gate pins (the frozen S206 admission numbers):
      totals are:
 
        arm                    insns   code bytes   text chars
-       -O0                    67,368      148,076    1,204,625
-       -O1                     8,656       22,694      350,261
-       -O2                     5,169       12,688      227,922
-       -O3                     5,169       12,688      227,922
-       -O2 -fno-opt-all       47,386      106,620      902,025
-       -O2 -fno-opt-fold       5,878       14,900      241,135
-       -O1 -fopt-all           5,244       12,916      231,248
+       -O0                    67,368      148,076    1,196,765
+       -O1                     8,656       22,694      342,401
+       -O2                     5,059       12,516      215,208   (S213)
+       -O3                     5,059       12,516      215,208   (S213)
+       -O2 -fno-opt-all       47,386      106,620      894,165
+       -O2 -fno-opt-fold       5,724       14,708      227,811   (S213)
+       -O1 -fopt-all           5,245       12,980      223,594
 
      Every unit must compile (-S and -c) in every arm.
-  4. EQUIVALENCE.  On all 95 units `-O2` equals `-O2` + the 77 explicit
-     `-fopt-*` flags and `-O1` equals `-O1` + the 38 explicit flags (A 33 +
-     first five folds), sha256 per unit.
+  4. EQUIVALENCE.  On all 95 units `-O2` equals `-O2` + the 80 explicit
+     `-fopt-*` flags (S213: the 77 + inline1 + deadload + reload) and `-O1`
+     equals `-O1` + the 38 explicit flags (A 33 + first five folds), sha256
+     per unit.
   5. KEY UNITS.  stm32f4xx_hal_dma.c, _dma_ex.c, _rcc.c, _rcc_ex.c and
      stm32f4xx_ll_utils.c build with `-c` at -O1 and -O2.
   6. RUNTIME.  FRAMED (ex_framed(2,3)) returns 16 and BIG_STRUCT (big(t).q[2])
@@ -126,10 +129,12 @@ THIN_ONLY = vec(['thinfold'])
 PINS = [
     ('O0', ['-O0'], (67368, 148076, 1196765)),
     ('O1', ['-O1'], (8656, 22694, 342401)),
-    ('O2', ['-O2'], (5170, 12748, 220270)),
-    ('O3', ['-O3'], (5170, 12748, 220270)),
+    # S213: -O2/-O3 carry inline1+deadload+reload; -O2 -fno-opt-fold is
+    # 66 chain flags + those three (the 11 folds stay off).
+    ('O2', ['-O2'], (5059, 12516, 215208)),
+    ('O3', ['-O3'], (5059, 12516, 215208)),
     ('O2noall', ['-O2', '-fno-opt-all'], (47386, 106620, 894165)),
-    ('O2nofold', ['-O2', '-fno-opt-fold'], (5880, 15100, 233675)),
+    ('O2nofold', ['-O2', '-fno-opt-fold'], (5724, 14708, 227811)),
     ('O1all', ['-O1', '-fopt-all'], (5245, 12980, 223594)),
 ]
 
@@ -331,6 +336,9 @@ def main():
 
         # --- 4. equivalence at -O2 and -O1 ------------------------------------
         f77 = ['-fopt-' + p for p in PASSES]
+        # S213: the -O2 preset is the 77-flag chain plus the three S208
+        # passes; -O1 stays at 38 flags.
+        f80 = f77 + ['-fopt-inline1', '-fopt-deadload', '-fopt-reload']
         f38 = ['-fopt-' + p for p in (GROUP_A + FIRST_FIVE_FOLDS)]
 
         def one_eq(idx, src, lhs, rhs):
@@ -351,7 +359,7 @@ def main():
                     out.append(hashlib.sha256(fh.read()).hexdigest())
             return (os.path.basename(src), out[0], out[1])
 
-        for label, lhs, rhs in (('O2 vs O2+77', ['-O2'], ['-O2'] + f77),
+        for label, lhs, rhs in (('O2 vs O2+80', ['-O2'], ['-O2'] + f80),
                                 ('O1 vs O1+38', ['-O1'], ['-O1'] + f38)):
             with ThreadPoolExecutor(max_workers=workers) as ex:
                 rows = list(ex.map(
@@ -359,7 +367,7 @@ def main():
                     list(enumerate(units))))
             bad = [r for r in rows if r[1] != r[2]]
             check(not bad and len(rows) == 95,
-                  '-O2 equals -O2 + 77 explicit flags (sha256)' if label.startswith('O2')
+                  '-O2 equals -O2 + 80 explicit flags (sha256)' if label.startswith('O2')
                   else '-O1 equals -O1 + 38 explicit flags (sha256)',
                   'diff=%d' % len(bad))
 

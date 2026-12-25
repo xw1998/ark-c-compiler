@@ -55392,7 +55392,9 @@ static int tlf_sem(const char *mn, const S199Ops *o, int width,
                strcmp(mn, "LSRS") == 0 || strcmp(mn, "ASRS") == 0 ||
                strcmp(mn, "NEG") == 0 || strcmp(mn, "NEGS") == 0 ||
                strcmp(mn, "MVN") == 0 || strcmp(mn, "MVNS") == 0 ||
-               strcmp(mn, "RSB") == 0 || strcmp(mn, "RSBS") == 0) {
+               strcmp(mn, "RSB") == 0 || strcmp(mn, "RSBS") == 0 ||
+               strcmp(mn, "ADC") == 0 || strcmp(mn, "ADCS") == 0 ||
+               strcmp(mn, "SBC") == 0 || strcmp(mn, "SBCS") == 0) {
         char base[64];
         size_t bl;
         df_copy_n(base, sizeof base, mn);
@@ -55405,7 +55407,9 @@ static int tlf_sem(const char *mn, const S199Ops *o, int width,
                     strcmp(base, "BIC") == 0 || strcmp(base, "EOR") == 0 ||
                     strcmp(base, "LSL") == 0 || strcmp(base, "LSR") == 0 ||
                     strcmp(base, "ASR") == 0 || strcmp(base, "MVN") == 0 ||
-                    strcmp(base, "NEG") == 0 || strcmp(base, "RSB") == 0)
+                    strcmp(base, "NEG") == 0 || strcmp(base, "RSB") == 0 ||
+                    strcmp(base, "ADD") == 0 || strcmp(base, "SUB") == 0 ||
+                    strcmp(base, "ADC") == 0 || strcmp(base, "SBC") == 0)
                     R |= s199_tok_bit_exact(o->v[0]);
                 R |= s199_regs_of(o->v[1]);
             } else if (o->n == 3) {
@@ -55419,7 +55423,8 @@ static int tlf_sem(const char *mn, const S199Ops *o, int width,
                 strcmp(base, "BIC") == 0 || strcmp(base, "EOR") == 0 ||
                 strcmp(base, "LSL") == 0 || strcmp(base, "LSR") == 0 ||
                 strcmp(base, "ASR") == 0 || strcmp(base, "MVN") == 0 ||
-                strcmp(base, "NEG") == 0 || strcmp(base, "RSB") == 0)
+                strcmp(base, "NEG") == 0 || strcmp(base, "RSB") == 0 ||
+                strcmp(base, "ADC") == 0 || strcmp(base, "SBC") == 0)
                 wf = 1;
             if (strcmp(base, "ADD") == 0 || strcmp(base, "SUB") == 0) {
                 if (o->n == 2) {

@@ -335,7 +335,133 @@ sum of the `ARKOBJ2` header `code_len` (LE u32 at offset 8..12) over per-TU
 
 ## 5. Measured results (backfilled after implementation, criteria unchanged)
 
-_To be backfilled after implementation._
+**One line**: `-O2`/`-O3` now expand 77 + 3 = 80 flags; 95 TU `-O2` is
+**5,059 instructions / 12,516 code bytes / 215,208 text bytes**, matching the
+`idr` arm of section 2.6 item by item; `run_o2preset_tests.py` (52 checks) and
+the refreshed `run_opreset_tests.py` all pass. Implementation found and fixed
+3 real defects (section 5.4); after the fixes the 95 TU numbers and the
+existing S208 gate pins are unchanged.
+
+### 5.1 Preset matrix (`-v`, 80 bits = 77 + inline1/deadload/reload)
+
+| Command line | Bits set to 1 | Note |
+|---|---|---|
+| `-O0` | 0 | unchanged |
+| `-O1` | 38 | 33 + first five fold flags, unchanged |
+| `-O2` / `-O3` | 80 | the three flags added in this batch |
+| `-O2 -fopt-fold` | 80 | 77 + 3 |
+| `-O1 -fopt-fold` | 44 | 33 + 11 fold flags |
+| `-O1 -fopt-all` | 77 | the three flags not added (section 3.7) |
+| `-O2 -fno-opt-all` | 0 | `-fno-opt-all` clears all 80 (including the three) |
+| `-O2 -fno-opt-fold` | 69 | 66 + 3 |
+| `-O2 -fopt-inline1` | 1 (inline1 only) | manual-mode probe |
+| `-O2 -fno-opt-inline1` | 0 | manual-mode probe |
+
+### 5.2 95 TU total pins (7 arms)
+
+| Arm | Instructions | Code bytes | Text bytes |
+|---|---|---|---|
+| ON `-O2` | 5,059 | 12,516 | 215,208 |
+| OFF `-O2` + 77 explicit `-fopt-*` | 5,170 | 12,748 | 220,270 |
+| `-O2 -fno-opt-all` | 47,386 | 106,620 | 894,165 |
+| `-O2 -fno-opt-fold` | 5,724 | 14,708 | 227,811 |
+| single-off inline1 (80 explicit + `-fno-opt-inline1`) | 5,110 | 12,628 | 219,068 |
+| single-off deadload | 5,079 | 12,556 | 215,642 |
+| single-off reload | 5,098 | 12,592 | 215,961 |
+
+**Asymmetry between `-fno-opt-all` and `-fopt-all`**:
+`config_apply_opt_all(0)` clears the three flags, so `-O2 -fno-opt-all` keeps
+its "preset fully off" semantics and its existing pin
+(47,386 / 106,620 / 894,165); `-fopt-all` still sets only the 77 flags,
+satisfying the user decision that `-fopt-all` does not add these three flags
+and preserving the existing `-O1 -fopt-all` pin (5,245 / 12,980 / 223,594).
+
+**`O2nofold` pin refresh**: from (5,880, 15,100, 233,675) to
+(5,724, 14,708, 227,811). The arm definition of `-O2 -fno-opt-fold` becomes
+"66 + the three flags" with S213; the new pin is the necessary consequence of
+the changed definition, not a relaxed assertion.
+
+### 5.3 OFF IS OFF definition
+
+The literal section 3.2 form
+`-O2 -fno-opt-inline1 -fno-opt-deadload -fno-opt-reload` triggers the
+manual-mode rule so `-O2` does not expand at all (80 zeros in `-v`) and cannot
+serve as the "`-O2` minus the three flags" arm. The gate therefore uses two
+equivalent assertions:
+
+- `-O2` and `-O2` + 80 explicit `-fopt-*` have identical per-unit `-S` sha256
+  over the 95 units;
+- `-O2` + 80 explicit flags plus the three `-fno-opt-*` equals the OFF arm
+  (`-O2` + 77 explicit flags) in per-unit text and `-c` code bytes over the
+  95 units; the OFF arm equals the old pin (5,170 / 12,748 / 220,270).
+
+### 5.4 Three real defects fixed during implementation (criteria, thresholds and pins not relaxed)
+
+1. `src/opt.c` inline1 marking loop gains a shape guard: variadic / irq /
+   naked / asm / constructor / destructor callees, more than 4 parameters, or
+   parameter word slots summing above 4 are no longer expanded (previously
+   opening inline1 under `-O2` caused 4 FAILs in `run_inline_tests.py`:
+   bigstruct, struct passed by address, five parameters, two-word first
+   parameter).
+2. `src/opt.c` rewrite-stage inline1 direct-store branch indexes `poff[]` by
+   word base (accumulated with `irgen_param_slots`) instead of by parameter
+   ordinal, fixing wrong word slots after multi-word parameters
+   (long long/struct).
+3. `src/backend/arm/backend_arm.c` `tlf_sem`: two-operand `ADD/SUB/ADC/SBC`
+   (e.g. `ADDS r0, #1`, `ADC r1, r2`) did not count the destination register
+   in the read set, so deadload/reload (and trimfold) sharing `tlf_analyze`
+   could delete a preceding `MVN r0, r0` as a dead definition. Exposure: after
+   the three flags entered `-O2`, `run_divconst_tests.py` failed 4 execution
+   checksum checks (the truncated 64-bit literal of INT_MIN generates
+   `MVN/MOV/ADDS/ADC`; both ON and OFF arms were wrong); after the fix that
+   gate passes fully and the 95 TU `-O2`/OFF pins and the three S208 gate
+   pins are unchanged. `run_o2preset_tests.py` adds an `intmin` fixture
+   (`d3(-2147483648)` returns 4294967294) to pin this shape.
+
+### 5.5 Gates and re-checks
+
+- New `tests/run_o2preset_tests.py` (`Makefile` `test-o2preset`, added to
+  `test`): preset matrix, 7-arm 95 TU total pins, equivalence / OFF IS OFF,
+  per-unit shapes (9 units change, 8 of them in code bytes,
+  `stm32f4xx_hal_rcc.c` only loses 1 instruction and 20 text characters;
+  3 inlining units lose the 20 functions of section 2.3; labels change only
+  in those 3 units), cropped builds (three off -> 77-bit mask and 95 TU equal
+  the OFF pin; inline1 off -> 79 bits and equals the noinline1 pin; explicit
+  flags refused by name with C3900U), 5 execution fixtures (FRAMED=16,
+  BIG_STRUCT=5, FIVE_PARAMS=6, TWOWORD=61, INTMIN=4294967294; ON/OFF return
+  values, 512 B SRAM snapshot and sp agree), 95 TU objects + AEABI runtime
+  link smoke (ON 24,460 B, OFF 24,692 B, rc=0). 52 checks all pass.
+- Refreshed `tests/run_opreset_tests.py`: `O2`/`O3` -> (5,059, 12,516,
+  215,208), `O2nofold` -> (5,724, 14,708, 227,811), text pins of
+  `O0`/`O1`/`O2noall`/`O1all` refreshed against the current workspace build
+  (instruction and code byte counts unchanged); equivalence arm 77 -> 80.
+  All pass.
+- Re-ran the test scripts that use plain `-O2` directly (besides the 5
+  S208/S213 gates above): `run_exit_tests`, `run_option_tests`,
+  `run_deadins_tests`, `run_stackframe_tests`, `run_linkage_tests` (link
+  sub-item skipped: no arm-none-eabi binutils), `run_constglobal_tests`,
+  `run_ipo_tests`, `run_divconst_tests`, `run_xblock_tests`,
+  `run_pipeline_tests`, `run_boolfold_tests`, `run_ldhoist_tests`,
+  `run_addr_tests`, `run_sizeweight_tests`, `run_logbranch_tests`,
+  `run_inline_tests`, `run_arm_softfloat_tests`, `run_addrfold_tests`,
+  `run_chainfold_tests`, `run_ladder_tests`, `run_regbirth_tests`,
+  `run_cmat_tests`, `run_fullopt_tests`: all pass (`run_divconst_tests` had
+  4 FAILs before the section 5.4 fix and passes fully after it).
+- `run_inline1_tests`, `run_deadload_tests`, `run_reload_tests`,
+  `run_trimfold_tests` re-run and all pass (existing pins unchanged).
+- The x86/x86_64/riscv32 `make test-*` smoke commands do not pass `-O2` and
+  are not affected by this batch; the full `make test` runs after user
+  permission.
+
+### 5.6 Deviations from section 4
+
+Section 4 said `src/opt.c` and `src/backend/arm/backend_arm.c` would not be
+changed; in fact both were changed to fix the three real defects of section
+5.4, under "fix real defects first": criteria are unchanged, no assertion is
+relaxed, and the 95 TU numbers and existing S208 gate pins are unchanged.
+Clearing the three flags in the `!enable` branch of `config_apply_opt_all`
+is one line added beyond section 4, needed to satisfy section 3.7 (keep the
+`-O2 -fno-opt-all` existing pin).
 
 ## 6. Not done and limitations
 

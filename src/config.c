@@ -500,6 +500,12 @@ static void config_apply_fold_preset(int lvl) {
     g_config.enable_opt_tailfold  = p2 && ARKCC_FEATURE_OPT_TAILFOLD;
     g_config.enable_opt_lastfold  = p2 && ARKCC_FEATURE_OPT_LASTFOLD;
     g_config.enable_opt_trimfold  = p2 && ARKCC_FEATURE_OPT_TRIMFOLD;
+    /* S213: the three S208 passes (docs/S213O2PRESET.md) join the -O2 / -O3
+     * preset.  -O1 (p2 = 0) and -fopt-all (config_apply_opt_all) keep the
+     * 77-flag chain on purpose. */
+    g_config.enable_opt_inline1   = p2 && ARKCC_FEATURE_OPT_INLINE1;
+    g_config.enable_opt_deadload  = p2 && ARKCC_FEATURE_OPT_DEADLOAD;
+    g_config.enable_opt_reload    = p2 && ARKCC_FEATURE_OPT_RELOAD;
 }
 
 /* All eleven fold passes at once: the -O2 preset set, or none at all
@@ -523,6 +529,15 @@ static void config_apply_fold_all(int enable) {
 static void config_apply_opt_all(int enable) {
     config_apply_opt66(enable, enable);
     config_apply_fold_all(enable);
+    /* S213: the -O2 preset now carries inline1/deadload/reload too, so
+     * -fno-opt-all clears them as well -- `-O2 -fno-opt-all` stays the
+     * "preset all off" arm it always was.  -fopt-all does NOT set them:
+     * it is still the 77-flag recommended chain (S213 section 3.7). */
+    if (!enable) {
+        g_config.enable_opt_inline1 = 0;
+        g_config.enable_opt_deadload = 0;
+        g_config.enable_opt_reload  = 0;
+    }
 }
 
 static int config_has_explicit_opt_flag(int argc, char **argv) {

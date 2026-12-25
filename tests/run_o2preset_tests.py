@@ -1,0 +1,644 @@
+#!/usr/bin/env python3
+"""Gate for the S213 -O2 preset (docs/S213O2PRESET.md).
+
+-O2 and -O3 now expand the 77-flag chain of S206 plus the three S208 passes
+(inline1, deadload, reload) = 80 flags.  -O1 keeps its 38 flags, -fopt-all
+keeps the 77-flag set (S213 section 3.7: the three passes are NOT added to
+it), and -fno-opt-all clears all 80 so `-O2 -fno-opt-all` stays the "preset
+all off" arm it always was.
+
+An explicit per-pass `-fopt-*` / `-fno-opt-*` anywhere on the command line
+still puts the driver in manual mode: `-O2` then does NOT expand the preset,
+so `-O2 -fno-opt-inline1` is the manual-mode probe (all off), not "the -O2
+preset without inline1".  The OFF arm below is therefore the explicit
+77-flag chain (`-O2` + 77 `-fopt-*`), and the single-off arms are the
+explicit 80-flag chain with one `-fno-opt-*` appended.
+
+What this gate pins (the frozen S213 section 3 criteria):
+
+  1. PRESET VECTOR.  `-v` reports the exact 80-bit vector for -O0/-O1/-O2/
+     -O3, -O2 -fopt-fold, -O1 -fopt-fold, -O1 -fopt-all, -O2 -fno-opt-all,
+     -O2 -fno-opt-fold, and the manual-mode probes -O2 -fopt-inline1 and
+     -O2 -fno-opt-inline1.
+  2. TOTAL PINS.  95 TU totals (instructions / code bytes / text chars):
+
+       ON   -O2                      5,059 /  12,516 / 215,208
+       OFF  -O2 + 77 explicit flags  5,170 /  12,748 / 220,270  (old pin)
+       -O2 -fno-opt-all             47,386 / 106,620 / 894,165
+       -O2 -fno-opt-fold             5,724 /  14,708 / 227,811
+       single off: noinline1         5,110 /  12,628 / 219,068
+                   nodeadload         5,079 /  12,556 / 215,642
+                   noreload           5,098 /  12,592 / 215,961
+
+  3. OFF IS OFF / EQUIVALENCE.  `-O2` + 80 explicit flags is sha256-identical
+     to `-O2` per unit; `-O2` + 80 explicit flags with the three `-fno-opt-*`
+     appended is byte-identical in text and code to the OFF arm on all 95
+     units; `-O2` + 77 explicit flags is the old pin.
+  4. PER-UNIT SHAPE.  Exactly the 9 units of section 2.6 change, by their
+     pinned (insns, code bytes, text chars) and ON text sha256; 8 of them
+     change code bytes (rcc loses one instruction and 20 text chars only);
+     the other 86 are byte-identical; no unit grows in code bytes or
+     instructions.  Only the 3 inlining units lose functions (the pinned 20),
+     none gain; labels change only in those 3 inlining units.
+  5. CROPPED OUT, REFUSED.  A build with the three features = 0 keeps `-O2`
+     at the 77-flag mask (no C3900U), refuses explicit -fopt-inline1 /
+     -fopt-deadload / -fopt-reload by name, and its 95 TU `-O2` totals equal
+     the OFF pin; a build with only INLINE1 = 0 keeps the other 79 on and
+     equals the noinline1 pin.
+  6. RUNTIME.  FRAMED, BIG_STRUCT, FIVE_PARAMS, a two-word-parameter
+     fixture and an INT_MIN % 3 fixture return the same value in the ON and
+     OFF arms with the same 512 B SRAM snapshot and sp (skipped if unicorn
+     is missing).  The 95 ON objects link into one image with the AEABI
+     runtime.
+
+Usage: run_o2preset_tests.py [path-to-arkcc]
+Exit 0 = every check passed, 1 = a check failed, 2 = setup problem.
+"""
+import hashlib
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(HERE, 'arm_exec'))
+
+import run_chainfold_tests as H
+import run_opreset_tests as O
+import run_microfold_tests as MF
+import run_litnarrow_tests as L
+
+try:
+    import run_exit_tests as E
+    import run_inline_tests as I
+except Exception:                                        # pragma: no cover
+    E = I = None
+
+PASSES77 = list(O.PASSES)
+S208 = ['inline1', 'deadload', 'reload']
+PASSES80 = PASSES77 + S208
+assert len(PASSES77) == 77 and len(set(PASSES77)) == 77
+assert len(PASSES80) == 80 and len(set(PASSES80)) == 80
+
+F77 = ['-fopt-' + p for p in PASSES77]
+F80 = ['-fopt-' + p for p in PASSES80]
+OFF_FLAGS = ['-O2'] + F77
+ON_FLAGS = ['-O2']
+OFFX_FLAGS = ['-O2'] + F80 + ['-fno-opt-inline1', '-fno-opt-deadload',
+                              '-fno-opt-reload']
+ONX_FLAGS = ['-O2'] + F80
+NOINLINE1_FLAGS = ['-O2'] + F80 + ['-fno-opt-inline1']
+NODEADLOAD_FLAGS = ['-O2'] + F80 + ['-fno-opt-deadload']
+NORELOAD_FLAGS = ['-O2'] + F80 + ['-fno-opt-reload']
+
+
+def vec80(on):
+    s = set(on)
+    return tuple(1 if p in s else 0 for p in PASSES80)
+
+
+ALL80 = vec80(PASSES80)
+ALL0 = vec80([])
+O1_VEC = vec80(O.GROUP_A + O.FIRST_FIVE_FOLDS)
+O1FOLD_VEC = vec80(O.GROUP_A + O.FOLDS)
+O1ALL_VEC = vec80(PASSES77)
+O2NOFOLD_VEC = vec80([p for p in PASSES77 if p not in O.FOLDS] + S208)
+INLINE1_ONLY = vec80(['inline1'])
+NOINLINE1_VEC = vec80(PASSES77 + ['deadload', 'reload'])
+
+OFF_PIN = (5170, 12748, 220270)
+ON_PIN = (5059, 12516, 215208)
+O2NOALL_PIN = (47386, 106620, 894165)
+O2NOFOLD_PIN = (5724, 14708, 227811)
+NOINLINE1_PIN = (5110, 12628, 219068)
+NODEADLOAD_PIN = (5079, 12556, 215642)
+NORELOAD_PIN = (5098, 12592, 215961)
+
+# unit: (off insns, on insns, off code, on code, off text, on text,
+#        on text sha256) -- section 2.6 table.
+CHANGED = {
+    'stm32f4xx_hal_cortex.c': (
+        324, 318, 812, 800, 14007, 12849,
+        '0445012e8bc75ff5e7b601514c513cee47c38a4aa4687ff7246f8972c1f356a0'),
+    'stm32f4xx_hal_dma.c': (
+        852, 838, 1904, 1876, 28135, 27857,
+        '226453de16f4129e07926f9a3244c135f3594c49db34587929a4f18b27f7aa72'),
+    'stm32f4xx_hal_dma_ex.c': (
+        644, 620, 1508, 1456, 40759, 40244,
+        '34f910dafecbad0bd357b096fa6cb72deae033b2f82e0a5f65b660490580aae0'),
+    'stm32f4xx_hal_exti.c': (
+        243, 241, 572, 568, 8572, 8532,
+        'f08f7d69ba1a7d29dd85714dc5b70090805babeeff3aff496753270ff3356ad7'),
+    'stm32f4xx_hal_flash.c': (
+        337, 333, 836, 828, 12960, 12872,
+        '1177df58cae6ed4943292890e5950daaa2ec0e7744b3f4b1c777503aa7414839'),
+    'stm32f4xx_hal_flash_ex.c': (
+        410, 370, 996, 912, 14562, 12913,
+        '7bb1339fc05470e11e67b9b64948b93b302ad95eca282978db33e30ef8b96d62'),
+    'stm32f4xx_hal_gpio.c': (
+        355, 351, 880, 872, 10323, 10241,
+        'b9f64387b342fe9998333aba92cfb7f7708f83c5bf0977d43480db5351e20ddb'),
+    'stm32f4xx_hal_rcc.c': (
+        726, 725, 1844, 1844, 26111, 26091,
+        'ff7e082681a0d9b1ecc589f3ecee611b518bb6381aba761dbd8d548385d5ac6c'),
+    'stm32f4xx_ll_utils.c': (
+        290, 274, 732, 696, 12358, 11126,
+        '7ecf431a6f9afcaf0721f18b1af39dfa53d97b244b365afccadab6295e376d96'),
+}
+
+CHANGED_CODE = sorted(k for k, pin in CHANGED.items() if pin[2] != pin[3])
+
+# Static functions inline1 drops (section 2.3, the 20 inlined callees).
+FUNC_REMOVED = {
+    'stm32f4xx_hal_cortex.c': [
+        'SysTick_Config', '__NVIC_ClearPendingIRQ', '__NVIC_DisableIRQ',
+        '__NVIC_EnableIRQ', '__NVIC_SetPendingIRQ',
+        '__NVIC_SetPriorityGrouping', '__NVIC_SystemReset',
+    ],
+    'stm32f4xx_hal_flash_ex.c': [
+        'FLASH_OB_BOR_LevelConfig', 'FLASH_OB_DisablePCROP',
+        'FLASH_OB_DisableWRP', 'FLASH_OB_EnablePCROP', 'FLASH_OB_EnableWRP',
+        'FLASH_OB_GetRDP', 'FLASH_OB_RDP_LevelConfig',
+    ],
+    'stm32f4xx_ll_utils.c': [
+        'LL_FLASH_SetLatency', 'LL_InitTick', 'LL_RCC_SetAHBPrescaler',
+        'LL_RCC_SetAPB1Prescaler', 'LL_RCC_SetAPB2Prescaler',
+        'LL_RCC_SetSysClkSource',
+    ],
+}
+
+# A two-word first parameter followed by a word: GETARG's low byte is the
+# word slot, so the second parameter sits in slot 2 (the S213 opt.c fix).
+TWOWORD_FIXTURE = r"""
+int g;
+static long long tw(long long a, int b)
+{
+    long long t = a + (long long)b;
+    t = t ^ 0x1234LL;
+    return t;
+}
+int main(void)
+{
+    long long r = tw(0x0000000100000002LL, 7);
+    g = (int)(r & 0x7F);
+    return g;
+}
+"""
+TWOWORD_WANT = 61
+
+# A 64-bit literal materialised as MVN/MOV/ADDS/ADC and then passed as an
+# int: deadload/reload delete the MVN when tlf_sem forgets that a two-operand
+# ADD/SUB/ADC/SBC reads its destination.  -2147483648 % 3 is -2 (unsigned
+# 4294967294); the buggy passes returned 4294967295.  This is the shape the
+# --divconst checksum caught once the three passes entered the -O2 preset.
+INTMIN_FIXTURE = r"""
+int g;
+static int d3(int x) { return x % 3; }
+int main(void)
+{
+    g = d3(-2147483648);
+    return g;
+}
+"""
+INTMIN_WANT = 4294967294
+
+failures, skips = [], []
+
+
+def check(cond, what, detail=''):
+    if cond:
+        print('[ok  ] %s%s' % (what, ('  (%s)' % detail) if detail else ''))
+    else:
+        print('[FAIL] %s%s' % (what, ('  (%s)' % detail) if detail else ''))
+        failures.append(what)
+    return bool(cond)
+
+
+def skip(what, why=''):
+    print('[skip] %s%s' % (what, ('  (%s)' % why) if why else ''))
+    skips.append(what)
+
+
+def run(argv, cwd):
+    p = subprocess.run(argv, cwd=cwd, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT)
+    return p.returncode, p.stdout.decode('utf-8', 'replace')
+
+
+def fold_vec80(log):
+    import re
+    vals = dict(re.findall(r'opt_(\w+)=(\d)', log))
+    return tuple(int(vals.get(p, -1)) for p in PASSES80)
+
+def v_run(arkcc, work, flags, tag):
+    src = os.path.join(ROOT, 'examples', 'hello.c')
+    out = os.path.join(work, 'v_%s.s' % tag)
+    rc, log = run([arkcc, '-target', 'arm', '-mcpu', 'Cortex-M4', '-S',
+                   '-o', out, src, '-v'] + flags, work)
+    return rc, log
+
+
+def build_asm(arkcc, work, flags, tag, src):
+    """No H.BASE: these arms are the real -O presets, not explicit chains."""
+    base = os.path.basename(src)
+    out = os.path.join(work, '%s_%s.s' % (tag, base.replace('.', '_')))
+    cmd = ([arkcc, '-target', 'arm', '-mcpu', 'Cortex-M4'] + list(H.COMMON) +
+           ['-S', '-o', out, src])
+    for d in H.INC_DIRS:
+        cmd += ['-I', d]
+    cmd += list(flags)
+    rc, log = run(cmd, work)
+    if rc != 0:
+        return base, None, (log.strip().splitlines() or ['asm failed'])[0]
+    return base, H.read_text(out), None
+
+
+def build_obj(arkcc, work, flags, tag, idx, src):
+    base = os.path.basename(src)
+    d = os.path.join(work, tag, '%02d' % idx)
+    os.makedirs(d, exist_ok=True)
+    ofile = os.path.join(d, 'out.o')
+    cmd = ([arkcc, '-target', 'arm', '-mcpu', 'Cortex-M4'] + list(H.COMMON) +
+           ['-c', '-o', ofile, src])
+    for inc in H.INC_DIRS:
+        cmd += ['-I', inc]
+    cmd += list(flags)
+    rc, log = run(cmd, d)
+    if rc != 0:
+        return base, None, (log.strip().splitlines() or ['failed'])[0]
+    with open(ofile, 'rb') as fh:
+        hdr = fh.read(12)
+    if len(hdr) < 12 or hdr[:8] != b'ARKOBJ2\n':
+        return base, None, 'bad object header'
+    return base, struct.unpack('<I', hdr[8:12])[0], None
+
+
+def measure(arkcc, work, units, label, flags, workers):
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        rows = list(ex.map(
+            lambda s: build_asm(arkcc, work, flags, label, s), units))
+    txt, errs = {}, []
+    for base, t, err in rows:
+        if t is None:
+            errs.append('%s: %s' % (base, err))
+        else:
+            txt[base] = t
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        rows2 = list(ex.map(
+            lambda it: build_obj(arkcc, work, flags, label + '_c', it[0],
+                                 it[1]), list(enumerate(units))))
+    cb = {}
+    for base, v, err in rows2:
+        if v is None:
+            errs.append('c %s: %s' % (base, err))
+        else:
+            cb[base] = v
+    return txt, cb, errs
+
+
+def totals(txt, cb):
+    return (sum(H.insn_count(t) for t in txt.values()), sum(cb.values()),
+            sum(len(t) for t in txt.values()))
+
+
+def text_sha(arkcc, work, units, flags, tag, workers):
+    def one(item):
+        idx, src = item
+        base = os.path.basename(src)
+        d = os.path.join(work, tag, '%02d' % idx)
+        os.makedirs(d, exist_ok=True)
+        out = os.path.join(d, 'out.s')
+        cmd = ([arkcc, '-target', 'arm', '-mcpu', 'Cortex-M4'] +
+               list(H.COMMON) + ['-S', '-o', out, src])
+        for inc in H.INC_DIRS:
+            cmd += ['-I', inc]
+        cmd += list(flags)
+        rc, log = run(cmd, d)
+        if rc != 0:
+            return base, None, (log.strip().splitlines() or ['failed'])[0]
+        with open(out, 'rb') as fh:
+            return base, hashlib.sha256(fh.read()).hexdigest(), None
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        rows = list(ex.map(one, list(enumerate(units))))
+    res, errs = {}, []
+    for base, h, err in rows:
+        if h is None:
+            errs.append('%s: %s' % (base, err))
+        else:
+            res[base] = h
+    return res, errs
+
+
+def main():
+    arkcc = sys.argv[1] if len(sys.argv) > 1 else (
+        './arkcc.exe' if os.name == 'nt' else './arkcc')
+    arkcc = os.path.abspath(arkcc)
+    if not os.path.exists(arkcc):
+        print('FAIL  arkcc not found: %s' % arkcc)
+        return 2
+
+    work = tempfile.mkdtemp(prefix='arkcc_o2preset_')
+    old_tmp = {}
+    for key in ('TMP', 'TEMP', 'TMPDIR'):
+        old_tmp[key] = os.environ.get(key)
+        os.environ[key] = work
+    workers = min(16, (os.cpu_count() or 4))
+    try:
+        # --- 1. preset vector ---------------------------------------------
+        matrix = [
+            ('O0', ['-O0'], ALL0),
+            ('O1', ['-O1'], O1_VEC),
+            ('O2', ['-O2'], ALL80),
+            ('O3', ['-O3'], ALL80),
+            ('O2fold', ['-O2', '-fopt-fold'], ALL80),
+            ('O1fold', ['-O1', '-fopt-fold'], O1FOLD_VEC),
+            ('O1all', ['-O1', '-fopt-all'], O1ALL_VEC),
+            ('O2noall', ['-O2', '-fno-opt-all'], ALL0),
+            ('O2nofold', ['-O2', '-fno-opt-fold'], O2NOFOLD_VEC),
+            ('O2inline1', ['-O2', '-fopt-inline1'], INLINE1_ONLY),
+            ('O2noinline1', ['-O2', '-fno-opt-inline1'], ALL0),
+        ]
+        for tag, flags, want in matrix:
+            rc, log = v_run(arkcc, work, flags, tag)
+            got = fold_vec80(log)
+            check(rc == 0 and got == want,
+                  '-v %s expands to %s' % (' '.join(flags), ''.join(
+                      str(x) for x in want)),
+                  'rc=%d got=%s' % (rc, ''.join(str(x) for x in got)))
+
+        # --- 2. 95 TU arms -------------------------------------------------
+        units = H.corpus_units()
+        check(len(units) == 95, 'the corpus holds 95 translation units',
+              str(len(units)))
+        on_t, on_c, e_on = measure(arkcc, work, units, 'on', ON_FLAGS,
+                                   workers)
+        off_t, off_c, e_off = measure(arkcc, work, units, 'off', OFF_FLAGS,
+                                      workers)
+        if e_on or e_off:
+            check(False, 'the ON and OFF arms compile every unit',
+                  '; '.join((e_on + e_off)[:3]))
+            return 1
+        on_tot, off_tot = totals(on_t, on_c), totals(off_t, off_c)
+        check(on_tot == ON_PIN, 'the ON arm (-O2) matches the frozen pin',
+              'insns=%d code=%d text=%d want=%s' % (on_tot + (ON_PIN,)))
+        check(off_tot == OFF_PIN,
+              'the OFF arm (-O2 + 77 explicit flags) is the old pin',
+              'insns=%d code=%d text=%d want=%s' % (off_tot + (OFF_PIN,)))
+
+        for label, flags, pin in (
+                ('O2noall', ['-O2', '-fno-opt-all'], O2NOALL_PIN),
+                ('O2nofold', ['-O2', '-fno-opt-fold'], O2NOFOLD_PIN),
+                ('noinline1', NOINLINE1_FLAGS, NOINLINE1_PIN),
+                ('nodeadload', NODEADLOAD_FLAGS, NODEADLOAD_PIN),
+                ('noreload', NORELOAD_FLAGS, NORELOAD_PIN)):
+            txt, cb, errs = measure(arkcc, work, units, label, flags, workers)
+            if errs:
+                check(False, '95 TU %s compiles every unit' % label,
+                      '; '.join(errs[:3]))
+                continue
+            got = totals(txt, cb)
+            check(got == pin,
+                  '95 TU %s totals match the frozen pin' % label,
+                  'insns=%d code=%d text=%d want=%s' % (got + (pin,)))
+
+        # --- 3. off is off / equivalence -----------------------------------
+        sha_onx, e_onx = text_sha(arkcc, work, units, ONX_FLAGS, 'onx',
+                                  workers)
+        if e_onx:
+            check(False, 'the -O2 + 80 explicit flags arm compiles',
+                  '; '.join(e_onx[:3]))
+        else:
+            bad = [k for k in on_t
+                   if sha_onx.get(k) != hashlib.sha256(
+                       on_t[k].encode('utf-8')).hexdigest()]
+            check(not bad, '-O2 equals -O2 + 80 explicit flags (sha256)',
+                  'diff=%d' % len(bad))
+
+        offx_t, offx_c, e_offx = measure(arkcc, work, units, 'offx',
+                                         OFFX_FLAGS, workers)
+        if e_offx:
+            check(False, 'the three-off arm compiles every unit',
+                  '; '.join(e_offx[:3]))
+        else:
+            tdiff = [k for k in off_t if off_t[k] != offx_t[k]]
+            cdiff = [k for k in off_c if off_c[k] != offx_c[k]]
+            check(not tdiff and not cdiff,
+                  'off is off: -O2 + 80 explicit flags with the three '
+                  '-fno-opt-* appended equals the OFF arm (text and code)',
+                  'text diff=%d code diff=%d' % (len(tdiff), len(cdiff)))
+
+        # --- 4. per-unit shape ---------------------------------------------
+        changed_c = sorted(k for k in off_c if off_c[k] != on_c[k])
+        check(changed_c == CHANGED_CODE,
+              'exactly the pinned 8 units change code bytes',
+              '%d unit(s): %s' % (len(changed_c), ', '.join(changed_c)))
+        bad = []
+        for k, pin in CHANGED.items():
+            got = (H.insn_count(off_t.get(k, '')), H.insn_count(on_t.get(k, '')),
+                   off_c.get(k), on_c.get(k),
+                   len(off_t.get(k, '')), len(on_t.get(k, '')))
+            if got != pin[:6]:
+                bad.append('%s %s want %s' % (k, got, pin[:6]))
+        check(not bad, 'the 9 changed units move by their pinned amounts',
+              '; '.join(bad[:2]) if bad else
+              'insns -111, code -232 B, text -5,062')
+        grew = [k for k in on_c if on_c[k] > off_c[k]]
+        check(not grew, 'no unit grows in code bytes',
+              ', '.join(grew) if grew else '95 units')
+        insn_grew = [k for k in on_t
+                     if H.insn_count(on_t[k]) > H.insn_count(off_t[k])]
+        check(not insn_grew, 'no unit grows in instructions',
+              ', '.join(insn_grew) if insn_grew else '95 units')
+        changed_t = sorted(k for k in off_t if off_t[k] != on_t[k])
+        check(changed_t == sorted(CHANGED),
+              'exactly the pinned 9 units change text',
+              '%d unit(s)' % len(changed_t))
+        tbad = [k for k, pin in CHANGED.items()
+                if hashlib.sha256(on_t.get(k, '').encode('utf-8')).hexdigest()
+                != pin[6]]
+        check(not tbad, 'the ON text of the 9 changed units matches its '
+              'pinned sha256', ', '.join(tbad[:3]) if tbad else '9 units')
+        other = [k for k in off_t if k not in CHANGED]
+        check(all(off_t[k] == on_t[k] and off_c[k] == on_c[k] for k in other),
+              'the other 86 units are byte-identical in text and code',
+              '%d units' % len(other))
+
+        function_names, labels_of = MF.function_names, MF.labels_of
+        fdiff = sorted(k for k in off_t
+                       if function_names(off_t[k]) != function_names(on_t[k]))
+        check(fdiff == sorted(FUNC_REMOVED),
+              'only the 3 inlining units change their function set',
+              ', '.join(fdiff) if fdiff else '3 units')
+        fbad = []
+        for k in FUNC_REMOVED:
+            rem = set(function_names(off_t[k])) - set(function_names(on_t[k]))
+            add = set(function_names(on_t[k])) - set(function_names(off_t[k]))
+            if sorted(rem) != sorted(FUNC_REMOVED[k]) or add:
+                fbad.append('%s: removed %s added %s' %
+                            (k, sorted(rem), sorted(add)))
+        check(not fbad,
+              'exactly the pinned 20 single-call static functions are '
+              'removed and none added',
+              '; '.join(fbad[:2]) if fbad else '20 functions')
+        labch = sorted(k for k in off_t if labels_of(off_t[k]) !=
+                       labels_of(on_t[k]))
+        check(labch == sorted(FUNC_REMOVED),
+              'labels only change in the 3 inlining units',
+              ', '.join(labch) if labch else '3 units')
+
+        # --- 5. cropped builds ---------------------------------------------
+        crop3, err = H.build_arkcc(
+            work, ['-DARKCC_FEATURE_OPT_INLINE1=0',
+                   '-DARKCC_FEATURE_OPT_DEADLOAD=0',
+                   '-DARKCC_FEATURE_OPT_RELOAD=0'], 'arkcc_no3')
+        if not crop3:
+            skip('a build without the three passes keeps -O2 at the 77-flag '
+                 'mask', err)
+        else:
+            rc, log = v_run(crop3, work, ['-O2'], 'crop3_o2')
+            check(rc == 0 and fold_vec80(log) == O1ALL_VEC,
+                  'cropped build (three features off) -O2 keeps the 77-flag '
+                  'mask', 'rc=%d' % rc)
+            for bad_name in S208:
+                rc, log = v_run(crop3, work, ['-fopt-' + bad_name],
+                                'crop3_' + bad_name)
+                check(rc != 0 and 'C3900U' in log and bad_name in log,
+                      'cropped build refuses explicit -fopt-%s by name'
+                      % bad_name,
+                      (log.strip().splitlines() or [''])[0][:90])
+            rc, log = v_run(crop3, work, ['-fno-opt-inline1'], 'crop3_noi')
+            check(rc == 0, 'cropped build still accepts -fno-opt-inline1')
+            ct, cc, cerrs = measure(crop3, work, units, 'crop3', ['-O2'],
+                                    workers)
+            if cerrs:
+                check(False, 'cropped build compiles the 95 units at -O2',
+                      '; '.join(cerrs[:3]))
+            else:
+                got = totals(ct, cc)
+                check(got == OFF_PIN,
+                      'cropped build (three off) 95 TU -O2 equals the OFF '
+                      'pin', 'insns=%d code=%d text=%d want=%s' %
+                      (got + (OFF_PIN,)))
+
+        crop1, err = H.build_arkcc(
+            work, ['-DARKCC_FEATURE_OPT_INLINE1=0'], 'arkcc_noinline1')
+        if not crop1:
+            skip('a build without inline1 keeps the other 79 flags', err)
+        else:
+            rc, log = v_run(crop1, work, ['-O2'], 'crop1_o2')
+            check(rc == 0 and fold_vec80(log) == NOINLINE1_VEC,
+                  'cropped build (inline1 off) -O2 keeps the other 79 flags',
+                  'rc=%d' % rc)
+            ct, cc, cerrs = measure(crop1, work, units, 'crop1', ['-O2'],
+                                    workers)
+            if cerrs:
+                check(False, 'cropped build (inline1 off) compiles the 95 '
+                      'units at -O2', '; '.join(cerrs[:3]))
+            else:
+                got = totals(ct, cc)
+                check(got == NOINLINE1_PIN,
+                      'cropped build (inline1 off) 95 TU -O2 equals the '
+                      'noinline1 pin',
+                      'insns=%d code=%d text=%d want=%s' %
+                      (got + (NOINLINE1_PIN,)))
+
+        # --- 6. runtime semantics ------------------------------------------
+        if E is None or I is None or not E.HAVE_UNICORN:
+            skip('runtime semantics under -O2',
+                 'python package unicorn missing')
+        else:
+            fixtures = [
+                ('framed', E.FRAMED, 16),
+                ('bigstruct', I.BIG_STRUCT, 5),
+                ('five', I.FIVE_PARAMS, 6),
+                ('twoword', TWOWORD_FIXTURE, TWOWORD_WANT),
+                ('intmin', INTMIN_FIXTURE, INTMIN_WANT),
+            ]
+            for name, body, want in fixtures:
+                src = os.path.join(work, name + '.c')
+                with open(src, 'w', newline='\n', encoding='utf-8') as fh:
+                    fh.write(E.STARTUP + body)
+                res = {}
+                for tag, fl in (('on', ON_FLAGS), ('off', OFF_FLAGS)):
+                    out = os.path.join(work, '%s_%s.bin' % (name, tag))
+                    rc, log = run([arkcc, '-target', 'arm', '-mcpu',
+                                   'Cortex-M4', '--vector-table', '-o', out,
+                                   src] + fl, work)
+                    if rc != 0:
+                        check(False, '%s builds at %s' % (name, tag),
+                              (log.strip().splitlines() or [''])[0][:120])
+                        break
+                    with open(out, 'rb') as fh:
+                        blob = fh.read()
+                    st, val, sp, snap, det = L.run_image_sp(blob,
+                                                            snap_len=0x200)
+                    if st != 'returned':
+                        check(False, '%s runs at %s' % (name, tag),
+                              '%s %s' % (st, det))
+                        break
+                    res[tag] = (val, sp, snap)
+                if len(res) != 2:
+                    continue
+                check(res['on'][0] == want and res['off'][0] == want,
+                      '%s returns %d in both arms' % (name, want),
+                      'on=%d off=%d' % (res['on'][0], res['off'][0]))
+                check(res['on'] == res['off'],
+                      '%s keeps the 512 B SRAM snapshot and sp across arms'
+                      % name, 'value %d' % res['on'][0])
+
+        # --- 7. full-corpus link smoke -------------------------------------
+        aeabi = os.path.join(work, 'aeabi.obj')
+        aeabid = os.path.join(work, 'aeabi_div.obj')
+        rc1, log1 = run([arkcc, '-target', 'arm', '-c', '-o', aeabi,
+                         os.path.join(ROOT, 'stdlib', 'src', 'arm',
+                                      'aeabi.c')], work)
+        rc2, log2 = run([arkcc, '-target', 'arm', '-c', '-o', aeabid,
+                         os.path.join(ROOT, 'stdlib', 'src', 'arm',
+                                      'aeabi_divmod.s')], work)
+        if rc1 or rc2:
+            skip('full-corpus link smoke', 'AEABI runtime did not build')
+        else:
+            sizes = {}
+            for tag in ('on', 'off'):
+                objs = [os.path.join(work, tag + '_c', '%02d' % i, 'out.o')
+                        for i in range(len(units))]
+                img = os.path.join(work, 'link_%s.bin' % tag)
+                rc, log = run([arkcc, '-link'] + objs +
+                              [aeabi, aeabid, '--vector-table', '--reloc-data',
+                               '-mcpu', 'Cortex-M4', '-o', img], work)
+                ok = (rc == 0 and os.path.exists(img) and
+                      os.path.getsize(img) > 0)
+                if ok:
+                    sizes[tag] = os.path.getsize(img)
+                check(ok, 'the 95 %s objects link into one image with the '
+                      'AEABI runtime' % ('-O2' if tag == 'on' else 'OFF'),
+                      (log.strip().splitlines() or ['ok'])[-1][:120]
+                      if not ok else '%d bytes' % sizes.get(tag, 0))
+            if len(sizes) == 2:
+                check(sizes['on'] <= sizes['off'],
+                      'the linked ON image is not larger than the OFF image',
+                      '%d vs %d bytes' % (sizes['on'], sizes['off']))
+    finally:
+        for key, val in old_tmp.items():
+            if val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = val
+        shutil.rmtree(work, ignore_errors=True)
+
+    print()
+    if failures:
+        print('FAILED %d check(s)' % len(failures))
+        return 1
+    print('all checks passed%s' % (' (%d skipped)' % len(skips)
+                                   if skips else ''))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -285,7 +285,118 @@ lr}`），净增体积。**正式阈值保持 32，不随 S213 改动**。
 
 ## 5. 实测结果（实现后回填，不改 §3 判据）
 
-_待实现后回填。_
+**一句话**：`-O2`/`-O3` 现在展开 77 + 3 = 80 个旗标；95 TU `-O2` 为
+**5,059 指令 / 12,516 代码字节 / 215,208 文本字节**，与 §2.6 的 `idr` 臂
+逐项一致；`run_o2preset_tests.py`（52 项）与刷新后的
+`run_opreset_tests.py` 全过。实现中发现并修复 3 个真实缺陷（§5.4），
+修复后 95 TU 数字与既有 S208 门禁 pin 均不变。
+
+### 5.1 预设矩阵（`-v`，80 位 = 77 + inline1/deadload/reload）
+
+| 命令行 | 为 1 的位数 | 说明 |
+|---|---|---|
+| `-O0` | 0 | 不变 |
+| `-O1` | 38 | 33 + 前五个 fold，不变 |
+| `-O2` / `-O3` | 80 | 本批新增三旗标 |
+| `-O2 -fopt-fold` | 80 | 77 + 3 |
+| `-O1 -fopt-fold` | 44 | 33 + 11 个 fold |
+| `-O1 -fopt-all` | 77 | 不加三旗标（§3.7） |
+| `-O2 -fno-opt-all` | 0 | `-fno-opt-all` 清 80 个（含三旗标） |
+| `-O2 -fno-opt-fold` | 69 | 66 + 3 |
+| `-O2 -fopt-inline1` | 1（仅 inline1） | 手动模式探针 |
+| `-O2 -fno-opt-inline1` | 0 | 手动模式探针 |
+
+### 5.2 95 TU 总 pin（7 个臂）
+
+| 臂 | 指令 | 代码字节 | 文本字节 |
+|---|---|---|---|
+| ON `-O2` | 5,059 | 12,516 | 215,208 |
+| OFF `-O2` + 77 显式 `-fopt-*` | 5,170 | 12,748 | 220,270 |
+| `-O2 -fno-opt-all` | 47,386 | 106,620 | 894,165 |
+| `-O2 -fno-opt-fold` | 5,724 | 14,708 | 227,811 |
+| 单关 inline1（80 显式 + `-fno-opt-inline1`） | 5,110 | 12,628 | 219,068 |
+| 单关 deadload | 5,079 | 12,556 | 215,642 |
+| 单关 reload | 5,098 | 12,592 | 215,961 |
+
+**`-fno-opt-all` 与 `-fopt-all` 的不对称**：`config_apply_opt_all(0)` 把三旗标
+清零，使 `-O2 -fno-opt-all` 维持「预设全关」语义与既有 pin
+（47,386 / 106,620 / 894,165）；`-fopt-all` 仍只设 77 个旗标，满足用户
+「`-fopt-all` 不加这三个旗标」的决策，并保住 `-O1 -fopt-all`
+（5,245 / 12,980 / 223,594）的既有 pin。
+
+**`O2nofold` pin 刷新**：由 (5,880, 15,100, 233,675) 改为
+(5,724, 14,708, 227,811)。`-O2 -fno-opt-fold` 的臂定义随 S213 变为
+「66 + 三旗标」，新 pin 是定义改变后的必然结果，不是放松断言。
+
+### 5.3 OFF IS OFF 的口径
+
+§3.2 字面的 `-O2 -fno-opt-inline1 -fno-opt-deadload -fno-opt-reload` 会因
+手动模式规则让 `-O2` 完全不展开（`-v` 为 80 个 0），不能当作「`-O2` 去掉
+三旗标」的臂。门禁因此改用两条等价断言：
+
+- `-O2` 与 `-O2` + 80 个显式 `-fopt-*` 的 95 单元 `-S` sha256 逐单元相同；
+- `-O2` + 80 个显式旗标再追加三个 `-fno-opt-*` 与 OFF 臂（`-O2` + 77 个
+  显式旗标）的 95 单元文本与 `-c` 代码字节逐单元相同；OFF 臂等于旧 pin
+  （5,170 / 12,748 / 220,270）。
+
+### 5.4 实现中修掉的三个真实缺陷（判据、阈值、pin 均未放松）
+
+1. `src/opt.c` inline1 标记循环补形态守卫：variadic / irq / naked / asm /
+   constructor / destructor、参数多于 4 个或参数字槽合计 > 4 的 callee 不再
+   被展开（此前在 `-O2` 打开 inline1 后 `run_inline_tests.py` 有 4 项 FAIL：
+   bigstruct、按地址传参结构体、五参数、双字首参）。
+2. `src/opt.c` 重写阶段 inline1 直存分支按字基址（`irgen_param_slots` 累加）
+   而不是按参数序号索引 `poff[]`，修复多字参数（long long/struct）之后
+   参数取错字槽。
+3. `src/backend/arm/backend_arm.c` `tlf_sem`：两操作数 `ADD/SUB/ADC/SBC`
+   （如 `ADDS r0, #1`、`ADC r1, r2`）此前未把目的寄存器计入读集，共用
+   `tlf_analyze` 的 deadload/reload（以及 trimfold）会把前面的 `MVN r0, r0`
+   误判为死定义删除。暴露方式：三旗标进入 `-O2` 后
+   `run_divconst_tests.py` 的执行 checksum 4 项 FAIL（INT_MIN 被截断的 64 位
+   字面量生成 `MVN/MOV/ADDS/ADC` 序列，ON/OFF 两臂同错）；修复后该门禁全过，
+   95 TU 的 `-O2`/OFF pin 与 S208 三个门禁 pin 均不变。
+   `run_o2preset_tests.py` 新增 `intmin` 夹具（`d3(-2147483648)` 返回
+   4294967294）钉住这条形态。
+
+### 5.5 门禁与复核
+
+- 新增 `tests/run_o2preset_tests.py`（`Makefile` 的 `test-o2preset`，并入
+  `test`）：预设矩阵、7 臂 95 TU 总 pin、等价 / OFF IS OFF、逐单元形态
+  （9 单元变化，其中 8 单元代码字节变化，`stm32f4xx_hal_rcc.c` 只少 1 条
+  指令与 20 个文本字符；3 个内联单元少 §2.3 的 20 个函数；标签只在这 3 个
+  单元变化）、裁剪构建（三关 → 77 位掩码且 95 TU 等于 OFF pin；单关
+  inline1 → 79 位且等于 noinline1 pin；显式旗标按名拒绝 C3900U）、5 个
+  运行期夹具（FRAMED=16、BIG_STRUCT=5、FIVE_PARAMS=6、TWOWORD=61、
+  INTMIN=4294967294；ON/OFF 返回值、512 B SRAM 快照与 sp 一致）、
+  95 TU 对象 + AEABI 运行时链接冒烟（ON 24,460 B、OFF 24,692 B，rc=0）。
+  52 项全过。
+- 刷新 `tests/run_opreset_tests.py`：`O2`/`O3` → (5,059, 12,516, 215,208)，
+  `O2nofold` → (5,724, 14,708, 227,811)，`O0`/`O1`/`O2noall`/`O1all` 的
+  文本 pin 按当前工作区构建刷新（指令数与代码字节不变）；等价臂 77 → 80。
+  全过。
+- 逐项复跑直接使用 `-O2` 的测试脚本（除上面 5 个 S208/S213 门禁外）：
+  `run_exit_tests`、`run_option_tests`、`run_deadins_tests`、
+  `run_stackframe_tests`、`run_linkage_tests`（链接子项 skip：无
+  arm-none-eabi binutils）、`run_constglobal_tests`、`run_ipo_tests`、
+  `run_divconst_tests`、`run_xblock_tests`、`run_pipeline_tests`、
+  `run_boolfold_tests`、`run_ldhoist_tests`、`run_addr_tests`、
+  `run_sizeweight_tests`、`run_logbranch_tests`、`run_inline_tests`、
+  `run_arm_softfloat_tests`、`run_addrfold_tests`、`run_chainfold_tests`、
+  `run_ladder_tests`、`run_regbirth_tests`、`run_cmat_tests`、
+  `run_fullopt_tests`：全部通过（`run_divconst_tests` 在 §5.4 修复前 4 项
+  FAIL，修复后全过）。
+- `run_inline1_tests`、`run_deadload_tests`、`run_reload_tests`、
+  `run_trimfold_tests` 复跑全过（既有 pin 不变）。
+- x86/x86_64/riscv32 的 `make test-*` 冒烟命令不带 `-O2`，不经过本批改动；
+  全量 `make test` 待用户许可后运行。
+
+### 5.6 与 §4 的偏离
+
+§4 原写 `src/opt.c`、`src/backend/arm/backend_arm.c` 不改；实际为修 §5.4 的
+三个真实缺陷改了这两处，均属「优先修真实缺陷」，不改判据、不放松断言，
+95 TU 数字与既有 S208 门禁 pin 不变。`config_apply_opt_all` 的 `!enable`
+分支清三旗标是 §4 之外新增的一行，用于满足 §3.7 的「保持
+`-O2 -fno-opt-all` 既有 pin」。
 
 ## 6. 未做与限制
 

@@ -1201,10 +1201,20 @@ void opt_inline(IrProgram *prog) {
         for (ci = 0; ci < prog->func_count; ci++) {
             IrFunc *f = prog->funcs[ci];
             int ncall = 0, naddr = 0, selfcall = 0;
+            int pwords = inline_param_words(f);
             if (!f->is_static || f->is_used || f->is_unused || f->is_weak) continue;
             if (f->alias_target) continue;
             if (cands[ci].can_inline) continue;
             if (cands[ci].inst_count > ARK_INLINE1_MAX_INSTS) continue;
+            /* S213: the S208 marking loop used to skip the shape guards the
+             * normal path applies above, so -O2 (which now enables inline1)
+             * expanded a >8-byte struct-by-address parameter into wrong code
+             * and a 5-parameter / variadic callee whose words the expansion
+             * cannot reproduce.  Keep every guard the rewrite depends on. */
+            if (f->is_variadic || f->is_irq || f->is_naked || f->is_asm_func) continue;
+            if (f->is_constructor || f->is_destructor) continue;
+            if (f->param_count > 4) continue;
+            if (pwords < 0 || pwords > 4) continue;
             for (cj = 0; cj < prog->func_count; cj++) {
                 IrFunc *g = prog->funcs[cj];
                 int q;
@@ -1352,9 +1362,19 @@ void opt_inline(IrProgram *prog) {
                             else pok = 0;
                         }
                     }
-                    for (aj = 0; aj < n_args; aj++)
-                        if (poff[aj] < 0) pok = 0;
+                    /* S213: GETARG's low byte is the parameter's WORD slot, not
+                     * its argument index.  A long long / double first parameter
+                     * pushes the second parameter to slot 2, so indexing poff by
+                     * argument number refused every two-word parameter at -O2
+                     * (the call stayed a BL).  Walk word bases instead. */
+                    for (aj = 0; aj < n_args; aj++) {
+                        int w = irgen_param_slots(callee->param_types[aj]);
+                        if (w < 0) w = 1;
+                        if (base >= 8 || poff[base] < 0) pok = 0;
+                        base += w;
+                    }
                     if (!pok) { new_code[new_count++] = *I; continue; }
+                    base = 0;
                     for (aj = 0; aj < n_args; aj++) {
                         int w = irgen_param_slots(callee->param_types[aj]);
                         int q;
@@ -1362,7 +1382,7 @@ void opt_inline(IrProgram *prog) {
                         for (q = w - 1; q >= 0; q--) {
                             IrInst *s = &new_code[new_count++];
                             s->op = IR_STORE;
-                            s->val = L1 + poff[aj] + q * 4;
+                            s->val = L1 + poff[base] + q * 4;
                             s->name = 0;
                             s->aux = 0;
                             s->line = I->line;
