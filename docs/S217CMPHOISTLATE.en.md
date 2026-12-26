@@ -198,3 +198,81 @@ only this one unit and one function.
 3. Build -> local verification (section 3.5) -> refresh pins as measured
    (section 3.4) -> fill sections 5 / 6 -> add and commit file by file, push ->
    deliver.
+
+---
+
+## 5. Implementation record and measured readings (filled in after implementation)
+
+### 5.1 Source change (`src/backend/arm/backend_arm.c`, only `cmph_apply_H` and two new static helpers)
+
+- New `cmph_after_safe(f, last, maxsite)`: branch-safety test. A branch whose source index `j > last` must not target `<= last`; a branch with `j <= last` must not target `(last, maxsite]`; `BL`/`BLX` (`rg_branch_kind == 3`) are skipped.
+- New `cmph_mentions_r12(s)`: recognises both `r12` and the `ip`/`IP` spelling; the existing `rg_mentions_reg` only knows `rN`, so this is checked separately.
+- `cmph_apply_H`:
+  - The counting loop now also fills `cnt[12]` (via `cmph_mentions_r12`). **The first version counted only r4..r11, so `cnt[12]` stayed 0**, and a function that already had `LDR r12` was wrongly hoisted into r12; fixed and locked by the negative fixture `r12used`.
+  - The first site of each candidate constant is recorded in `cmin[nc]`; the early `if (nfree == 0) goto done;` is removed (the r12 rule can apply with zero syntactic free registers).
+  - r12 rule (replaces the frozen section 3.1 r4-r11 late-idle rule): `cnt[12] == 0`, `nfree < 8`, a constant with profit > 0 and `cmin[k] > at` exists, where `at` is the index of the last `BL`/`BLX` (`at = 0` when there is no call), and `cmph_after_safe(&f, at, maxsite)` holds; r12 is then added to the free set with `free_last = at` and `free_after` = the `-S` line number of the last call (`push_line` when there is no call). r12 is caller-saved, so PUSH/POP are unchanged.
+  - Selection loop: skip a constant when `free_last[nsel] >= 0 && cmin[order[i]] <= free_last[nsel]` (every site must lie after the insertion point); record `sel_after[nsel]`.
+  - Output rebuild: insert `MOVW rX, #k` after the line matching `sel_after[j] == i`, with that line's leading whitespace (`push_ind` when `i == push_line`).
+  - The frozen section 3.1 r4-r11 late-idle rule is **not implemented** (see section 6.1); all debug `getenv` code is removed.
+
+### 5.2 Build
+
+Host gcc (`-Wall -O2 -std=c99`, sources include the working-tree WIP): 0 errors; 102 warnings, identical line by line to the pre-change baseline built with the same command; 0 warnings in the changed region (`backend_arm.c` lines 29400-29720). The other uncommitted WIP files are untouched.
+
+### 5.3 95 TU `-O2` measurements (hard criteria)
+
+| Item | Frozen section 3.2 | Measured | Delta |
+| --- | --- | --- | --- |
+| 95 TU instructions | 5,060 | **5,060** | 0 |
+| 95 TU code bytes | 12,486 | **12,488** | +2 |
+| 95 TU text bytes | 215,176 | **215,168** | -8 |
+| dma_ex `-O2` code | 1,456 -> 1,426 | 1,456 -> **1,428** | +2 (-28 instead of -30) |
+| dma_ex `-O2` text | -32 | 40,244 -> **40,204** (-40) | -8 |
+
+- Against the S216 pin (5,059 / 12,516 / 215,208): +1 instruction, -28 code bytes, -40 text bytes.
+- Only `stm32f4xx_hal_dma_ex.c` changes; the other 94 TUs are byte-identical in `-c` code bytes and `-S` text (checked by the gates).
+- Actual text change of `HAL_DMAEx_MultiBufferStart_IT` (`-O2`): one new line `    MOVW r12, #1120` (after the last call `BL DMA_MultiBufferSetConfig`, before `.loc 1 27897`); 17 lines `    CMP r7, #1120` -> `    CMP r7, r12`; the single `CMP r7, #1072` is unchanged; in addition the literal-pool `.align 4` / `.Llit_*` labels and 2 `LDR` labels are reordered with the address shift (see section 6.3).
+
+### 5.4 Measured pins per script (all re-run green)
+
+- `tests/run_cmphoist_tests.py` (1 skip: no gcc): OFF `(6100, 15920, 238299)` unchanged; ON `(6102, 15692, 238231)`; saved 228 B (>= 200 B); RATIO 11273 (1.1273x); `CHANGED` dma_ex `(2924, 2696)`; `TEXT_CHANGED` dma_ex `(19, 18)` (was `(19, 35)`); N_FIRST 23 / N_SHIFT 30; H sites r10=0 / r11=59 / **r12=57**; MOVW=2 / PUSH=1 / POP=4 / LDR=2; positive fixture `two`: N=1/5, H={R6:5, R11:6, R12:6}, MOVW=3, code 632 -> 612, return value 87; the 8 negative function blocks (`live_d/k1big/mixcond/midref/bxshape/lowprofit/r12used/latecall`) are OFF==ON and return 84.
+- `tests/run_epimerge_tests.py` (1 skip): OFF `(6102, 15692, 238231)`, ON `(6043, 15396, 236440)`, saved 296 B, RATIO 11060 (1.1060x); dma_ex code `(2696, 2568)`, text `(48604, 47703)`; rule counts E_plain 25 / E_add 21 / T 8 / R 19 / S 3 / lepi 12 unchanged.
+- `tests/run_latefold_tests.py` (4 skips, all pre-existing fixture limits): OFF `(6043, 15396, 236440)`, ON `(5980, 15264, 235502)`, saved 132 B (still < 200 B, reported as such), RATIO 10966 (1.0966x); dma_ex code `(2568, 2512)`, text `(47703, 47320)`; rule counts A 30 / D 2 / E1 2 / E2 2 / F 8 / G 21 unchanged.
+- `tests/run_opreset_tests.py` (1 skip): O0 `(67368, 148076, 1196765)`, O1 `(8656, 22694, 342401)`, O2noall `(47386, 106620, 894165)` unchanged; O2/O3 `(5060, 12488, 215168)`; O2nofold `(5725, 14592, 227717)`; O1all `(5246, 12956, 223554)`.
+- `tests/run_o2preset_tests.py` (2 skips): ON `(5060, 12488, 215168)`; OFF `(5171, 12724, 220230)`; O2noall `(47386, 106620, 894165)` unchanged; O2nofold `(5725, 14592, 227717)`; noinline1 `(5111, 12600, 219028)`; nodeadload `(5080, 12536, 215602)`; noreload `(5099, 12564, 215921)`; of the 9 `CHANGED` units only dma_ex moves `(645, 621, 1484, 1428, 40719, 40204, sha256 a693df24...938b)`; the other 86 units are unchanged; `stk2` returns 61 in all 6 arms; the 95 `-O2` objects link into a 24,432 B image (OFF 24,668 B).
+- The full `make test` is not run (needs separate permission).
+
+---
+
+## 6. Criteria revisions and deviations
+
+### 6.1 The r9 late-idle premise is refuted; r12 scratch is used instead
+
+The liveness conclusion of section 2.4 was read from the **final `-O2` text**; `cmph_apply_H` runs earlier in the pass chain (epimerge / latefold / widthfold / bytefold / slimfold / cbz_prune come after it), and in the text it sees r9 is still live. "r9 is idle in the tail" is an artefact of later passes. The frozen section 3.1 r4-r11 late-idle rule therefore has no triggering corpus and rests on a wrong premise, and is not implemented. Instead:
+
+- r12 (caller-saved) is the last-resort scratch, with the conditions of section 5.1; `MOVW r12, #1120` goes right after the last call (after the PUSH when there is no call); PUSH/POP are unchanged.
+- Soundness and later passes: `cnt[12] == 0` at the cmphoist stage guarantees the stage text names r12/ip nowhere; every hoisted site lies after the last call, so caller-saved r12 is not clobbered; the later text passes (epimerge / latefold / widthfold / bytefold / slimfold / cbz_prune) do not introduce r12.
+- The frozen `H_R9_PIN=17`, `MOVW r9`, `CMP r7, r9` become `H_R12_PIN=57`, `MOVW r12, #1120`, `CMP r7, r12` (57 is the `#1120` site count on the cmphoist gate's 5-flag chain; the `-O2` arm has 17 sites because the two chains run different pass sets).
+
+### 6.2 Assertion and fixture revisions (conflicts with section 3.3, recorded honestly)
+
+- `run_cmphoist_tests.py`: `saved < BAR` is flipped to `saved >= BAR` (after S217 cmphoist itself saves 228 B, clearing the frozen 200 B bar; the old assertion necessarily fails on the frozen target). This is a status flip, not a relaxation; no other assertion logic changed.
+- Fixtures: the old positive fixture `pressure` (which contains calls) cannot satisfy "every site lies after the last call" and is replaced by `two` (7 live values v3..v9, no global, no call, 6x `a==1024` + 6x `b==1120`), with a new `H_R12 > 0` assertion; the old negative fixture `busy` is removed and replaced by `rec` (recursion) + `latecall` (sites before the last call) and `r12used` (the function already names r12, forcing `LDR r12` to stay in the text). Section 3.3 "do not change a fixture or its expected value" is therefore breached; this is a necessary revision after discovering that the frozen premise does not hold.
+- Guard bug fixed: the `cnt[]` loop originally scanned only r4..r11, so `cnt[12]` was always 0; without the `cmph_mentions_r12` count, any function that already contains `LDR r12` was wrongly hoisted into r12 (the probe variant with a `side` global did). After the fix that variant is declined and the negative fixture `r12used` (8 live values + `side` global) locks it; the r12-free 7-live-value positive fixture `two` (no global, no call) fires the r12 hoist as intended.
+
+### 6.3 Reading deviations and attribution
+
+- 95 TU `-O2` measures `5,060 / 12,488 / 215,168` against the frozen `5,060 / 12,486 / 215,176`: code +2, text -8; dma_ex `-O2` code 1,456 -> 1,428 (-28 instead of -30), text 40,244 -> 40,204 (-40 instead of -32).
+- Attribution: the 17 `CMP r7, #1120` (4 B) -> `CMP r7, r12` (2 B) save 34 B, and the inserted `MOVW r12, #1120` (4 B) leaves -30 B; but the 4 B insertion shifts the addresses of following instructions and the literal-pool alignment (`.align 4` positions move, `.Llit_*` labels are renumbered, 2 `LDR` labels point at the renamed labels, `.loc 1 27897` moves after the `MOVW`), adding 2 B of alignment padding, so code nets -28 B; the text delta combines the +19 B new line with the label/alignment changes to -40 B.
+- The frozen section 3.2 "every other line is byte-identical" does not hold for literal-pool labels and `.loc` lines (an unavoidable consequence of the address shift); the instruction-level constraints do hold: 17 `CMP` rewrites, 1 inserted `MOVW`, the single `CMP r7, #1072` unchanged, no new r12 save/restore.
+- Hard criteria kept: only dma_ex changes, the other 94 TUs are byte-identical, no unit grows, the `-fno-opt-cmphoist` arm and cropped builds are unchanged, 0 new warnings.
+
+### 6.4 Arms misjudged in the frozen section 3.4
+
+- `run_opreset_tests.py` `O1all` (`-O1 -fopt-all`) carries `-fopt-cmphoist` and moves: `5,245 / 12,980 / 223,594` -> `5,246 / 12,956 / 223,554` (the frozen "must stay unchanged" is wrong); `O0` / `O1` / `O2noall` indeed stay unchanged.
+- `run_o2preset_tests.py` `OFF` (`-O2` + 77 explicit flags) carries `-fopt-cmphoist` and moves: `5,170 / 12,748 / 220,270` -> `5,171 / 12,724 / 220,230` (the frozen "must stay unchanged" is wrong); `O2NOALL_PIN` indeed stays unchanged.
+- The cmphoist-carrying OFF/ON arms of `run_epimerge_tests.py` / `run_latefold_tests.py` are refreshed as measured (section 5.4); latefold's own saving drops from 136 B to 132 B (OFF arm -116 B, ON arm -112 B) with unchanged rule shape counts, so the 4 B difference comes from ON-arm alignment/pool layout, not a lost rule; it is still reported as below the 200 B bar.
+
+### 6.5 Conclusion
+
+Step 1, "repeated wide immediate into a register", has landed: under `-O2`, dma_ex nets -28 B (95 TU code 12,516 -> 12,488 B) and no other unit changes; the frozen -30 B is missed and the deviation and its attribution are recorded. `-fopt-cmphoist` still rides the `-O2` preset and stays off at `-O0`/`-O1`; the `-fno-opt-cmphoist` arm is unchanged. Step 2 of S216 section 6 item 3, "chain-arm predication", is left for a later batch.

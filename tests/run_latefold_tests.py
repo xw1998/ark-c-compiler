@@ -29,14 +29,14 @@ What this gate pins:
      (LT.BASE_ARGS + -fopt-lowtmp -fopt-boolbr -fopt-reg16 -fopt-reg16b
      -fopt-cmphoist -fopt-epimerge) are byte-identical in -c code bytes and
      -S text with and without `-fno-opt-latefold`; the off totals are the
-     pinned S188 figures 6,037 instructions / 15,280 code bytes / 244,119
-     text bytes.
+     pinned S217 figures 6,043 instructions / 15,396 code bytes / 236,440
+     text bytes (the off arm carries the S217 cmphoist r12 reuse).
   2. WHAT IT IS WORTH.  With `-fopt-latefold` the corpus moves to
-     5,974 instructions / 15,148 code bytes / 243,181 text bytes (-132 B,
-     -0.86%); no unit grows; exactly 7 units change code bytes and every
+     5,980 instructions / 15,264 code bytes / 235,502 text bytes (-132 B,
+     -0.86%); no unit grows; exactly 8 units change code bytes and every
      changed unit keeps its function set.  -132 B is BELOW the frozen 200 B
      admission bar and is reported as such; the switch still ships opt-in,
-     off by default.  15,148 B is 1.0882x armcc's 13,920 B (still not
+     off by default.  15,264 B is 1.0966x armcc's 13,920 B (still not
      beaten).
   3. THE TEXT SHAPE IS WHAT THE PRE-REGISTRATION ALLOWS.  Per-function
      normalized diffs classify every changed block as LF-A (30), LF-D (2),
@@ -92,20 +92,20 @@ BASE_ARGS = LT.BASE_ARGS + ['-fopt-lowtmp', '-fopt-boolbr',
                             '-fopt-epimerge']
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (6042, 15512, 236534)
+OFF_PIN = (6043, 15396, 236440)
 # With -fopt-latefold.
-ON_PIN = (5979, 15376, 235596)
+ON_PIN = (5980, 15264, 235502)
 # Frozen admission bar; S189 is BELOW it (-132 B) and still ships opt-in,
 # off by default with the shortfall reported.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 11046          # round(on * 10000 / 13920) = 1.1046x armcc
+RATIO_PIN = 10966          # round(on * 10000 / 13920) = 1.0966x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
     'stm32f4xx_hal_cortex.c':   (924, 900),
     'stm32f4xx_hal_dma.c':      (2032, 2024),
-    'stm32f4xx_hal_dma_ex.c':   (2684, 2624),
+    'stm32f4xx_hal_dma_ex.c':   (2568, 2512),
     'stm32f4xx_hal_flash.c':    (948, 944),
     'stm32f4xx_hal_flash_ex.c': (1100, 1076),
     'stm32f4xx_hal_rcc.c':      (2168, 2160),
@@ -121,7 +121,7 @@ TEXT_CHANGED = {
     'main.c':                   (2222, 2218),
     'stm32f4xx_hal_cortex.c':   (14736, 14544),
     'stm32f4xx_hal_dma.c':      (28811, 28754),
-    'stm32f4xx_hal_dma_ex.c':   (47797, 47414),
+    'stm32f4xx_hal_dma_ex.c':   (47703, 47320),
     'stm32f4xx_hal_flash.c':    (13805, 13789),
     'stm32f4xx_hal_flash_ex.c': (15109, 14933),
     'stm32f4xx_hal_rcc.c':      (28396, 28337),
@@ -656,7 +656,7 @@ def main():
         off_tot = (sum(H.insn_count(t) for t in off.values()),
                    sum(offb.values()), sum(len(t) for t in off.values()))
         check(off_tot == OFF_PIN,
-              'the baseline off arm is the pinned S188 total',
+              'the baseline off arm is the pinned S217 total',
               '%d instructions / %d code bytes / %d text bytes' % off_tot)
 
         # --- 2. what the switch is worth ----------------------------------
@@ -672,16 +672,16 @@ def main():
               'relaxed)',
               '-%d B < %d B (still opt-in, off by default)' % (saved, BAR))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 1.1043x armcc 13,920 B (not beaten)',
+              'the on arm is 1.0966x armcc 13,920 B (not beaten)',
               '%d / 13920 = %.4fx' % (on_tot[1], on_tot[1] / 13920.0))
         changed = sorted(k for k in offb if offb[k] != onb[k])
         check(changed == sorted(CHANGED),
-              'exactly the pinned 7 units change code bytes',
+              'exactly the pinned 8 units change code bytes',
               '%d units' % len(changed))
         bad = ['%s %s' % (k, (offb[k], onb[k])) for k in CHANGED
                if (offb.get(k), onb.get(k)) != CHANGED[k]]
         check(not bad, 'each unit moves by its pinned amount',
-              ', '.join(bad[:3]) if bad else '7 units, total -132 B')
+              ', '.join(bad[:3]) if bad else '8 units, total -132 B')
         grew = [k for k in onb if onb[k] > offb[k]]
         check(not grew, 'no unit grows', ', '.join(grew) if grew else 'none')
         tch = sorted(k for k in off if off[k] != on[k])

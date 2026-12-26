@@ -22,13 +22,18 @@ What this gate pins (the frozen S213 section 3 criteria):
      -O2 -fno-opt-inline1.
   2. TOTAL PINS.  95 TU totals (instructions / code bytes / text chars):
 
-       ON   -O2                      5,059 /  12,516 / 215,208
-       OFF  -O2 + 77 explicit flags  5,170 /  12,748 / 220,270  (old pin)
+       ON   -O2                      5,060 /  12,488 / 215,168  (S217)
+       OFF  -O2 + 77 explicit flags  5,171 /  12,724 / 220,230  (S217)
        -O2 -fno-opt-all             47,386 / 106,620 / 894,165
-       -O2 -fno-opt-fold             5,724 /  14,708 / 227,811
-       single off: noinline1         5,110 /  12,628 / 219,068
-                   nodeadload         5,079 /  12,556 / 215,642
-                   noreload           5,098 /  12,592 / 215,961
+       -O2 -fno-opt-fold             5,725 /  14,592 / 227,717  (S217)
+       single off: noinline1         5,111 /  12,600 / 219,028  (S217)
+                   nodeadload         5,080 /  12,536 / 215,602  (S217)
+                   noreload           5,099 /  12,564 / 215,921  (S217)
+
+     S217 (cmphoist stage-H r12 reuse, dma_ex only) moves every arm above
+     that carries `-fopt-cmphoist`; O2noall stays at 47,386 / 106,620 /
+     894,165.  The OFF arm moves too because its 77 explicit flags include
+     cmphoist.
 
   3. OFF IS OFF / EQUIVALENCE.  `-O2` + 80 explicit flags is sha256-identical
      to `-O2` per unit; `-O2` + 80 explicit flags with the three `-fno-opt-*`
@@ -111,13 +116,13 @@ O2NOFOLD_VEC = vec80([p for p in PASSES77 if p not in O.FOLDS] + S208)
 INLINE1_ONLY = vec80(['inline1'])
 NOINLINE1_VEC = vec80(PASSES77 + ['deadload', 'reload'])
 
-OFF_PIN = (5170, 12748, 220270)
-ON_PIN = (5059, 12516, 215208)
+OFF_PIN = (5171, 12724, 220230)
+ON_PIN = (5060, 12488, 215168)
 O2NOALL_PIN = (47386, 106620, 894165)
-O2NOFOLD_PIN = (5724, 14708, 227811)
-NOINLINE1_PIN = (5110, 12628, 219068)
-NODEADLOAD_PIN = (5079, 12556, 215642)
-NORELOAD_PIN = (5098, 12592, 215961)
+O2NOFOLD_PIN = (5725, 14592, 227717)
+NOINLINE1_PIN = (5111, 12600, 219028)
+NODEADLOAD_PIN = (5080, 12536, 215602)
+NORELOAD_PIN = (5099, 12564, 215921)
 
 # unit: (off insns, on insns, off code, on code, off text, on text,
 #        on text sha256) -- section 2.6 table.
@@ -129,8 +134,8 @@ CHANGED = {
         852, 838, 1904, 1876, 28135, 27857,
         '226453de16f4129e07926f9a3244c135f3594c49db34587929a4f18b27f7aa72'),
     'stm32f4xx_hal_dma_ex.c': (
-        644, 620, 1508, 1456, 40759, 40244,
-        '7bcce024c4882c30a8d75093de853da7fb6be66bc0d30594a87ac4d225e8e8cd'),
+        645, 621, 1484, 1428, 40719, 40204,
+        'a693df24235fd58b01a0bfdc75d657afa7f388d2aa986b71ac299b9c13cf938b'),
     'stm32f4xx_hal_exti.c': (
         243, 241, 572, 568, 8572, 8532,
         'f08f7d69ba1a7d29dd85714dc5b70090805babeeff3aff496753270ff3356ad7'),
@@ -414,7 +419,7 @@ def main():
         check(on_tot == ON_PIN, 'the ON arm (-O2) matches the frozen pin',
               'insns=%d code=%d text=%d want=%s' % (on_tot + (ON_PIN,)))
         check(off_tot == OFF_PIN,
-              'the OFF arm (-O2 + 77 explicit flags) is the old pin',
+              'the OFF arm (-O2 + 77 explicit flags) matches the S217 pin',
               'insns=%d code=%d text=%d want=%s' % (off_tot + (OFF_PIN,)))
 
         for label, flags, pin in (
@@ -473,7 +478,7 @@ def main():
                 bad.append('%s %s want %s' % (k, got, pin[:6]))
         check(not bad, 'the 9 changed units move by their pinned amounts',
               '; '.join(bad[:2]) if bad else
-              'insns -111, code -232 B, text -5,062')
+              'insns -111, code -236 B, text -5,062')
         grew = [k for k in on_c if on_c[k] > off_c[k]]
         check(not grew, 'no unit grows in code bytes',
               ', '.join(grew) if grew else '95 units')

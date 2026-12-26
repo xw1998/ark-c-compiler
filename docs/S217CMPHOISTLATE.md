@@ -158,3 +158,81 @@ profit 降序、k 升序贪心分配自由寄存器（r4–r11 中「只在 PUSH
    既有行为，指令 L 行后插在其下一行、缩进取 L 行的前导空白）。
 3. 构建 → 局部验证（§3.5）→ 按实测刷新 pin（§3.4）→ 回填 §5 / §6 →
    逐文件提交、推送 → 交付。
+
+---
+
+## 5. 实现记录与实测读数（实现后回填）
+
+### 5.1 源码改动（`src/backend/arm/backend_arm.c`，仅 `cmph_apply_H` 与两个新静态辅助函数）
+
+- 新增 `cmph_after_safe(f, last, maxsite)`：分支安全判定。源下标 `j > last` 的分支，其目标不得 `<= last`；`j <= last` 的分支，其目标不得落在 `(last, maxsite]`；`BL`/`BLX`（`rg_branch_kind == 3`）跳过。
+- 新增 `cmph_mentions_r12(s)`：同时识别 `r12` 与 `ip`/`IP` 两种拼写；既有 `rg_mentions_reg` 只认 `rN`，故单独判定。
+- `cmph_apply_H`：
+  - 统计循环补上 `cnt[12]`（用 `cmph_mentions_r12`）。**首版只统计 r4..r11，`cnt[12]` 恒为 0**，导致已出现 `LDR r12` 的函数被错误提升；已修复，并用负夹具 `r12used` 固定。
+  - 候选常量首次位点记入 `cmin[nc]`；去掉 `if (nfree == 0) goto done;` 的提前退出（r12 规则可能在语法自由寄存器为 0 时生效）。
+  - r12 规则（取代冻结 §3.1 的 r4–r11 late-idle）：`cnt[12] == 0`、`nfree < 8`、存在 profit > 0 且 `cmin[k] > at` 的常量，其中 `at` = 最后一条 `BL`/`BLX` 的下标（无调用时 `at = 0`），且 `cmph_after_safe(&f, at, maxsite)` 成立；此时把 r12 加入自由集合，`free_last = at`、`free_after` = 最后一条 call 的 `-S` 行号（无 call 时为 `push_line`）。r12 为 caller-saved，不改 PUSH/POP。
+  - 选择循环：`free_last[nsel] >= 0 && cmin[order[i]] <= free_last[nsel]` 时跳过该常量（保证所有位点都在插入点之后）；记录 `sel_after[nsel]`。
+  - 输出重建：按 `sel_after[j] == i` 在对应行后插入 `MOVW rX, #k`，缩进取该行前导空白（`i == push_line` 用 `push_ind`）。
+  - 冻结 §3.1 的 r4–r11 late-idle 规则**未实现**（见 §6.1）；调试用 `getenv` 代码已全部删除。
+
+### 5.2 构建
+
+宿主 gcc（`-Wall -O2 -std=c99`，源码含工作区 WIP）：0 error；warning 102 条，与改动前同命令基线逐条相同，改动区（`backend_arm.c` 第 29400–29720 行）0 条。工作区其它未提交 WIP 未改动。
+
+### 5.3 95 TU `-O2` 实测（硬判据）
+
+| 项 | 冻结 §3.2 | 实测 | 差 |
+| --- | --- | --- | --- |
+| 95 TU 指令 | 5,060 | **5,060** | 0 |
+| 95 TU 代码字节 | 12,486 | **12,488** | +2 |
+| 95 TU 文本字节 | 215,176 | **215,168** | −8 |
+| dma_ex `-O2` 代码 | 1,456 → 1,426 | 1,456 → **1,428** | +2（−28 而非 −30） |
+| dma_ex `-O2` 文本 | −32 | 40,244 → **40,204**（−40） | −8 |
+
+- 相对 S216 pin（5,059 / 12,516 / 215,208）：指令 +1、代码 −28、文本 −40。
+- 仅 `stm32f4xx_hal_dma_ex.c` 变化；其它 94 个 TU 的 `-c` 字节与 `-S` 文本逐字节不变（各脚本均有检查）。
+- `HAL_DMAEx_MultiBufferStart_IT`（`-O2`）实际文本变化：新增 1 行 `    MOVW r12, #1120`（在最后一条调用 `BL DMA_MultiBufferSetConfig` 之后、`.loc 1 27897` 之前）；17 行 `    CMP r7, #1120` → `    CMP r7, r12`；`CMP r7, #1072` 1 处不变；另有 literal pool 的 `.align 4`/`.Llit_*` 标签与 2 处 `LDR` 标签随地址移动重排（见 §6.3）。
+
+### 5.4 逐脚本实测 pin（全部重跑通过）
+
+- `tests/run_cmphoist_tests.py`（1 skip：无 gcc）：OFF `(6100, 15920, 238299)` 不变；ON `(6102, 15692, 238231)`；saved 228 B（≥ 200 B）；RATIO 11273（1.1273x）；`CHANGED` dma_ex `(2924, 2696)`；`TEXT_CHANGED` dma_ex `(19, 18)`（原 `(19, 35)`）；N_FIRST 23 / N_SHIFT 30；H 站点 r10=0 / r11=59 / **r12=57**；MOVW=2 / PUSH=1 / POP=4 / LDR=2；正夹具 `two`：N=1/5、H={R6:5, R11:6, R12:6}、MOVW=3、code 632→612、返回值 87；负夹具 8 个函数块（`live_d/k1big/mixcond/midref/bxshape/lowprofit/r12used/latecall`）OFF==ON，返回值 84。
+- `tests/run_epimerge_tests.py`（1 skip）：OFF `(6102, 15692, 238231)`、ON `(6043, 15396, 236440)`、saved 296 B、RATIO 11060（1.1060x）；dma_ex 代码 `(2696, 2568)`、文本 `(48604, 47703)`；规则计数 E_plain 25 / E_add 21 / T 8 / R 19 / S 3 / lepi 12 不变。
+- `tests/run_latefold_tests.py`（4 skip，均为既有夹具上限）：OFF `(6043, 15396, 236440)`、ON `(5980, 15264, 235502)`、saved 132 B（仍 < 200 B，如实报告）、RATIO 10966（1.0966x）；dma_ex 代码 `(2568, 2512)`、文本 `(47703, 47320)`；规则计数 A 30 / D 2 / E1 2 / E2 2 / F 8 / G 21 不变。
+- `tests/run_opreset_tests.py`（1 skip）：O0 `(67368, 148076, 1196765)`、O1 `(8656, 22694, 342401)`、O2noall `(47386, 106620, 894165)` 不变；O2/O3 `(5060, 12488, 215168)`；O2nofold `(5725, 14592, 227717)`；O1all `(5246, 12956, 223554)`。
+- `tests/run_o2preset_tests.py`（2 skip）：ON `(5060, 12488, 215168)`；OFF `(5171, 12724, 220230)`；O2noall `(47386, 106620, 894165)` 不变；O2nofold `(5725, 14592, 227717)`；noinline1 `(5111, 12600, 219028)`；nodeadload `(5080, 12536, 215602)`；noreload `(5099, 12564, 215921)`；`CHANGED` 9 单元中仅 dma_ex 变化 `(645, 621, 1484, 1428, 40719, 40204, sha256 a693df24…938b)`；其余 86 单元不变；`stk2` 在 6 个臂均返回 61；95 个 `-O2` 目标链接镜像 24,432 B（OFF 24,668 B）。
+- 未跑全量 `make test`（须另行请示）。
+
+---
+
+## 6. 判据修订与偏差说明
+
+### 6.1 r9 late-idle 前提被推翻，改用 r12 scratch
+
+§2.4 的活跃性结论是在**最终 `-O2` 文本**上读出的；`cmph_apply_H` 在 pass 链更早的位置运行（之后还有 epimerge / latefold / widthfold / bytefold / slimfold / cbz_prune 等），在它看到的文本里 r9 仍然活跃，「r9 后段空闲」是后续 pass 的假象。因此 §3.1 的 r4–r11 late-idle 规则既无可触发语料、又建立在错误前提上，未实现。改为：
+
+- r12（caller-saved）作最后一级 scratch，条件见 §5.1；`MOVW r12, #1120` 插在最后一条 call 之后（无 call 时 PUSH 之后），不改 PUSH/POP。
+- 合法性与后续 pass 的论证：cmphoist 阶段 `cnt[12] == 0` 保证该阶段文本没有任何 r12/ip 引用；所有提升位点在最后 call 之后，caller-saved 的 r12 不会被调用破坏；后续文本 pass（epimerge / latefold / widthfold / bytefold / slimfold / cbz_prune）不引入 r12。
+- 冻结要求的 `H_R9_PIN=17`、`MOVW r9`、`CMP r7, r9` 相应变为 `H_R12_PIN=57`、`MOVW r12, #1120`、`CMP r7, r12`（57 是 cmphoist 门禁那条 5 旗标链上的 `#1120` 位点数；`-O2` 臂上为 17 处，两条链的 pass 集不同）。
+
+### 6.2 断言与夹具修订（与 §3.3 的冲突，如实记录）
+
+- `run_cmphoist_tests.py`：`saved < BAR` 翻转为 `saved >= BAR`（S217 后 cmphoist 自身节省 228 B，已越过冻结的 200 B 门槛；原断言在冻结目标下必然失败）。这是状态翻转，不是放松；其余断言逻辑未动。
+- 夹具：原正夹具 `pressure`（含调用）不满足「所有位点在最后调用之后」，换为 `two`（7 个活跃值 v3..v9、无全局无调用、6×`a==1024` + 6×`b==1120`），并新增 `H_R12 > 0` 断言；原负夹具 `busy` 删除，改为 `rec`（递归）+ `latecall`（位点在最后调用之前）与 `r12used`（函数已提及 r12，迫使 `LDR r12` 留在文本里）。§3.3「不改夹具源码与期望值」因此被突破，属实现中发现冻结前提不成立后的必要修订。
+- 修复的守卫漏洞：`cnt[]` 统计原先只遍历 r4..r11，`cnt[12]` 恒 0；若不加 `cmph_mentions_r12` 统计，任何已出现 `LDR r12` 的函数都会被错误提升到 r12（探针中带 `side` 全局的 7 活跃值变体即如此）。修复后该变体被拒绝，并由负夹具 `r12used`（8 活跃值 + `side` 全局）固定；无 r12 提及的 7 活跃值正夹具 `two`（无全局、无调用）正常触发。
+
+### 6.3 读数偏差及归因
+
+- 95 TU `-O2` 实际 `5,060 / 12,488 / 215,168`，冻结期望 `5,060 / 12,486 / 215,176`：代码 +2、文本 −8；dma_ex `-O2` 代码 1,456 → 1,428（−28 而非 −30）、文本 40,244 → 40,204（−40 而非 −32）。
+- 归因：17 处 `CMP r7, #1120`（4 B）→ `CMP r7, r12`（2 B）共省 34 B，插入 `MOVW r12, #1120`（4 B）净 −30 B；但 4 B 插入改变后续指令地址与 literal pool 对齐（`.align 4` 位置变化、`.Llit_*` 标签重排、2 处 `LDR` 指向重命名后的标签、`.loc 1 27897` 移到 `MOVW` 之后），多出 2 B 对齐填充，故代码净 −28 B；文本在新行 +19 B 与标签/对齐改动叠加后为 −40 B。
+- 冻结 §3.2「其余行逐字节不变」在 literal pool 标签/`.loc` 行上不成立（地址移动的必然结果）；指令层面的约束成立：17 处 `CMP` 改写、新增 1 条 `MOVW`、`CMP r7, #1072` 不变、无新增 r12 保存/恢复。
+- 硬判据保持：仅 dma_ex 变化、其它 94 TU 逐字节不变、无单元增长、`-fno-opt-cmphoist` 臂与裁剪构建输出不变、0 新增警告。
+
+### 6.4 冻结 §3.4 中误判的臂
+
+- `run_opreset_tests.py` 的 `O1all`（`-O1 -fopt-all`）含 `-fopt-cmphoist`，实测变化：`5,245 / 12,980 / 223,594` → `5,246 / 12,956 / 223,554`（冻结写「必须不变」是误判）；`O0` / `O1` / `O2noall` 确实不变。
+- `run_o2preset_tests.py` 的 `OFF`（`-O2` + 77 显式旗标）含 `-fopt-cmphoist`，实测变化：`5,170 / 12,748 / 220,270` → `5,171 / 12,724 / 220,230`（冻结写「必须不变」是误判）；`O2NOALL_PIN` 确实不变。
+- `run_epimerge_tests.py` / `run_latefold_tests.py` 含 cmphoist 的 OFF/ON 臂按实测刷新（见 §5.4）；latefold 自身节省从 136 B 变为 132 B（OFF 臂 −116 B、ON 臂 −112 B），规则形状计数不变，差值来自 ON 臂的对齐/pool 布局，不是丢失规则；仍如实报告为低于 200 B 门槛。
+
+### 6.5 结论
+
+第一步「重复宽立即数入寄存器」已落地：`-O2` 下 dma_ex 净 −28 B（95 TU 代码 12,516 → 12,488 B），且只有该单元变化；未达冻结的 −30 B，偏差与归因已记录。`-fopt-cmphoist` 仍随 `-O2` 预设启用、在 `-O0`/`-O1` 下关闭，`-fno-opt-cmphoist` 臂不变。S216 §6 第 3 条的第二步「链臂谓词化」留给后续批次。

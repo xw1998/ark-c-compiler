@@ -27,14 +27,15 @@ What this gate pins:
   1. OFF IS OFF.  All 95 corpus units on the S187 ON arm
      (LT.BASE_ARGS + -fopt-lowtmp -fopt-boolbr -fopt-reg16 -fopt-reg16b
      -fopt-cmphoist) are byte-identical in -c code bytes and -S text with and
-     without `-fno-opt-epimerge`; the off totals are the pinned S187 figures
-     6,097 instructions / 15,588 code bytes / 245,925 text bytes.
+     without `-fno-opt-epimerge`; the off totals are the pinned S217 figures
+     6,102 instructions / 15,692 code bytes / 238,231 text bytes (the off
+     arm carries the S217 cmphoist stage-H r12 reuse, MOVW r12, #1120).
   2. WHAT IT IS WORTH.  With `-fopt-epimerge` the corpus moves to
-     6,037 instructions / 15,280 code bytes / 244,119 text bytes (-308 B,
-     -1.98%); no unit grows; exactly 11 units change code bytes and every
-     changed unit keeps its function set.  -308 B clears the frozen 200 B
-     admission bar, and the switch still ships opt-in, off by default.
-     15,280 B is 1.0977x armcc's 13,920 B (still not beaten).
+     6,043 instructions / 15,396 code bytes / 236,440 text bytes (-296 B,
+     -1.89%); no unit grows; exactly 10 units change code bytes (11 change
+     text) and every changed unit keeps its function set.  -296 B clears the
+     frozen 200 B admission bar, and the switch still ships opt-in, off by
+     default.  15,396 B is 1.1060x armcc's 13,920 B (still not beaten).
   3. THE TEXT SHAPE IS WHAT THE PRE-REGISTRATION ALLOWS.  Per-function
      normalized diffs classify every changed block as one of E_plain (25),
      E_add (21), T (8), R (19), S (4) or the paired `.Lepi_<fn>:` label (12);
@@ -82,19 +83,19 @@ BASE_ARGS = LT.BASE_ARGS + ['-fopt-lowtmp', '-fopt-boolbr',
                             '-fopt-reg16', '-fopt-reg16b', '-fopt-cmphoist']
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (6101, 15808, 238323)
+OFF_PIN = (6102, 15692, 238231)
 # With -fopt-epimerge.
-ON_PIN = (6042, 15512, 236534)
+ON_PIN = (6043, 15396, 236440)
 # Frozen admission bar; S188 clears it and still ships opt-in, off by default.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 11144          # round(on * 10000 / 13920) = 1.1144x armcc
+RATIO_PIN = 11060          # round(on * 10000 / 13920) = 1.1060x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
     'stm32f4xx_hal_cortex.c':   (960, 924),
     'stm32f4xx_hal_dma.c':      (2040, 2032),
-    'stm32f4xx_hal_dma_ex.c':   (2812, 2684),
+    'stm32f4xx_hal_dma_ex.c':   (2696, 2568),
     'stm32f4xx_hal_exti.c':     (596, 592),
     'stm32f4xx_hal_flash_ex.c': (1104, 1100),
     'stm32f4xx_hal_pwr_ex.c':   (372, 364),
@@ -107,7 +108,7 @@ CHANGED = {
 TEXT_CHANGED = {
     'stm32f4xx_hal_cortex.c':   (14952, 14736),
     'stm32f4xx_hal_dma.c':      (28859, 28811),
-    'stm32f4xx_hal_dma_ex.c':   (48696, 47797),
+    'stm32f4xx_hal_dma_ex.c':   (48604, 47703),
     'stm32f4xx_hal_exti.c':     (8559, 8627),
     'stm32f4xx_hal_flash.c':    (13792, 13805),
     'stm32f4xx_hal_flash_ex.c': (15116, 15109),
@@ -616,7 +617,7 @@ def main():
         off_tot = (sum(H.insn_count(t) for t in off.values()),
                    sum(offb.values()), sum(len(t) for t in off.values()))
         check(off_tot == OFF_PIN,
-              'the baseline off arm is the pinned S187 total',
+              'the baseline off arm is the pinned S217 total',
               '%d instructions / %d code bytes / %d text bytes' % off_tot)
 
         # --- 2. what the switch is worth ----------------------------------
@@ -625,21 +626,21 @@ def main():
         check(on_tot == ON_PIN, 'the on arm is the pinned total',
               '%d instructions / %d code bytes / %d text bytes' % on_tot)
         saved = OFF_PIN[1] - on_tot[1]
-        check(saved == SAVED_PIN, 'the switch saves the pinned 308 bytes',
+        check(saved == SAVED_PIN, 'the switch saves the pinned 296 bytes',
               '-%d bytes (%.2f%%)' % (saved, 100.0 * saved / OFF_PIN[1]))
         check(saved >= BAR, 'the switch clears the frozen 200 B admission bar',
               '-%d B >= %d B (still opt-in, off by default)' % (saved, BAR))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 1.1141x armcc 13,920 B (not beaten)',
+              'the on arm is 1.1060x armcc 13,920 B (not beaten)',
               '%d / 13920 = %.4fx' % (on_tot[1], on_tot[1] / 13920.0))
         changed = sorted(k for k in offb if offb[k] != onb[k])
         check(changed == sorted(CHANGED),
-              'exactly the pinned 11 units change code bytes',
+              'exactly the pinned 10 units change code bytes',
               '%d units' % len(changed))
         bad = ['%s %s' % (k, (offb[k], onb[k])) for k in CHANGED
                if (offb.get(k), onb.get(k)) != CHANGED[k]]
         check(not bad, 'each unit moves by its pinned amount',
-              ', '.join(bad[:3]) if bad else '11 units, total -308 B')
+              ', '.join(bad[:3]) if bad else '10 units, total -296 B')
         grew = [k for k in onb if onb[k] > offb[k]]
         check(not grew, 'no unit grows', ', '.join(grew) if grew else 'none')
         tch = sorted(k for k in off if off[k] != on[k])

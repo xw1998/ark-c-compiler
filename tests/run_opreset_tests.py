@@ -43,11 +43,16 @@ What this gate pins (the frozen S206 admission numbers):
        arm                    insns   code bytes   text chars
        -O0                    67,368      148,076    1,196,765
        -O1                     8,656       22,694      342,401
-       -O2                     5,059       12,516      215,208   (S213)
-       -O3                     5,059       12,516      215,208   (S213)
+       -O2                     5,060       12,488      215,168   (S217)
+       -O3                     5,060       12,488      215,168   (S217)
        -O2 -fno-opt-all       47,386      106,620      894,165
-       -O2 -fno-opt-fold       5,724       14,708      227,811   (S213)
-       -O1 -fopt-all           5,245       12,980      223,594
+       -O2 -fno-opt-fold       5,725       14,592      227,717   (S217)
+       -O1 -fopt-all           5,246       12,956      223,554   (S217)
+
+     S217 (cmphoist stage-H r12 reuse, MOVW r12, #1120 in
+     stm32f4xx_hal_dma_ex.c) moves every arm that carries `-fopt-cmphoist`
+     (O2, O3, O2nofold, O1all); O0, O1 and O2noall do not carry it and stay
+     byte-for-byte at their S213 pins.
 
      Every unit must compile (-S and -c) in every arm.
   4. EQUIVALENCE.  On all 95 units `-O2` equals `-O2` + the 80 explicit
@@ -126,16 +131,19 @@ THIN_ONLY = vec(['thinfold'])
 # S209 refresh: `.file` carries the base name only (-7,870..-7,960 text bytes
 # per preset); the Thumb ADD sp T1 fix and the rename-web fix move O2/O3/O1all
 # by +1 instruction (+60/+64 code bytes) and O2nofold by +2 (+200).
+# S217 refresh: cmphoist stage-H r12 reuse (dma_ex only) moves O2/O3
+# 5,059/12,516/215,208 -> 5,060/12,488/215,168, O2nofold -> 5,725/14,592/
+# 227,717 and O1all -> 5,246/12,956/223,554; O0/O1/O2noall unchanged.
 PINS = [
     ('O0', ['-O0'], (67368, 148076, 1196765)),
     ('O1', ['-O1'], (8656, 22694, 342401)),
     # S213: -O2/-O3 carry inline1+deadload+reload; -O2 -fno-opt-fold is
     # 66 chain flags + those three (the 11 folds stay off).
-    ('O2', ['-O2'], (5059, 12516, 215208)),
-    ('O3', ['-O3'], (5059, 12516, 215208)),
+    ('O2', ['-O2'], (5060, 12488, 215168)),
+    ('O3', ['-O3'], (5060, 12488, 215168)),
     ('O2noall', ['-O2', '-fno-opt-all'], (47386, 106620, 894165)),
-    ('O2nofold', ['-O2', '-fno-opt-fold'], (5724, 14708, 227811)),
-    ('O1all', ['-O1', '-fopt-all'], (5245, 12980, 223594)),
+    ('O2nofold', ['-O2', '-fno-opt-fold'], (5725, 14592, 227717)),
+    ('O1all', ['-O1', '-fopt-all'], (5246, 12956, 223554)),
 ]
 
 KEY_UNITS = {'stm32f4xx_hal_dma.c', 'stm32f4xx_hal_dma_ex.c',

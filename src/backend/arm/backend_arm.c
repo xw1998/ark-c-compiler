@@ -29402,6 +29402,43 @@ static void cmph_apply_N(RgLines *L, int *changed)
     rg_func_free(&f);
 }
 
+static int cmph_after_safe(const RFunc *f, int last, int maxsite)
+{
+    int j, k;
+    for (j = 0; j < f->n; j++) {
+        char tgt[96];
+        int tpos = -1, bk = rg_branch_kind(f->ins[j].mn);
+        if (!bk || bk == 3) continue;
+        rg_target_label(f->ins[j].ops, tgt, sizeof tgt);
+        if (!tgt[0]) continue;
+        for (k = 0; k < f->nlab; k++)
+            if (!strcmp(f->labs[k].name, tgt)) { tpos = f->labs[k].pos; break; }
+        if (tpos < 0) continue;
+        if (j > last) { if (tpos <= last) return 0; }
+        else if (tpos > last && tpos <= maxsite) return 0;
+    }
+    return 1;
+}
+
+/* S217: r12 (spelled `r12` or `ip`) must not be named anywhere in the
+ * function before it is used as the hoisted-constant scratch. */
+static int cmph_mentions_r12(const char *s)
+{
+    int i;
+    if (rg_mentions_reg(s, 12)) return 1;
+    for (i = 0; s[i]; i++) {
+        char prev = i ? s[i - 1] : 0;
+        if ((prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') ||
+            (prev >= '0' && prev <= '9') || prev == '_') continue;
+        if ((s[i] == 'i' || s[i] == 'I') && (s[i + 1] == 'p' || s[i + 1] == 'P')) {
+            char nx = s[i + 2];
+            if (!((nx >= 'a' && nx <= 'z') || (nx >= 'A' && nx <= 'Z') ||
+                  (nx >= '0' && nx <= '9') || nx == '_')) return 1;
+        }
+    }
+    return 0;
+}
+
 static void cmph_apply_H(RgLines *L, int *changed)
 {
     RFunc f;
@@ -29410,7 +29447,11 @@ static void cmph_apply_H(RgLines *L, int *changed)
     char (*pop_ops)[256] = 0;
     char push_ops[256];
     int cnt[16], free_regs[8], nfree = 0, naddB = 0;
+    int free_last[8], free_after[8];
+    int *cmin = 0;
+    int maxsite = -1;
     int *ck = 0, *cc = 0, nc = 0, *selk = 0, *selc = 0, *selr = 0, nsel = 0;
+    int sel_after[8];
     char **repl = 0;
     int push_line = -1, push_ind = 0;
 
@@ -29420,11 +29461,12 @@ static void cmph_apply_H(RgLines *L, int *changed)
     pop_ops = (char (*)[256])calloc((size_t)f.n + 1, 256);
     ck = (int *)calloc((size_t)f.n + 1, sizeof(int));
     cc = (int *)calloc((size_t)f.n + 1, sizeof(int));
+    cmin = (int *)calloc((size_t)f.n + 1, sizeof(int));
     selk = (int *)calloc((size_t)f.n + 1, sizeof(int));
     selc = (int *)calloc((size_t)f.n + 1, sizeof(int));
     selr = (int *)calloc((size_t)f.n + 1, sizeof(int));
     repl = (char **)calloc((size_t)L->n + 1, sizeof(char *));
-    if (!popidx || !pop_ops || !ck || !cc || !selk || !selc || !selr || !repl)
+    if (!popidx || !pop_ops || !ck || !cc || !cmin || !selk || !selc || !selr || !repl)
         goto done;
 
     if (strcmp(f.ins[0].mn, "PUSH") != 0) goto done;
@@ -29475,9 +29517,11 @@ static void cmph_apply_H(RgLines *L, int *changed)
         strcmp(f.ins[f.n - 1].mn, "B") != 0) goto done;
 
     memset(cnt, 0, sizeof cnt);
-    for (i = 0; i < f.n; i++)
+    for (i = 0; i < f.n; i++) {
         for (j = 4; j <= 11; j++)
             if (rg_mentions_reg(f.ins[i].ops, j)) cnt[j]++;
+        if (cmph_mentions_r12(f.ins[i].ops)) cnt[12]++;
+    }
     for (i = 4; i <= 11 && nfree < 8; i++) {
         int in_push = (push_bits >> i) & 1, in_all_pop = 1, k;
         for (j = 0; j < npoppc; j++) {
@@ -29486,6 +29530,8 @@ static void cmph_apply_H(RgLines *L, int *changed)
                 in_all_pop = 0;
         }
         if (in_push && in_all_pop && cnt[i] == 1 + npoppc) {
+            free_last[nfree] = -1;
+            free_after[nfree] = push_line;
             free_regs[nfree++] = i;
         } else if (cnt[i] == 0) {
             char t[256];
@@ -29507,10 +29553,11 @@ static void cmph_apply_H(RgLines *L, int *changed)
                     strcpy(pop_ops[k], t);
             }
             naddB++;
+            free_last[nfree] = -1;
+            free_after[nfree] = push_line;
             free_regs[nfree++] = i;
         }
     }
-    if (nfree == 0) goto done;
 
     for (i = 0; i < f.n; i++) {
         const RgIns *o = &f.ins[i];
@@ -29522,10 +29569,36 @@ static void cmph_apply_H(RgLines *L, int *changed)
             so[1][0] != '#') continue;
         k = rg_parse_imm(so[1]);
         if (k < 0 || k > 65535) continue;
+        if (i > maxsite) maxsite = i;
         for (j = 0; j < nc; j++) if (ck[j] == k) break;
-        if (j == nc) { ck[nc] = k; cc[nc] = 0; nc++; }
+        if (j == nc) {
+            cmin[nc] = i;
+            ck[nc] = k; cc[nc] = 0; nc++;
+        }
         cc[j]++;
     }
+    /* S217: r12 as a caller-saved scratch.  Usable when the function never
+     * mentions r12, every hoisted site lies after the last call, and the
+     * branch-safety test holds with L = last call index (the MOVW goes right
+     * after the call, so no later call can clobber it).  A function with no
+     * call at all places the MOVW right after the frame PUSH instead. */
+    if (nfree < 8 && cnt[12] == 0 && maxsite >= 0) {
+        int last = -1, k, at;
+        for (j = 0; j < f.n; j++)
+            if (rg_branch_kind(f.ins[j].mn) == 3) last = j;
+        at = (last >= 0) ? last : 0;
+        if (maxsite > at) {
+            for (k = 0; k < nc; k++)
+                if (2 * cc[k] - 4 > 0 && cmin[k] > at) break;
+            if (k < nc && cmph_after_safe(&f, at, maxsite)) {
+                free_last[nfree] = at;
+                free_after[nfree] = (last >= 0) ? f.ins[last].line
+                                                : push_line;
+                free_regs[nfree++] = 12;
+            }
+        }
+    }
+    if (nfree == 0) goto done;
     /* greedy selection: profit 2c-4 > 0, profit desc then k asc */
     {
         int order[256], ncan = 0;
@@ -29543,11 +29616,13 @@ static void cmph_apply_H(RgLines *L, int *changed)
         for (i = 0; i < ncan && nsel < nfree; i++) {
             char t[64];
             int kk = ck[order[i]];
+            if (free_last[nsel] >= 0 && cmin[order[i]] <= free_last[nsel]) continue;
             sprintf(t, "r7, r%d", free_regs[nsel]);
             if (rg_width("CMP", t) != 2) continue;
             selk[nsel] = kk;
             selc[nsel] = cc[order[i]];
             selr[nsel] = free_regs[nsel];
+            sel_after[nsel] = free_after[nsel];
             nsel++;
         }
     }
@@ -29605,6 +29680,9 @@ static void cmph_apply_H(RgLines *L, int *changed)
         char **nv = (char **)malloc((size_t)(newn + 2) * sizeof(char *));
         if (!nv) goto done;
         for (i = 0; i < L->n; i++) {
+            int ind_i = 0;
+            const char *raw_i = L->v[i];
+            while (raw_i[ind_i] == ' ' || raw_i[ind_i] == '\t') ind_i++;
             if (repl[i]) {
                 free(L->v[i]);
                 nv[w++] = repl[i];
@@ -29612,14 +29690,16 @@ static void cmph_apply_H(RgLines *L, int *changed)
             } else {
                 nv[w++] = L->v[i];
             }
-            if (i == push_line) {
-                for (j = 0; j < nsel; j++) {
-                    char *mv = (char *)malloc((size_t)push_ind + 64);
-                    if (!mv) continue;
-                    memset(mv, ' ', (size_t)push_ind);
-                    sprintf(mv + push_ind, "MOVW r%d, #%d", selr[j], selk[j]);
-                    nv[w++] = mv;
-                }
+            for (j = 0; j < nsel; j++) {
+                int ind_j;
+                char *mv;
+                if (sel_after[j] != i) continue;
+                ind_j = (i == push_line) ? push_ind : ind_i;
+                mv = (char *)malloc((size_t)ind_j + 64);
+                if (!mv) continue;
+                memset(mv, ' ', (size_t)ind_j);
+                sprintf(mv + ind_j, "MOVW r%d, #%d", selr[j], selk[j]);
+                nv[w++] = mv;
             }
         }
         free(L->v);
@@ -29634,6 +29714,7 @@ done:
     free(pop_ops);
     free(ck);
     free(cc);
+    free(cmin);
     free(selk);
     free(selc);
     free(selr);

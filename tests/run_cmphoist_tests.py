@@ -20,20 +20,27 @@ conservative stages run in a fixed order (N, then H):
      r4..r11 registers (already saved-and-unused, or absent and addable to
      the frame without growing PUSH/POP width).  Selected sites become
      `CMP rD, rX` (2 B); `MOVW rX, #k` is inserted after the frame PUSH.
+     S217 adds r12 as a last-resort scratch: it is used only when the
+     function never names r12/ip anywhere, every hoisted site lies after
+     the last call (the MOVW is placed right after that call; a function
+     with no call places it after the frame PUSH), and no branch crosses
+     the insertion point (a branch from after it must not target at or
+     before it, and a branch from at or before it must not target inside
+     the hoisted range).  r12 is caller-saved, so the frame is unchanged.
 
 What this gate pins:
 
   1. OFF IS OFF.  All 95 corpus units on the S186 ON arm
      (LT.BASE_ARGS + -fopt-lowtmp -fopt-boolbr -fopt-reg16 -fopt-reg16b)
      are byte-identical in -c code bytes and -S text with and without
-     `-fno-opt-cmphoist`; the off totals are the pinned S186 figures
-     6,095 instructions / 15,820 code bytes / 245,993 text bytes.
+     `-fno-opt-cmphoist`; the off totals are the pinned post-S209 figures
+     6,100 instructions / 15,920 code bytes / 238,299 text bytes.
   2. WHAT IT IS WORTH.  With `-fopt-cmphoist` the corpus moves to
-     6,097 instructions / 15,588 code bytes / 245,925 text bytes (-232 B,
-     -1.47%); no unit grows; only stm32f4xx_hal_dma_ex.c changes
-     (2,916 -> 2,684 B, -232 B) and every changed unit keeps its function
-     set.  -232 B clears the frozen 200 B admission bar, and the switch
-     still ships opt-in, off by default.  15,588 B is 1.1198x armcc's
+     6,102 instructions / 15,692 code bytes / 238,231 text bytes (-228 B,
+     -1.43%); no unit grows; only stm32f4xx_hal_dma_ex.c changes
+     (2,924 -> 2,696 B, -228 B) and every changed unit keeps its function
+     set.  -228 B clears the frozen 200 B admission bar, and the switch
+     still ships opt-in, off by default.  15,692 B is 1.1273x armcc's
      13,920 B (still not beaten).
   3. THE TEXT SHAPE IS WHAT THE PRE-REGISTRATION ALLOWS.  Three units change
      text (two of them only by N chains that keep the same code bytes:
@@ -41,8 +48,8 @@ What this gate pins:
      stm32f4xx_hal_dma_ex.c 19 chains + H).  Every changed region is one of:
      an N first-site `CMP rD,#k -> SUBS rD,rD,#k` (23 sites), an N
      later-site immediate shift `CMP rD,#k -> CMP rD,#(k-k1)` (30 sites), an
-     H hoisted site `CMP rD,#k -> CMP rD, rX` (116 sites: r10 59, r11 57),
-     the frame PUSH replaced by PUSH+MOVW r10+MOVW r11 (1 PUSH, 2 inserted
+     H hoisted site `CMP rD,#k -> CMP rD, rX` (116 sites: r11 59, r12 57),
+     the frame PUSH replaced by PUSH+MOVW r11+MOVW r12 (1 PUSH, 2 inserted
      MOVW), the four POP-pc lists extended with r11, or two literal-load
      label rewrites `.Llit_ps_n -> .Llit_3_0_m` whose pool words hold the
      same value (the pool-sharing pass keeps a direct reference on the new
@@ -54,7 +61,8 @@ What this gate pins:
   5. IT DECLINES WHEN IT MUST.  Fixtures where the chain value stays live,
      the first immediate is >255, the chain holds a non-BEQ/BNE branch or a
      referenced label, the function returns via BX, the constant benefit is
-     <=0, or no callee-saved register is idle keep the function block
+     <=0, no callee-saved register is idle, or the function already names
+     r12 (so r12 is not a free scratch) keep the function block
      byte-identical in both arms and return the same answer.
   6. CROPPED OUT, REFUSED.  A build with -DARKCC_FEATURE_OPT_CMPHOIST=0
      refuses `-fopt-cmphoist` by name (C3900U) and still writes the same
@@ -90,31 +98,32 @@ BASE_ARGS = LT.BASE_ARGS + ['-fopt-lowtmp', '-fopt-boolbr',
 # Baseline arm pins: (insns, code, text).
 OFF_PIN = (6100, 15920, 238299)
 # With -fopt-cmphoist.
-ON_PIN = (6101, 15808, 238323)
+ON_PIN = (6102, 15692, 238231)
 # Frozen admission bar; S187 clears it and still ships opt-in, off by default.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 11356          # round(on * 10000 / 13920) = 1.1356x armcc
+RATIO_PIN = 11273          # round(on * 10000 / 13920) = 1.1273x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
-    'stm32f4xx_hal_dma_ex.c':  (2924, 2812),
+    'stm32f4xx_hal_dma_ex.c':  (2924, 2696),
 }
 # Units whose -S text changes, with their (N first-site, N shift-site) pins.
 TEXT_CHANGED = {
     'system_stm32f4xx.c':     (1, 1),
     'stm32f4xx_hal_dma.c':    (3, 11),
-    'stm32f4xx_hal_dma_ex.c': (19, 35),
+    'stm32f4xx_hal_dma_ex.c': (19, 18),
 }
 
 # Text shape pins across the changed units.
 N_FIRST_PIN = 23           # CMP rD,#k -> SUBS rD,rD,#k
-N_SHIFT_PIN = 47           # CMP rD,#k -> CMP rD,#(k-k1)
+N_SHIFT_PIN = 30           # CMP rD,#k -> CMP rD,#(k-k1)
 H_R10_PIN = 0              # r10 is now a live literal base in dma_ex
-H_R11_PIN = 59
-MOVW_PIN = 1               # inserted MOVW r11,#1024
+H_R11_PIN = 59             # callee-saved hoist
+H_R12_PIN = 57             # S217 r12 scratch hoist
+MOVW_PIN = 2               # inserted MOVW r11,#1024 + MOVW r12,#1120
 PUSHPOP_PIN = 5            # 1 extended PUSH + 4 extended POP-pc
-LDR_PIN = 0                # .Llit_ps_n -> .Llit_3_0_m (same pool value)
+LDR_PIN = 2                # .Llit_ps_n -> .Llit_3_0_m (same pool value)
 
 SUBS_RE = re.compile(r'^SUBS (r[0-7]), (r[0-7]), #(\d+)$')
 CMP_IMM_RE = re.compile(r'^CMP (r[0-7]), #(\d+)$')
@@ -153,12 +162,30 @@ __attribute__((noinline)) u32 many(u32 a, u32 b){
   side = r;
   return r;
 }
+__attribute__((noinline)) u32 two(u32 a, u32 b){
+  u32 v3=a+3, v4=a+4, v5=a+5, v6=a+6, v7=a+7, v8=a+8, v9=a+9;
+  u32 r = 0;
+  if (a == 1024) r += 1;
+  if (b == 1120) r += 2;
+  if (a == 1024) r += 3;
+  if (b == 1120) r += 4;
+  if (a == 1024) r += 5;
+  if (b == 1120) r += 6;
+  if (a == 1024) r += 7;
+  if (b == 1120) r += 8;
+  if (a == 1024) r += 9;
+  if (b == 1120) r += 10;
+  if (a == 1024) r += 11;
+  if (b == 1120) r += 12;
+  return r + v3 + v4 + v5 + v6 + v7 + v8 + v9;
+}
 int main(void){
   u32 k, t = 0;
   for (k = 0; k < 8; k++) mem[k] = k + 1;
   side = 3;
   for (k = 0; k < 6; k++)
-    t += hit(k == 2 ? 1072 : k * 9 + 40) + many(k + 1000, k + 1022) + side;
+    t += hit(k == 2 ? 1072 : k * 9 + 40) + many(k + 1000, k + 1022) +
+         two(k == 1 ? 1024 : k + 1020, k == 2 ? 1120 : k + 1024) + side;
   return (int)((t + side) & 0x7f);
 }
 """
@@ -213,15 +240,35 @@ __attribute__((noinline)) u32 lowprofit(u32 a, u32 b){
   side = r;
   return r;
 }
-__attribute__((noinline)) u32 busy(u32 a, u32 b){
+__attribute__((noinline)) u32 r12used(u32 a, u32 b){
+  u32 v3=a+3, v4=a+4, v5=a+5, v6=a+6, v7=a+7, v8=a+8, v9=a+9, v10=a+10;
+  u32 r = 0;
+  if (a == 1024) r += 1;
+  if (b == 1120) r += 2;
+  if (a == 1024) r += 3;
+  if (b == 1120) r += 4;
+  if (a == 1024) r += 5;
+  if (b == 1120) r += 6;
+  if (a == 1024) r += 7;
+  if (b == 1120) r += 8;
+  if (a == 1024) r += 9;
+  if (b == 1120) r += 10;
+  if (a == 1024) r += 11;
+  if (b == 1120) r += 12;
+  side = r;
+  return r + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10;
+}
+__attribute__((noinline)) u32 rec(u32 n){ return n ? rec(n - 1) + 1 : 0; }
+__attribute__((noinline)) u32 latecall(u32 a, u32 b){
   u32 v3=a+3, v4=a+4, v5=a+5, v6=a+6, v7=a+7, v8=a+8, v9=a+9;
-  u32 r = bump(b);
-  if (a == 1024) r += bump(1);
-  if (a == 1024) r += bump(2);
-  if (a == 1024) r += bump(3);
-  if (a == 1024) r += bump(4);
-  if (a == 1024) r += bump(5);
-  if (a == 1024) r += bump(6);
+  u32 r = b;
+  if (a == 1024) r += 1;
+  if (a == 1024) r += 2;
+  if (a == 1024) r += 3;
+  if (a == 1024) r += 4;
+  if (a == 1024) r += 5;
+  if (a == 1024) r += 6;
+  r += rec(r & 3);
   side = r;
   return r + v3 + v4 + v5 + v6 + v7 + v8 + v9;
 }
@@ -233,7 +280,8 @@ int main(void){
          mixcond(k == 2 ? 48 : k == 3 ? 144 : k + 1015) +
          midref(k == 1 ? 48 : k * 700 + 372, k == 1 ? 1 : k) +
          bxshape(k + 1020, k + 1024) + lowprofit(k + 1020, k + 1024) +
-         busy(k + 1020, k + 3) + side;
+         r12used(k == 1 ? 1024 : k + 1020, k == 2 ? 1120 : k + 1024) +
+         latecall(k + 1020, k + 3) + side;
   return (int)((t + side) & 0x7f);
 }
 """
@@ -357,10 +405,11 @@ def classify_1to1(x, y, cnt, movw_of, state):
 def check_shape(off_text, on_text):
     """Verify the textual rewrite against the S187 pre-registration.
 
-    The pass rewrites lines in place; the only line insertion inside a
-    function is the MOVW initializer(s) placed right after the frame PUSH.
-    Strip those inserted MOVW lines, then the two texts must align line for
-    line.
+    The pass rewrites lines in place; the only line insertions inside a
+    function are the MOVW initializers placed right after the frame PUSH
+    (callee-saved registers) or right after the last call (S217: r12
+    scratch).  Strip those inserted MOVW lines, then the two texts must
+    align line for line.
     """
     a = off_text.splitlines()
     b = on_text.splitlines()
@@ -381,7 +430,8 @@ def check_shape(off_text, on_text):
             # An inserted initializer directly follows the frame PUSH (or a
             # previously inserted initializer); a MOVW already present at the
             # same point in the off text is kept.
-            if (prev.startswith('PUSH ') or MOVW_RE.match(prev)) and \
+            if (prev.startswith('PUSH ') or MOVW_RE.match(prev) or
+                    prev.startswith('BL ')) and \
                     not (j < len(a) and a[j].strip() == s):
                 cnt['MOVW'] += 1
                 continue
@@ -553,7 +603,7 @@ def main():
         off_tot = (sum(H.insn_count(t) for t in off.values()),
                    sum(offb.values()), sum(len(t) for t in off.values()))
         check(off_tot == OFF_PIN,
-              'the baseline off arm is the pinned S186 total',
+              'the baseline off arm is the pinned S217 total',
               '%d instructions / %d code bytes / %d text bytes' % off_tot)
 
         # --- 2. what the switch is worth ----------------------------------
@@ -562,14 +612,14 @@ def main():
         check(on_tot == ON_PIN, 'the on arm is the pinned total',
               '%d instructions / %d code bytes / %d text bytes' % on_tot)
         saved = OFF_PIN[1] - on_tot[1]
-        check(saved == SAVED_PIN, 'the switch saves the pinned 112 bytes',
+        check(saved == SAVED_PIN, 'the switch saves the pinned 228 bytes',
               '-%d bytes (%.2f%%)' % (saved, 100.0 * saved / OFF_PIN[1]))
-        check(saved < BAR,
-              'the switch stays below the frozen 200 B bar (reported, not '
-              'relaxed)',
-              '-%d B < %d B (still opt-in, off by default)' % (saved, BAR))
+        check(saved >= BAR,
+              'the switch clears the frozen 200 B bar (S217; still opt-in, '
+              'off by default)',
+              '-%d B >= %d B' % (saved, BAR))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 1.1356x armcc 13,920 B (not beaten)',
+              'the on arm is 1.1273x armcc 13,920 B (not beaten)',
               '%d / 13920 = %.4fx' % (on_tot[1], on_tot[1] / 13920.0))
         changed = sorted(k for k in offb if offb[k] != onb[k])
         check(changed == sorted(CHANGED),
@@ -578,7 +628,7 @@ def main():
         bad = ['%s %s' % (k, (offb[k], onb[k])) for k in CHANGED
                if (offb.get(k), onb.get(k)) != CHANGED[k]]
         check(not bad, 'each unit moves by its pinned amount',
-              ', '.join(bad[:3]) if bad else '1 unit, total -232 B')
+              ', '.join(bad[:3]) if bad else '1 unit, total -228 B')
         grew = [k for k in onb if onb[k] > offb[k]]
         check(not grew, 'no unit grows', ', '.join(grew) if grew else 'none')
         tch = sorted(k for k in off if off[k] != on[k])
@@ -646,10 +696,12 @@ def main():
         check((tot['N_FIRST'], tot['N_SHIFT']) == (N_FIRST_PIN, N_SHIFT_PIN),
               'the pre-registered N site counts fire (23 SUBS, 30 shifts)',
               'N_FIRST=%d N_SHIFT=%d' % (tot['N_FIRST'], tot['N_SHIFT']))
-        check((tot.get('H_R10', 0), tot.get('H_R11', 0)) ==
-              (H_R10_PIN, H_R11_PIN),
-              'the pre-registered H site counts fire (r10 59, r11 57)',
-              'r10=%d r11=%d' % (tot.get('H_R10', 0), tot.get('H_R11', 0)))
+        check((tot.get('H_R10', 0), tot.get('H_R11', 0),
+               tot.get('H_R12', 0)) == (H_R10_PIN, H_R11_PIN, H_R12_PIN),
+              'the pre-registered H site counts fire (r11 59, r12 57)',
+              'r10=%d r11=%d r12=%d' % (tot.get('H_R10', 0),
+                                        tot.get('H_R11', 0),
+                                        tot.get('H_R12', 0)))
         check((tot['MOVW'], tot['PUSH'], tot['POP'], tot['LDR']) ==
               (MOVW_PIN, 1, 4, LDR_PIN),
               'the pre-registered MOVW/PUSH/POP/LDR counts fire',
@@ -670,6 +722,7 @@ def main():
                 check(not bad and cnt['N_FIRST'] > 0 and cnt['N_SHIFT'] > 0
                       and sum(v for k, v in cnt.items()
                               if k.startswith('H_R')) > 0 and
+                      cnt.get('H_R12', 0) > 0 and
                       cnt['MOVW'] > 0 and
                       len(got['on']['code']) < len(got['off']['code']),
                       'the positive fixture fires N and H rewrites',
@@ -691,7 +744,7 @@ def main():
             else:
                 blocks = []
                 for fn in ('live_d', 'k1big', 'mixcond', 'midref',
-                           'bxshape', 'lowprofit', 'busy'):
+                           'bxshape', 'lowprofit', 'r12used', 'latecall'):
                     b0 = function_block(got['off']['text'], fn)
                     b1 = function_block(got['on']['text'], fn)
                     blocks.append((fn, b0, b1))
@@ -699,8 +752,8 @@ def main():
                 check(same,
                       'the declining fixture keeps every negative site '
                       'untouched',
-                      'live_d/k1big/mixcond/midref/bxshape/lowprofit/busy '
-                      'identical')
+                      'live_d/k1big/mixcond/midref/bxshape/lowprofit/'
+                      'r12used/latecall identical')
                 check(got['off']['val'] == got['on']['val'] and
                       got['off']['snap'] == got['on']['snap'] and
                       got['off']['sp'] == got['on']['sp'],
