@@ -387,8 +387,20 @@ lr}`），净增体积。**正式阈值保持 32，不随 S213 改动**。
   FAIL，修复后全过）。
 - `run_inline1_tests`、`run_deadload_tests`、`run_reload_tests`、
   `run_trimfold_tests` 复跑全过（既有 pin 不变）。
-- x86/x86_64/riscv32 的 `make test-*` 冒烟命令不带 `-O2`，不经过本批改动；
-  全量 `make test` 待用户许可后运行。
+- x86/x86_64/riscv32 的 `make test-*` 冒烟命令不带 `-O2`，不经过本批改动。
+- 全量 `make test`（获用户许可后运行）：`test` 行的 143 个目标全部通过，
+  0 失败。前 90 个目标（`test-arm` … `test-vregemit`）一次通过；跑到
+  `test-alloc` 时其中 4 个 `-fsyntax-only` 构建失败，原因是 zig cc 在 Windows
+  上 `-fsyntax-only` 模式下的缓存临时文件重命名缺陷（`failed to rename
+  'tmp\...obj' ... FileNotFound`，`zig cc -fsyntax-only` 编译单文件即可复现），
+  不是编译错误：在仓库外的 CC 包装层把 `-fsyntax-only` 换成
+  `-c -o <临时 obj>` 再删掉临时文件（诊断与返回码语义一致），不改仓库代码或
+  测试；随后重跑 `test-alloc` 及剩余 52 个目标（`test-option` …
+  `test-o2preset`），53 个脚本全过（含 `run_o2preset_tests.py` 52 项 0 skip、
+  `run_opreset_tests.py`、`run_inline1/deadload/reload/trimfold`、
+  `run_fullopt`、`run_optcombo`、`run_arm_exec`）。`*fold` 门禁里的 `[skip]`
+  均为语料形态相关的既有跳过，无 `[FAIL]`；全量门禁下 95 TU `-O2` 仍为
+  5,059 / 12,516 / 215,208，S213 无回归。
 
 ### 5.6 与 §4 的偏离
 

@@ -450,8 +450,23 @@ equivalent assertions:
 - `run_inline1_tests`, `run_deadload_tests`, `run_reload_tests`,
   `run_trimfold_tests` re-run and all pass (existing pins unchanged).
 - The x86/x86_64/riscv32 `make test-*` smoke commands do not pass `-O2` and
-  are not affected by this batch; the full `make test` runs after user
-  permission.
+  are not affected by this batch.
+- Full `make test` (run after user permission): all 143 targets of the `test`
+  line pass, 0 failures. The first 90 targets (`test-arm` ... `test-vregemit`)
+  passed in one run; at `test-alloc` 4 of its `-fsyntax-only` builds failed
+  because of a zig cc cache temp-file rename defect on Windows in
+  `-fsyntax-only` mode (`failed to rename 'tmp\...obj' ... FileNotFound`,
+  reproducible by compiling a single file with `zig cc -fsyntax-only`), not a
+  compile error: the CC wrapper outside the repo replaces `-fsyntax-only`
+  with `-c -o <temp obj>` and deletes the temp object (same diagnostics and
+  return-code semantics), without changing repo code or tests; `test-alloc`
+  and the remaining 52 targets (`test-option` ... `test-o2preset`) were then
+  re-run and all 53 scripts pass (including `run_o2preset_tests.py` 52 checks
+  0 skipped, `run_opreset_tests.py`, `run_inline1/deadload/reload/trimfold`,
+  `run_fullopt`, `run_optcombo`, `run_arm_exec`). The `[skip]` lines in the
+  `*fold` gates are pre-existing corpus-shape skips, no `[FAIL]`; under the
+  full gate 95 TU `-O2` is still 5,059 / 12,516 / 215,208, so S213 has no
+  regression.
 
 ### 5.6 Deviations from section 4
 
