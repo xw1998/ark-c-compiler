@@ -228,10 +228,113 @@ WIP 的构建；HEAD 单独不能编译，因 `src/compiler.c` 使用了只在 W
 
 ## 5. 实测结果（实现后回填，不改 §3 判据）
 
-- 待实现后回填。
+### 5.1 实现摘要
+
+- **改动范围**：`src/backend/arm/backend_arm.c`（两处）、
+  `tests/run_o2preset_tests.py`（新增夹具 + 一处文本 sha 刷新，见 §5.5）、
+  本批两份文档。其它源码、其它后端未动。
+- **修复②（RMIR prologue）**：`aren >= 4` 的 `RM_PARAM`/`RM_GETARG` 装载从
+  homing 循环中拆出，挪到 `rme_parcopy` 之后；指令集合、条数与寄存器分配
+  不变，只调次序。`t2` 暂存路径（非 leaf 非 wide 时 `t2 = r2`）在内联
+  `aren < 4` 的拷贝发出之后才使用，此时 incoming `r0–r3` 已被消费；与
+  §4 的核查点一致。
+- **修复①（deepfold stage H）**：`df_stage_h` 累计删槽数 `ndel`，删完后以
+  prologue 的 `SUB sp, sp, #N` 解析帧大小 `frame`，用新增局部 helper
+  `df_num_out`、`df_line_adds_r6`、`df_shift_stack_line` 把 `[r6, #N]`
+  / `[sp, #N]`（`N >= frame`）与 `MOVW rX, #N`+`ADD rX, r6, rX` 地址对
+  的立即数减去 `4*ndel`；`PUSH`/`POP`、`SUB/ADD sp, sp, #N`、
+  `MOV r6, sp` 行不动，`@` 之后的注释原样保留。
+- **构建**：工作区源码 + host gcc `-Wall -Wextra -O2 -std=c99`（四个
+  `-Wno-*`）编译 `build_rc=0`；归一化后的 104 条警告与改动前逐条相同，
+  改动行范围内无警告（0 新增警告）。
+
+### 5.2 臂矩阵（全部 = 61）
+
+| 臂 | 读数 | 臂 | 读数 |
+|---|---:|---|---:|
+| `-O0` | 61 | ALL80 | 61 |
+| `-O1` | 61 | ALL80 + `-fno-opt-bot2` | 61 |
+| `-O2` | 61 | ALL80 + `-fno-opt-inline` | 61 |
+| `-O3` | 61 | ALL80 + `-fno-opt-inline1` | 61 |
+| `-O1 -fno-opt-all -fopt-vreg -fopt-vstack` | 61 | ALL80 + `-fno-opt-deadload` | 61 |
+| 同上 + `-fopt-deepfold` | 61 | ALL80 + `-fno-opt-reload` | 61 |
+| 同上 + `-fopt-deepfold -fopt-dce` | 61 | `-O2` + 77 显式旗标 | 61 |
+| `-O1 -fno-opt-all` 下 55 臂（含 deepfold） | 61 | `-O2 --pipeline=lite` | 61 |
+
+### 5.3 语料 pin（全部不变）
+
+| 臂 | 旧 pin (insns/code/text) | 新 pin | 判定 |
+|---|---|---|---|
+| `-O2`（ON） | 5,059 / 12,516 / 215,208 | 同左 | SAME |
+| `-O2` + 77 显式旗标（OFF） | 5,170 / 12,748 / 220,270 | 同左 | SAME |
+| OFF + `-fno-opt-inline1` | 5,110 / 12,628 / 219,068 | 同左 | SAME |
+| OFF + `-fno-opt-deadload` | 5,079 / 12,556 / 215,642 | 同左 | SAME |
+| OFF + `-fno-opt-reload` | 5,098 / 12,592 / 215,961 | 同左 | SAME |
+| `-O2 -fno-opt-all` | 47,386 / 106,620 / 894,165 | 同左 | SAME |
+| `-O2 -fno-opt-fold` | 5,724 / 14,708 / 227,811 | 同左 | SAME |
+| `-O0` | 67,368 / 148,076 / 1,196,765 | 同左 | SAME |
+| `-O1` | 8,656 / 22,694 / 342,401 | 同左 | SAME |
+| `-O3` | 5,059 / 12,516 / 215,208 | 同左 | SAME |
+
+`-O0` 与 `-O2 -fno-opt-all` 两臂 95/95 单元文本与代码逐字节相同。
+
+### 5.4 逐单元形状
+
+- 仅 `stm32f4xx_hal_dma_ex.c` 的 `-S` 文本变化，其余 94 单元逐字节不变；
+  指令数与代码字节数在所有单元逐项不变。
+- `-O1`：`LDR r0, [sp, #72]` → `[sp, #64]`（deepfold 删 2 个高寄存器槽
+  `4*ndel=8`），1590 / 3902 / 71253 不变。
+- `-O2`、`-O3`、OFF、`noinline1`、`nodeadload`、`noreload`、`fnooptfold`
+  共 7 臂：`HAL_DMAEx_MultiBufferStart` 入口两行次序由
+  `LDR r0, [sp, #24]; MOV r4, r0` 改为 `MOV r4, r0; LDR r0, [sp, #24]`；
+  该函数 5 个参数，`DataLength` 在栈上 `[sp, #24]`，旧次序把第 5 参装进
+  r0 后再拷给 r4，使 r4 成为 `DataLength` 而非 `hdma`——这是修复②消除的
+  真实误编译；两条指令宽度相同，故字节数与文本长度不变。
+
+### 5.5 偏差记录（仅一处文本 pin 刷新，不放松断言）
+
+冻结 §3.3 的例外字面只列了「偏移立即数位数变化」；§3.4 明确允许修复②
+「调整指令次序」，而调序必然改变 `-S` 文本 sha256。实测唯一受影响者是
+`stm32f4xx_hal_dma_ex.c` 的 ON 文本 sha256（旧 `34f910da…` → 新
+`7bcce024…`），该函数的指令数 620、代码字节 1,456、文本长度 40,244 与
+冻结值逐项相同；其余 8 个变化单元的 sha256 与 86 个不变单元均未刷新。
+据此在 `tests/run_o2preset_tests.py` 的 `CHANGED` 表只刷新这一条文本
+sha256，不改任何断言、不删断言、不放松阈值，并把该口径缺口如实记录在
+此。
+
+### 5.6 局部测试
+
+- `tests/run_o2preset_tests.py`（用新构建）：**all checks passed（2 skipped）**；
+  新增 `stk2` 夹具 6 臂（`-O1`、`-O2`、`-O3`、ALL80、ALL80 + `-fno-opt-bot2`、
+  `-O1 -fno-opt-all -fopt-vreg -fopt-vstack -fopt-deepfold`）全部返回 61；
+  两个 skipped 是 gcc 裁剪构建项（宿主 shell 内 64 位 gcc 无法启动，见 §6）。
+- `tests/run_opreset_tests.py`（用新构建）：**all checks passed（1 skipped）**；
+  skipped 是既有的 gcc 裁剪构建项（no gcc on PATH，与本批改动无关）。
+- `tests/run_deepfold_tests.py`（用新构建）：**all checks passed（6 skipped）**；
+  5 个为自然 C 未产生的负例（既有行为），1 个为 gcc 裁剪构建项。§3.5 的
+  deepfold 裁剪要求另行用 32 位 host gcc
+  `-DARKCC_FEATURE_OPT_DEEPFOLD=0` 实测：build rc=0；显式 `-fopt-deepfold`
+  被按名拒绝 `C3900U`（rc=1），`-O1`/`-O2` 仍可通过且 `stk2` 返回 61。
+- **全量 `make test` 未运行**（按约定须另行请示）。
 
 ---
 
 ## 6. 未做与限制（实现后回填）
 
-- 待实现后回填。
+- 全量 `make test` / `ci_gate` 未运行，等用户明确许可。
+- 宿主 shell（灵犀进程树内）的 64 位 host gcc 起不来（退出码 127），
+  `run_o2preset_tests.py` 的 2 个裁剪构建检查与 `run_opreset_tests.py` 的
+  1 个已按既有规则 skip；`run_deepfold_tests.py` 的裁剪检查用 32 位 gcc
+  手工补验（§5.6）。若之后在真 Git Bash 外重跑，可补跑这些项。
+- `df_shift_stack_line` 只识别 `[r6, #N]`、`[sp, #N]` 与 `MOVW rX, #N` +
+  `ADD rX, r6, rX` 地址对；其它地址形态（例如 `ADD rX, sp, #imm`）不在
+  本次移位范围。当前 codegen 未观察到该形态，但后续批次若新增须先核实
+  并扩展；否则 deepfold 删槽时这类偏移仍会漂移。
+- 修复②只作用于 RMIR prologue（值形式发射器），`--pipeline=lite` 与其它
+  后端未改；修复①只作用于 deepfold stage H 的 ARM 文本层；两处都只在
+  相应优化档位/显式旗标下生效。
+- 本批的 95 TU pin 对这类语义缺陷不敏感（`dma_ex` 修复前后指令/代码/文本
+  长度完全相同），执行夹具 `stk2` 才是这项修复的判据；以后新增此类修复
+  需保留执行证据。
+- 工作区中存在与本批无关的未提交 WIP（含其它源码与测试修改），本批未
+  触碰、未提交、未回滚。

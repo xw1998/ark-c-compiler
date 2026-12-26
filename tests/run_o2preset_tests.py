@@ -130,7 +130,7 @@ CHANGED = {
         '226453de16f4129e07926f9a3244c135f3594c49db34587929a4f18b27f7aa72'),
     'stm32f4xx_hal_dma_ex.c': (
         644, 620, 1508, 1456, 40759, 40244,
-        '34f910dafecbad0bd357b096fa6cb72deae033b2f82e0a5f65b660490580aae0'),
+        '7bcce024c4882c30a8d75093de853da7fb6be66bc0d30594a87ac4d225e8e8cd'),
     'stm32f4xx_hal_exti.c': (
         243, 241, 572, 568, 8572, 8532,
         'f08f7d69ba1a7d29dd85714dc5b70090805babeeff3aff496753270ff3356ad7'),
@@ -206,6 +206,33 @@ int main(void)
 }
 """
 INTMIN_WANT = 4294967294
+
+# A fifth parameter arrives on the stack (aren >= 4) while r1 still feeds
+# another parameter's home: the stacked LDR used to be issued before the
+# parallel copy, so r1 was clobbered and b became e (S215, docs/S215STACKARGFIX.md).
+STK2_FIXTURE = r"""
+void __arkcc_init_globals(void) {}
+int Reset_Handler(void) { __arkcc_init_globals(); return main(); }
+int g(int a, int b, int c, int d) { return a + b + c + d; }
+int f3(int a, int b, int c, int d, int e)
+{
+    int v1 = a * 3, v2 = b * 5, v3 = c * 7;
+    int t1 = g(v1, v2, v1, v2);
+    int t2 = g(v1, v2, v1, v2);
+    return t1 + t2 + e;
+}
+int main(void) { return f3(1, 2, 3, 4, 9) & 0x7f; }
+"""
+STK2_WANT = 61
+S215_ARMS = [
+    ('O1', ['-O1']),
+    ('O2', ['-O2']),
+    ('O3', ['-O3']),
+    ('ALL80', ['-O2'] + F80),
+    ('ALL80nobot2', ['-O2'] + F80 + ['-fno-opt-bot2']),
+    ('O1df', ['-O1', '-fno-opt-all', '-fopt-vreg', '-fopt-vstack',
+              '-fopt-deepfold']),
+]
 
 failures, skips = [], []
 
@@ -559,6 +586,27 @@ def main():
                 ('twoword', TWOWORD_FIXTURE, TWOWORD_WANT),
                 ('intmin', INTMIN_FIXTURE, INTMIN_WANT),
             ]
+            # S215: the stk2 fixture runs under every arm that used to
+            # miscompile it (docs/S215STACKARGFIX.md section 3.1).
+            stk2_src = os.path.join(work, 'stk2.c')
+            with open(stk2_src, 'w', newline='\n', encoding='utf-8') as fh:
+                fh.write(STK2_FIXTURE)
+            for tag, fl in S215_ARMS:
+                out = os.path.join(work, 'stk2_%s.bin' % tag)
+                rc, log = run([arkcc, '-target', 'arm', '-mcpu',
+                               'Cortex-M4', '--vector-table', '-o', out,
+                               stk2_src] + fl, work)
+                if rc != 0:
+                    check(False, 'stk2 builds at %s' % tag,
+                          (log.strip().splitlines() or [''])[0][:120])
+                    continue
+                with open(out, 'rb') as fh:
+                    blob = fh.read()
+                st, val, det = E.run_image(blob)
+                check(st == 'returned' and val == STK2_WANT,
+                      'stk2 returns %d at %s' % (STK2_WANT, tag),
+                      '%s %s' % (st, det) if st != 'returned'
+                      else 'got=%d' % val)
             for name, body, want in fixtures:
                 src = os.path.join(work, name + '.c')
                 with open(src, 'w', newline='\n', encoding='utf-8') as fh:

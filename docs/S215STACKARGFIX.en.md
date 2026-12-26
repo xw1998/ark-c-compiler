@@ -57,7 +57,7 @@ in `tests/run_o2preset_tests.py`; the full `make test` is **not** run here
 
 ## 1. Goal (user instruction)
 
-> "先单独立项修这个 -O1/-O2 栈参数覆盖入参的误编译，把根因二分到具体 pass，先写冻结判据文档再动源码".
+> "First open a separate batch to fix this -O1/-O2 miscompilation where a stacked parameter clobbers an incoming parameter, bisect the root cause to the specific pass, and write a frozen-criteria document before touching source."
 
 Three steps: (1) read-only bisect of the root causes to pass / function /
 line (section 2); (2) freeze the criteria and commit/push them before any
@@ -266,10 +266,132 @@ source change (sections 3-4); (3) implement, verify locally and fill in
 
 ## 5. Measured results (filled after implementation, criteria unchanged)
 
-- To be filled after implementation.
+### 5.1 Implementation summary
+
+- **Touched**: `src/backend/arm/backend_arm.c` (two hunks),
+  `tests/run_o2preset_tests.py` (new fixture plus one refreshed text sha,
+  see 5.5), and the two documents of this batch. No other source or backend
+  changed.
+- **Fix (2) (RMIR prologue)**: the `aren >= 4` load of `RM_PARAM`/`RM_GETARG`
+  is split out of the homing loop and emitted after `rme_parcopy`; the
+  instruction set, count and register allocation are unchanged, only the
+  order moves. The `t2` scratch path (non-leaf non-wide uses `t2 = r2`) now
+  runs after the inlined `aren < 4` copies are emitted, so incoming `r0-r3`
+  have been consumed; matches the check point of section 4.
+- **Fix (1) (deepfold stage H)**: `df_stage_h` accumulates the number of
+  dropped slots `ndel`; after removal it parses the frame size `frame` from
+  the prologue `SUB sp, sp, #N` and uses the new local helpers `df_num_out`,
+  `df_line_adds_r6`, `df_shift_stack_line` to subtract `4*ndel` from the
+  immediate of `[r6, #N]` / `[sp, #N]` (`N >= frame`) and of
+  `MOVW rX, #N` + `ADD rX, r6, rX` pairs; `PUSH`/`POP`,
+  `SUB/ADD sp, sp, #N` and `MOV r6, sp` stay, comments after `@` are kept.
+- **Build**: working-tree sources + host gcc `-Wall -Wextra -O2 -std=c99`
+  (four `-Wno-*`): `build_rc=0`; the 104 normalized warnings are identical
+  to before the change and none is in the touched line ranges (0 new
+  warnings).
+
+### 5.2 Arm matrix (all = 61)
+
+| Arm | Value | Arm | Value |
+|---|---:|---|---:|
+| `-O0` | 61 | ALL80 | 61 |
+| `-O1` | 61 | ALL80 + `-fno-opt-bot2` | 61 |
+| `-O2` | 61 | ALL80 + `-fno-opt-inline` | 61 |
+| `-O3` | 61 | ALL80 + `-fno-opt-inline1` | 61 |
+| `-O1 -fno-opt-all -fopt-vreg -fopt-vstack` | 61 | ALL80 + `-fno-opt-deadload` | 61 |
+| same + `-fopt-deepfold` | 61 | ALL80 + `-fno-opt-reload` | 61 |
+| same + `-fopt-deepfold -fopt-dce` | 61 | `-O2` + 77 explicit flags | 61 |
+| the `-O1 -fno-opt-all` 55 arm | 61 | `-O2 --pipeline=lite` | 61 |
+
+### 5.3 Corpus pins (all unchanged)
+
+| Arm | Old pin (insns/code/text) | New pin | Verdict |
+|---|---|---|---|
+| `-O2` (ON) | 5,059 / 12,516 / 215,208 | same | SAME |
+| `-O2` + 77 explicit flags (OFF) | 5,170 / 12,748 / 220,270 | same | SAME |
+| OFF + `-fno-opt-inline1` | 5,110 / 12,628 / 219,068 | same | SAME |
+| OFF + `-fno-opt-deadload` | 5,079 / 12,556 / 215,642 | same | SAME |
+| OFF + `-fno-opt-reload` | 5,098 / 12,592 / 215,961 | same | SAME |
+| `-O2 -fno-opt-all` | 47,386 / 106,620 / 894,165 | same | SAME |
+| `-O2 -fno-opt-fold` | 5,724 / 14,708 / 227,811 | same | SAME |
+| `-O0` | 67,368 / 148,076 / 1,196,765 | same | SAME |
+| `-O1` | 8,656 / 22,694 / 342,401 | same | SAME |
+| `-O3` | 5,059 / 12,516 / 215,208 | same | SAME |
+
+The `-O0` and `-O2 -fno-opt-all` arms are byte-identical on all 95 units in
+text and code.
+
+### 5.4 Per-unit shape
+
+- Only the `-S` text of `stm32f4xx_hal_dma_ex.c` changes; the other 94 units
+  are byte-identical; instruction and code-byte counts are unchanged on
+  every unit.
+- `-O1`: `LDR r0, [sp, #72]` to `[sp, #64]` (two high-register slots dropped
+  by deepfold, `4*ndel=8`); 1590 / 3902 / 71253 unchanged.
+- `-O2`, `-O3`, OFF, `noinline1`, `nodeadload`, `noreload`, `fnooptfold`
+  (7 arms): in the prologue of `HAL_DMAEx_MultiBufferStart`, two lines move
+  from `LDR r0, [sp, #24]; MOV r4, r0` to `MOV r4, r0; LDR r0, [sp, #24]`.
+  The function has 5 parameters and `DataLength` is the stacked word at
+  `[sp, #24]`; the old order loaded the fifth parameter into r0 and then
+  copied it to r4, making r4 `DataLength` instead of `hdma`. That is the
+  real miscompilation fixed by (2); both instructions are the same width, so
+  byte and text lengths do not change.
+
+### 5.5 Deviation note (one text sha refreshed, no assertion relaxed)
+
+The literal exception of section 3.3 only names "immediate digit-count
+changes"; section 3.4 explicitly allows fix (2) to "adjust instruction
+order", and reordering necessarily changes the `-S` text sha256. The only
+affected entry is the ON text sha256 of `stm32f4xx_hal_dma_ex.c` (old
+`34f910da...` to new `7bcce024...`); that function keeps 620 instructions,
+1,456 code bytes and 40,244 text bytes, all matching the frozen pin. The
+other 8 changed units keep their sha256 and the 86 unchanged units are
+untouched. Accordingly only this one text sha256 is refreshed in the
+`CHANGED` table of `tests/run_o2preset_tests.py`; no assertion is deleted or
+relaxed, and the wording gap is recorded here.
+
+### 5.6 Local tests
+
+- `tests/run_o2preset_tests.py` (new build): **all checks passed (2 skipped)**.
+  The new `stk2` fixture returns 61 on all 6 arms (`-O1`, `-O2`, `-O3`,
+  ALL80, ALL80 + `-fno-opt-bot2`,
+  `-O1 -fno-opt-all -fopt-vreg -fopt-vstack -fopt-deepfold`). The 2 skips
+  are gcc cropped-build checks (64-bit host gcc cannot start in this host
+  shell, see section 6).
+- `tests/run_opreset_tests.py` (new build): **all checks passed (1 skipped)**;
+  the skip is the existing gcc cropped-build check (no gcc on PATH, unrelated
+  to this batch).
+- `tests/run_deepfold_tests.py` (new build): **all checks passed (6 skipped)**;
+  5 are natural-C negatives not produced by the corpus (existing behaviour)
+  and 1 is the gcc cropped-build check. The deepfold crop requirement of
+  section 3.5 was checked separately with a 32-bit host gcc build with
+  `-DARKCC_FEATURE_OPT_DEEPFOLD=0`: build rc=0; explicit `-fopt-deepfold` is
+  refused by name `C3900U` (rc=1); `-O1`/`-O2` still build and `stk2`
+  returns 61.
+- **Full `make test` not run** (requires separate permission, as agreed).
 
 ---
 
 ## 6. Not done and limitations (filled after implementation)
 
-- To be filled after implementation.
+- Full `make test` / `ci_gate` not run; waiting for explicit permission.
+- The 64-bit host gcc cannot start inside this host shell (exit code 127),
+  so the 2 cropped-build checks of `run_o2preset_tests.py` and the 1 of
+  `run_opreset_tests.py` are skipped by the existing rules; the deepfold
+  crop check was instead verified manually with a 32-bit gcc build
+  (5.6). They can be re-run outside the process tree later.
+- `df_shift_stack_line` only matches `[r6, #N]`, `[sp, #N]` and
+  `MOVW rX, #N` + `ADD rX, r6, rX` pairs; other address forms (for example
+  `ADD rX, sp, #imm`) are not shifted here. None is observed from the
+  current codegen, but a later batch that emits one must first extend this
+  or its offset will keep drifting when deepfold drops a slot.
+- Fix (2) applies only to the RMIR prologue (the value-form emitter);
+  `--pipeline=lite` and the other backends are unchanged. Fix (1) applies
+  only to the ARM text layer of deepfold stage H; both act only at the
+  relevant optimisation levels / explicit flags.
+- The 95 TU pin is insensitive to this defect class (dma_ex has identical
+  instruction, code-byte and text counts before and after); the `stk2`
+  execution fixture is the oracle for this fix, and future fixes of this
+  class need execution evidence kept.
+- The working tree contains unrelated uncommitted WIP (other sources and
+  tests); this batch did not touch, commit or roll back it.

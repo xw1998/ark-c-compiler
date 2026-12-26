@@ -13508,31 +13508,7 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
         w = (int)((r->aux >> 8) & 0xFF);
         if (w == 0) w = 4;
         aren = (int)(r->aux & 0xFF);
-        if (aren >= 4) {
-            /* S106: one stacked word, read once, forwarded to wherever the
-             * value lives.  `w` is 4 (rme_eligible refuses any other width),
-             * so a plain LDR is the whole narrowing. */
-            int off = save_words + F.frame + 4 * (aren - 4);
-            int rd = -1, t2 = (F.leaf || F.wide) ? F.tp : 2;
-            if (r->dst >= 0 && F.reg[r->dst] >= 0) rd = F.pool[F.reg[r->dst]];
-            if (rd >= 0) {
-                rme_ldr_off(&tb, "LDR", rd, off);
-            } else {
-                rme_ldr_off(&tb, "LDR", t2, off);
-                if (r->dst >= 0 && F.spill[r->dst] >= 0)
-                    rme_str_off(&tb, rme_st_mn(w), t2, F.spill[r->dst]);
-                else if (r->val >= 0 && r->val <= 4095) {
-                    int k2, reads = 0;
-                    for (k2 = 0; k2 < n && !reads; k2++)
-                        if (ins[k2].name == 0 &&
-                            (ins[k2].op == RM_LOAD || ins[k2].op == RM_STORE) &&
-                            (int)ins[k2].val == (int)r->val) reads = 1;
-                    if (reads)
-                        rme_str_off(&tb, rme_st_mn(w), t2, (int)r->val);
-                }
-            }
-            continue;
-        }
+        if (aren >= 4) continue;     /* S215: deferred past rme_parcopy */
         if (r->op == RM_PARAM && r->dst >= 0 && F.reg[r->dst] >= 0) {
             /* r0-r3 are both sources and targets, and S113 lets the pool hand
              * them out, so the homing move is a parallel copy: deferred until
@@ -13566,6 +13542,46 @@ static int ark_rmemit_function(AsmBuffer *b, IrFunc *f, int local_size, int dbg)
         }
     }
     if (nmv > 0) rme_parcopy(&tb, mv_d, mv_s, nmv);
+    /* S215: a stacked word is loaded only once every incoming r0-r3 has been
+     * homed.  Its LDR writes a register the parallel copy may still read (a
+     * parameter arrives in r1 and homes to r3, while a later parameter arrives
+     * on the stack and homes to r1): issued in the loop above, the load landed
+     * before the copy and the copy carried the stacked value into the other
+     * parameter's home.  The non-wide pool's scratch r2 is safe here for the
+     * same reason: the copy no longer has to read it. */
+    for (i = 0; i < n; i++) {
+        const RInst *r = &ins[i];
+        int w, aren;
+        if ((r->op != RM_PARAM && r->op != RM_GETARG) || !r->defs_dst) continue;
+        w = (int)((r->aux >> 8) & 0xFF);
+        if (w == 0) w = 4;
+        aren = (int)(r->aux & 0xFF);
+        if (aren < 4) continue;
+        {
+            /* S106: one stacked word, read once, forwarded to wherever the
+             * value lives.  `w` is 4 (rme_eligible refuses any other width),
+             * so a plain LDR is the whole narrowing. */
+            int off = save_words + F.frame + 4 * (aren - 4);
+            int rd = -1, t2 = (F.leaf || F.wide) ? F.tp : 2;
+            if (r->dst >= 0 && F.reg[r->dst] >= 0) rd = F.pool[F.reg[r->dst]];
+            if (rd >= 0) {
+                rme_ldr_off(&tb, "LDR", rd, off);
+            } else {
+                rme_ldr_off(&tb, "LDR", t2, off);
+                if (r->dst >= 0 && F.spill[r->dst] >= 0)
+                    rme_str_off(&tb, rme_st_mn(w), t2, F.spill[r->dst]);
+                else if (r->val >= 0 && r->val <= 4095) {
+                    int k2, reads = 0;
+                    for (k2 = 0; k2 < n && !reads; k2++)
+                        if (ins[k2].name == 0 &&
+                            (ins[k2].op == RM_LOAD || ins[k2].op == RM_STORE) &&
+                            (int)ins[k2].val == (int)r->val) reads = 1;
+                    if (reads)
+                        rme_str_off(&tb, rme_st_mn(w), t2, (int)r->val);
+                }
+            }
+        }
+    }
     }
     {
     int li;
@@ -44574,6 +44590,104 @@ static char *df_leading_indent_plus(const char *raw, const char *expr, const cha
     (void)cmt;
 }
 
+/* Write a non-negative decimal, return the new output index.  Unlike
+ * ra_num_out this is local to the deepfold shift below, which only ever
+ * shrinks an offset. */
+static int df_num_out(char *dst, int o, int v) {
+    char num[12];
+    int n = 0, t;
+    if (v == 0) num[n++] = '0';
+    while (v > 0) { num[n++] = (char)('0' + v % 10); v /= 10; }
+    for (t = n - 1; t >= 0; t--) dst[o++] = num[t];
+    return o;
+}
+
+/* Is this line "ADD rX, r6, rX" (optionally followed by an annotation)? */
+static int df_line_adds_r6(const char *ln, int reg) {
+    int i = 0, r = 0;
+    while (df_is_ws(ln[i])) i++;
+    if (strncmp(ln + i, "ADD ", 4) != 0) return 0;
+    i += 4;
+    if (ln[i] != 'r') return 0;
+    for (i++; ln[i] >= '0' && ln[i] <= '9'; i++) r = r * 10 + (ln[i] - '0');
+    if (r != reg) return 0;
+    if (strncmp(ln + i, ", r6, ", 6) != 0) return 0;
+    i += 6;
+    if (ln[i] != 'r') return 0;
+    r = 0;
+    for (i++; ln[i] >= '0' && ln[i] <= '9'; i++) r = r * 10 + (ln[i] - '0');
+    while (df_is_ws(ln[i])) i++;
+    return r == reg && (ln[i] == 0 || ln[i] == '@');
+}
+
+/* S215: stage H drops a high-register slot from the save list, shrinking the
+ * saved block by `delta` bytes (negative).  `sp` now sits that much less below
+ * the function entry, so every offset at or above the frame (`[r6, #N]` /
+ * `[sp, #N]` naming caller stack arguments and the va region, plus the
+ * `MOVW rX, #N` + `ADD rX, r6, rX` address pair) is stale by the same amount.
+ * Locals sit below `frame` and never move.  Comments after '@' are preserved.
+ * Returns a new line, or NULL when nothing changed. */
+static char *df_shift_stack_line(const char *line, const char *next,
+                                 int frame, int delta, int fp6) {
+    const char *at = strchr(line, '@');
+    size_t codelen = at ? (size_t)(at - line) : strlen(line);
+    size_t i = 0, n = strlen(line), o = 0;
+    char *out = (char *)malloc(n * 2 + 32);
+    if (!out) return 0;
+    {
+        size_t k = 0;
+        while (k < codelen && df_is_ws(line[k])) k++;
+        if (fp6 && codelen - k > 12 && strncmp(line + k, "MOVW r", 6) == 0) {
+            size_t p = k + 6;
+            int reg = 0, val = 0, hd = 0;
+            while (p < codelen && line[p] >= '0' && line[p] <= '9') {
+                reg = reg * 10 + (line[p] - '0'); p++;
+            }
+            if (p + 2 < codelen && line[p] == ',' && line[p + 1] == ' ' &&
+                line[p + 2] == '#') {
+                size_t st = p + 3;
+                p = st;
+                while (p < codelen && line[p] >= '0' && line[p] <= '9') {
+                    val = val * 10 + (line[p] - '0'); p++; hd = 1;
+                }
+                if (hd && p == codelen && val >= frame && val + delta >= 0 &&
+                    next && df_line_adds_r6(next, reg)) {
+                    memcpy(out, line, st);
+                    o = (size_t)df_num_out(out, (int)st, val + delta);
+                    memcpy(out + o, line + codelen, n - codelen + 1);
+                    if (strcmp(out, line) == 0) { free(out); return 0; }
+                    return out;
+                }
+            }
+        }
+    }
+    while (i < codelen) {
+        if (line[i] == '[' && i + 6 <= codelen &&
+            ((fp6 && line[i + 1] == 'r' && line[i + 2] == '6' &&
+              line[i + 3] == ',' && line[i + 4] == ' ' && line[i + 5] == '#') ||
+             (line[i + 1] == 's' && line[i + 2] == 'p' &&
+              line[i + 3] == ',' && line[i + 4] == ' ' && line[i + 5] == '#'))) {
+            size_t k = i + 6;
+            int val = 0, hd = 0;
+            while (k < codelen && line[k] >= '0' && line[k] <= '9') {
+                val = val * 10 + (line[k] - '0'); k++; hd = 1;
+            }
+            if (hd && k < codelen && line[k] == ']' &&
+                val >= frame && val + delta >= 0) {
+                size_t t;
+                for (t = i; t < i + 6; t++) out[o++] = line[t];
+                o = (size_t)df_num_out(out, (int)o, val + delta);
+                i = k;
+                continue;
+            }
+        }
+        out[o++] = line[i++];
+    }
+    memcpy(out + o, line + codelen, n - codelen + 1);
+    if (strcmp(out, line) == 0) { free(out); return 0; }
+    return out;
+}
+
 static int df_stage_h(DfLines *L, const int *rec) {
     DfRows R;
     DfFuncs F;
@@ -44587,7 +44701,7 @@ static int df_stage_h(DfLines *L, const int *rec) {
         int m = F.fend[fi] - F.fstart[fi];
         DfAn an;
         DfMask pushes = 0, pops = 0, body_used = 0;
-        int x, hi;
+        int x, hi, ndel = 0;
         DfHWeb *webs = 0;
         int nwebs = 0, cwebs = 0;
         DfMask *touched = 0;
@@ -44751,14 +44865,61 @@ static int df_stage_h(DfLines *L, const int *rec) {
                 }
             }
             if (!rem) {
+                int any = 0;
                 for (x = 0; x < m; x++) {
                     DfItem *it = &items[x];
                     if (it->kind != 1) continue;
                     if (strcmp(it->mn, "PUSH") == 0 || strcmp(it->mn, "POP") == 0) {
                         int li = it->line;
                         char *nl = df_filter_pushpop(NL.v[li], H);
-                        if (nl) { free(NL.v[li]); NL.v[li] = nl; }
+                        if (nl) { free(NL.v[li]); NL.v[li] = nl; any = 1; }
                     }
+                }
+                if (any) ndel++;
+            }
+        }
+        /* S215: every slot dropped from the save list shrinks the saved block
+         * by 4 bytes.  sp now sits 4 bytes less below the entry, so each
+         * caller stack-argument / va-region offset (at or above the frame)
+         * must shrink by the same amount; locals are below the frame. */
+        if (ndel > 0) {
+            int frame = 0, fp6 = 0, kx, seen = 0, bad = 0;
+            for (kx = 0; kx < m; kx++) {
+                DfItem *it = &items[kx];
+                if (it->kind != 1) continue;
+                if (!seen) {
+                    seen = 1;
+                    if (strcmp(it->mn, "PUSH") != 0) { bad = 1; break; }
+                    continue;
+                }
+                if (strcmp(it->mn, "SUB") == 0 &&
+                    strncmp(it->ops, "sp, sp, #", 9) == 0) {
+                    const char *p = it->ops + 9;
+                    int v = 0, hd = 0;
+                    while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; hd = 1; }
+                    if (hd && *p == 0) frame = v;
+                    continue;
+                }
+                if (strcmp(it->mn, "MOV") == 0 && strcmp(it->ops, "r6, sp") == 0) {
+                    fp6 = 1;
+                    continue;
+                }
+                break;
+            }
+            if (!bad) {
+                for (kx = 0; kx < m; kx++) {
+                    DfItem *it = &items[kx];
+                    const char *nxt = 0;
+                    char *nl;
+                    if (it->kind != 1) continue;
+                    if (strcmp(it->mn, "PUSH") == 0 || strcmp(it->mn, "POP") == 0) continue;
+                    {
+                        int jx = kx + 1;
+                        while (jx < m && items[jx].kind != 1) jx++;
+                        if (jx < m) nxt = NL.v[items[jx].line];
+                    }
+                    nl = df_shift_stack_line(NL.v[it->line], nxt, frame, -4 * ndel, fp6);
+                    if (nl) { free(NL.v[it->line]); NL.v[it->line] = nl; }
                 }
             }
         }
