@@ -291,16 +291,149 @@ about 200,0xx (actuals to be measured); 9 TUs change, per-TU expectation:
 
 ## 5. Implementation record and measurements
 
-(to be filled after implementation)
+### 5.1 Implementation
+
+- `src/backend/arm/backend_arm.c`: new `ark_tidy_text` (TU-level text pass) plus
+  `tdy_*` helpers (line splitting, label reference scan, CFG/liveness checks,
+  rules R1-R6b and a line-level R5 for the `__arkcc_init_globals` stub).  It is
+  mounted after `ark_chainpred_text` in the `arm_emit` text pass chain and is
+  controlled by `g_config.enable_opt_tidy`.
+- Wiring: `include/arkcc_config.h` adds `ARKCC_FEATURE_OPT_TIDY` (default 1,
+  crop condition in section 6); `include/config.h` adds `enable_opt_tidy`;
+  `src/config.c` adds the default 0, the 79-flag recommended chain, the 82-bit
+  `-O2`/`-O3` presets, `-fno-opt-all` clearing, `-fopt-tidy` / `-fno-opt-tidy`
+  parsing and the `-v` log line; `src/main.c` adds the
+  `#if !ARKCC_FEATURE_OPT_TIDY` C3900U refusal branch (only that hunk is
+  committed); `Makefile` adds `test-tidy` to the `test:` target.
+- Build: host gcc `-Wall -Wextra -O2 -std=c99`, 104 warnings / 0 errors (same
+  as S218, no new warnings).
+- New `tests/run_tidy_tests.py` (gain pins, off-is-off, per-unit shapes,
+  negative fixtures, cropped builds), wired into `Makefile`.
+
+### 5.2 Measurements (95 TU, `-target arm -mcpu Cortex-M4 --reloc-data`)
+
+| arm | instructions | code bytes | text bytes |
+|---|---|---|---|
+| S218 (`-O2` + 82 explicit flags + `-fno-opt-tidy`, OFF) | 4,923 | 12,192 | 200,519 |
+| S219 `-O2` (ON) | **4,908** | **12,156** | **200,167** |
+| delta | -15 | **-36** | -352 |
+| GCC 13.2.1 `-O2` | - | 12,220 | - |
+| armcc 5.06u7 | - | 13,920 | - |
+
+- Against GCC 13.2.1: 12,156 / 12,220 = **0.9948x** (64 B less); against armcc
+  5.06u7: 12,156 / 13,920 = **0.8733x** (1,764 B less).
+- The frozen hard goal <= 12,156 B is met (margin 0 B); strictly below the
+  S218 12,192 B.
+- The 95 `-O2` objects link into one image with the AEABI runtime: ON 24,100 B,
+  OFF 24,360 B; ON is not larger than OFF.
+
+Per-unit changes (7 TUs; the other 88 TUs are byte-identical in text and code;
+function and label sets are preserved in every changed unit):
+
+| TU | OFF insns/code/text | ON insns/code/text | code delta |
+|---|---|---|---|
+| `stm32f4xx_hal_cortex.c` | 318 / 800 / 12,849 | 317 / 800 / 12,822 | 0 (alignment) |
+| `stm32f4xx_hal_dma_ex.c` | 484 / 1,132 / 25,555 | 480 / 1,124 / 25,505 | -8 |
+| `stm32f4xx_hal_flash.c` | 333 / 828 / 12,872 | 332 / 824 / 12,842 | -4 |
+| `stm32f4xx_hal_flash_ex.c` | 370 / 912 / 12,913 | 369 / 908 / 12,891 | -4 |
+| `stm32f4xx_hal_pwr_ex.c` | 118 / 312 / 6,690 | 117 / 312 / 6,655 | 0 (alignment) |
+| `stm32f4xx_hal_rcc.c` | 725 / 1,844 / 26,091 | 720 / 1,832 / 25,943 | -12 |
+| `stm32f4xx_ll_utils.c` | 274 / 696 / 11,126 | 272 / 688 / 11,086 | -8 |
+| total | - | - | **-36** |
+
+`stm32f4xx_hal.c` and `system_stm32f4xx.c` no longer change in the end (R5
+fix, see section 6.4).
+
+### 5.3 Arm readings (all written into the test pins)
+
+- OFF (`-O2` + 82 explicit flags + `-fno-opt-tidy`): 4,923 / 12,192 / 200,519;
+  ON (`-O2`): 4,908 / 12,156 / 200,167.
+- `-O2` + 79 explicit chain flags (the o2preset OFF arm): 5,026 / 12,416 /
+  205,869 (S218: 5,039 / 12,440 / 206,196).
+- `-O2 -fno-opt-all`: 47,386 / 106,620 / 894,165 (unchanged).
+- `-O2 -fno-opt-fold`: 5,675 / 14,480 / 226,431 (S218: 5,725 / 14,592 /
+  227,717).
+- `-O1 -fopt-all`: 5,103 / 12,656 / 209,233 (S218: 5,114 / 12,672 / 209,520).
+- single-off: noinline1 4,959 / 12,268 / 204,027; nodeadload 4,935 / 12,220 /
+  201,241; noreload 4,947 / 12,240 / 200,920.
+- `-O0` 67,368 / 148,076 / 1,196,765 and `-O1` 8,656 / 22,694 / 342,401 are
+  unchanged.
+- chainpred gate (tidy off to isolate the semantics): ON 4,923 / 12,192 /
+  200,519; OFF (also chainpred off) 5,060 / 12,488 / 215,168; cropped build
+  (chainpred=0, tidy on) 5,044 / 12,448 / 214,802.
+- Cropped build (`-DARKCC_FEATURE_OPT_TIDY=0`): refuses `-fopt-tidy` by name
+  (C3900U), still accepts `-fno-opt-tidy`, `-O2` mask keeps tidy bit 0 and the
+  other 81 bits 1, 95 TU total equals the OFF pin (4,923 / 12,192 / 200,519);
+  a build with only inline1 off equals the noinline1 pin.
+
+### 5.4 Local regressions (all PASS)
+
+| script | result |
+|---|---|
+| `tests/run_tidy_tests.py` (new) | all checks passed (1 skipped: unicorn missing) |
+| `tests/run_opreset_tests.py` | all checks passed (2 skipped) |
+| `tests/run_o2preset_tests.py` | all checks passed (2 skipped; link smoke ON 24,100 B / OFF 24,360 B) |
+| `tests/run_chainpred_tests.py` | all checks passed (1 skipped) |
+| `tests/run_reload_tests.py` | all checks passed (2 skipped; readings unchanged) |
+
+- The 16 drift scripts listed in section 3.4 were checked by grep: their pins
+  come from explicit flag chains without `tidy`, so this pass does not take
+  part and no refresh is needed; they were not re-run individually.
+- The full `make test` / `ci_gate` was not run (needs a separate request).
 
 ---
 
 ## 6. Criterion revisions and deviations
 
-(to be filled after implementation)
+1. **R1 fires 0 times** (section 2.2 expected 2): the measured 16-bit CBZ/CBNZ
+   forward range is 0..62 bytes (not the 0..126 in section 2.2); both
+   candidates (+74 B / +76 B) are out of range and conservatively skipped;
+   the gain is 4 B less than expected.
+2. **R3 fires 2 times** (section 2.2 expected 4): `stm32f4xx_hal_dma_ex.c`
+   collapses only 2 `PUSH {r0}`/`POP {r1}` round-trips (code -8 B instead of
+   -16 B); the other 2 fail the conservative checks (an outside jump enters the
+   region, or rA is read inside it) and are skipped.
+3. **R4 fires 5 times** (section 2.2 expected 4, all in rcc, including `_186`):
+   one more legal B-to-B threading than expected.
+4. **R5 fix (important)**: the first R5 also rewrote the bss-range
+   `MOVW r1,#imm; MOVT r1,#8192` address pair in the `__arkcc_init_globals`
+   stub (`hal.c` `#12`, `system` `#20`), and linking the 95 objects failed
+   with `data address at offset 910 ... is not a MOVW/MOVT pair` (the OFF arm
+   failed the same way).  Fixed: R5 and R5 stub skip a `MOVW` followed by a
+   `MOVT` on the same register.  After the fix `hal.c` and `system` no longer
+   change, the changed units drop from 9 to 7, and code goes from 12,148 B back
+   to 12,156 B (still <= the 12,156 B hard goal, margin 0 B).  The actual gain
+   is therefore -36 B, exactly the section 1 hard-goal floor.
+5. **The crop condition is stricter than the section 4 plan**:
+   `ARKCC_FEATURE_OPT_TIDY` also requires `SSA_EMIT` / `POOLSHARE` /
+   `DEEPFOLD` / `SLIMARM` / `TAILFOLD` and not `STM32_MIN`, otherwise 0.
+6. **Alignment absorption**: 4-byte `.text` alignment padding makes `cortex`
+   and `pwr_ex` lose instructions but not code bytes.
+7. **IT-aware path**: functions with IT blocks (`ll_utils`
+   `LL_SetFlashLatency` has `ITE NE`) run only R2/R6b (no full liveness) and
+   only on instructions outside every IT block.
+8. **Negative fixtures**: they must be byte-identical in both arms, so they
+   carry no bss/data globals (the `__arkcc_init_globals` stub's MOVW would be
+   rewritten by R5 stub; even after the fix plain MOVWs are still rewritten).
+9. **Test pin refresh**: `run_tidy_tests.py` is new; `run_opreset_tests.py`,
+   `run_o2preset_tests.py` and `run_chainpred_tests.py` have their pins and
+   shape tables refreshed from the measurements; the `run_o2preset_tests.py`
+   wording "8 units change code bytes" now reads 9 (matching its 9-entry
+   `CHANGED` table); assertion logic is unchanged.  `run_reload_tests.py` and
+   the 16 drift scripts are unchanged.
 
 ---
 
 ## 7. Not done and limits
 
-(to be filled after implementation)
+- R1 fires 0 times and R3 only 2 times; relaxing CBZ variants (e.g. long
+  branches) can be a later candidate.
+- Unicorn is not installed on this machine: runtime semantic checks (tidy
+  negative fixtures, o2preset runtime fixtures, reload fixtures) are skipped;
+  static shape, off-is-off, cropped builds and the link smoke all pass.
+- Only local regressions were run (5 scripts); the full `make test` /
+  `ci_gate` was not run (needs a separate request).
+- The 16 drift scripts were not re-run individually; grep confirmed their pins
+  do not include this pass.
+- All conclusions hold only for these 95 TUs, this flag set and the current
+  codegen.

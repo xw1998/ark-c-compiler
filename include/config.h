@@ -80,6 +80,7 @@ typedef struct {
     int enable_opt_deadload;        /* -fopt-deadload: 文本层死加载/死定义消除（S208） */
     int enable_opt_reload;          /* -fopt-reload: 文本层冗余重载消除/复制传播/MOVW 收窄（S208） */
     int enable_opt_chainpred;       /* -fopt-chainpred: 比较链谓词化与链尾清理（S218） */
+    int enable_opt_tidy;            /* -fopt-tidy: 局部窥孔清理（零比较改 CBZ/CBNZ/死标志/重配对/尾标签/MOVW→MOVS/重复访存）（S219） */
     int enable_opt_spill;           /* -fopt-spill: 删跨块的栈往返（各臂 PUSH、汇合点 POP 的同一寄存器） */
     int enable_opt_ldhoist;         /* -fopt-ldhoist: 同一地址的重复装载提升到专用寄存器（S12-1） */
     int enable_opt_stackframe;      /* -fopt-stackframe: 删帧基址 MOV r6,sp/MOV sp,r6，改走 sp（S13） */

@@ -10,9 +10,10 @@ frozen criteria, section 2.3).
 
 What this gate pins:
 
-  1. OFF IS OFF.  `-O2` + the 81 explicit flags + `-fno-opt-chainpred` (the
-     pre-S218 `-O2` preset: 80 flags) reproduces the S217 totals 5,060
-     instructions / 12,488 code bytes / 215,168 text bytes, with
+  1. OFF IS OFF.  `-O2` + the 82 explicit flags + `-fno-opt-chainpred`
+     + `-fno-opt-tidy` (the pre-S218 `-O2` preset: 80 flags) reproduces the
+     S217 totals 5,060 instructions / 12,488 code bytes / 215,168 text
+     bytes, with
      stm32f4xx_hal_dma_ex.c at 621 / 1,428 / 40,204 and its pinned text
      sha256; the ON arm and the OFF arm are byte-identical in text and code
      on the other 94 units.
@@ -65,17 +66,21 @@ import run_o2preset_tests as N
 FLAG = '-fopt-chainpred'
 NOFLAG = '-fno-opt-chainpred'
 
-# ON arm = the real `-O2` preset (81 flags, includes chainpred).
-ON_FLAGS = ['-O2']
-# OFF arm = the same explicit 81-flag chain with chainpred switched off.
-# An explicit -fno-opt-* puts the driver in manual mode, so the 81 flags are
+# ON arm = the S218 `-O2` preset (81 flags: the 79-flag chain with chainpred
+# on, tidy off -- S219 added tidy to the chain, so it is pinned off here to
+# keep this gate about chainpred alone; run_tidy_tests.py pins tidy).
+ON_FLAGS = ['-O2'] + list(N.F82) + ['-fno-opt-tidy']
+# OFF arm = the same explicit 82-flag chain with chainpred and tidy off.
+# An explicit -fno-opt-* puts the driver in manual mode, so the flags are
 # spelled out and -O2 does NOT expand its preset (see run_o2preset_tests.py).
-OFF_FLAGS = ['-O2'] + list(N.F81) + [NOFLAG]
+OFF_FLAGS = ['-O2'] + list(N.F82) + [NOFLAG, '-fno-opt-tidy']
 
 # Pre-S218 `-O2` (the S217 pin; 80 flags): instructions / code / text.
 OFF_PIN = (5060, 12488, 215168)
-# With chainpred in the `-O2` preset.
+# With chainpred in the S218 `-O2` preset (tidy pinned off, see ON_FLAGS).
 ON_PIN = (4923, 12192, 200519)
+# Cropped build (chainpred feature off) at `-O2`: 81 flags with tidy on.
+CROP_PIN = (5044, 12448, 214802)
 # GCC 13.2.1 -O2 frozen baseline (docs/GCC_BASELINE.md).
 GCC_PIN = 12220
 # armcc 5.06u7 baseline.
@@ -498,10 +503,10 @@ def main():
             rc, log = N.v_run(cropped, work, ['-O2'], 'crop_o2')
             vals = dict(re.findall(r'opt_(\w+)=(\d)', log))
             want = tuple(0 if p == 'chainpred' else 1
-                         for p in N.PASSES81)
-            gotv = tuple(int(vals.get(p, -1)) for p in N.PASSES81)
+                         for p in N.PASSES82)
+            gotv = tuple(int(vals.get(p, -1)) for p in N.PASSES82)
             check(rc == 0 and gotv == want,
-                  'the cropped build keeps -O2 at the 80-flag mask '
+                  'the cropped build keeps -O2 at the 81-flag mask '
                   '(chainpred bit 0)',
                   'rc=%d chainpred=%s' % (rc, vals.get('chainpred')))
             ct, cc, cerrs = N.measure(cropped, work, units, 'crop_o2c',
@@ -511,10 +516,11 @@ def main():
                       '; '.join(cerrs[:3]))
             else:
                 got = N.totals(ct, cc)
-                check(got == OFF_PIN,
-                      'the cropped build 95 TU -O2 equals the off pin',
+                check(got == CROP_PIN,
+                      'the cropped build 95 TU -O2 equals the chainpred-off '
+                      'pin (tidy still on)',
                       'insns=%d code=%d text=%d want=%s' %
-                      (got + (OFF_PIN,)))
+                      (got + (CROP_PIN,)))
     finally:
         shutil.rmtree(work, ignore_errors=True)
 

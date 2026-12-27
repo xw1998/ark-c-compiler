@@ -1465,6 +1465,17 @@
 #   define ARKCC_FEATURE_OPT_CHAINPRED 1
 # endif
 #endif
+/* ARKCC_FEATURE_OPT_TIDY: -fopt-tidy, S219 local peephole cleanup
+ * (CMP #0+BEQ/BNE -> CBZ/CBNZ, dead flag setters, LDR+PUSH/POP re-pairing,
+ * label tail folding, MOVW->MOVS, duplicate load/ALU deletion).  Built on
+ * the S200 Tlf helpers, so it is cropped with DEEPFOLD/SLIMARM/TAILFOLD. */
+#ifndef ARKCC_FEATURE_OPT_TIDY
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_SSA_EMIT || !ARKCC_FEATURE_OPT_POOLSHARE || !ARKCC_FEATURE_OPT_DEEPFOLD || !ARKCC_FEATURE_OPT_SLIMARM || !ARKCC_FEATURE_OPT_TAILFOLD
+#   define ARKCC_FEATURE_OPT_TIDY 0
+# else
+#   define ARKCC_FEATURE_OPT_TIDY 1
+# endif
+#endif
 /* ARKCC_FEATURE_OPT_EPIMERGE: -fopt-epimerge, S188 epilogue merge, tail-call
  * wrapper folding, zero-compare folding and self-copy deletion.  Cropped in
  * the STM32 profile like the other text-pass features. */

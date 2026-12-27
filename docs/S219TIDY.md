@@ -233,16 +233,132 @@ WIP 的构建；HEAD 单独不能编译，因 `src/compiler.c` 使用了只在 W
 
 ## 5. 实现记录与实测读数
 
-（待实现后回填）
+### 5.1 实现
+
+- `src/backend/arm/backend_arm.c`：新增 `ark_tidy_text`（TU 级文本 pass）及
+  `tdy_*` 辅助（行切分、标签引用扫描、CFG/活跃检查、7 条规则 R1–R6b 与
+  `__arkcc_init_globals` 桩的行级 R5）；挂在 `arm_emit` 文本 pass 链的
+  `ark_chainpred_text` 之后，由 `g_config.enable_opt_tidy` 控制。
+- 接线：`include/arkcc_config.h` 新增 `ARKCC_FEATURE_OPT_TIDY`（默认 1，裁剪
+  条件见 §6）；`include/config.h` 新增 `enable_opt_tidy`；`src/config.c` 增
+  默认值 0、79 旗标推荐链、`-O2`/`-O3` 的 82 位预设、`-fno-opt-all` 清零、
+  `-fopt-tidy` / `-fno-opt-tidy` 解析与 `-v` 日志；`src/main.c` 增
+  `#if !ARKCC_FEATURE_OPT_TIDY` 的 C3900U 拒绝分支（只提交该 hunk）；`Makefile`
+  的 `test:` 目标增 `test-tidy`。
+- 构建：宿主 gcc `-Wall -Wextra -O2 -std=c99`，104 警告 / 0 error（与 S218
+  持平，无新增警告）。
+- 新增 `tests/run_tidy_tests.py`（收益 pin、off-is-off、逐单元形状、负夹具、
+  裁剪构建），已挂 `Makefile`。
+
+### 5.2 实测读数（95 TU，`-target arm -mcpu Cortex-M4 --reloc-data`）
+
+| 臂 | 指令 | 代码字节 | 文本字节 |
+|---|---|---|---|
+| S218（`-O2` + 82 显式 flags + `-fno-opt-tidy`，OFF） | 4,923 | 12,192 | 200,519 |
+| S219 `-O2`（ON） | **4,908** | **12,156** | **200,167** |
+| 差 | −15 | **−36** | −352 |
+| GCC 13.2.1 `-O2` | — | 12,220 | — |
+| armcc 5.06u7 | — | 13,920 | — |
+
+- 相对 GCC 13.2.1：12,156 / 12,220 = **0.9948×**（少 64 B）；相对 armcc
+  5.06u7：12,156 / 13,920 = **0.8733×**（少 1,764 B）。
+- 冻结硬目标 ≤ 12,156 B 达成（余量 0 B）；严格低于 S218 的 12,192 B。
+- 95 个 TU 的 `-O2` 目标对象可链接为单一镜像（含 AEABI 运行库）：
+  ON 24,100 B、OFF 24,360 B，ON 不大于 OFF。
+
+逐 TU 变化（7 个 TU；其余 88 个 TU 的文本与对象代码逐字节不变；函数集合与
+标签集合均不变）：
+
+| TU | OFF 指令/码/文本 | ON 指令/码/文本 | Δ码 |
+|---|---|---|---|
+| `stm32f4xx_hal_cortex.c` | 318 / 800 / 12,849 | 317 / 800 / 12,822 | 0（对齐吸收） |
+| `stm32f4xx_hal_dma_ex.c` | 484 / 1,132 / 25,555 | 480 / 1,124 / 25,505 | −8 |
+| `stm32f4xx_hal_flash.c` | 333 / 828 / 12,872 | 332 / 824 / 12,842 | −4 |
+| `stm32f4xx_hal_flash_ex.c` | 370 / 912 / 12,913 | 369 / 908 / 12,891 | −4 |
+| `stm32f4xx_hal_pwr_ex.c` | 118 / 312 / 6,690 | 117 / 312 / 6,655 | 0（对齐吸收） |
+| `stm32f4xx_hal_rcc.c` | 725 / 1,844 / 26,091 | 720 / 1,832 / 25,943 | −12 |
+| `stm32f4xx_ll_utils.c` | 274 / 696 / 11,126 | 272 / 688 / 11,086 | −8 |
+| 合计 | — | — | **−36** |
+
+`stm32f4xx_hal.c` 与 `system_stm32f4xx.c` 最终**不再变化**（R5 修正，见 §6.4）。
+
+### 5.3 各臂读数（均已写入测试 pin）
+
+- OFF（`-O2` + 82 显式 flags + `-fno-opt-tidy`）：4,923 / 12,192 / 200,519；
+  ON（`-O2`）：4,908 / 12,156 / 200,167。
+- `-O2` + 79 显式链 flags（o2preset 的 OFF 臂）：5,026 / 12,416 / 205,869
+  （S218 为 5,039 / 12,440 / 206,196）。
+- `-O2 -fno-opt-all`：47,386 / 106,620 / 894,165（不变）。
+- `-O2 -fno-opt-fold`：5,675 / 14,480 / 226,431（S218 为 5,725 / 14,592 / 227,717）。
+- `-O1 -fopt-all`：5,103 / 12,656 / 209,233（S218 为 5,114 / 12,672 / 209,520）。
+- 单关：noinline1 4,959 / 12,268 / 204,027；nodeadload 4,935 / 12,220 / 201,241；
+  noreload 4,947 / 12,240 / 200,920。
+- `-O0` 67,368 / 148,076 / 1,196,765、`-O1` 8,656 / 22,694 / 342,401 不变。
+- chainpred 门禁（tidy 关以隔离语义）：ON 4,923 / 12,192 / 200,519；OFF（再关
+  chainpred）5,060 / 12,488 / 215,168；裁剪构建（chainpred=0、tidy 开）
+  5,044 / 12,448 / 214,802。
+- 裁剪构建（`-DARKCC_FEATURE_OPT_TIDY=0`）：按名拒绝 `-fopt-tidy`（C3900U），
+  仍接受 `-fno-opt-tidy`，`-O2` 预设掩码 tidy 位 0 / 其余 81 位 1，95 TU 合计
+  等于 OFF pin（4,923 / 12,192 / 200,519）；只关 inline1 的裁剪构建 `-O2` 等于
+  noinline1 pin。
+
+### 5.4 局部回归（全部 PASS）
+
+| 脚本 | 结果 |
+|---|---|
+| `tests/run_tidy_tests.py`（新） | all checks passed（1 skipped：unicorn missing） |
+| `tests/run_opreset_tests.py` | all checks passed（2 skipped） |
+| `tests/run_o2preset_tests.py` | all checks passed（2 skipped；链接冒烟 ON 24,100 B / OFF 24,360 B） |
+| `tests/run_chainpred_tests.py` | all checks passed（1 skipped） |
+| `tests/run_reload_tests.py` | all checks passed（2 skipped；读数不变） |
+
+- 16 个漂移脚本（§3.4 所列）经 grep 核对：它们的 pin 来自不含 `tidy` 的显式
+  旗标链，本 pass 不参与，故无需刷新；未逐个重跑。
+- 全量 `make test` / `ci_gate` 未跑（须另行请示）。
 
 ---
 
 ## 6. 判据修订与偏差说明
 
-（待实现后回填）
+1. **R1 触发 0 处**（§2.2 预期 2 处）：CBZ/CBNZ 的 16 位前向范围实测为 0..62
+   字节（不是 §2.2 写的 0..126），两处候选（+74 B / +76 B）超出范围，保守
+   跳过；收益比预期少 4 B。
+2. **R3 触发 2 处**（§2.2 预期 4 处）：`stm32f4xx_hal_dma_ex.c` 只合并 2 组
+   `PUSH {r0}`/`POP {r1}` 往返（代码 −8 B 而非 −16 B）；另外 2 组因保守检查
+   （区域内有外跳入或 rA 在区间内被读）被跳过。
+3. **R4 触发 5 处**（§2.2 预期 4 处，仅 rcc 一项即 5 处，含 `_186`）：比预期
+   多 1 处合法的 B-to-B 线程化。
+4. **R5 修正（重要）**：R5 初版也会改写 `__arkcc_init_globals` 桩里 bss 范围的
+   `MOVW r1,#imm; MOVT r1,#8192` 地址对（`hal.c` 的 `#12`、`system` 的 `#20`），
+   链接 95 个对象时报 `data address at offset 910 ... is not a MOVW/MOVT pair`
+   （OFF 臂同样报错）。已修：R5 与 R5 stub 都跳过后随同寄存器 `MOVT` 的
+   `MOVW`。修正后 `hal.c`、`system` 不再变化，变化单元由 9 变为 7，代码由
+   12,148 B 回到 12,156 B（仍 ≤ 12,156 B 硬目标，余量 0 B）。该修正使实际
+   收益为 −36 B，与 §1 硬目标下限一致。
+5. **裁剪条件比 §4 计划更严**：`ARKCC_FEATURE_OPT_TIDY` 还要求
+   `SSA_EMIT` / `POOLSHARE` / `DEEPFOLD` / `SLIMARM` / `TAILFOLD` 且非
+   `STM32_MIN`，否则为 0。
+6. **对齐吸收**：目标 `.text` 4 字节对齐 padding 使 `cortex`、`pwr_ex` 指令数
+   减少而代码字节不变。
+7. **IT 感知路径**：含 IT 块的函数（`ll_utils` 的 `LL_SetFlashLatency` 含
+   `ITE NE`）只跑不依赖全量 liveness 的 R2/R6b，且只作用于 IT 块外指令。
+8. **负夹具**：要求两臂逐字节相同，故夹具不含 bss/data 全局（否则
+   `__arkcc_init_globals` 桩的 MOVW 会被 R5 stub 改写，即使修复后普通
+   `MOVW` 仍会被改写）。
+9. **测试 pin 刷新**：`run_tidy_tests.py` 新建；`run_opreset_tests.py`、
+   `run_o2preset_tests.py`、`run_chainpred_tests.py` 按实测刷新 pin/形状表；
+   `run_o2preset_tests.py` 的「8 units change code bytes」文案改为 9（与其
+   `CHANGED` 表 9 项一致），断言逻辑未改。`run_reload_tests.py` 与 16 个漂移
+   脚本读数不变。
 
 ---
 
 ## 7. 未做与限制
 
-（待实现后回填）
+- R1 未触发（0 处）、R3 仅 2 处；若后续放宽 CBZ 变体（如长分支）可作为下一批
+  候选。
+- 本机未装 unicorn：运行期语义检查（tidy 负夹具、o2preset 运行期夹具、
+  reload 夹具）为 skip；静态形状、off-is-off、裁剪构建与链接冒烟均已通过。
+- 仅跑局部回归（5 个脚本）；全量 `make test` / `ci_gate` 未跑（须另行请示）。
+- 16 个漂移脚本未逐个重跑，仅 grep 核对其 pin 不含本 pass。
+- 所有结论只对这 95 TU、这组旗标与当前 codegen 成立。
