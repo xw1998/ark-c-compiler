@@ -95,20 +95,20 @@ NOFLAG = '-fno-opt-tailfold'
 BASE_ARGS = S.BASE_ARGS + [S.FLAG]
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5253, 13024, 221483)
+OFF_PIN = (5254, 13000, 221445)
 # With -fopt-tailfold.
-ON_PIN = (5188, 12808, 220712)
+ON_PIN = (5189, 12784, 220672)
 # Frozen admission bar; S200 meets it by 16 B.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 9201           # round(on * 10000 / 13920) = 0.9201x armcc
+RATIO_PIN = 9184           # round(on * 10000 / 13920) = 0.9184x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
     'stm32f4xx_hal.c':          (540, 512),
     'stm32f4xx_hal_cortex.c':   (832, 828),
     'stm32f4xx_hal_dma.c':      (1920, 1908),
-    'stm32f4xx_hal_dma_ex.c':   (1520, 1508),
+    'stm32f4xx_hal_dma_ex.c':   (1496, 1484),
     'stm32f4xx_hal_exti.c':     (576, 572),
     'stm32f4xx_hal_flash.c':    (844, 840),
     'stm32f4xx_hal_flash_ex.c': (1016, 1004),
@@ -130,9 +130,9 @@ TEXT_CHANGED = {
     'stm32f4xx_hal_dma.c':      (28140, 28149,
         '7df5cd2264b7d3a3ff6c43a896fde9ad70ce00e7a19d300e5d33881805ae1bf9',
         'dc032852fa748d80cc908b273f91a9a8724ddfd320550313d46275179167b437'),
-    'stm32f4xx_hal_dma_ex.c':   (40973, 40759,
-        '3ab70438cbb42661cb66b153ece1d1c0e7b32225c306820787b9e34621114381',
-        'a240108a3f4ed1d3d1e65972fd30a17143b7d5767f28f8b04ce0cbfcad02bab5'),
+    'stm32f4xx_hal_dma_ex.c':   (40935, 40719,
+        '21c2592c6de719faaa79153218ee23d243860bddd206a3271d201ce40a34a86e',
+        '252fc3df3f1e1fb86678f20c73132b7135503c44e9179235588924fa0d455e56'),
     'stm32f4xx_hal_exti.c':     (8565, 8572,
         '5c52603686f4ffb2311b711eb08ef0fe6ef4c6a457e3b39117249735c7e74382',
         '168fad35ecbcfe59a2b01e2ff0f97df104d440773127808e68592bf13b8c4ea0'),
@@ -963,7 +963,7 @@ def main():
               'the switch meets the frozen 200 B admission bar',
               '-%d B >= %d B (%d B to spare)' % (saved, BAR, saved - BAR))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 0.9195x armcc 13,920 B (1,120 B below)',
+              'the on arm is 0.9184x armcc 13,920 B (1,136 B below)',
               '%d / 13920 = %.5fx, %d B below armcc' %
               (on_tot[1], on_tot[1] / 13920.0, 13920 - on_tot[1]))
         check(on_tot[0] <= off_tot[0],

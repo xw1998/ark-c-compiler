@@ -94,19 +94,19 @@ BASE_ARGS = LF.BASE_ARGS + ['-fopt-latefold', '-fopt-widthfold',
                             '-fopt-bytefold']
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5880, 15100, 233675)
+OFF_PIN = (5881, 14984, 233581)
 # With -fopt-slimfold.
-ON_PIN = (5862, 14940, 233393)
-# Frozen admission bar; S192 is BELOW it (-168 B) and still ships opt-in,
+ON_PIN = (5863, 14824, 233299)
+# Frozen admission bar; S192 is BELOW it (-276 B) and still ships opt-in,
 # off by default with the shortfall reported.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 10733          # round(on * 10000 / 13920) = 1.0733x armcc
+RATIO_PIN = 10649          # round(on * 10000 / 13920) = 1.0649x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
     'stm32f4xx_hal_cortex.c':   (880, 860),
-    'stm32f4xx_hal_dma_ex.c':   (2616, 2612),
+    'stm32f4xx_hal_dma_ex.c':   (2500, 2496),
     'stm32f4xx_hal_exti.c':     (588, 580),
     'stm32f4xx_hal_flash.c':    (936, 928),
     'stm32f4xx_hal_flash_ex.c': (1076, 1068),
@@ -122,7 +122,7 @@ CHANGED = {
 # text lengths are unchanged.
 TEXT_CHANGED = {
     'stm32f4xx_hal_cortex.c':   (14455, 14335),
-    'stm32f4xx_hal_dma_ex.c':   (47339, 47339),
+    'stm32f4xx_hal_dma_ex.c':   (47245, 47245),
     'stm32f4xx_hal_exti.c':     (8612, 8612),
     'stm32f4xx_hal_flash.c':    (13701, 13661),
     'stm32f4xx_hal_flash_ex.c': (14933, 14933),
@@ -866,14 +866,14 @@ def main():
         check(on_tot == ON_PIN, 'the on arm is the pinned total',
               '%d instructions / %d code bytes / %d text bytes' % on_tot)
         saved = OFF_PIN[1] - on_tot[1]
-        check(saved == SAVED_PIN, 'the switch saves the pinned 168 bytes',
+        check(saved == SAVED_PIN, 'the switch saves the pinned 160 bytes',
               '-%d bytes (%.2f%%)' % (saved, 100.0 * saved / OFF_PIN[1]))
         check(saved < BAR,
               'the switch stays below the frozen 200 B bar (reported, not '
               'relaxed)',
               '-%d B < %d B (still opt-in, off by default)' % (saved, BAR))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 1.0730x armcc 13,920 B (not beaten)',
+              'the on arm is 1.0649x armcc 13,920 B (not beaten)',
               '%d / 13920 = %.4fx' % (on_tot[1], on_tot[1] / 13920.0))
         changed = sorted(k for k in offb if offb[k] != onb[k])
         check(changed == sorted(CHANGED),
@@ -882,7 +882,7 @@ def main():
         bad = ['%s %s' % (k, (offb[k], onb[k])) for k in CHANGED
                if (offb.get(k), onb.get(k)) != CHANGED[k]]
         check(not bad, 'each unit moves by its pinned amount',
-              ', '.join(bad[:3]) if bad else '10 units, total -168 B')
+              ', '.join(bad[:3]) if bad else '10 units, total -160 B')
         grew = [k for k in onb if onb[k] > offb[k]]
         check(not grew, 'no unit grows', ', '.join(grew) if grew else 'none')
         tch = sorted(k for k in off if off[k] != on[k])

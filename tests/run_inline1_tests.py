@@ -66,8 +66,8 @@ NOFLAG = '-fno-opt-inline1'
 BASE_ARGS = T.BASE_ARGS + [T.FLAG]
 
 # (instructions, code bytes, text chars).
-OFF_PIN = (5170, 12748, 220270)
-ON_PIN = (5119, 12640, 216416)
+OFF_PIN = (5171, 12724, 220230)
+ON_PIN = (5120, 12616, 216376)
 GCC_PIN = 12524
 ARMCC_PIN = 13920
 

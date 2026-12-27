@@ -86,20 +86,20 @@ NOFLAG = '-fno-opt-dupfold'
 BASE_ARGS = SF.BASE_ARGS + ['-fopt-slimfold', '-fopt-deepfold']
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5857, 14696, 234062)
+OFF_PIN = (5858, 14580, 233954)
 # With -fopt-dupfold.
-ON_PIN = (5763, 14460, 232112)
-# Frozen admission bar; S194 clears it by 44 B.
+ON_PIN = (5764, 14344, 231994)
+# Frozen admission bar; S194 clears it by 36 B.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 10388          # round(on * 10000 / 13920) = 1.0388x armcc
+RATIO_PIN = 10305          # round(on * 10000 / 13920) = 1.0305x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
     'gpio.c':                   (84, 80),
     'stm32f4xx_hal_cortex.c':   (860, 852),
     'stm32f4xx_hal_dma.c':      (2004, 1996),
-    'stm32f4xx_hal_dma_ex.c':   (2524, 2424),
+    'stm32f4xx_hal_dma_ex.c':   (2408, 2308),
     'stm32f4xx_hal_exti.c':     (580, 576),
     'stm32f4xx_hal_flash.c':    (920, 904),
     'stm32f4xx_hal_flash_ex.c': (1056, 1052),
@@ -116,7 +116,7 @@ TEXT_CHANGED = {
     'stm32f4xx_hal.c':          (9815, 9808),
     'stm32f4xx_hal_cortex.c':   (14335, 14290),
     'stm32f4xx_hal_dma.c':      (28671, 28570),
-    'stm32f4xx_hal_dma_ex.c':   (48077, 47771),
+    'stm32f4xx_hal_dma_ex.c':   (47969, 47653),
     'stm32f4xx_hal_exti.c':     (8607, 8565),
     'stm32f4xx_hal_flash.c':    (13665, 13491),
     'stm32f4xx_hal_flash_ex.c': (14999, 14954),
@@ -143,8 +143,8 @@ SHAPE_PINS = {
     'stm32f4xx_hal_dma.c': {'oldins': 4, 'oldldr': 2, 'taillab': 2,
                             'tailb': 2},
     'stm32f4xx_hal_dma_ex.c': {'oldins': 3, 'oldldr': 22, 'oldpc': 88,
-                               'oldpad': 3, 'taillab': 1, 'tailb': 1,
-                               'symldr': 88, 'align': 14},
+                               'oldpad': 2, 'taillab': 1, 'tailb': 1,
+                               'symldr': 88, 'align': 12},
     'stm32f4xx_hal_exti.c': {'oldldr': 2},
     'stm32f4xx_hal_flash.c': {'oldpc': 3, 'oldldr': 9, 'symldr': 3,
                               'align': 1},
@@ -160,8 +160,8 @@ SHAPE_PINS = {
     'stm32f4xx_ll_utils.c': {'oldldr': 3},
 }
 SHAPE_TOTAL = {
-    'oldldr': 60, 'oldins': 65, 'oldpc': 110, 'oldpad': 5,
-    'symldr': 110, 'align': 19, 'taillab': 12, 'tailb': 31,
+    'oldldr': 60, 'oldins': 65, 'oldpc': 110, 'oldpad': 4,
+    'symldr': 110, 'align': 17, 'taillab': 12, 'tailb': 31,
 }
 SHAPE_KEYS = ('oldldr', 'oldins', 'oldpc', 'oldpad', 'symldr', 'align',
               'taillab', 'tailb')
@@ -519,14 +519,14 @@ def main():
               '%d instructions / %d code bytes / %d text bytes' % on_tot)
         saved = OFF_PIN[1] - on_tot[1]
         check(saved == SAVED_PIN,
-              'the switch saves the pinned 244 bytes',
+              'the switch saves the pinned 236 bytes',
               '-%d bytes (%.2f%%)' % (saved, 100.0 * saved / OFF_PIN[1]))
         check(saved >= BAR,
               'the switch clears the frozen 200 B admission bar',
               '-%d B >= %d B (%d B margin; still opt-in, off by default)' %
               (saved, BAR, saved - BAR))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 1.0388x armcc 13,920 B (not beaten)',
+              'the on arm is 1.0305x armcc 13,920 B (not beaten)',
               '%d / 13920 = %.4fx, %d B short' %
               (on_tot[1], on_tot[1] / 13920.0, on_tot[1] - 13920))
         check(on_tot[0] <= off_tot[0],
@@ -540,7 +540,7 @@ def main():
         bad = ['%s %s' % (k, (offb[k], onb[k])) for k in CHANGED
                if (offb.get(k), onb.get(k)) != CHANGED[k]]
         check(not bad, 'each unit moves by its pinned amount',
-              ', '.join(bad[:3]) if bad else '13 units, total -244 B')
+              ', '.join(bad[:3]) if bad else '13 units, total -236 B')
         grew = [k for k in onb if onb[k] > offb[k]]
         check(not grew, 'no unit grows', ', '.join(grew) if grew else 'none')
         tch = sorted(k for k in off if off[k] != on[k])

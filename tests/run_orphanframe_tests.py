@@ -74,8 +74,8 @@ WANT_DEL = 20
 # unchanged.
 # S209: the text digests move with the Thumb ADD sp encoding and rename-web
 # fixes; the instruction counts, byte total and oracle verdicts are unchanged.
-WANT_SHA_ON = '40b7ecc0aa308256'
-WANT_SHA_OFF = '465fe29067abe609'
+WANT_SHA_ON = '617ea8c9c438e35b'
+WANT_SHA_OFF = '8f1c5fa8a45b6dc8'
 
 # Frame adjustments left in the switch-on text (S86 measured 49/92 as well on
 # the old emitter; the arm-to-arm delta is NOT a per-pass delta because the off

@@ -72,13 +72,13 @@ NOFLAG = '-fno-opt-deadload'
 BASE_ARGS = T.BASE_ARGS + [T.FLAG, '-fopt-inline1']
 
 # (instructions, code bytes, text chars).
-OFF_PIN = (5119, 12640, 216416)
-ON_PIN = (5098, 12592, 215961)
+OFF_PIN = (5120, 12616, 216376)
+ON_PIN = (5099, 12564, 215921)
 GCC_PIN = 12524
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
-    'stm32f4xx_hal_dma_ex.c': (1508, 1464),
+    'stm32f4xx_hal_dma_ex.c': (1484, 1436),
     'stm32f4xx_hal_gpio.c':   (880, 876)
 }
 # Units whose -S text changes: (off chars, on chars, off sha256, on sha256).
@@ -86,9 +86,9 @@ TEXT_CHANGED = {
     'stm32f4xx_hal_dma.c':    (28135, 28120,
         'e1431f658da104a4f6bd043376e0b9de9eba87f9ca478d9eb5897783f160ea04',
         'bdf4209091c321084c485047d646348196b4e243d48e121cf889eb640489f510'),
-    'stm32f4xx_hal_dma_ex.c': (40759, 40340,
-        'a240108a3f4ed1d3d1e65972fd30a17143b7d5767f28f8b04ce0cbfcad02bab5',
-        '8ef281ce83bdaf36de532291c5c9369f12e4fe532ba4aa54a27090af839c849c'),
+    'stm32f4xx_hal_dma_ex.c': (40719, 40300,
+        '252fc3df3f1e1fb86678f20c73132b7135503c44e9179235588924fa0d455e56',
+        '6776c39ff3e82502dc67032fc9da21bd01c50f294f44b5445a8f3b32ee94797f'),
     'stm32f4xx_hal_gpio.c':   (10323, 10302,
         'b89e438fbf29fc8414a63dc5a2e7a0caa98136853636c76805babb1fb9cc94c7',
         '82bb46a205fb2c1cca918a5bda177717038f632e5cd8e84c55acc234bb96509e')
@@ -362,10 +362,10 @@ def main():
         check(on_tot == ON_PIN, 'the on arm is the pinned total',
               '%d instructions / %d code bytes / %d text bytes' % on_tot)
         saved = off_tot[1] - on_tot[1]
-        check(saved == 48, 'deadload saves the pinned 48 bytes',
+        check(saved == 52, 'deadload saves the pinned 52 bytes',
               '-%d bytes (%.2f%%)' % (saved, 100.0 * saved / off_tot[1]))
         check(on_tot[1] > GCC_PIN,
-              'inline1+deadload is still 64 B above GCC 12,524 B (reported, '
+              'inline1+deadload is still 40 B above GCC 12,524 B (reported, '
               'bar not relaxed; the reload deviation closes the gap)',
               '%d B, %d B above GCC' % (on_tot[1], on_tot[1] - GCC_PIN))
         check(on_tot[0] <= off_tot[0],
@@ -379,7 +379,7 @@ def main():
         bad = ['%s %s' % (k, (offb[k], onb[k])) for k in CHANGED
                if (offb.get(k), onb.get(k)) != CHANGED[k]]
         check(not bad, 'the changed units move by their pinned amounts',
-              ', '.join(bad[:3]) if bad else '2 units, total -48 B')
+              ', '.join(bad[:3]) if bad else '2 units, total -52 B')
         grew = [k for k in onb if onb[k] > offb[k]]
         check(not grew, 'no unit grows', ', '.join(grew) if grew else 'none')
         tch = sorted(k for k in off if off[k] != on[k])

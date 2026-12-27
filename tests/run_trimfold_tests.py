@@ -87,13 +87,13 @@ NOFLAG = '-fno-opt-trimfold'
 BASE_ARGS = TA.BASE_ARGS + [TA.FLAG, LF.FLAG]
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5188, 12800, 220704)
+OFF_PIN = (5189, 12776, 220664)
 # With -fopt-trimfold.
-ON_PIN = (5170, 12748, 220270)
-# Frozen admission bar; S202 saves 48 B, 152 B short (reported, not relaxed).
+ON_PIN = (5171, 12724, 220230)
+# Frozen admission bar; S202 saves 52 B, 148 B short (reported, not relaxed).
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 9158           # round(on * 10000 / 13920) = 0.9158x armcc
+RATIO_PIN = 9141           # round(on * 10000 / 13920) = 0.9141x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
@@ -711,14 +711,14 @@ def main():
               '%d instructions / %d code bytes / %d text bytes' % on_tot)
         saved = OFF_PIN[1] - on_tot[1]
         check(saved == SAVED_PIN,
-              'the switch saves the pinned 48 bytes',
+              'the switch saves the pinned 52 bytes',
               '-%d bytes (%.4f%%)' % (saved, 100.0 * saved / OFF_PIN[1]))
         check(saved < BAR,
-              'the switch is 152 B short of the frozen 200 B bar (reported, '
+              'the switch is 148 B short of the frozen 200 B bar (reported, '
               'bar not relaxed; opt-in, off by default)',
               '-%d B < %d B (%d B short)' % (saved, BAR, BAR - saved))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 0.9152x armcc 13,920 B (1,180 B below)',
+              'the on arm is 0.9141x armcc 13,920 B (1,196 B below)',
               '%d / 13920 = %.5fx, %d B below armcc' %
               (on_tot[1], on_tot[1] / 13920.0, 13920 - on_tot[1]))
         check(on_tot[0] <= off_tot[0],
@@ -732,7 +732,7 @@ def main():
         bad = ['%s %s' % (k, (offb[k], onb[k])) for k in CHANGED
                if (offb.get(k), onb.get(k)) != CHANGED[k]]
         check(not bad, 'the changed units move by their pinned amounts',
-              ', '.join(bad[:3]) if bad else '7 units, total -48 B')
+              ', '.join(bad[:3]) if bad else '7 units, total -52 B')
         grew = [k for k in onb if onb[k] > offb[k]]
         check(not grew, 'no unit grows', ', '.join(grew) if grew else 'none')
         tch = sorted(k for k in off if off[k] != on[k])

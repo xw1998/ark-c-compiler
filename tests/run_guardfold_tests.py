@@ -70,23 +70,23 @@ NOFLAG = '-fno-opt-guardfold'
 BASE_ARGS = MF.BASE_ARGS + ['-fopt-microfold']
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5553, 13920, 227640)
+OFF_PIN = (5554, 13808, 227522)
 # With -fopt-guardfold.
-ON_PIN = (5355, 13524, 223656)
-# Frozen admission bar; S197 clears it by 384 B.
+ON_PIN = (5356, 13416, 223538)
+# Frozen admission bar; S197 clears it by 392 B.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 9716           # round(on * 10000 / 13920) = 0.9716x armcc
+RATIO_PIN = 9638           # round(on * 10000 / 13920) = 0.9638x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
-    'stm32f4xx_hal_dma_ex.c': (2320, 1924)
+    'stm32f4xx_hal_dma_ex.c': (2208, 1816)
 }
 # Units whose -S text changes: (off chars, on chars, off sha256, on sha256).
 TEXT_CHANGED = {
-    'stm32f4xx_hal_dma_ex.c': (47017, 43033,
-        'e464214df3c5bc5ace330f277157935e1291ab527da8c30fc0112f48726ef814',
-        'b41bad41e6be723f37fc351577225a641c39f4895c2e1ebb899e1db803b97dbd')
+    'stm32f4xx_hal_dma_ex.c': (46899, 42915,
+        '63544cfe104d4039a87a9f9dc9f0291e967c05ebfbade532cbf247546247e7ac',
+        '5a6c65c10352346b1ff92fc4a6975cd77052f6f82f6a3b7051fd50b99f431162')
 }
 
 # Per-unit line-multiset shape pins: only instruction lines are deleted.
@@ -417,14 +417,14 @@ def main():
               '%d instructions / %d code bytes / %d text bytes' % on_tot)
         saved = OFF_PIN[1] - on_tot[1]
         check(saved == SAVED_PIN,
-              'the switch saves the pinned 384 bytes',
+              'the switch saves the pinned 392 bytes',
               '-%d bytes (%.3f%%)' % (saved, 100.0 * saved / OFF_PIN[1]))
         check(saved >= BAR,
               'the switch clears the frozen 200 B admission bar',
               '-%d B >= %d B (%d B margin; opt-in, off by default)' %
               (saved, BAR, saved - BAR))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 0.9713x armcc 13,920 B (400 B below)',
+              'the on arm is 0.9638x armcc 13,920 B (504 B below)',
               '%d / 13920 = %.5fx, %d B below armcc' %
               (on_tot[1], on_tot[1] / 13920.0, 13920 - on_tot[1]))
         check(on_tot[0] <= off_tot[0],
@@ -438,7 +438,7 @@ def main():
         bad = ['%s %s' % (k, (offb[k], onb[k])) for k in CHANGED
                if (offb.get(k), onb.get(k)) != CHANGED[k]]
         check(not bad, 'the changed unit moves by its pinned amount',
-              ', '.join(bad[:3]) if bad else '1 unit, total -384 B')
+              ', '.join(bad[:3]) if bad else '1 unit, total -392 B')
         grew = [k for k in onb if onb[k] > offb[k]]
         check(not grew, 'no unit grows', ', '.join(grew) if grew else 'none')
         tch = sorted(k for k in off if off[k] != on[k])

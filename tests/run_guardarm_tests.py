@@ -72,23 +72,24 @@ NOFLAG = '-fno-opt-guardarm'
 BASE_ARGS = G.BASE_ARGS + [G.FLAG]
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5355, 13524, 223656)
+OFF_PIN = (5356, 13416, 223538)
 # With -fopt-guardarm.
-ON_PIN = (5259, 13248, 221538)
-# Frozen admission bar; after the S206 pipeline fixes the pass clears it.
+ON_PIN = (5260, 13220, 221500)
+# Frozen admission bar; S217 leaves the pass 4 B short of it (reported,
+# not relaxed).
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 9517           # round(on * 10000 / 13920) = 0.9517x armcc
+RATIO_PIN = 9497           # round(on * 10000 / 13920) = 0.9497x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
-    'stm32f4xx_hal_dma_ex.c': (1924, 1648)
+    'stm32f4xx_hal_dma_ex.c': (1816, 1620)
 }
 # Units whose -S text changes: (off chars, on chars, off sha256, on sha256).
 TEXT_CHANGED = {
-    'stm32f4xx_hal_dma_ex.c': (43033, 40915,
-        'b41bad41e6be723f37fc351577225a641c39f4895c2e1ebb899e1db803b97dbd',
-        '1c82f62f495b2aad206a5c0decd831407073a8802825e17b368239c6adf10868')
+    'stm32f4xx_hal_dma_ex.c': (42915, 40877,
+        '5a6c65c10352346b1ff92fc4a6975cd77052f6f82f6a3b7051fd50b99f431162',
+        '50f60be8f1f025ad6a7513fc2deb1e048e88c42612065b623c28f182b1668e26')
 }
 
 # Per-unit line-multiset shape pins.
@@ -400,13 +401,14 @@ def main():
               '%d instructions / %d code bytes / %d text bytes' % on_tot)
         saved = OFF_PIN[1] - on_tot[1]
         check(saved == SAVED_PIN,
-              'the switch saves the pinned 276 bytes',
+              'the switch saves the pinned 196 bytes',
               '-%d bytes (%.3f%%)' % (saved, 100.0 * saved / OFF_PIN[1]))
-        check(saved >= BAR,
-              'the switch clears the frozen 200 B admission bar',
-              '-%d B >= %d B (still opt-in, off by default)' % (saved, BAR))
+        check(saved < BAR,
+              'the switch is 4 B short of the frozen 200 B bar (reported, '
+              'bar not relaxed; opt-in, off by default)',
+              '-%d B < %d B (%d B short)' % (saved, BAR, BAR - saved))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 0.9514x armcc 13,920 B (676 B below)',
+              'the on arm is 0.9497x armcc 13,920 B (700 B below)',
               '%d / 13920 = %.5fx, %d B below armcc' %
               (on_tot[1], on_tot[1] / 13920.0, 13920 - on_tot[1]))
         check(on_tot[0] <= off_tot[0],
@@ -420,7 +422,7 @@ def main():
         bad = ['%s %s' % (k, (offb[k], onb[k])) for k in CHANGED
                if (offb.get(k), onb.get(k)) != CHANGED[k]]
         check(not bad, 'the changed unit moves by its pinned amount',
-              ', '.join(bad[:3]) if bad else '1 unit, total -188 B')
+              ', '.join(bad[:3]) if bad else '1 unit, total -196 B')
         grew = [k for k in onb if onb[k] > offb[k]]
         check(not grew, 'no unit grows', ', '.join(grew) if grew else 'none')
         tch = sorted(k for k in off if off[k] != on[k])

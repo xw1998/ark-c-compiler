@@ -240,7 +240,25 @@ Host gcc (`-Wall -O2 -std=c99`, sources include the working-tree WIP): 0 errors;
 - `tests/run_latefold_tests.py` (4 skips, all pre-existing fixture limits): OFF `(6043, 15396, 236440)`, ON `(5980, 15264, 235502)`, saved 132 B (still < 200 B, reported as such), RATIO 10966 (1.0966x); dma_ex code `(2568, 2512)`, text `(47703, 47320)`; rule counts A 30 / D 2 / E1 2 / E2 2 / F 8 / G 21 unchanged.
 - `tests/run_opreset_tests.py` (1 skip): O0 `(67368, 148076, 1196765)`, O1 `(8656, 22694, 342401)`, O2noall `(47386, 106620, 894165)` unchanged; O2/O3 `(5060, 12488, 215168)`; O2nofold `(5725, 14592, 227717)`; O1all `(5246, 12956, 223554)`.
 - `tests/run_o2preset_tests.py` (2 skips): ON `(5060, 12488, 215168)`; OFF `(5171, 12724, 220230)`; O2noall `(47386, 106620, 894165)` unchanged; O2nofold `(5725, 14592, 227717)`; noinline1 `(5111, 12600, 219028)`; nodeadload `(5080, 12536, 215602)`; noreload `(5099, 12564, 215921)`; of the 9 `CHANGED` units only dma_ex moves `(645, 621, 1484, 1428, 40719, 40204, sha256 a693df24...938b)`; the other 86 units are unchanged; `stk2` returns 61 in all 6 arms; the 95 `-O2` objects link into a 24,432 B image (OFF 24,668 B).
-- The full `make test` is not run (needs separate permission).
+- The full `make test` was run after separate permission; readings in section 5.5, chain pin refresh in section 6.6.
+
+### 5.5 Full `make test` gate readings (after S217, serial resume)
+
+- Method: `tools/gate_resume.py --no-build` runs the 143 `test-*` targets of the `Makefile` serially (one process per target, state in `build/gate_resume/state.json`, resumable). First full pass reading: **126 passed / 17 failed**, 151m32s.
+- All 17 failures are hard-coded corpus **pin drift** (hash / total bytes / text length mismatch); there is no functional, oracle, "off is off" or cropped-build failure. Reading each `[FAIL]` assertion and log, the single differing unit is always `stm32f4xx_hal_dma_ex.c`, the unit S217 touches.
+- After refreshing the 17 tests' pins to the measured values and re-running them one by one: **143 / 143 PASS** (every entry in `state.json` is `pass`).
+- New `-O2` size comparison (95 TU, same corpus and `-I`):
+
+| Compiler / level | Insns | Code bytes | vs GCC 13.2.1 `-O2` | vs armcc 5.06u7 `-O2` |
+| --- | ---: | ---: | ---: | ---: |
+| arkcc `-O2` (S217) | 5,060 | **12,488** | +268 B (+2.19%, 1.0219x) | -1,432 B (-10.29%, 0.8971x) |
+| GCC 13.2.1 `-O2` | 4,469 | 12,220 | — | — |
+| GCC 13.2.1 `-Os` | 4,303 | 11,544 | arkcc +944 B | — |
+| armcc 5.06u7 `-O2` | 5,625 (`docs/GCC_BASELINE.md` says 5,619) | 13,920 (image size, not `.s` text) | — | — |
+
+- Text bytes: arkcc 215,168 vs GCC 172,410 (+42,758, +24.8%); the armcc 13,920 is an ELF image size and must not be put in the same column as `.s` text bytes.
+- The gap is mostly instruction count: 5,060 vs 4,469 (+591, +13.2%); on instructions arkcc is already below armcc (-565, -10.0%).
+- Legacy baseline: under the GCC 16.2.0 figure used by S208-S213 (`GCC_PIN = 12524`) the current build is 36 B lower; the main baseline remains GCC 13.2.1 of `docs/S212SIZEGAP.md` / `docs/GCC_BASELINE.md`.
 
 ---
 
@@ -276,3 +294,34 @@ The liveness conclusion of section 2.4 was read from the **final `-O2` text**; `
 ### 6.5 Conclusion
 
 Step 1, "repeated wide immediate into a register", has landed: under `-O2`, dma_ex nets -28 B (95 TU code 12,516 -> 12,488 B) and no other unit changes; the frozen -30 B is missed and the deviation and its attribution are recorded. `-fopt-cmphoist` still rides the `-O2` preset and stays off at `-O0`/`-O1`; the `-fno-opt-cmphoist` arm is unchanged. Step 2 of S216 section 6 item 3, "chain-arm predication", is left for a later batch.
+
+### 6.6 Pin drift exposed by the full gate and two assertion/classifier revisions
+
+- Background: S217 changes only `stm32f4xx_hal_dma_ex.c`, but the 16 fold-chain scripts plus `orphanframe` hard-code intermediate pass readings as pins, so drift is expected. Section 3.4 allows refreshing other pin scripts (the deltas must agree with section 3.2, assertion logic unchanged).
+
+| Script | OFF arm pin `(insn, code, text)` | ON arm pin `(insn, code, text)` | Saving (B) |
+| --- | --- | --- | --- |
+| `orphanframe` | sha `8f1c5fa8a45b6dc8` (OFF) / `617ea8c9c438e35b` (ON) | | hash refresh |
+| `widthfold` | (5980, 15264, 235502) | (5911, 15092, 234076) | 172 (was 172) |
+| `bytefold` | (5911, 15092, 234076) | (5881, 14984, 233581) | 108 (was 104) |
+| `slimfold` | (5881, 14984, 233581) | (5863, 14824, 233299) | 160 (was 160) |
+| `deepfold` | (5863, 14824, 233299) | (5858, 14580, 233954) | 244 (was 244; `Panchor` 19 -> 17) |
+| `dupfold` | (5858, 14580, 233954) | (5764, 14344, 231994) | 236 (was 236) |
+| `thinfold` | (5764, 14344, 231994) | (5633, 14028, 229186) | 316 (was 320) |
+| `microfold` | (5633, 14028, 229186) | (5554, 13808, 227522) | 220 (was 220; RATIO 10000 -> 9920) |
+| `guardfold` | (5554, 13808, 227522) | (5356, 13416, 223538) | 392 (was 396) |
+| `guardarm` | (5356, 13416, 223538) | (5260, 13220, 221500) | 196 (was 276, **drops below the 200 B bar**) |
+| `slimarm` | (5260, 13220, 221500) | (5254, 13000, 221445) | 220 (was 224) |
+| `tailfold` | (5254, 13000, 221445) | (5189, 12784, 220672) | 216 (was 216) |
+| `lastfold` | (5189, 12784, 220672) | (5189, 12776, 220664) | 8 (was 8) |
+| `trimfold` | (5189, 12776, 220664) | (5171, 12724, 220230) | 52 (was 52) |
+| `inline1` | (5171, 12724, 220230) | (5120, 12616, 216376) | 108 (was 108) |
+| `deadload` | (5120, 12616, 216376) | (5099, 12564, 215921) | 52 (was 48) |
+| `reload` | (5099, 12564, 215921) | (5060, 12488, 215168) | 76 (was 76) |
+
+- Three non-pin revisions (recorded honestly):
+  1. `run_guardarm_tests.py`: after S217 the chain baseline is 28 B earlier, guardarm's own saving drops from 276 B to 196 B, crossing `BAR = 200`; the assertion flips from `saved >= BAR` (clears the bar, opt-in) to `saved < BAR` (4 B short, reported, bar not relaxed). A status flip in the opposite direction to the cmphoist flip in section 6.2; no other assertion changes.
+  2. `run_slimarm_tests.py` `shape_of`: the `r1_ins` count becomes per-line for a block of adjacent entry MOVs (`cnt['r1_ins'] += j2 - j1`) instead of one per window. Reason: `MOVW r12, #1120` is inserted right after the last call, adjacent to an existing entry MOV, so the old classifier reports `unexpected insert ['    MOV r2, r9', '    MOV r3, r8']`. Insert position and count remain pinned; the rule semantics are not relaxed.
+  3. `run_reload_tests.py` `TEXT_CHANGED['stm32f4xx_hal_dma_ex.c']`: the ON text length was mis-typed as 40244, measured 40204 (the ON sha was already the new one); the OFF side (40300, sha `6776c39f...797f`) is unchanged.
+- After the refresh two independent re-runs are green (`build/gate_resume/state.json`: 143/143 `pass`).
+

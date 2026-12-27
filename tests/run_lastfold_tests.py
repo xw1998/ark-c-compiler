@@ -83,13 +83,13 @@ NOFLAG = '-fno-opt-lastfold'
 BASE_ARGS = TA.BASE_ARGS + [TA.FLAG]
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5188, 12808, 220712)
+OFF_PIN = (5189, 12784, 220672)
 # With -fopt-lastfold.
-ON_PIN = (5188, 12800, 220704)
+ON_PIN = (5189, 12776, 220664)
 # Frozen admission bar; S201 saves 8 B, 192 B short (reported, not relaxed).
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 9195           # round(on * 10000 / 13920) = 0.9195x armcc
+RATIO_PIN = 9178           # round(on * 10000 / 13920) = 0.9178x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
@@ -367,7 +367,7 @@ def main():
               'bar not relaxed; opt-in, off by default)',
               '-%d B < %d B (%d B short)' % (saved, BAR, BAR - saved))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 0.9190x armcc 13,920 B (1,128 B below)',
+              'the on arm is 0.9178x armcc 13,920 B (1,144 B below)',
               '%d / 13920 = %.5fx, %d B below armcc' %
               (on_tot[1], on_tot[1] / 13920.0, 13920 - on_tot[1]))
         check(on_tot[0] <= off_tot[0],

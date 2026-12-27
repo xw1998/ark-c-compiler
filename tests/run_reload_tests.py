@@ -79,15 +79,15 @@ NOFLAG = '-fno-opt-reload'
 BASE_ARGS = T.BASE_ARGS + [T.FLAG, '-fopt-inline1', '-fopt-deadload']
 
 # (instructions, code bytes, text chars).
-OFF_PIN = (5098, 12592, 215961)
-ON_PIN = (5059, 12516, 215208)
+OFF_PIN = (5099, 12564, 215921)
+ON_PIN = (5060, 12488, 215168)
 GCC_PIN = 12524
 ARMCC_PIN = 13920
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
     'stm32f4xx_hal_dma.c':      (1904, 1876),
-    'stm32f4xx_hal_dma_ex.c':   (1464, 1456),
+    'stm32f4xx_hal_dma_ex.c':   (1436, 1428),
     'stm32f4xx_hal_exti.c':     (572, 568),
     'stm32f4xx_hal_flash.c':    (836, 828),
     'stm32f4xx_hal_flash_ex.c': (936, 912),
@@ -98,9 +98,9 @@ TEXT_CHANGED = {
     'stm32f4xx_hal_dma.c':      (28120, 27857,
         'bdf4209091c321084c485047d646348196b4e243d48e121cf889eb640489f510',
         '226453de16f4129e07926f9a3244c135f3594c49db34587929a4f18b27f7aa72'),
-    'stm32f4xx_hal_dma_ex.c':   (40340, 40244,
-        '8ef281ce83bdaf36de532291c5c9369f12e4fe532ba4aa54a27090af839c849c',
-        '34f910dafecbad0bd357b096fa6cb72deae033b2f82e0a5f65b660490580aae0'),
+    'stm32f4xx_hal_dma_ex.c':   (40300, 40204,
+        '6776c39ff3e82502dc67032fc9da21bd01c50f294f44b5445a8f3b32ee94797f',
+        'a693df24235fd58b01a0bfdc75d657afa7f388d2aa986b71ac299b9c13cf938b'),
     'stm32f4xx_hal_exti.c':     (8572, 8532,
         '168fad35ecbcfe59a2b01e2ff0f97df104d440773127808e68592bf13b8c4ea0',
         'f08f7d69ba1a7d29dd85714dc5b70090805babeeff3aff496753270ff3356ad7'),
@@ -392,12 +392,12 @@ def main():
               '-%d bytes (%.2f%%)' % (saved, 100.0 * saved / off_tot[1]))
         check(off_tot[1] > GCC_PIN and on_tot[1] <= GCC_PIN,
               'the section 2 target is met through the reload deviation: '
-              'inline1+deadload was 64 B above GCC, reload puts it 12 B '
+              'inline1+deadload was 40 B above GCC, reload puts it 36 B '
               'below; no section 2 number or bar is relaxed',
               '%d -> %d B vs GCC %d B (%d B below)' %
               (off_tot[1], on_tot[1], GCC_PIN, GCC_PIN - on_tot[1]))
         check(on_tot[1] < ARMCC_PIN,
-              'the on arm is 1,408 B below armcc 13,920 B',
+              'the on arm is 1,432 B below armcc 13,920 B',
               '%d B, %.4fx armcc' %
               (on_tot[1], on_tot[1] / float(ARMCC_PIN)))
         check(on_tot[0] <= off_tot[0],

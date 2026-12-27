@@ -103,18 +103,18 @@ NOFLAG = '-fno-opt-deepfold'
 BASE_ARGS = SF.BASE_ARGS + ['-fopt-slimfold']
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5862, 14940, 233393)
+OFF_PIN = (5863, 14824, 233299)
 # With -fopt-deepfold.
-ON_PIN = (5857, 14696, 234062)
-# Frozen admission bar; S193 clears it by 20 B.
+ON_PIN = (5858, 14580, 233954)
+# Frozen admission bar; S193 clears it by 44 B.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 10557          # round(on * 10000 / 13920) = 1.0557x armcc
+RATIO_PIN = 10474          # round(on * 10000 / 13920) = 1.0474x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
     'stm32f4xx_hal_dma.c':      (2008, 2004),
-    'stm32f4xx_hal_dma_ex.c':   (2612, 2524),
+    'stm32f4xx_hal_dma_ex.c':   (2496, 2408),
     'stm32f4xx_hal_flash.c':    (928, 920),
     'stm32f4xx_hal_flash_ex.c': (1068, 1056),
     'stm32f4xx_hal_gpio.c':     (1020, 948),
@@ -125,7 +125,7 @@ CHANGED = {
 # Units whose -S text changes, with their (off, on) text byte lengths.
 TEXT_CHANGED = {
     'stm32f4xx_hal_dma.c':      (28700, 28671),
-    'stm32f4xx_hal_dma_ex.c':   (47339, 48077),
+    'stm32f4xx_hal_dma_ex.c':   (47245, 47969),
     'stm32f4xx_hal_exti.c':     (8612, 8607),
     'stm32f4xx_hal_flash.c':    (13661, 13665),
     'stm32f4xx_hal_flash_ex.c': (14933, 14999),
@@ -141,8 +141,8 @@ SHAPE_PINS = {
     'stm32f4xx_hal_dma.c': {
         'F2': 1, 'H2': 2, 'H1': 2},
     'stm32f4xx_hal_dma_ex.c': {
-        'F2': 1, 'P': 88, 'Panchor': 14, 'Plabel': 21, 'Pword': 21,
-        'Ppad': 3},
+        'F2': 1, 'P': 88, 'Panchor': 12, 'Plabel': 21, 'Pword': 21,
+        'Ppad': 2},
     'stm32f4xx_hal_exti.c': {
         'H1': 2, 'T': 1, 'Tweb': 1},
     'stm32f4xx_hal_flash.c': {
@@ -162,8 +162,8 @@ SHAPE_PINS = {
     'system_stm32f4xx.c': {
         'F1': 3},
 }
-SHAPE_TOTAL = {'P': 110, 'Panchor': 19, 'Plabel': 26, 'Pword': 26,
-               'Ppad': 5, 'H1': 80, 'H2': 22, 'Tweb': 14, 'T': 17, 'F1': 0,
+SHAPE_TOTAL = {'P': 110, 'Panchor': 17, 'Plabel': 26, 'Pword': 26,
+               'Ppad': 4, 'H1': 80, 'H2': 22, 'Tweb': 14, 'T': 17, 'F1': 0,
                'F2': 5}
 SHAPE_KEYS = ('P', 'Panchor', 'Plabel', 'Pword', 'Ppad', 'H1', 'H2',
               'T', 'Tweb', 'F1', 'F2')
@@ -669,14 +669,14 @@ def main():
         check(on_tot == ON_PIN, 'the on arm is the pinned total',
               '%d instructions / %d code bytes / %d text bytes' % on_tot)
         saved = OFF_PIN[1] - on_tot[1]
-        check(saved == SAVED_PIN, 'the switch saves the pinned 220 bytes',
+        check(saved == SAVED_PIN, 'the switch saves the pinned 244 bytes',
               '-%d bytes (%.2f%%)' % (saved, 100.0 * saved / OFF_PIN[1]))
         check(saved >= BAR,
               'the switch clears the frozen 200 B admission bar',
               '-%d B >= %d B (%d B margin; still opt-in, off by default)' %
               (saved, BAR, saved - BAR))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 1.0557x armcc 13,920 B (not beaten)',
+              'the on arm is 1.0474x armcc 13,920 B (not beaten)',
               '%d / 13920 = %.4fx, %d B short' %
               (on_tot[1], on_tot[1] / 13920.0, on_tot[1] - 13920))
         check(on_tot[0] <= off_tot[0],
@@ -690,7 +690,7 @@ def main():
         bad = ['%s %s' % (k, (offb[k], onb[k])) for k in CHANGED
                if (offb.get(k), onb.get(k)) != CHANGED[k]]
         check(not bad, 'each unit moves by its pinned amount',
-              ', '.join(bad[:3]) if bad else '10 units, total -220 B')
+              ', '.join(bad[:3]) if bad else '10 units, total -244 B')
         grew = [k for k in onb if onb[k] > offb[k]]
         check(not grew, 'no unit grows', ', '.join(grew) if grew else 'none')
         tch = sorted(k for k in off if off[k] != on[k])

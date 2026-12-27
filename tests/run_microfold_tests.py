@@ -63,20 +63,20 @@ BASE_ARGS = SF.BASE_ARGS + ['-fopt-slimfold', '-fopt-deepfold',
                             '-fopt-dupfold', '-fopt-thinfold']
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5632, 14140, 229304)
+OFF_PIN = (5633, 14028, 229186)
 # With -fopt-microfold.
-ON_PIN = (5553, 13920, 227640)
-# Frozen admission bar; S196 clears it by 4 B.
+ON_PIN = (5554, 13808, 227522)
+# Frozen admission bar; S196 clears it by 20 B.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 10000           # round(on * 10000 / 13920) = 1.0000x armcc
+RATIO_PIN = 9920            # round(on * 10000 / 13920) = 0.9920x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
     'gpio.c':                   (80, 72),
     'stm32f4xx_hal.c':          (572, 544),
     'stm32f4xx_hal_dma.c':      (1940, 1932),
-    'stm32f4xx_hal_dma_ex.c':   (2332, 2320),
+    'stm32f4xx_hal_dma_ex.c':   (2220, 2208),
     'stm32f4xx_hal_flash.c':    (892, 848),
     'stm32f4xx_hal_flash_ex.c': (1044, 1016),
     'stm32f4xx_hal_pwr.c':      (420, 416),
@@ -96,9 +96,9 @@ TEXT_CHANGED = {
     'stm32f4xx_hal_dma.c':      (28172, 28116,
         'd5faeee0726f6fb0715fd1ede76705ba424a68a47fdd98ebb9f588f378ab0cdc',
         '2c448bbccb0f8d39ce1bfddb8ce870a26d13efb09af160a70df75546bd3bbeb7'),
-    'stm32f4xx_hal_dma_ex.c':   (47080, 47017,
-        '46bc8c3d4237803f911cca53093d17610e066fd0698099ab01adc9a45fd1f6cc',
-        'e464214df3c5bc5ace330f277157935e1291ab527da8c30fc0112f48726ef814'),
+    'stm32f4xx_hal_dma_ex.c':   (46962, 46899,
+        '0197ca8b596ab7f6f8e177e202505525b5110903c4bdf3882588e32420d51db6',
+        '63544cfe104d4039a87a9f9dc9f0291e967c05ebfbade532cbf247546247e7ac'),
     'stm32f4xx_hal_flash.c':    (13377, 12980,
         'acb78115a4ed0f2dc9bbcf748d22849451ae643549447873fb8323a4a3d7d4e9',
         '10dda88e77581674b44cc51843a06159e80d327cbb4c4201857be125868948ec'),
@@ -612,14 +612,14 @@ def main():
               '%d instructions / %d code bytes / %d text bytes' % on_tot)
         saved = OFF_PIN[1] - on_tot[1]
         check(saved == SAVED_PIN,
-              'the switch saves the pinned 204 bytes',
+              'the switch saves the pinned 220 bytes',
               '-%d bytes (%.3f%%)' % (saved, 100.0 * saved / OFF_PIN[1]))
         check(saved >= BAR,
               'the switch clears the frozen 200 B admission bar',
               '-%d B >= %d B (%d B margin; opt-in, off by default)' %
               (saved, BAR, saved - BAR))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 0.9997x armcc 13,920 B (4 B below)',
+              'the on arm is 0.9920x armcc 13,920 B (112 B below)',
               '%d / 13920 = %.5fx, %d B below armcc' %
               (on_tot[1], on_tot[1] / 13920.0, 13920 - on_tot[1]))
         check(on_tot[0] <= off_tot[0],
@@ -633,7 +633,7 @@ def main():
         bad = ['%s %s' % (k, (offb[k], onb[k])) for k in CHANGED
                if (offb.get(k), onb.get(k)) != CHANGED[k]]
         check(not bad, 'each unit moves by its pinned amount',
-              ', '.join(bad[:3]) if bad else '11 units, total -204 B')
+              ', '.join(bad[:3]) if bad else '11 units, total -220 B')
         grew = [k for k in onb if onb[k] > offb[k]]
         check(not grew, 'no unit grows', ', '.join(grew) if grew else 'none')
         tch = sorted(k for k in off if off[k] != on[k])

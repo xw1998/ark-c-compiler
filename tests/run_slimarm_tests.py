@@ -87,20 +87,20 @@ NOFLAG = '-fno-opt-slimarm'
 BASE_ARGS = GA.BASE_ARGS + [GA.FLAG]
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5259, 13248, 221538)
+OFF_PIN = (5260, 13220, 221500)
 # With -fopt-slimarm.
-ON_PIN = (5253, 13024, 221483)
+ON_PIN = (5254, 13000, 221445)
 # Frozen admission bar; S199 meets it by 20 B.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 9356           # round(on * 10000 / 13920) = 0.9356x armcc
+RATIO_PIN = 9339           # round(on * 10000 / 13920) = 0.9339x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
     'stm32f4xx_hal.c':        (544, 540),
     'stm32f4xx_hal_cortex.c': (848, 832),
     'stm32f4xx_hal_dma.c':    (1932, 1920),
-    'stm32f4xx_hal_dma_ex.c': (1648, 1520),
+    'stm32f4xx_hal_dma_ex.c': (1620, 1496),
     'stm32f4xx_hal_flash.c':  (848, 844),
     'stm32f4xx_hal_rcc.c':    (1900, 1880),
     'stm32f4xx_ll_utils.c':   (784, 752),
@@ -117,9 +117,9 @@ TEXT_CHANGED = {
     'stm32f4xx_hal_dma.c':    (28116, 28140,
         '2c448bbccb0f8d39ce1bfddb8ce870a26d13efb09af160a70df75546bd3bbeb7',
         '7df5cd2264b7d3a3ff6c43a896fde9ad70ce00e7a19d300e5d33881805ae1bf9'),
-    'stm32f4xx_hal_dma_ex.c': (40915, 40973,
-        '1c82f62f495b2aad206a5c0decd831407073a8802825e17b368239c6adf10868',
-        '3ab70438cbb42661cb66b153ece1d1c0e7b32225c306820787b9e34621114381'),
+    'stm32f4xx_hal_dma_ex.c': (40877, 40935,
+        '50f60be8f1f025ad6a7513fc2deb1e048e88c42612065b623c28f182b1668e26',
+        '21c2592c6de719faaa79153218ee23d243860bddd206a3271d201ce40a34a86e'),
     'stm32f4xx_hal_flash.c':  (12980, 12976,
         '10dda88e77581674b44cc51843a06159e80d327cbb4c4201857be125868948ec',
         '5e32992e915e086426a43efa471f7e9d4dfc84b2b7751b27e2681cb013685b1a'),
@@ -547,8 +547,12 @@ def shape_of(off_text, on_text):
         if tag == 'equal':
             continue
         if tag == 'insert':
-            if j2 - j1 == 1 and is_r1_mov(b[j1]):
-                cnt['r1_ins'] += 1
+            # R1 window entries: one `MOV L, H` per window.  Two windows
+            # that start at the same point (e.g. the r8 and r9 windows now
+            # that S217's cmphoist keeps #1120 in r9) insert two adjacent
+            # entry MOVs as one block; every line must be an entry MOV.
+            if j2 - j1 >= 1 and all(is_r1_mov(ln) for ln in b[j1:j2]):
+                cnt['r1_ins'] += j2 - j1
             else:
                 bad.append('unexpected insert %r' % b[j1:j2])
             continue
@@ -734,7 +738,7 @@ def main():
               'the switch meets the frozen 200 B admission bar',
               '-%d B >= %d B (%d B to spare)' % (saved, BAR, saved - BAR))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 0.9351x armcc 13,920 B (904 B below)',
+              'the on arm is 0.9339x armcc 13,920 B (920 B below)',
               '%d / 13920 = %.5fx, %d B below armcc' %
               (on_tot[1], on_tot[1] / 13920.0, 13920 - on_tot[1]))
         check(on_tot[0] <= off_tot[0],
