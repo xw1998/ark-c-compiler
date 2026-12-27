@@ -224,18 +224,136 @@ G/H 各若干，F 两块）；其它 94 个 TU 文本与对象逐字节不变。
 
 ---
 
-## 5. 实现记录与实测读数（实现后回填）
+## 5. 实现记录与实测读数
 
-（留空，实现后回填。）
+### 5.1 改动文件与构建
+
+- `src/backend/arm/backend_arm.c`：新增 chainpred 文本 pass（`#if ARKCC_FEATURE_OPT_CHAINPRED`
+  起的纯新增代码，约 2,367 行），挂载于现有 pass 链（见 §6.1）；阶段 A/B/C/D/E/F/G/H
+  与 `ark_chainpred_text` / `xcp_run` 均在其中。
+- `include/arkcc_config.h`：新增 `ARKCC_FEATURE_OPT_CHAINPRED`（默认 1；
+  `ARKCC_PROFILE_STM32_MIN`、`!SSA_EMIT` 或 `!POOLSHARE` 时为 0）；EPIMERGE 宏块
+  位置后移到 CHAINPRED 块之后，宏语义不变。
+- `include/config.h` / `src/config.c`：新增 `enable_opt_chainpred` 字段；默认 0；
+  66 链末尾启用；`config_apply_opt_all(0)` 清零；解析 `-fopt-chainpred` /
+  `-fno-opt-chainpred`（别名 `chainpred`）；`-v` 输出 `opt_chainpred=%d`。
+- `src/main.c`：仅新增 `#if !ARKCC_FEATURE_OPT_CHAINPRED` 的 C3900U 拒绝分支；
+  该文件既有未提交 WIP 的 `-include/--preinclude` 改动未提交、保持原样。
+- `Makefile`：`test:` 末尾追加 `test-chainpred`，新增 `test-chainpred:` 目标。
+- `tests/run_chainpred_tests.py`（新）；`tests/run_o2preset_tests.py`、
+  `tests/run_opreset_tests.py`（pin 刷新，见 §5.5）。
+- 构建：宿主 gcc，0 新增警告。
+
+### 5.2 实测读数（95 TU，LF 文本口径）
+
+| 臂 | 指令 | 代码字节 | 文本字节 |
+| --- | ---: | ---: | ---: |
+| OFF（`-O2` + 81 显式旗标 + `-fno-opt-chainpred`） | 5,060 | 12,488 | 215,168 |
+| ON（`-O2`） | 4,923 | 12,192 | 200,519 |
+| Δ | −137 | −296 | −13,646 |
+
+- off-is-off：OFF 臂 95 TU 逐单元 `[insns, code, len, sha]` 与 S217 pin
+  （加入本 pass 前的旧 exe `-O2`）**0 差异**。
+- ON 仅 `stm32f4xx_hal_dma_ex.c` 变化：OFF **(621 / 1,428 / 40,204，文本 sha256
+  `a693df24235fd58b01a0bfdc75d657afa7f388d2aa986b71ac299b9c13cf938b`)** →
+  ON **(484 / 1,132 / 25,555，文本 sha256
+  `a9d125f196b61fbeddc3a6e31f0c7a16e01a40bd0711d5f9b3a25354ad65ed06`)**；
+  其余 94 个 TU 的 `-S` 文本与 `-c` 代码字节逐字节不变（文本大小口径偏差见 §6.2）。
+- 硬目标达成：**12,192 B ≤ 12,220 B**（GCC 13.2.1，余 28 B；较 S217 的 12,488 B
+  少 296 B / −2.37%）；相对 armcc 5.06u7 13,920 B 为 **0.8759×**。
+- 形状 pin（`HAL_DMAEx_MultiBufferStart_IT`，OFF → ON）：
+  `.Lcp_N:` 标签 0 → 51（`BNE .Lcp_N` 44 + `CBNZ rD,.Lcp_N` 7）；
+  `CMP rD,#imm` 24 → 49；`CBNZ` 6 → 12；无条件 `B .L` 80 → 27；
+  `SUBS rD,rX,rB` 19 → 30；`SUBS rD,rD,#imm` 19 → 1；`LDR rD,.Llit_*` 92 → 85；
+  锚点头 `SUBS r7,r7,r11` 计数 10；函数内 `.Llit_` 定义 20 个，OFF 全在
+  `.cfi_endproc` 之前（0 个在之后），ON 全 20 个在之后、`.align 4` 11 → 1；
+  全文件 `.Llit_*:` 定义 33 → 31（删 `ps_9` / `ps_10` 两个死池字）。
+- dma_ex 内另 3 个函数的文本差异**仅缩进**（`xcp_split_units` 的 pre 行 trim 保存、
+  `xcp_transform_body` 给非 label 的 pre 行加 4 空格缩进、tail 逐字输出使行尾
+  `.cfi_endproc` 从缩进变平写）；strip 后 3 函数逐行相同；仅当 TU 有实质变化时
+  `xcp_run` 才采用变换文本，故其余 94 单元逐字节不变。
+
+### 5.3 新门禁 `tests/run_chainpred_tests.py`
+
+- 检查：off-is-off 三元组；ON 三元组；省 296 B；硬目标 ≤ 12,220；优于 armcc；
+  仅 1 单元变（code/text）；其余 94 单元逐字节相同；无单元增长；函数集保持；
+  dma_ex 两臂三元组 + sha；形状 pin；锚点 10；池尾提升；文件级池字 33 → 31；
+  其余 3 函数仅空白差异；`.Lcp_` 不出现在其它函数。
+- 负夹具：`two_way` / `live_value` / `ordered` / `shared_skip` / `or_mask` /
+  `flags_used` + `main`；两臂 text 完全相同（5,929 B）、code 472 B、各函数块不动；
+  有 unicorn 时还比较 val/snap/sp。
+- 裁剪构建（`-DARKCC_FEATURE_OPT_CHAINPRED=0`）：`-fopt-chainpred` 按名拒绝
+  （`C3900U`）；`-fno-opt-chainpred` 仍接受；`-O2` 掩码 `chainpred=0` 其余 80 位
+  全 1；95 TU `-O2` 合计等于 OFF pin。
+- 实测：树内运行 **all checks passed（2 skipped：unicorn / gcc）**；进程外（含
+  ucrt64 gcc，可跑裁剪构建）**all checks passed（1 skipped：unicorn）**。
+
+### 5.4 局部回归（全量 `make test` 未跑，须另行请示）
+
+| 脚本 | 结果 |
+| --- | --- |
+| `run_opreset_tests.py` | PASS |
+| `run_o2preset_tests.py` | PASS（3 skipped） |
+| `run_cmphoist_tests.py` | PASS |
+| `run_reload_tests.py` | PASS |
+| `run_bytefold_tests.py` | PASS |
+| `run_chainpred_tests.py` | PASS（树内 2 skipped / 进程外 1 skipped） |
+
+`run_reload_tests.py` / `run_bytefold_tests.py` 等显式旗标脚本的旗标链不含
+`chainpred`，pin 不变、实测通过。
+
+### 5.5 pin 刷新
+
+- `tests/run_o2preset_tests.py`：`PASSES77/80` → `PASSES78/81`（78 = S206 77 +
+  `chainpred`；81 = 78 + `inline1`/`deadload`/`reload`）；`ON_PIN` → (4923, 12192,
+  200519)；`OFF_PIN`（78 显式链，含 chainpred）→ (5039, 12440, 206196)；
+  `noinline1` / `nodeadload` / `noreload` → (4974, 12304, 204379) / (4948, 12252,
+  201568) / (4962, 12272, 201272)；`O2NOALL_PIN` 与 `O2NOFOLD_PIN` 不变；
+  `CHANGED['stm32f4xx_hal_dma_ex.c']` 刷新为 78 链臂 vs ON 臂的
+  (513, 484, 1200, 1132, 26685, 25555, sha)；`LABELS_CHANGED` 增列 dma_ex
+  （新增 `.Lcp_*`、删死标签）。断言逻辑未改。
+- `tests/run_opreset_tests.py`：`GROUP_B` 增 `chainpred`（`len(PASSES)==78`）；
+  `O2`/`O3`/`O2nofold`/`O1all` 等含本 pass 的臂按实测刷新；`O0`/`O1`/`O2noall`
+  不变。断言逻辑未改。
 
 ---
 
-## 6. 判据修订与偏差说明（实现后回填）
+## 6. 判据修订与偏差说明
 
-（留空，实现后回填。）
+1. **挂载点偏差（§3.1）**：实现把 chainpred 挂在 `ark_reload_text` 之后（而非
+   §3.1 所写的 `ark_cmphoist_function` 之后、`ark_poolshare_text` 之前）。原因：
+   本 pass 依赖 poolshare 产生的 `.Llit_ps_*` 标签与 reload 后的文本形状，挂在其
+   后不改变语义面；off-is-off 与 95 TU 读数均按实测口径成立。
+2. **文本字节口径偏差（§3.2）**：冻结的 201,522 / 26,609 是 CRLF 行尾口径；本批
+   实测文本为 LF 口径 200,519 / 25,555。dma_ex 的 ON 输出恰 1,003 行，1,003 B
+   即 CRLF 差；余下 +51 B 来自 Stage H 末行池字保留（`ps_11` 未删，只删
+   `ps_9`/`ps_10`）与 `.loc`/`.cfi_endproc` 缩进归一化等**纯文本**差异。
+   指令与代码字节（4,923 / 12,192；dma_ex 484 / 1,132）与冻结值完全一致。
+   ON 文本 sha256 因 LF 与缩进口径不同于冻结的 `2f99ef30…`，以 §5.2 实测
+   `a9d125f1…` 为准。
+3. **OR2 守卫版**：按 §2.3.6 实现了通用前向数据流守卫证明，证明成立时采用 18 B
+   模板，未退回 44 B 模板；未修 §2.4 的既有语义缺陷（`d=24` 仍落默认）。
+4. **H 只删 2 个池字**：与原型阶段 Stage H 的 1,140 → 1,132（−8 B）一致，末行
+   池字保留；文件级 `.Llit_*:` 33 → 31。
+5. **合成 C 正夹具未做成**：多次探针（小 C 夹具受 cmphoist/chainfold 提升与
+   cmpbase 条件限制）均未在最小夹具上触发 chainpred，故正例采用语料单元 dma_ex
+   的三元组 + 形状 pin，负夹具验证边界不触发。
+6. **EPIMERGE 宏块位置调整**：`include/arkcc_config.h` 中 EPIMERGE 块移到
+   CHAINPRED 块之后，宏取值与裁剪条件未变，仅顺序调整。
+7. 未发现 §3.2 之外的代码字节或指令数变化；宿主构建 0 新增警告。
 
 ---
 
-## 7. 未做与限制（实现后回填）
+## 7. 未做与限制
 
-（留空，实现后回填。）
+- **全量 `make test` 未跑**：按约定须另行请示；本批只跑了 §5.4 的局部回归。
+- **执行夹具**：依赖 unicorn，本机树内与进程外均无 unicorn，该检查被 skip；
+  且现有负夹具不触发 chainpred，语义等价性目前依赖 §2.3 的模型论证 +
+  dma_ex 的文本形状 pin，尚未在 unicorn 上做谓词链返回值对拍。
+- **合成 C 正夹具**未做（见 §6.5），正例仅 dma_ex 语料单元。
+- 未刷新 §3.4 中其余 15 个漂移脚本：它们的显式旗标链不含 `-fopt-all` /
+  `chainpred`，pin 不受本 pass 影响（`run_reload_tests.py`、
+  `run_bytefold_tests.py` 实测 PASS 可证）；若全量门禁暴露其它漂移，按 §3.4
+  同规则实测刷新。
+- 结论边界：只对这 95 TU、`-target arm -O2 -mcpu Cortex-M4 --reloc-data`
+  与当前 codegen 成立；其它目标/优化级未测。

@@ -1,54 +1,56 @@
 #!/usr/bin/env python3
 """Gate for the S213 -O2 preset (docs/S213O2PRESET.md).
 
--O2 and -O3 now expand the 77-flag chain of S206 plus the three S208 passes
-(inline1, deadload, reload) = 80 flags.  -O1 keeps its 38 flags, -fopt-all
-keeps the 77-flag set (S213 section 3.7: the three passes are NOT added to
-it), and -fno-opt-all clears all 80 so `-O2 -fno-opt-all` stays the "preset
-all off" arm it always was.
+-O2 and -O3 now expand the 78-flag chain (S206 77 + S218 `chainpred`) plus
+the three S208 passes (inline1, deadload, reload) = 81 flags.  -O1 keeps its
+38 flags, -fopt-all keeps the 78-flag set (S213 section 3.7: the three
+passes are NOT added to it), and -fno-opt-all clears all 81 so
+`-O2 -fno-opt-all` stays the "preset all off" arm it always was.
 
 An explicit per-pass `-fopt-*` / `-fno-opt-*` anywhere on the command line
 still puts the driver in manual mode: `-O2` then does NOT expand the preset,
 so `-O2 -fno-opt-inline1` is the manual-mode probe (all off), not "the -O2
 preset without inline1".  The OFF arm below is therefore the explicit
-77-flag chain (`-O2` + 77 `-fopt-*`), and the single-off arms are the
-explicit 80-flag chain with one `-fno-opt-*` appended.
+78-flag chain (`-O2` + 78 `-fopt-*`), and the single-off arms are the
+explicit 81-flag chain with one `-fno-opt-*` appended.
 
 What this gate pins (the frozen S213 section 3 criteria):
 
-  1. PRESET VECTOR.  `-v` reports the exact 80-bit vector for -O0/-O1/-O2/
+  1. PRESET VECTOR.  `-v` reports the exact 81-bit vector for -O0/-O1/-O2/
      -O3, -O2 -fopt-fold, -O1 -fopt-fold, -O1 -fopt-all, -O2 -fno-opt-all,
      -O2 -fno-opt-fold, and the manual-mode probes -O2 -fopt-inline1 and
      -O2 -fno-opt-inline1.
   2. TOTAL PINS.  95 TU totals (instructions / code bytes / text chars):
 
-       ON   -O2                      5,060 /  12,488 / 215,168  (S217)
-       OFF  -O2 + 77 explicit flags  5,171 /  12,724 / 220,230  (S217)
-       -O2 -fno-opt-all             47,386 / 106,620 / 894,165
+       ON   -O2                      4,923 /  12,192 / 200,519  (S218)
+       OFF  -O2 + 78 explicit flags  5,039 /  12,440 / 206,196  (S218)
+       -O2 -fno-opt-all             47,386 / 106,620 / 894,165  (S217)
        -O2 -fno-opt-fold             5,725 /  14,592 / 227,717  (S217)
-       single off: noinline1         5,111 /  12,600 / 219,028  (S217)
-                   nodeadload         5,080 /  12,536 / 215,602  (S217)
-                   noreload           5,099 /  12,564 / 215,921  (S217)
+       single off: noinline1         4,974 /  12,304 / 204,379  (S218)
+                   nodeadload         4,948 /  12,252 / 201,568  (S218)
+                   noreload           4,962 /  12,272 / 201,272  (S218)
 
-     S217 (cmphoist stage-H r12 reuse, dma_ex only) moves every arm above
-     that carries `-fopt-cmphoist`; O2noall stays at 47,386 / 106,620 /
-     894,165.  The OFF arm moves too because its 77 explicit flags include
-     cmphoist.
+     S218 (chainpred, dma_ex only) moves every arm above that carries
+     `-fopt-chainpred` (ON, OFF, noinline1, nodeadload, noreload); O2noall
+     and O2nofold do not carry the chain shape and stay at their S217
+     pins.  S217 (cmphoist stage-H r12 reuse) had moved every arm carrying
+     `-fopt-cmphoist`.
 
-  3. OFF IS OFF / EQUIVALENCE.  `-O2` + 80 explicit flags is sha256-identical
-     to `-O2` per unit; `-O2` + 80 explicit flags with the three `-fno-opt-*`
+  3. OFF IS OFF / EQUIVALENCE.  `-O2` + 81 explicit flags is sha256-identical
+     to `-O2` per unit; `-O2` + 81 explicit flags with the three `-fno-opt-*`
      appended is byte-identical in text and code to the OFF arm on all 95
-     units; `-O2` + 77 explicit flags is the old pin.
+     units; `-O2` + 78 explicit flags is the OFF arm.
   4. PER-UNIT SHAPE.  Exactly the 9 units of section 2.6 change, by their
      pinned (insns, code bytes, text chars) and ON text sha256; 8 of them
      change code bytes (rcc loses one instruction and 20 text chars only);
      the other 86 are byte-identical; no unit grows in code bytes or
      instructions.  Only the 3 inlining units lose functions (the pinned 20),
-     none gain; labels change only in those 3 inlining units.
+     none gain; labels change only in those 3 inlining units plus dma_ex
+     (S218 chainpred removes dead labels and adds `.Lcp_*` labels there).
   5. CROPPED OUT, REFUSED.  A build with the three features = 0 keeps `-O2`
-     at the 77-flag mask (no C3900U), refuses explicit -fopt-inline1 /
+     at the 78-flag mask (no C3900U), refuses explicit -fopt-inline1 /
      -fopt-deadload / -fopt-reload by name, and its 95 TU `-O2` totals equal
-     the OFF pin; a build with only INLINE1 = 0 keeps the other 79 on and
+     the OFF pin; a build with only INLINE1 = 0 keeps the other 80 on and
      equals the noinline1 pin.
   6. RUNTIME.  FRAMED, BIG_STRUCT, FIVE_PARAMS, a two-word-parameter
      fixture and an INT_MIN % 3 fixture return the same value in the ON and
@@ -84,45 +86,47 @@ try:
 except Exception:                                        # pragma: no cover
     E = I = None
 
-PASSES77 = list(O.PASSES)
+PASSES78 = list(O.PASSES)          # S218: S206 77 + chainpred
 S208 = ['inline1', 'deadload', 'reload']
-PASSES80 = PASSES77 + S208
-assert len(PASSES77) == 77 and len(set(PASSES77)) == 77
-assert len(PASSES80) == 80 and len(set(PASSES80)) == 80
+PASSES81 = PASSES78 + S208
+assert len(PASSES78) == 78 and len(set(PASSES78)) == 78
+assert len(PASSES81) == 81 and len(set(PASSES81)) == 81
 
-F77 = ['-fopt-' + p for p in PASSES77]
-F80 = ['-fopt-' + p for p in PASSES80]
-OFF_FLAGS = ['-O2'] + F77
+F78 = ['-fopt-' + p for p in PASSES78]
+F81 = ['-fopt-' + p for p in PASSES81]
+OFF_FLAGS = ['-O2'] + F78
 ON_FLAGS = ['-O2']
-OFFX_FLAGS = ['-O2'] + F80 + ['-fno-opt-inline1', '-fno-opt-deadload',
+OFFX_FLAGS = ['-O2'] + F81 + ['-fno-opt-inline1', '-fno-opt-deadload',
                               '-fno-opt-reload']
-ONX_FLAGS = ['-O2'] + F80
-NOINLINE1_FLAGS = ['-O2'] + F80 + ['-fno-opt-inline1']
-NODEADLOAD_FLAGS = ['-O2'] + F80 + ['-fno-opt-deadload']
-NORELOAD_FLAGS = ['-O2'] + F80 + ['-fno-opt-reload']
+ONX_FLAGS = ['-O2'] + F81
+NOINLINE1_FLAGS = ['-O2'] + F81 + ['-fno-opt-inline1']
+NODEADLOAD_FLAGS = ['-O2'] + F81 + ['-fno-opt-deadload']
+NORELOAD_FLAGS = ['-O2'] + F81 + ['-fno-opt-reload']
 
 
-def vec80(on):
+def vec81(on):
     s = set(on)
-    return tuple(1 if p in s else 0 for p in PASSES80)
+    return tuple(1 if p in s else 0 for p in PASSES81)
 
 
-ALL80 = vec80(PASSES80)
-ALL0 = vec80([])
-O1_VEC = vec80(O.GROUP_A + O.FIRST_FIVE_FOLDS)
-O1FOLD_VEC = vec80(O.GROUP_A + O.FOLDS)
-O1ALL_VEC = vec80(PASSES77)
-O2NOFOLD_VEC = vec80([p for p in PASSES77 if p not in O.FOLDS] + S208)
-INLINE1_ONLY = vec80(['inline1'])
-NOINLINE1_VEC = vec80(PASSES77 + ['deadload', 'reload'])
+ALL81 = vec81(PASSES81)
+ALL0 = vec81([])
+O1_VEC = vec81(O.GROUP_A + O.FIRST_FIVE_FOLDS)
+O1FOLD_VEC = vec81(O.GROUP_A + O.FOLDS)
+O1ALL_VEC = vec81(PASSES78)
+O2NOFOLD_VEC = vec81([p for p in PASSES78 if p not in O.FOLDS] + S208)
+INLINE1_ONLY = vec81(['inline1'])
+NOINLINE1_VEC = vec81(PASSES78 + ['deadload', 'reload'])
 
-OFF_PIN = (5171, 12724, 220230)
-ON_PIN = (5060, 12488, 215168)
+# S218 refresh: chainpred (dma_ex only) moves ON/OFF/single-off arms;
+# O2noall and O2nofold unchanged.
+OFF_PIN = (5039, 12440, 206196)
+ON_PIN = (4923, 12192, 200519)
 O2NOALL_PIN = (47386, 106620, 894165)
 O2NOFOLD_PIN = (5725, 14592, 227717)
-NOINLINE1_PIN = (5111, 12600, 219028)
-NODEADLOAD_PIN = (5080, 12536, 215602)
-NORELOAD_PIN = (5099, 12564, 215921)
+NOINLINE1_PIN = (4974, 12304, 204379)
+NODEADLOAD_PIN = (4948, 12252, 201568)
+NORELOAD_PIN = (4962, 12272, 201272)
 
 # unit: (off insns, on insns, off code, on code, off text, on text,
 #        on text sha256) -- section 2.6 table.
@@ -133,9 +137,11 @@ CHANGED = {
     'stm32f4xx_hal_dma.c': (
         852, 838, 1904, 1876, 28135, 27857,
         '226453de16f4129e07926f9a3244c135f3594c49db34587929a4f18b27f7aa72'),
+    # S218: chainpred applies in both the OFF (78 chain) and ON (81) arms;
+    # the row is the OFF (78 chain) vs ON (81) pair after the pass.
     'stm32f4xx_hal_dma_ex.c': (
-        645, 621, 1484, 1428, 40719, 40204,
-        'a693df24235fd58b01a0bfdc75d657afa7f388d2aa986b71ac299b9c13cf938b'),
+        513, 484, 1200, 1132, 26685, 25555,
+        'a9d125f196b61fbeddc3a6e31f0c7a16e01a40bd0711d5f9b3a25354ad65ed06'),
     'stm32f4xx_hal_exti.c': (
         243, 241, 572, 568, 8572, 8532,
         'f08f7d69ba1a7d29dd85714dc5b70090805babeeff3aff496753270ff3356ad7'),
@@ -176,6 +182,10 @@ FUNC_REMOVED = {
         'LL_RCC_SetSysClkSource',
     ],
 }
+
+# S218: chainpred leaves dma_ex with a different label set (dead labels
+# removed, `.Lcp_*` added) in addition to the 3 inlining units.
+LABELS_CHANGED = sorted(list(FUNC_REMOVED) + ['stm32f4xx_hal_dma_ex.c'])
 
 # A two-word first parameter followed by a word: GETARG's low byte is the
 # word slot, so the second parameter sits in slot 2 (the S213 opt.c fix).
@@ -233,8 +243,8 @@ S215_ARMS = [
     ('O1', ['-O1']),
     ('O2', ['-O2']),
     ('O3', ['-O3']),
-    ('ALL80', ['-O2'] + F80),
-    ('ALL80nobot2', ['-O2'] + F80 + ['-fno-opt-bot2']),
+    ('ALL81', ['-O2'] + F81),
+    ('ALL81nobot2', ['-O2'] + F81 + ['-fno-opt-bot2']),
     ('O1df', ['-O1', '-fno-opt-all', '-fopt-vreg', '-fopt-vstack',
               '-fopt-deepfold']),
 ]
@@ -262,10 +272,10 @@ def run(argv, cwd):
     return p.returncode, p.stdout.decode('utf-8', 'replace')
 
 
-def fold_vec80(log):
+def fold_vec81(log):
     import re
     vals = dict(re.findall(r'opt_(\w+)=(\d)', log))
-    return tuple(int(vals.get(p, -1)) for p in PASSES80)
+    return tuple(int(vals.get(p, -1)) for p in PASSES81)
 
 def v_run(arkcc, work, flags, tag):
     src = os.path.join(ROOT, 'examples', 'hello.c')
@@ -385,9 +395,9 @@ def main():
         matrix = [
             ('O0', ['-O0'], ALL0),
             ('O1', ['-O1'], O1_VEC),
-            ('O2', ['-O2'], ALL80),
-            ('O3', ['-O3'], ALL80),
-            ('O2fold', ['-O2', '-fopt-fold'], ALL80),
+            ('O2', ['-O2'], ALL81),
+            ('O3', ['-O3'], ALL81),
+            ('O2fold', ['-O2', '-fopt-fold'], ALL81),
             ('O1fold', ['-O1', '-fopt-fold'], O1FOLD_VEC),
             ('O1all', ['-O1', '-fopt-all'], O1ALL_VEC),
             ('O2noall', ['-O2', '-fno-opt-all'], ALL0),
@@ -397,7 +407,7 @@ def main():
         ]
         for tag, flags, want in matrix:
             rc, log = v_run(arkcc, work, flags, tag)
-            got = fold_vec80(log)
+            got = fold_vec81(log)
             check(rc == 0 and got == want,
                   '-v %s expands to %s' % (' '.join(flags), ''.join(
                       str(x) for x in want)),
@@ -419,7 +429,7 @@ def main():
         check(on_tot == ON_PIN, 'the ON arm (-O2) matches the frozen pin',
               'insns=%d code=%d text=%d want=%s' % (on_tot + (ON_PIN,)))
         check(off_tot == OFF_PIN,
-              'the OFF arm (-O2 + 77 explicit flags) matches the S217 pin',
+              'the OFF arm (-O2 + 78 explicit flags) matches the S218 pin',
               'insns=%d code=%d text=%d want=%s' % (off_tot + (OFF_PIN,)))
 
         for label, flags, pin in (
@@ -442,13 +452,13 @@ def main():
         sha_onx, e_onx = text_sha(arkcc, work, units, ONX_FLAGS, 'onx',
                                   workers)
         if e_onx:
-            check(False, 'the -O2 + 80 explicit flags arm compiles',
+            check(False, 'the -O2 + 81 explicit flags arm compiles',
                   '; '.join(e_onx[:3]))
         else:
             bad = [k for k in on_t
                    if sha_onx.get(k) != hashlib.sha256(
                        on_t[k].encode('utf-8')).hexdigest()]
-            check(not bad, '-O2 equals -O2 + 80 explicit flags (sha256)',
+            check(not bad, '-O2 equals -O2 + 81 explicit flags (sha256)',
                   'diff=%d' % len(bad))
 
         offx_t, offx_c, e_offx = measure(arkcc, work, units, 'offx',
@@ -460,7 +470,7 @@ def main():
             tdiff = [k for k in off_t if off_t[k] != offx_t[k]]
             cdiff = [k for k in off_c if off_c[k] != offx_c[k]]
             check(not tdiff and not cdiff,
-                  'off is off: -O2 + 80 explicit flags with the three '
+                  'off is off: -O2 + 81 explicit flags with the three '
                   '-fno-opt-* appended equals the OFF arm (text and code)',
                   'text diff=%d code diff=%d' % (len(tdiff), len(cdiff)))
 
@@ -519,9 +529,9 @@ def main():
               '; '.join(fbad[:2]) if fbad else '20 functions')
         labch = sorted(k for k in off_t if labels_of(off_t[k]) !=
                        labels_of(on_t[k]))
-        check(labch == sorted(FUNC_REMOVED),
-              'labels only change in the 3 inlining units',
-              ', '.join(labch) if labch else '3 units')
+        check(labch == LABELS_CHANGED,
+              'labels only change in the 3 inlining units plus dma_ex',
+              ', '.join(labch) if labch else '4 units')
 
         # --- 5. cropped builds ---------------------------------------------
         crop3, err = H.build_arkcc(
@@ -529,12 +539,12 @@ def main():
                    '-DARKCC_FEATURE_OPT_DEADLOAD=0',
                    '-DARKCC_FEATURE_OPT_RELOAD=0'], 'arkcc_no3')
         if not crop3:
-            skip('a build without the three passes keeps -O2 at the 77-flag '
+            skip('a build without the three passes keeps -O2 at the 78-flag '
                  'mask', err)
         else:
             rc, log = v_run(crop3, work, ['-O2'], 'crop3_o2')
-            check(rc == 0 and fold_vec80(log) == O1ALL_VEC,
-                  'cropped build (three features off) -O2 keeps the 77-flag '
+            check(rc == 0 and fold_vec81(log) == O1ALL_VEC,
+                  'cropped build (three features off) -O2 keeps the 78-flag '
                   'mask', 'rc=%d' % rc)
             for bad_name in S208:
                 rc, log = v_run(crop3, work, ['-fopt-' + bad_name],
@@ -560,11 +570,11 @@ def main():
         crop1, err = H.build_arkcc(
             work, ['-DARKCC_FEATURE_OPT_INLINE1=0'], 'arkcc_noinline1')
         if not crop1:
-            skip('a build without inline1 keeps the other 79 flags', err)
+            skip('a build without inline1 keeps the other 80 flags', err)
         else:
             rc, log = v_run(crop1, work, ['-O2'], 'crop1_o2')
-            check(rc == 0 and fold_vec80(log) == NOINLINE1_VEC,
-                  'cropped build (inline1 off) -O2 keeps the other 79 flags',
+            check(rc == 0 and fold_vec81(log) == NOINLINE1_VEC,
+                  'cropped build (inline1 off) -O2 keeps the other 80 flags',
                   'rc=%d' % rc)
             ct, cc, cerrs = measure(crop1, work, units, 'crop1', ['-O2'],
                                     workers)

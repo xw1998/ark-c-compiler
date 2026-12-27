@@ -3,15 +3,17 @@
 
 S203 folded the 11 S192-S202 fold passes into the `-O` levels; the other 66
 flags of the recommended chain (S16 base chain 33 + S202 recommended chain
-B1-B3 33) still had to be spelled out by hand.  S206 folds all 77 flags into
-the `-O` levels; S213 (docs/S213O2PRESET.md) adds the three S208 passes
-(inline1, deadload, reload) to -O2/-O3 only:
+B1-B3 33) still had to be spelled out by hand.  S206 folds the chain into the
+`-O` levels; S213 (docs/S213O2PRESET.md) adds the three S208 passes
+(inline1, deadload, reload) to -O2/-O3 only; S218 (docs/S218CHAINPRED.md)
+adds `chainpred` to the chain (77 -> 78 flags, -O2/-O3 preset 80 -> 81
+bits):
 
-  -O0   all 77 off (the three S208 passes off)
+  -O0   all 78 off (the three S208 passes off)
   -O1   group A 33 + the first five folds (slimfold..microfold)      = 38
-  -O2   all 77 + inline1 + deadload + reload = 80 on  (-O3 is clamped to
+  -O2   all 78 + inline1 + deadload + reload = 81 on  (-O3 is clamped to
         -O2, so the same)
-  -O3   all 80 on
+  -O3   all 81 on
 
 An explicit per-pass `-fopt-*` / `-fno-opt-*` anywhere on the command line
 puts the driver in manual mode: `-O` then does NOT expand the preset.  The
@@ -19,20 +21,20 @@ two master switches are position-sensitive, always honoured, and do not
 enter manual mode:
 
   -fopt-fold / -fno-opt-fold   the 11 fold passes only
-  -fopt-all  / -fno-opt-all    all 77 preset flags
+  -fopt-all  / -fno-opt-all    all 78 preset flags
 
 Every preset bit is ANDed with its compile-time `ARKCC_FEATURE_OPT_<PASS>`
 macro.
 
 What this gate pins (the frozen S206 admission numbers):
 
-  1. PRESET MATRIX.  `-v` reports the exact 77-bit vector for -O0/-O1/-O2/
+  1. PRESET MATRIX.  `-v` reports the exact 78-bit vector for -O0/-O1/-O2/
      -O3, -O2 -fopt-fold, -O1 -fopt-fold, -O1 -fopt-all, -O2 -fno-opt-all,
      -O2 -fno-opt-fold and the manual-mode probes -O2 -fopt-boolbr,
      -O2 -fopt-thinfold, -O2 -fno-opt-all -fopt-boolbr.
   2. CROPPED OUT, REFUSED.  A build with -DARKCC_FEATURE_OPT_BOOLBR=0
      -DARKCC_FEATURE_OPT_TRIMFOLD=0 still accepts -O2 (boolbr and trimfold
-     stay 0, the other 75 are 1), writes the same text and object as the
+     stay 0, the other 76 are 1), writes the same text and object as the
      full build when no flag is given, still refuses explicit -fopt-boolbr
      and -fopt-trimfold by name (C3900U), and accepts -O2 -fopt-all with the
      same mask.
@@ -43,20 +45,22 @@ What this gate pins (the frozen S206 admission numbers):
        arm                    insns   code bytes   text chars
        -O0                    67,368      148,076    1,196,765
        -O1                     8,656       22,694      342,401
-       -O2                     5,060       12,488      215,168   (S217)
-       -O3                     5,060       12,488      215,168   (S217)
+       -O2                     4,923       12,192      200,519   (S218)
+       -O3                     4,923       12,192      200,519   (S218)
        -O2 -fno-opt-all       47,386      106,620      894,165
        -O2 -fno-opt-fold       5,725       14,592      227,717   (S217)
-       -O1 -fopt-all           5,246       12,956      223,554   (S217)
+       -O1 -fopt-all           5,114       12,672      209,520   (S218)
 
-     S217 (cmphoist stage-H r12 reuse, MOVW r12, #1120 in
-     stm32f4xx_hal_dma_ex.c) moves every arm that carries `-fopt-cmphoist`
-     (O2, O3, O2nofold, O1all); O0, O1 and O2noall do not carry it and stay
-     byte-for-byte at their S213 pins.
+     S218 (chainpred: compare-chain predication and chain-tail cleanup,
+     stm32f4xx_hal_dma_ex.c only) moves every arm that carries the chain
+     flag `-fopt-chainpred` (O2, O3, O1all); O0, O1, O2noall and
+     O2nofold do not change (the chain shape does not arise under
+     -fno-opt-fold).  S217 had moved O2/O3/O2nofold/O1all by the cmphoist
+     r12 reuse; O0/O1/O2noall stayed at their S213 pins throughout.
 
      Every unit must compile (-S and -c) in every arm.
-  4. EQUIVALENCE.  On all 95 units `-O2` equals `-O2` + the 80 explicit
-     `-fopt-*` flags (S213: the 77 + inline1 + deadload + reload) and `-O1`
+  4. EQUIVALENCE.  On all 95 units `-O2` equals `-O2` + the 81 explicit
+     `-fopt-*` flags (S218: the 78 + inline1 + deadload + reload) and `-O1`
      equals `-O1` + the 38 explicit flags (A 33 + first five folds), sha256
      per unit.
   5. KEY UNITS.  stm32f4xx_hal_dma.c, _dma_ex.c, _rcc.c, _rcc_ex.c and
@@ -104,7 +108,7 @@ GROUP_B = [
     'widepool', 'vregir', '3addr', 'keep', 'coal2', 'immreuse', 'fullir',
     'mem2reg', 'poolreload', 'cmpbase', 'poolshare', 'litnarrow', 'lowtmp',
     'boolbr', 'reg16', 'reg16b', 'cmphoist', 'epimerge', 'latefold',
-    'widthfold', 'bytefold',
+    'widthfold', 'bytefold', 'chainpred',
 ]
 
 FOLDS = ['slimfold', 'deepfold', 'dupfold', 'thinfold', 'microfold',
@@ -114,7 +118,7 @@ FOLDS = ['slimfold', 'deepfold', 'dupfold', 'thinfold', 'microfold',
 FIRST_FIVE_FOLDS = FOLDS[:5]
 
 PASSES = GROUP_A + GROUP_B + FOLDS
-assert len(PASSES) == 77 and len(set(PASSES)) == 77
+assert len(PASSES) == 78 and len(set(PASSES)) == 78
 
 def vec(on):
     s = set(on)
@@ -134,16 +138,21 @@ THIN_ONLY = vec(['thinfold'])
 # S217 refresh: cmphoist stage-H r12 reuse (dma_ex only) moves O2/O3
 # 5,059/12,516/215,208 -> 5,060/12,488/215,168, O2nofold -> 5,725/14,592/
 # 227,717 and O1all -> 5,246/12,956/223,554; O0/O1/O2noall unchanged.
+# S218 refresh: chainpred (dma_ex only, -137/-296/-13,646) moves O2/O3
+# 5,060/12,488/215,168 -> 4,923/12,192/200,519 and O1all -> 5,114/12,672/
+# 209,520; O2nofold does not carry the chain shape and stays byte-for-byte;
+# O0/O1/O2noall unchanged.
 PINS = [
     ('O0', ['-O0'], (67368, 148076, 1196765)),
     ('O1', ['-O1'], (8656, 22694, 342401)),
     # S213: -O2/-O3 carry inline1+deadload+reload; -O2 -fno-opt-fold is
-    # 66 chain flags + those three (the 11 folds stay off).
-    ('O2', ['-O2'], (5060, 12488, 215168)),
-    ('O3', ['-O3'], (5060, 12488, 215168)),
+    # 67 chain flags (the 11 folds stay off; S218: the 78 chain minus
+    # the 11 folds) + those three.
+    ('O2', ['-O2'], (4923, 12192, 200519)),
+    ('O3', ['-O3'], (4923, 12192, 200519)),
     ('O2noall', ['-O2', '-fno-opt-all'], (47386, 106620, 894165)),
     ('O2nofold', ['-O2', '-fno-opt-fold'], (5725, 14592, 227717)),
-    ('O1all', ['-O1', '-fopt-all'], (5246, 12956, 223554)),
+    ('O1all', ['-O1', '-fopt-all'], (5114, 12672, 209520)),
 ]
 
 KEY_UNITS = {'stm32f4xx_hal_dma.c', 'stm32f4xx_hal_dma_ex.c',
@@ -298,7 +307,7 @@ def main():
             rc, log = v_run(cropped, work, ['-O2'], 'crop_o2')
             check(rc == 0 and fold_vec(log) == want_crop,
                   'cropped build -O2 succeeds with boolbr=0, trimfold=0, '
-                  'the other 75=1',
+                  'the other 76=1',
                   'rc=%d got=%s' % (rc, fold_vec(log)))
             for bad_name in crop_fields:
                 rc, log = v_run(cropped, work, ['-fopt-' + bad_name],
@@ -343,10 +352,10 @@ def main():
                       got[0], got[1], got[2], want))
 
         # --- 4. equivalence at -O2 and -O1 ------------------------------------
-        f77 = ['-fopt-' + p for p in PASSES]
-        # S213: the -O2 preset is the 77-flag chain plus the three S208
+        f78 = ['-fopt-' + p for p in PASSES]
+        # S218: the -O2 preset is the 78-flag chain plus the three S213
         # passes; -O1 stays at 38 flags.
-        f80 = f77 + ['-fopt-inline1', '-fopt-deadload', '-fopt-reload']
+        f81 = f78 + ['-fopt-inline1', '-fopt-deadload', '-fopt-reload']
         f38 = ['-fopt-' + p for p in (GROUP_A + FIRST_FIVE_FOLDS)]
 
         def one_eq(idx, src, lhs, rhs):
@@ -367,7 +376,7 @@ def main():
                     out.append(hashlib.sha256(fh.read()).hexdigest())
             return (os.path.basename(src), out[0], out[1])
 
-        for label, lhs, rhs in (('O2 vs O2+80', ['-O2'], ['-O2'] + f80),
+        for label, lhs, rhs in (('O2 vs O2+81', ['-O2'], ['-O2'] + f81),
                                 ('O1 vs O1+38', ['-O1'], ['-O1'] + f38)):
             with ThreadPoolExecutor(max_workers=workers) as ex:
                 rows = list(ex.map(
@@ -375,7 +384,7 @@ def main():
                     list(enumerate(units))))
             bad = [r for r in rows if r[1] != r[2]]
             check(not bad and len(rows) == 95,
-                  '-O2 equals -O2 + 80 explicit flags (sha256)' if label.startswith('O2')
+                  '-O2 equals -O2 + 81 explicit flags (sha256)' if label.startswith('O2')
                   else '-O1 equals -O1 + 38 explicit flags (sha256)',
                   'diff=%d' % len(bad))
 

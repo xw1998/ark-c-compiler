@@ -1251,16 +1251,6 @@
 #   define ARKCC_FEATURE_OPT_CMPHOIST 1
 # endif
 #endif
-/* ARKCC_FEATURE_OPT_EPIMERGE: -fopt-epimerge, S188 epilogue merge, tail-call
- * wrapper folding, zero-compare folding and self-copy deletion.  Cropped in
- * the STM32 profile like the other text-pass features. */
-#ifndef ARKCC_FEATURE_OPT_EPIMERGE
-# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_SSA_EMIT
-#   define ARKCC_FEATURE_OPT_EPIMERGE 0
-# else
-#   define ARKCC_FEATURE_OPT_EPIMERGE 1
-# endif
-#endif
 /* ARKCC_FEATURE_OPT_LATEFOLD: -fopt-latefold, S189 late folding (load zero-
  * extension merge, dead MOV/copy propagation, zero-index simplification,
  * constant folding, double-path safe CBZ re-scan, empty branch deletion).
@@ -1463,6 +1453,26 @@
 #   define ARKCC_FEATURE_OPT_POOLSHARE 0
 # else
 #   define ARKCC_FEATURE_OPT_POOLSHARE 1
+# endif
+#endif
+/* ARKCC_FEATURE_OPT_CHAINPRED: -fopt-chainpred, S218 compare-chain
+ * predication and chain-tail cleanup over the finished TU text (needs the
+ * poolshare .Llit_ps_* labels, so it is cropped with POOLSHARE). */
+#ifndef ARKCC_FEATURE_OPT_CHAINPRED
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_SSA_EMIT || !ARKCC_FEATURE_OPT_POOLSHARE
+#   define ARKCC_FEATURE_OPT_CHAINPRED 0
+# else
+#   define ARKCC_FEATURE_OPT_CHAINPRED 1
+# endif
+#endif
+/* ARKCC_FEATURE_OPT_EPIMERGE: -fopt-epimerge, S188 epilogue merge, tail-call
+ * wrapper folding, zero-compare folding and self-copy deletion.  Cropped in
+ * the STM32 profile like the other text-pass features. */
+#ifndef ARKCC_FEATURE_OPT_EPIMERGE
+# if ARKCC_PROFILE == ARKCC_PROFILE_STM32_MIN || !ARKCC_FEATURE_SSA_EMIT
+#   define ARKCC_FEATURE_OPT_EPIMERGE 0
+# else
+#   define ARKCC_FEATURE_OPT_EPIMERGE 1
 # endif
 #endif
 /* ARKCC_FEATURE_IPO: --ipo / -flto, whole-program compilation (src/ipo.c).

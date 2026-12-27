@@ -129,6 +129,7 @@ void config_init(void) {
     g_config.enable_opt_inline1 = 0;
     g_config.enable_opt_deadload = 0;
     g_config.enable_opt_reload = 0;
+    g_config.enable_opt_chainpred = 0;
     g_config.enable_opt_spill    = 0;
     g_config.enable_opt_ldhoist  = 0;
     g_config.enable_opt_stackframe = 0;
@@ -474,6 +475,9 @@ static void config_apply_opt66(int a, int b) {
     g_config.enable_opt_latefold = b && ARKCC_FEATURE_OPT_LATEFOLD;
     g_config.enable_opt_widthfold = b && ARKCC_FEATURE_OPT_WIDTHFOLD;
     g_config.enable_opt_bytefold = b && ARKCC_FEATURE_OPT_BYTEFOLD;
+    /* S218: -fopt-chainpred joins the recommended chain (78 flags) and the
+     * -O2 / -O3 preset (81 bits); -O1 keeps b = 0 so it stays off there. */
+    g_config.enable_opt_chainpred = b && ARKCC_FEATURE_OPT_CHAINPRED;
 }
 
 /* S203: fold preset tied to the -O level.
@@ -537,6 +541,7 @@ static void config_apply_opt_all(int enable) {
         g_config.enable_opt_inline1 = 0;
         g_config.enable_opt_deadload = 0;
         g_config.enable_opt_reload  = 0;
+        g_config.enable_opt_chainpred = 0;
     }
 }
 
@@ -847,6 +852,8 @@ void config_apply_args(int argc, char **argv) {
                 g_config.enable_opt_deadload            = enable;
             else if (ark_streq(name, "opt-reload") || ark_streq(name, "reload"))
                 g_config.enable_opt_reload              = enable;
+            else if (ark_streq(name, "opt-chainpred") || ark_streq(name, "chainpred"))
+                g_config.enable_opt_chainpred           = enable;
             else if (ark_streq(name, "opt-spill") || ark_streq(name, "spill"))
                 g_config.enable_opt_spill               = enable;
             else if (ark_streq(name, "opt-ldhoist") || ark_streq(name, "ldhoist"))
@@ -1037,6 +1044,7 @@ void config_print(void) {
     ark_log("  opt_inline1=%d\n", g_config.enable_opt_inline1);
     ark_log("  opt_deadload=%d\n", g_config.enable_opt_deadload);
     ark_log("  opt_reload=%d\n", g_config.enable_opt_reload);
+    ark_log("  opt_chainpred=%d\n", g_config.enable_opt_chainpred);
     ark_log("  dce_cfg=%d reloc_data=%d reg_top=%d rt_lazy=%d asm_extra=%d\n",
             g_config.enable_dce_cfg, g_config.enable_reloc_data,
             g_config.enable_reg_top, g_config.enable_rt_lazy,

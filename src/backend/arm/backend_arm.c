@@ -36629,6 +36629,9 @@ static void ark_deadload_text(AsmBuffer *b);
 #if ARKCC_FEATURE_OPT_RELOAD
 static void ark_reload_text(AsmBuffer *b);
 #endif
+#if ARKCC_FEATURE_OPT_CHAINPRED
+static void ark_chainpred_text(AsmBuffer *b);
+#endif
 
 /* S207: write the quoted template of an extended-asm IR_ASM name (the '@'
  * prefix already skipped) to the output, turning \n \t \\ \" escapes into
@@ -41216,6 +41219,9 @@ arm_skip_frame_opts:
 #endif
 #if ARKCC_FEATURE_OPT_RELOAD
     if (g_config.enable_opt_reload && buf.len > 0) ark_reload_text(&buf);
+#endif
+#if ARKCC_FEATURE_OPT_CHAINPRED
+    if (g_config.enable_opt_chainpred && buf.len > 0) ark_chainpred_text(&buf);
 #endif
     return buf.buf;
 }
@@ -63210,6 +63216,2367 @@ static int arm_link(unsigned char *code, int size, struct LinkContext *lc) {
     }
     return new_size;
 }
+
+#if ARKCC_FEATURE_OPT_CHAINPRED
+static void xcp_copy(char *d, size_t n, const char *src) {
+    size_t i = 0;
+    if (!n) return;
+    while (i + 1 < n && src[i]) { d[i] = src[i]; i++; }
+    d[i] = 0;
+}
+/* S218: chain-predicate folding text pass (-fopt-chainpred).
+ * Self-contained: only libc.  Entry points below are static so the file
+ * can be pasted into backend_arm.c or compiled into a test harness. */
+
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#include <stdarg.h>
+
+typedef struct { char **v; int n; int cap; } XcpVec;
+
+static void *xcp_alloc(size_t n) {
+    void *p = malloc(n ? n : 1);
+    if (!p) { fprintf(stderr, "chainpred: out of memory\n"); exit(1); }
+    return p;
+}
+static char *xcp_strdup(const char *s) {
+    size_t n = strlen(s) + 1; char *p = (char *)xcp_alloc(n);
+    memcpy(p, s, n); return p;
+}
+static void xcp_vec_init(XcpVec *v) { v->v = 0; v->n = 0; v->cap = 0; }
+static void xcp_vec_push_take(XcpVec *v, char *s) {
+    if (v->n >= v->cap) {
+        v->cap = v->cap ? v->cap * 2 : 16;
+        v->v = (char **)realloc(v->v, sizeof(char *) * (size_t)v->cap);
+        if (!v->v) { fprintf(stderr, "chainpred: out of memory\n"); exit(1); }
+    }
+    v->v[v->n++] = s;
+}
+static void xcp_vec_push(XcpVec *v, const char *s) { xcp_vec_push_take(v, xcp_strdup(s)); }
+static void xcp_vec_pushf(XcpVec *v, const char *fmt, ...) {
+    char buf[512]; va_list ap; va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap); va_end(ap);
+    xcp_vec_push(v, buf);
+}
+static void xcp_vec_free(XcpVec *v) {
+    int i; for (i = 0; i < v->n; i++) free(v->v[i]);
+    free(v->v); v->v = 0; v->n = 0; v->cap = 0;
+}
+static void xcp_vec_append(XcpVec *dst, const XcpVec *src) {
+    int i; for (i = 0; i < src->n; i++) xcp_vec_push(dst, src->v[i]);
+}
+
+static int xcp_startswith(const char *s, const char *p) {
+    size_t n = strlen(p); return strncmp(s, p, n) == 0;
+}
+static int xcp_endswith(const char *s, const char *p) {
+    size_t ls = strlen(s), lp = strlen(p); return ls >= lp && strcmp(s + ls - lp, p) == 0;
+}
+static const char *xcp_trim_into(const char *s, char *buf, int cap) {
+    const char *e = s + strlen(s); int len;
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) e--;
+    len = (int)(e - s); if (len >= cap) len = cap - 1;
+    memcpy(buf, s, (size_t)len); buf[len] = 0; return buf;
+}
+static int xcp_is_token(const char *s) {
+    if (!s || !s[0]) return 0;
+    while (*s) { if (*s == ' ' || *s == '\t') return 0; s++; }
+    return 1;
+}
+static char *xcp_strndup(const char *s, size_t n);
+/* Split input buffer into lines (no trailing empty line after final '\n'). */
+static void xcp_split_lines(const char *buf, int len, XcpVec *out) {
+    int i = 0, start = 0;
+    xcp_vec_init(out);
+    while (i < len) {
+        if (buf[i] == '\n') {
+            int e = i;
+            while (e > start && buf[e - 1] == '\r') e--;
+            xcp_vec_push_take(out, (char *)xcp_strndup(buf + start, (size_t)(e - start)));
+            start = i + 1;
+        }
+        i++;
+    }
+    if (start < len) {
+        int e = len;
+        while (e > start && buf[e - 1] == '\r') e--;
+        xcp_vec_push_take(out, (char *)xcp_strndup(buf + start, (size_t)(e - start)));
+    }
+}
+static char *xcp_strndup(const char *s, size_t n) {
+    char *p = (char *)xcp_alloc(n + 1); memcpy(p, s, n); p[n] = 0; return p;
+}
+static char *xcp_join_lines(const XcpVec *v, int *outlen) {
+    int i, total = 1; char *p;
+    for (i = 0; i < v->n; i++) total += (int)strlen(v->v[i]) + 1;
+    p = (char *)xcp_alloc((size_t)total + 1);
+    { int off = 0; for (i = 0; i < v->n; i++) { size_t l = strlen(v->v[i]); memcpy(p + off, v->v[i], l); off += (int)l; p[off++] = '\n'; } p[off] = 0; if (outlen) *outlen = off; }
+    return p;
+}
+
+/* ---------- literal word map ---------- */
+typedef struct { char label[96]; unsigned int val; } XcpLit;
+typedef struct { XcpLit *v; int n, cap; } XcpLits;
+static void xcp_lits_init(XcpLits *m) { m->v = 0; m->n = 0; m->cap = 0; }
+static void xcp_lits_free(XcpLits *m) { free(m->v); m->v = 0; m->n = 0; m->cap = 0; }
+static void xcp_lits_set(XcpLits *m, const char *label, unsigned int val) {
+    int i; for (i = 0; i < m->n; i++) if (strcmp(m->v[i].label, label) == 0) { m->v[i].val = val; return; }
+    if (m->n >= m->cap) { m->cap = m->cap ? m->cap * 2 : 32; m->v = (XcpLit *)realloc(m->v, sizeof(XcpLit) * (size_t)m->cap); if (!m->v) exit(1); }
+    xcp_copy(m->v[m->n].label, sizeof m->v[0].label, label);
+    m->v[m->n].val = val; m->n++;
+}
+static int xcp_lits_get(const XcpLits *m, const char *label, unsigned int *val) {
+    int i; for (i = 0; i < m->n; i++) if (strcmp(m->v[i].label, label) == 0) { if (val) *val = m->v[i].val; return 1; }
+    return 0;
+}
+static int xcp_parse_hexword(const char *s, unsigned int *val) {
+    /* s is trimmed; match ^\.word 0x([0-9a-fA-F]+)$ */
+    char buf[1024]; const char *t = xcp_trim_into(s, buf, sizeof buf);
+    const char *p; unsigned int v = 0; int nd = 0;
+    if (strncmp(t, ".word 0x", 8) != 0) return 0;
+    p = t + 8;
+    while (*p) {
+        int d;
+        if (*p >= '0' && *p <= '9') d = *p - '0';
+        else if (*p >= 'a' && *p <= 'f') d = *p - 'a' + 10;
+        else if (*p >= 'A' && *p <= 'F') d = *p - 'A' + 10;
+        else return 0;
+        if (v > 0x0FFFFFFFu) return 0;
+        v = (v << 4) | (unsigned int)d; nd++; p++;
+    }
+    if (!nd) return 0;
+    *val = v; return 1;
+}
+static void xcp_lword_map(const XcpVec *lines, XcpLits *m) {
+    int i, n = lines->n; char b1[1024], b2[1024];
+    xcp_lits_init(m);
+    for (i = 0; i < n; i++) {
+        const char *s = xcp_trim_into(lines->v[i], b1, sizeof b1);
+        if (xcp_startswith(s, ".Llit") && xcp_endswith(s, ":")) {
+            char lab[96]; unsigned int wv = 0;
+            int j; size_t L = strlen(s) - 1;
+            if (L >= sizeof lab) continue;
+            memcpy(lab, s, L); lab[L] = 0;
+            for (j = i + 1; j < n && j <= i + 3; j++) {
+                const char *s2 = xcp_trim_into(lines->v[j], b2, sizeof b2);
+                if (xcp_parse_hexword(s2, &wv)) { xcp_lits_set(m, lab, wv); break; }
+            }
+        }
+    }
+}
+
+/* ---------- instruction split helpers ---------- */
+static const char *xcp_mn_split(const char *line, char *mn, int mncap, char *rest, int restcap) {
+    int n = 0, k = 0; const char *p = line;
+    while (*p && *p != ' ' && *p != '\t') { if (n < mncap - 1) mn[n++] = *p; p++; }
+    mn[n] = 0;
+    while (*p == ' ' || *p == '\t') p++;
+    while (*p && k < restcap - 1) rest[k++] = *p++;
+    while (k > 0 && (rest[k - 1] == ' ' || rest[k - 1] == '\t')) k--;
+    rest[k] = 0;
+    return rest;
+}
+static int xcp_split_ops(const char *s, char op[][72], int maxops) {
+    int n = 0; const char *p = s;
+    while (*p && n < maxops) {
+        char *o = op[n]; int k = 0, depth = 0;
+        while (*p == ' ' || *p == '\t') p++;
+        while (*p) {
+            char c = *p;
+            if (c == '[' || c == '{') depth++;
+            else if (c == ']' || c == '}') depth--;
+            if (c == ',' && depth == 0) break;
+            if (k < 71) o[k++] = c;
+            p++;
+        }
+        while (k > 0 && (o[k - 1] == ' ' || o[k - 1] == '\t')) k--;
+        o[k] = 0; n++;
+        if (*p == ',') { p++; continue; } else break;
+    }
+    return n;
+}
+static int xcp_parse_reg_tok(const char *s, int *rnum) {
+    int v = 0; const char *p;
+    if (!s || s[0] != 'r' || !s[1]) return 0;
+    for (p = s + 1; *p; p++) {
+        if (*p < '0' || *p > '9') return 0;
+        v = v * 10 + (*p - '0'); if (v > 99) return 0;
+    }
+    *rnum = v; return 1;
+}
+static int xcp_parse_imm_tok(const char *s, int allow_neg, unsigned int *val) {
+    const char *p; unsigned long long acc = 0; int neg = 0, nd = 0;
+    if (!s || s[0] != '#') return 0;
+    p = s + 1;
+    if (allow_neg && *p == '-') { neg = 1; p++; }
+    while (*p >= '0' && *p <= '9') { acc = acc * 10 + (unsigned)(*p - '0'); nd++; p++; if (acc > 0xFFFFFFFFULL) return 0; }
+    if (!nd || *p) return 0;
+    *val = neg ? (unsigned int)(0u - (unsigned int)acc) : (unsigned int)acc;
+    return 1;
+}
+
+
+/* ---------- Stage A core ---------- */
+typedef struct { unsigned char present, isnone; unsigned int val; } XcpRegVal;
+typedef struct { XcpRegVal r[16]; } XcpSnap;
+
+typedef struct {
+    char **pre; int npre;
+    char *text; /* always non-NULL (stripped) */
+} XcpUnit;
+
+typedef struct { XcpUnit *v; int n, cap; } XcpUnits;
+
+typedef struct {
+    char temp[8]; int tempn;
+    char x[8]; int xn;
+    char base[8]; int basen;
+    unsigned int adj;
+    int vkind; /* 0 none, 1 imm, 2 reg */
+    unsigned int vval; int vregnum; char vreg[8];
+    int vform; /* 0 mov, 1 ldr */
+    char vdst[8]; int vdstn; unsigned int vimm; char vlabel[96];
+    char skip[128]; char bjoin[128];
+    int has_cbase; unsigned int cbase;
+    int has_cv; unsigned int cv;
+    int has_cx; unsigned int cx;
+} XcpArm;
+
+typedef struct {
+    XcpArm arms[64]; int narms;
+    int starts[64]; int jn;
+    char temp[8]; int tempn;
+    char x[8]; int xn;
+    char base[8]; int basen;
+    char dv_dst[8]; int dv_dstn;
+    int dv_form; unsigned int dv_imm; char dv_label[96];
+    char bjoin[128];
+    unsigned int Ks[64];
+    unsigned int c_base0;
+} XcpChain;
+
+typedef struct { char name[128]; int cnt; } XcpRef;
+typedef struct { XcpRef *v; int n, cap; } XcpRefs;
+
+typedef struct { int groups, arms, plain, anchor, poolgroups; } XcpStats;
+
+static int xcp_is_lit_tok(const char *s) {
+    return xcp_is_token(s) && xcp_startswith(s, ".Llit") && strlen(s) > 5;
+}
+
+static void xcp_units_free(XcpUnits *u) {
+    int i, k;
+    for (i = 0; i < u->n; i++) {
+        for (k = 0; k < u->v[i].npre; k++) free(u->v[i].pre[k]);
+        free(u->v[i].pre);
+        free(u->v[i].text);
+    }
+    free(u->v); u->v = 0; u->n = 0; u->cap = 0;
+}
+
+static void xcp_split_units(const XcpVec *body, XcpUnits *u, XcpVec *tail) {
+    XcpVec pend; int i; char buf[1024];
+    xcp_vec_init(&pend);
+    u->v = 0; u->n = 0; u->cap = 0;
+    for (i = 0; i < body->n; i++) {
+        const char *s = xcp_trim_into(body->v[i], buf, sizeof buf);
+        if (!s[0]) { xcp_vec_push(&pend, ""); continue; }
+        if (xcp_endswith(s, ":") || s[0] == '.' || s[0] == '@') { xcp_vec_push(&pend, s); continue; }
+        if (u->n >= u->cap) {
+            u->cap = u->cap ? u->cap * 2 : 64;
+            u->v = (XcpUnit *)realloc(u->v, sizeof(XcpUnit) * (size_t)u->cap);
+            if (!u->v) exit(1);
+        }
+        {
+            XcpUnit *uu = &u->v[u->n++];
+            uu->npre = pend.n;
+            uu->pre = (char **)xcp_alloc(sizeof(char *) * (size_t)(pend.n ? pend.n : 1));
+            { int k; for (k = 0; k < pend.n; k++) { uu->pre[k] = pend.v[k]; pend.v[k] = 0; } }
+            pend.n = 0;
+            uu->text = xcp_strdup(s);
+        }
+    }
+    *tail = pend;
+}
+
+static int xcp_label_of(const char *line, char *out, int outcap) {
+    char buf[1024]; const char *s = xcp_trim_into(line, buf, sizeof buf);
+    size_t L;
+    static const char *prefs[] = { ".loc", ".cfi", ".word", ".align", ".section", ".syntax", ".thumb", ".text", ".type", ".size", 0 };
+    int i;
+    if (!xcp_endswith(s, ":")) return 0;
+    for (i = 0; prefs[i]; i++) if (xcp_startswith(s, prefs[i])) return 0;
+    L = strlen(s) - 1;
+    if ((int)L >= outcap) return 0;
+    memcpy(out, s, L); out[L] = 0;
+    return 1;
+}
+
+static int xcp_branch_target(const char *text, char *out, int outcap) {
+    char mn[16], rest[256], ops[4][72]; int nops; const char *p;
+    xcp_mn_split(text, mn, sizeof mn, rest, sizeof rest);
+    if (strcmp(mn, "B") == 0 || strcmp(mn, "BNE") == 0 || strcmp(mn, "BEQ") == 0 ||
+        strcmp(mn, "BLS") == 0 || strcmp(mn, "BHI") == 0 || strcmp(mn, "BLO") == 0 ||
+        strcmp(mn, "BHS") == 0 || strcmp(mn, "BCC") == 0 || strcmp(mn, "BCS") == 0 ||
+        strcmp(mn, "BLT") == 0 || strcmp(mn, "BGT") == 0 || strcmp(mn, "BLE") == 0 || strcmp(mn, "BGE") == 0) {
+        if (!xcp_is_token(rest)) return 0;
+        if ((int)strlen(rest) >= outcap) return 0;
+        memcpy(out, rest, strlen(rest) + 1);
+        return 1;
+    }
+    if (strcmp(mn, "CBZ") == 0 || strcmp(mn, "CBNZ") == 0) {
+        int r;
+        nops = xcp_split_ops(rest, ops, 4);
+        if (nops != 2) return 0;
+        if (!xcp_parse_reg_tok(ops[0], &r)) return 0;
+        if (!xcp_is_token(ops[1])) return 0;
+        if ((int)strlen(ops[1]) >= outcap) return 0;
+        memcpy(out, ops[1], strlen(ops[1]) + 1);
+        return 1;
+    }
+    (void)p;
+    return 0;
+}
+
+static void xcp_refs_free(XcpRefs *r) { free(r->v); r->v = 0; r->n = 0; r->cap = 0; }
+static int xcp_refs_get(const XcpRefs *r, const char *name) {
+    int i; for (i = 0; i < r->n; i++) if (strcmp(r->v[i].name, name) == 0) return r->v[i].cnt;
+    return 0;
+}
+static void xcp_refs_add(XcpRefs *r, const char *name) {
+    int i;
+    for (i = 0; i < r->n; i++) if (strcmp(r->v[i].name, name) == 0) { r->v[i].cnt++; return; }
+    if (r->n >= r->cap) { r->cap = r->cap ? r->cap * 2 : 32; r->v = (XcpRef *)realloc(r->v, sizeof(XcpRef) * (size_t)r->cap); if (!r->v) exit(1); }
+    xcp_copy(r->v[r->n].name, sizeof r->v[0].name, name);
+    r->v[r->n].cnt = 1; r->n++;
+}
+static void xcp_build_refs(const XcpUnits *u, XcpRefs *refs) {
+    int i; char tg[160];
+    refs->v = 0; refs->n = 0; refs->cap = 0;
+    for (i = 0; i < u->n; i++) {
+        if (u->v[i].text && xcp_branch_target(u->v[i].text, tg, sizeof tg)) xcp_refs_add(refs, tg);
+    }
+}
+
+static int xcp_is_wordch(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+/* find all register tokens (word-bounded r<digits>) in s; set mask[idx]=1 */
+static void xcp_scan_reg_tokens(const char *s, unsigned char mask[16]) {
+    size_t i, n = strlen(s);
+    for (i = 0; i < n; i++) {
+        if (s[i] == 'r' && (i == 0 || !xcp_is_wordch(s[i - 1]))) {
+            size_t j = i + 1; int v = 0, nd = 0;
+            while (j < n && s[j] >= '0' && s[j] <= '9') { v = v * 10 + (s[j] - '0'); nd++; j++; if (v > 99) break; }
+            if (nd && (j >= n || !xcp_is_wordch(s[j]))) {
+                if (v < 16) mask[v] = 1;
+                i = j;
+            }
+        }
+    }
+}
+
+static void xcp_writes_regs(const char *text, unsigned char mask[16]) {
+    char mn[16], rest[256], ops[4][72]; int nops, r; const char *p;
+    memset(mask, 0, 16);
+    xcp_mn_split(text, mn, sizeof mn, rest, sizeof rest);
+    if (xcp_startswith(mn, "STR") || xcp_startswith(mn, "CMP") || xcp_startswith(mn, "CMN") ||
+        xcp_startswith(mn, "TST") || xcp_startswith(mn, "B") || xcp_startswith(mn, "IT") ||
+        xcp_startswith(mn, "PUSH") || xcp_startswith(mn, "BL") || xcp_startswith(mn, "BX")) {
+        if (strcmp(mn, "PUSH") == 0 || strcmp(mn, "POP") == 0) xcp_scan_reg_tokens(rest, mask);
+        return;
+    }
+    if (strcmp(mn, "STMEA") == 0 || strcmp(mn, "LDMIA") == 0) { xcp_scan_reg_tokens(rest, mask); return; }
+    nops = xcp_split_ops(rest, ops, 4);
+    if (nops > 0 && xcp_parse_reg_tok(ops[0], &r)) mask[r] = 1;
+    (void)p;
+}
+
+static void xcp_const_track(const XcpUnits *u, const XcpLits *lits, XcpSnap *snaps) {
+    XcpRegVal state[16];
+    int i, k;
+    memset(state, 0, sizeof state);
+    for (i = 0; i < u->n; i++) {
+        char mn[16], rest[256], ops[4][72]; int nops, r1, r2; unsigned int iv;
+        memcpy(&snaps[i], state, sizeof(XcpSnap));
+        if (!u->v[i].text) continue;
+        xcp_mn_split(u->v[i].text, mn, sizeof mn, rest, sizeof rest);
+        nops = xcp_split_ops(rest, ops, 4);
+        if (strcmp(mn, "MOVW") == 0 && nops == 2 && xcp_parse_reg_tok(ops[0], &r1) && xcp_parse_imm_tok(ops[1], 0, &iv)) {
+            state[r1].present = 1; state[r1].isnone = 0; state[r1].val = iv; continue;
+        }
+        if (strcmp(mn, "MOV") == 0 && nops == 2 && xcp_parse_reg_tok(ops[0], &r1) && xcp_parse_imm_tok(ops[1], 1, &iv)) {
+            state[r1].present = 1; state[r1].isnone = 0; state[r1].val = iv; continue;
+        }
+        if (strcmp(mn, "MOV") == 0 && nops == 2 && xcp_parse_reg_tok(ops[0], &r1) && xcp_parse_reg_tok(ops[1], &r2)) {
+            if (state[r2].present) { state[r1] = state[r2]; }
+            else memset(&state[r1], 0, sizeof state[r1]);
+            continue;
+        }
+        if (strcmp(mn, "LDR") == 0 && nops == 2 && xcp_parse_reg_tok(ops[0], &r1) && xcp_is_lit_tok(ops[1])) {
+            state[r1].present = 1;
+            if (xcp_lits_get(lits, ops[1], &iv)) { state[r1].isnone = 0; state[r1].val = iv; }
+            else { state[r1].isnone = 1; state[r1].val = 0; }
+            continue;
+        }
+        {
+            unsigned char mask[16];
+            xcp_writes_regs(u->v[i].text, mask);
+            for (k = 0; k < 16; k++) if (mask[k]) memset(&state[k], 0, sizeof state[k]);
+        }
+    }
+}
+
+static int xcp_parse_arm(const XcpUnit *units, int nunits, int i, const XcpSnap *snaps, const XcpLits *lits, XcpArm *a, int *next_j) {
+    char mn[16], rest[256], ops[4][72]; int nops, j, rt, rx, rb;
+    const char *t;
+    memset(a, 0, sizeof *a);
+    if (i < 0 || i >= nunits) return 0;
+    t = units[i].text;
+    xcp_mn_split(t, mn, sizeof mn, rest, sizeof rest);
+    if (strcmp(mn, "SUBS") != 0 && strcmp(mn, "SUB") != 0) return 0;
+    nops = xcp_split_ops(rest, ops, 4);
+    if (nops != 3) return 0;
+    if (!(xcp_parse_reg_tok(ops[0], &rt) && xcp_parse_reg_tok(ops[1], &rx) && xcp_parse_reg_tok(ops[2], &rb))) return 0;
+    strcpy(a->temp, ops[0]); a->tempn = rt;
+    strcpy(a->x, ops[1]); a->xn = rx;
+    strcpy(a->base, ops[2]); a->basen = rb;
+    j = i + 1;
+    if (j < nunits && units[j].text) {
+        char mn2[16], rest2[256], ops2[4][72]; int n2, r1, r2; unsigned int iv;
+        xcp_mn_split(units[j].text, mn2, sizeof mn2, rest2, sizeof rest2);
+        n2 = xcp_split_ops(rest2, ops2, 4);
+        if ((strcmp(mn2, "SUBS") == 0 || strcmp(mn2, "SUB") == 0) && n2 == 3 &&
+            xcp_parse_reg_tok(ops2[0], &r1) && xcp_parse_reg_tok(ops2[1], &r2) &&
+            xcp_parse_imm_tok(ops2[2], 1, &iv)) {
+            if (strcmp(mn2, "SUBS") == 0 && r1 == rt && r2 == rt) { a->adj = iv; j++; }
+        }
+    }
+    {
+        int cmp_present = 0;
+        if (j < nunits && units[j].text) {
+            char mn2[16], rest2[256], ops2[4][72]; int n2, r1, r2;
+            xcp_mn_split(units[j].text, mn2, sizeof mn2, rest2, sizeof rest2);
+            n2 = xcp_split_ops(rest2, ops2, 4);
+            if (strcmp(mn2, "CMP") == 0 && n2 == 2 && xcp_parse_reg_tok(ops2[0], &r1) && r1 == rt) {
+                unsigned int iv;
+                if (xcp_parse_imm_tok(ops2[1], 1, &iv)) { cmp_present = 1; a->vkind = 1; a->vval = iv; }
+                else if (xcp_parse_reg_tok(ops2[1], &r2)) { cmp_present = 1; a->vkind = 2; a->vregnum = r2; strcpy(a->vreg, ops2[1]); }
+            }
+            if (cmp_present) j++;
+        }
+        if (j >= nunits || !units[j].text) return 0;
+        {
+            char mn2[16], rest2[256], ops2[4][72]; int n2, r1;
+            xcp_mn_split(units[j].text, mn2, sizeof mn2, rest2, sizeof rest2);
+            if (strcmp(mn2, "BNE") == 0 && xcp_is_token(rest2)) {
+                if (!cmp_present) {
+                    if (j < 1 || !xcp_startswith(units[j - 1].text, "SUBS ")) return 0;
+                    a->vkind = 1; a->vval = 0;
+                }
+                xcp_copy(a->skip, sizeof a->skip, rest2); j++;
+            } else {
+                n2 = xcp_split_ops(rest2, ops2, 4);
+                if (strcmp(mn2, "CBNZ") == 0 && n2 == 2 && xcp_parse_reg_tok(ops2[0], &r1) && r1 == rt && xcp_is_token(ops2[1])) {
+                    if (cmp_present) return 0;
+                    a->vkind = 1; a->vval = 0;
+                    xcp_copy(a->skip, sizeof a->skip, ops2[1]); j++;
+                } else return 0;
+            }
+        }
+    }
+    if (j >= nunits || !units[j].text) return 0;
+    {
+        char mn2[16], rest2[256], ops2[4][72]; int n2, r1; unsigned int iv;
+        xcp_mn_split(units[j].text, mn2, sizeof mn2, rest2, sizeof rest2);
+        n2 = xcp_split_ops(rest2, ops2, 4);
+        if (strcmp(mn2, "MOV") == 0 && n2 == 2 && xcp_parse_reg_tok(ops2[0], &r1) && ops2[1][0] == '#') {
+            if (!xcp_parse_imm_tok(ops2[1], 0, &iv) || iv > 255) return 0;
+            a->vform = 0; strcpy(a->vdst, ops2[0]); a->vdstn = r1; a->vimm = iv;
+        } else if (strcmp(mn2, "LDR") == 0 && n2 == 2 && xcp_parse_reg_tok(ops2[0], &r1) && xcp_is_lit_tok(ops2[1])) {
+            if (!xcp_lits_get(lits, ops2[1], 0)) return 0;
+            a->vform = 1; strcpy(a->vdst, ops2[0]); a->vdstn = r1;
+            xcp_copy(a->vlabel, sizeof a->vlabel, ops2[1]);
+        } else return 0;
+        j++;
+    }
+    if (j >= nunits || !units[j].text) return 0;
+    {
+        char mn2[16], rest2[256];
+        xcp_mn_split(units[j].text, mn2, sizeof mn2, rest2, sizeof rest2);
+        if (strcmp(mn2, "B") != 0 || !xcp_is_token(rest2)) return 0;
+        xcp_copy(a->bjoin, sizeof a->bjoin, rest2);
+        j++;
+    }
+    {
+        const XcpRegVal *v;
+        v = &snaps[i].r[a->basen];
+        a->has_cbase = v->present && !v->isnone; a->cbase = v->val;
+        if (a->vkind == 1) { a->has_cv = 1; a->cv = a->vval; }
+        else if (a->vkind == 2) { v = &snaps[i].r[a->vregnum]; a->has_cv = v->present && !v->isnone; a->cv = v->val; }
+        v = &snaps[i].r[a->xn]; a->has_cx = v->present && !v->isnone; a->cx = v->val;
+    }
+    *next_j = j; return 1;
+}
+
+static void xcp_pre_labels(const XcpUnit *u, XcpVec *labs) {
+    int k; xcp_vec_init(labs);
+    for (k = 0; k < u->npre; k++) {
+        const char *l = u->pre[k]; size_t L = strlen(l);
+        if (L > 0 && l[L - 1] == ':') { char tmp[512]; if (L - 1 >= sizeof tmp) continue; memcpy(tmp, l, L - 1); tmp[L - 1] = 0; xcp_vec_push(labs, tmp); }
+    }
+}
+static int xcp_vec_has(const XcpVec *v, const char *s) {
+    int i; for (i = 0; i < v->n; i++) if (strcmp(v->v[i], s) == 0) return 1; return 0;
+}
+
+static int xcp_parse_chain(const XcpUnit *units, int nunits, int i, const XcpSnap *snaps, const XcpLits *lits, const XcpRefs *refs, XcpChain *ch, int *next_i) {
+    XcpArm tmparm;
+    int j, k, narms = 0;
+    char dv_dst[8]; int dv_dstn = 0; int dv_form = 0; unsigned int dv_imm = 0; char dv_label[96]; int dv_ok = 0;
+    int jn;
+    XcpVec join_labels, labs;
+    memset(ch, 0, sizeof *ch);
+    dv_label[0] = 0;
+    if (!xcp_parse_arm(units, nunits, i, snaps, lits, &tmparm, &j)) return 0;
+    if (narms >= 64) return 0;
+    ch->arms[narms++] = tmparm;
+    for (;;) {
+        if (j >= nunits) return 0;
+        xcp_pre_labels(&units[j], &labs);
+        if (!xcp_vec_has(&labs, ch->arms[narms - 1].skip)) { xcp_vec_free(&labs); return 0; }
+        xcp_vec_free(&labs);
+        if (xcp_parse_arm(units, nunits, j, snaps, lits, &tmparm, &j)) {
+            if (narms >= 64) return 0;
+            ch->arms[narms++] = tmparm;
+            continue;
+        }
+        break;
+    }
+    /* default value at unit j */
+    if (j >= nunits || !units[j].text) return 0;
+    {
+        char mn[16], rest[256], ops[4][72]; int nops, r;
+        xcp_mn_split(units[j].text, mn, sizeof mn, rest, sizeof rest);
+        nops = xcp_split_ops(rest, ops, 4);
+        if (strcmp(mn, "MOV") == 0 && nops == 2 && xcp_parse_reg_tok(ops[0], &r) && ops[1][0] == '#') {
+            unsigned int iv;
+            if (!xcp_parse_imm_tok(ops[1], 0, &iv) || iv > 255) return 0;
+            dv_ok = 1; dv_form = 0; strcpy(dv_dst, ops[0]); dv_dstn = r; dv_imm = iv;
+        } else if (strcmp(mn, "LDR") == 0 && nops == 2 && xcp_parse_reg_tok(ops[0], &r) && xcp_is_lit_tok(ops[1])) {
+            if (!xcp_lits_get(lits, ops[1], 0)) return 0;
+            dv_ok = 1; dv_form = 1; strcpy(dv_dst, ops[0]); dv_dstn = r;
+            xcp_copy(dv_label, sizeof dv_label, ops[1]);
+        }
+    }
+    if (!dv_ok) return 0;
+    jn = j;
+    if (jn + 1 >= nunits) return 0;
+    xcp_pre_labels(&units[jn + 1], &join_labels);
+    for (k = 0; k < narms; k++) if (!xcp_vec_has(&join_labels, ch->arms[k].bjoin)) { xcp_vec_free(&join_labels); return 0; }
+    {
+        int temp_ok = 1, x_ok = 1, vd_ok = 1;
+        for (k = 0; k < narms; k++) {
+            if (ch->arms[k].tempn != ch->arms[0].tempn) temp_ok = 0;
+            if (ch->arms[k].xn != ch->arms[0].xn) x_ok = 0;
+            if (strcmp(ch->arms[k].vdst, dv_dst) != 0) vd_ok = 0;
+        }
+        if (!temp_ok || !x_ok || !vd_ok) { xcp_vec_free(&join_labels); return 0; }
+    }
+    for (k = 0; k < narms; k++) if (xcp_refs_get(refs, ch->arms[k].skip) != 1) { xcp_vec_free(&join_labels); return 0; }
+    {
+        int cur = i, ok = 1;
+        for (k = 0; k < narms; k++) {
+            int uu, found = -1;
+            ch->starts[k] = cur;
+            for (uu = cur + 1; uu < nunits; uu++) {
+                XcpVec pl;
+                xcp_pre_labels(&units[uu], &pl);
+                if (xcp_vec_has(&pl, ch->arms[k].skip)) { found = uu; xcp_vec_free(&pl); break; }
+                xcp_vec_free(&pl);
+            }
+            if (found < 0) { ok = 0; break; }
+            if (k == narms - 1 && found != jn) { ok = 0; break; }
+            cur = found;
+        }
+        if (!ok) { xcp_vec_free(&join_labels); return 0; }
+    }
+    /* validate labels/directives across region pre lines */
+    {
+        int skip_ok = 1;
+        int uu, pass, kk;
+        for (pass = 0; pass < 2 && skip_ok; pass++) {
+            int lo = (pass == 0) ? i : jn, hi = (pass == 0) ? jn : jn;
+            for (uu = lo; uu <= hi && skip_ok; uu++) {
+                for (kk = 0; kk < units[uu].npre && skip_ok; kk++) {
+                    const char *l = units[uu].pre[kk];
+                    char lab[512];
+                    if (pass == 1 && uu != jn) continue;
+                    if (xcp_label_of(l, lab, sizeof lab)) {
+                        int is_skip = 0, k2;
+                        for (k2 = 0; k2 < narms; k2++) if (strcmp(ch->arms[k2].skip, lab) == 0) { is_skip = 1; break; }
+                        if (is_skip) continue;
+                        if (xcp_vec_has(&join_labels, lab)) { skip_ok = 0; break; }
+                        if (xcp_refs_get(refs, lab) != 0) {
+                            int in_head = 0;
+                            for (k2 = 0; k2 < units[i].npre; k2++) if (strcmp(units[i].pre[k2], l) == 0) { in_head = 1; break; }
+                            if (!(in_head && xcp_refs_get(refs, lab) > 0)) { skip_ok = 0; break; }
+                        }
+                    } else {
+                        char sb[1024]; const char *s = xcp_trim_into(l, sb, sizeof sb);
+                        if (!s[0]) continue;
+                        if (xcp_startswith(s, ".loc")) continue;
+                        if (xcp_startswith(s, ".align")) continue;
+                        if (xcp_startswith(s, ".word")) continue;
+                        if (xcp_startswith(s, ".Llit") && xcp_endswith(s, ":")) continue;
+                        if (xcp_startswith(s, ".cfi")) continue;
+                        skip_ok = 0; break;
+                    }
+                }
+            }
+        }
+        if (!skip_ok) { xcp_vec_free(&join_labels); return 0; }
+    }
+    xcp_vec_free(&join_labels);
+    {
+        unsigned int c_base0;
+        if (!ch->arms[0].has_cbase) return 0;
+        c_base0 = ch->arms[0].cbase;
+        for (k = 0; k < narms; k++) {
+            if (!ch->arms[k].has_cbase || !ch->arms[k].has_cv) return 0;
+            ch->Ks[k] = (unsigned int)(ch->arms[k].cbase + ch->arms[k].adj + ch->arms[k].cv - c_base0);
+        }
+        ch->c_base0 = c_base0;
+    }
+    ch->narms = narms; ch->jn = jn;
+    strcpy(ch->temp, ch->arms[0].temp); ch->tempn = ch->arms[0].tempn;
+    strcpy(ch->x, ch->arms[0].x); ch->xn = ch->arms[0].xn;
+    strcpy(ch->base, ch->arms[0].base); ch->basen = ch->arms[0].basen;
+    strcpy(ch->dv_dst, dv_dst); ch->dv_dstn = dv_dstn;
+    ch->dv_form = dv_form; ch->dv_imm = dv_imm; strcpy(ch->dv_label, dv_label);
+    strcpy(ch->bjoin, ch->arms[narms - 1].bjoin);
+    *next_i = jn + 1;
+    return 1;
+}
+
+static int xcp_transform_body(const XcpVec *body, const XcpLits *lits, int *plabid, XcpVec *newbody, XcpStats *st) {
+    XcpUnits units; XcpVec tail; XcpSnap *snaps = 0; XcpRefs refs;
+    int nunits, i;
+    memset(st, 0, sizeof *st);
+    xcp_vec_init(newbody);
+    xcp_split_units(body, &units, &tail);
+    nunits = units.n;
+    snaps = (XcpSnap *)xcp_alloc(sizeof(XcpSnap) * (size_t)(nunits ? nunits : 1));
+    xcp_const_track(&units, lits, snaps);
+    xcp_build_refs(&units, &refs);
+    i = 0;
+    while (i < nunits) {
+        XcpChain ch; int ni;
+        int used = 0;
+        if (xcp_parse_chain(units.v, nunits, i, snaps, lits, &refs, &ch, &ni)) {
+            int allle = 1, k;
+            int arb = -1; unsigned int cconst = 0;
+            for (k = 0; k < ch.narms; k++) if (ch.Ks[k] > 255) allle = 0;
+            if (allle) { arb = -1; cconst = 0; }
+            else {
+                int best = -1, bestcost = 0; unsigned int bestcv = 0; char bestname[8];
+                int r;
+                bestname[0] = 0;
+                for (r = 0; r < 16; r++) {
+                    const XcpRegVal *v = &snaps[i].r[r];
+                    int ok = 1, cost;
+                    char rn[8];
+                    if (!v->present || v->isnone) continue;
+                    if (r == ch.tempn || r == ch.xn) continue;
+                    if (v->val == 0) continue;
+                    for (k = 0; k < ch.narms; k++) if (!(ch.Ks[k] >= v->val && (ch.Ks[k] - v->val) <= 255)) { ok = 0; break; }
+                    if (!ok) continue;
+                    cost = (r <= 7) ? 2 : 4;
+                    snprintf(rn, sizeof rn, "r%d", r);
+                    if (best < 0 || cost < bestcost || (cost == bestcost && strcmp(rn, bestname) < 0) ||
+                        (cost == bestcost && strcmp(rn, bestname) == 0 && v->val < bestcv)) {
+                        best = r; bestcv = v->val; bestcost = cost; strcpy(bestname, rn);
+                    }
+                }
+                if (best < 0) { used = 0; }
+                else { arb = best; cconst = bestcv; used = 1; }
+            }
+            if (allle) used = 1;
+            if (used) {
+                XcpVec pool, region; int kk;
+                xcp_vec_init(&pool); xcp_vec_init(&region);
+                for (kk = 0; kk < units.v[i].npre; kk++) {
+                    const char *l = units.v[i].pre[kk];
+                    char sb[1024]; const char *s = xcp_trim_into(l, sb, sizeof sb);
+                    if (!s[0]) { xcp_vec_push(&region, ""); continue; }
+                    if (xcp_startswith(s, ".align") || xcp_startswith(s, ".word") ||
+                        (xcp_startswith(s, ".Llit") && xcp_endswith(s, ":"))) { xcp_vec_push(&pool, l); continue; }
+                    xcp_vec_push(&region, l);
+                }
+                xcp_vec_pushf(&region, "    SUBS %s, %s, %s", ch.temp, ch.x, ch.base);
+                if (arb >= 0) xcp_vec_pushf(&region, "    SUBS %s, %s, r%d", ch.temp, ch.temp, arb);
+                if (ch.dv_form == 0) xcp_vec_pushf(&region, "    MOV %s, #%u", ch.dv_dst, ch.dv_imm);
+                else xcp_vec_pushf(&region, "    LDR %s, %s", ch.dv_dst, ch.dv_label);
+                for (k = ch.narms - 1; k >= 0; k--) {
+                    unsigned int kkk = ch.Ks[k] - cconst;
+                    int tid = (*plabid)++;
+                    if (kkk > 255) { fprintf(stderr, "chainpred: internal anchor range error\n"); exit(1); }
+                    xcp_vec_pushf(&region, "    CMP %s, #%u", ch.temp, kkk);
+                    xcp_vec_pushf(&region, "    BNE .Lcp_%d", tid);
+                    if (ch.arms[k].vform == 0) xcp_vec_pushf(&region, "    MOV %s, #%u", ch.arms[k].vdst, ch.arms[k].vimm);
+                    else xcp_vec_pushf(&region, "    LDR %s, %s", ch.arms[k].vdst, ch.arms[k].vlabel);
+                    xcp_vec_pushf(&region, ".Lcp_%d:", tid);
+                }
+                {
+                    int uu;
+                    for (uu = i; uu <= ch.jn; uu++) {
+                        for (kk = 0; kk < units.v[uu].npre; kk++) {
+                            const char *l = units.v[uu].pre[kk];
+                            char sb[1024]; const char *s = xcp_trim_into(l, sb, sizeof sb);
+                            if (xcp_startswith(s, ".align") || xcp_startswith(s, ".word") ||
+                                (xcp_startswith(s, ".Llit") && xcp_endswith(s, ":"))) xcp_vec_push(&pool, l);
+                            else if (xcp_startswith(s, ".loc")) xcp_vec_push(&region, l);
+                        }
+                    }
+                }
+                if (pool.n > 0) {
+                    xcp_vec_pushf(&region, "    B %s", ch.bjoin);
+                    xcp_vec_append(&region, &pool);
+                    st->poolgroups++;
+                }
+                xcp_vec_append(newbody, &region);
+                st->groups++; st->arms += ch.narms;
+                if (arb < 0) st->plain++; else st->anchor++;
+                xcp_vec_free(&pool); xcp_vec_free(&region);
+                i = ni; continue;
+            }
+        }
+        {
+            int kk;
+            for (kk = 0; kk < units.v[i].npre; kk++) {
+                const char *l = units.v[i].pre[kk];
+                if (xcp_endswith(l, ":")) xcp_vec_push(newbody, l);
+                else if (l[0]) xcp_vec_pushf(newbody, "    %s", l);
+                else xcp_vec_push(newbody, "");
+            }
+            xcp_vec_pushf(newbody, "    %s", units.v[i].text);
+        }
+        i++;
+    }
+    { int kk; for (kk = 0; kk < tail.n; kk++) xcp_vec_push(newbody, tail.v[kk]); }
+    xcp_vec_free(&tail);
+    xcp_units_free(&units);
+    free(snaps);
+    xcp_refs_free(&refs);
+    return 0;
+}
+
+typedef struct { int si, ei; char name[128]; } XcpBlock;
+
+static int xcp_is_type_func(const char *line, char *name, int namecap) {
+    char buf[1024]; const char *s = xcp_trim_into(line, buf, sizeof buf);
+    const char *p, *q; int n = 0;
+    if (!xcp_startswith(s, ".type")) return 0;
+    p = s + 5;
+    if (*p != ' ' && *p != '\t') return 0;
+    while (*p == ' ' || *p == '\t') p++;
+    q = p;
+    while (*q && *q != ',') q++;
+    if (q == p || *q != ',') return 0;
+    { const char *r = p; while (r < q) { if (*r == ' ' || *r == '\t') return 0; r++; } }
+    if ((int)(q - p) >= namecap) return 0;
+    memcpy(name, p, (size_t)(q - p)); name[q - p] = 0;
+    q++;
+    while (*q == ' ' || *q == '\t') q++;
+    if (strcmp(q, "%function") != 0) return 0;
+    (void)n;
+    return 1;
+}
+
+static int xcp_stage_a(const XcpVec *in, XcpLits *lits, XcpVec *out, XcpStats *tot) {
+    int i, n = in->n, nblocks = 0, cur = 0, labid = 0;
+    XcpBlock *blocks = 0; int bcap = 0;
+    memset(tot, 0, sizeof *tot);
+    xcp_lword_map(in, lits);
+    for (i = 0; i < n; i++) {
+        char nm[128];
+        if (xcp_is_type_func(in->v[i], nm, sizeof nm)) {
+            int si = -1, ei = -1, k;
+            char want[160];
+            { size_t nl = strlen(nm); memcpy(want, nm, nl); want[nl] = ':'; want[nl + 1] = 0; }
+            for (k = 0; k < n; k++) { char b[1024]; if (strcmp(xcp_trim_into(in->v[k], b, sizeof b), want) == 0) { si = k; break; } }
+            if (si < 0) continue;
+            { char szp[180]; snprintf(szp, sizeof szp, ".size %s,", nm);
+              for (k = si; k < n; k++) { char b[1024]; if (xcp_startswith(xcp_trim_into(in->v[k], b, sizeof b), szp)) { ei = k; break; } } }
+            if (ei < 0) continue;
+            if (nblocks >= bcap) { bcap = bcap ? bcap * 2 : 16; blocks = (XcpBlock *)realloc(blocks, sizeof(XcpBlock) * (size_t)bcap); if (!blocks) exit(1); }
+            blocks[nblocks].si = si; blocks[nblocks].ei = ei;
+            xcp_copy(blocks[nblocks].name, sizeof blocks[nblocks].name, nm);
+            nblocks++;
+        }
+    }
+    /* sort by si, stable */
+    { int a, b; for (a = 1; a < nblocks; a++) { XcpBlock t = blocks[a]; b = a - 1; while (b >= 0 && blocks[b].si > t.si) { blocks[b + 1] = blocks[b]; b--; } blocks[b + 1] = t; } }
+    xcp_vec_init(out);
+    cur = 0;
+    for (i = 0; i < nblocks; i++) {
+        int si = blocks[i].si, ei = blocks[i].ei, k;
+        if (si < cur) continue;
+        for (k = cur; k <= si; k++) xcp_vec_push(out, in->v[k]);
+        {
+            XcpVec body, nb; XcpStats st;
+            xcp_vec_init(&body);
+            for (k = si + 1; k < ei; k++) xcp_vec_push(&body, in->v[k]);
+            xcp_transform_body(&body, lits, &labid, &nb, &st);
+            xcp_vec_append(out, &nb);
+            xcp_vec_free(&nb);
+            xcp_vec_free(&body);
+            xcp_vec_push(out, in->v[ei]);
+            tot->groups += st.groups; tot->arms += st.arms; tot->plain += st.plain;
+            tot->anchor += st.anchor; tot->poolgroups += st.poolgroups;
+        }
+        cur = ei + 1;
+    }
+    for (i = cur; i < n; i++) xcp_vec_push(out, in->v[i]);
+    free(blocks);
+    return tot->groups;
+}
+
+/* ---------- Stage B: pool regrouping / fallthrough-B removal ---------- */
+static int xcp_is_cp_label(const char *s_in) {
+    char buf[1024]; const char *s = xcp_trim_into(s_in, buf, sizeof buf);
+    const char *p;
+    if (!xcp_startswith(s, ".Lcp_") || !xcp_endswith(s, ":")) return 0;
+    p = s + 5;
+    if (*p < '0' || *p > '9') return 0;
+    while (*p >= '0' && *p <= '9') p++;
+    return p[0] == ':' && p[1] == 0;
+}
+static int xcp_stage_b(const XcpVec *in, XcpVec *out) {
+    int i = 0, n = in->n, changed = 0;
+    xcp_vec_init(out);
+    while (i < n) {
+        char buf[1024], nm[128];
+        xcp_trim_into(in->v[i], buf, sizeof buf);
+        if (xcp_is_type_func(in->v[i], nm, sizeof nm)) {
+            char want[160]; int j, k, has_group = 0;
+            { size_t nl = strlen(nm); memcpy(want, nm, nl); want[nl] = ':'; want[nl + 1] = 0; }
+            while (i < n) {
+                char b2[1024];
+                if (strcmp(xcp_trim_into(in->v[i], b2, sizeof b2), want) == 0) break;
+                xcp_vec_push(out, in->v[i]); i++;
+            }
+            if (i >= n) break;
+            j = i + 1;
+            {
+                char szp[180]; snprintf(szp, sizeof szp, ".size %s,", nm);
+                while (j < n) { char b2[1024]; if (xcp_startswith(xcp_trim_into(in->v[j], b2, sizeof b2), szp)) break; j++; }
+            }
+            if (j >= n) { for (k = i; k < n; k++) xcp_vec_push(out, in->v[k]); i = n; break; }
+            for (k = i; k <= j; k++) if (xcp_is_cp_label(in->v[k])) { has_group = 1; break; }
+            if (!has_group) { for (k = i; k <= j; k++) xcp_vec_push(out, in->v[k]); i = j + 1; continue; }
+            {
+                XcpVec kept, pool, res;
+                xcp_vec_init(&kept); xcp_vec_init(&pool); xcp_vec_init(&res);
+                for (k = i; k <= j; k++) {
+                    char b2[1024]; const char *t = xcp_trim_into(in->v[k], b2, sizeof b2);
+                    if (xcp_startswith(t, ".align")) continue;
+                    if (xcp_startswith(t, ".word") || (xcp_startswith(t, ".Llit") && xcp_endswith(t, ":"))) xcp_vec_push(&pool, in->v[k]);
+                    else xcp_vec_push(&kept, in->v[k]);
+                }
+                k = 0;
+                while (k < kept.n) {
+                    char b2[1024], mn[16], rest[256];
+                    const char *t = xcp_trim_into(kept.v[k], b2, sizeof b2);
+                    xcp_mn_split(t, mn, sizeof mn, rest, sizeof rest);
+                    if (strcmp(mn, "B") == 0 && xcp_is_token(rest) && k + 1 < kept.n) {
+                        char b3[1024], want2[258];
+                        const char *t2 = xcp_trim_into(kept.v[k + 1], b3, sizeof b3);
+                        { size_t rl = strlen(rest); memcpy(want2, rest, rl); want2[rl] = ':'; want2[rl + 1] = 0; }
+                        if (strcmp(t2, want2) == 0) { k++; continue; }
+                    }
+                    xcp_vec_push(&res, kept.v[k]); k++;
+                }
+                {
+                    int idx = -1;
+                    for (k = 0; k < res.n; k++) { char b2[1024]; if (strcmp(xcp_trim_into(res.v[k], b2, sizeof b2), ".cfi_endproc") == 0) { idx = k; break; } }
+                    if (idx >= 0) {
+                        for (k = 0; k <= idx; k++) xcp_vec_push(out, res.v[k]);
+                        xcp_vec_push(out, "    .align 4");
+                        for (k = 0; k < pool.n; k++) xcp_vec_push(out, pool.v[k]);
+                        for (k = idx + 1; k < res.n; k++) xcp_vec_push(out, res.v[k]);
+                        changed = 1;
+                    } else {
+                        for (k = 0; k < res.n; k++) xcp_vec_push(out, res.v[k]);
+                    }
+                }
+                xcp_vec_free(&kept); xcp_vec_free(&pool); xcp_vec_free(&res);
+            }
+            i = j + 1; continue;
+        }
+        xcp_vec_push(out, in->v[i]); i++;
+    }
+    return changed;
+}
+
+/* ---------- Stage C: CMP rT,#0 + BNE -> CBNZ when flags stay dead ---------- */
+static int xcp_mn_is_cond_branch(const char *mn) {
+    static const char *cs[] = { "BNE", "BEQ", "BLS", "BHI", "BLO", "BHS", "BCC", "BCS", "BLT", "BGT", "BLE", "BGE", 0 };
+    int i; for (i = 0; cs[i]; i++) if (strcmp(mn, cs[i]) == 0) return 1;
+    return 0;
+}
+static int xcp_rest_has_pc(const char *rest) {
+    const char *p = rest;
+    while (*p) {
+        if (p[0] == 'p' && p[1] == 'c' && (p == rest || !xcp_is_wordch(p[-1])) && !xcp_is_wordch(p[2])) return 1;
+        p++;
+    }
+    return 0;
+}
+static int xcp_flags_safe_after(const XcpVec *L, int start) {
+    int k;
+    for (k = start; k < L->n; k++) {
+        char buf[1024], mn[16], rest[256]; const char *s = xcp_trim_into(L->v[k], buf, sizeof buf);
+        size_t sl;
+        if (!s[0]) continue;
+        if (xcp_startswith(s, ".size ")) return 1;
+        if (xcp_startswith(s, ".cfi_endproc")) return 1;
+        if (s[0] == '.') continue;
+        sl = strlen(s);
+        if (s[sl - 1] == ':' && !xcp_startswith(s, ".Llit")) continue; /* label */
+        xcp_mn_split(s, mn, sizeof mn, rest, sizeof rest);
+        if (xcp_mn_is_cond_branch(mn)) return 0;
+        if (strcmp(mn, "IT") == 0 || xcp_startswith(mn, "IT")) return 0;
+        if (strcmp(mn, "ADC") == 0 || strcmp(mn, "ADCS") == 0 || strcmp(mn, "SBC") == 0 ||
+            strcmp(mn, "SBCS") == 0 || strcmp(mn, "RSC") == 0 || strcmp(mn, "RSCS") == 0) return 0;
+        if (strcmp(mn, "CMP") == 0 || strcmp(mn, "CMN") == 0 || strcmp(mn, "TST") == 0 || strcmp(mn, "TEQ") == 0) return 1;
+        if (strcmp(mn, "B") == 0 || strcmp(mn, "BL") == 0 || strcmp(mn, "BX") == 0 || strcmp(mn, "BLX") == 0) return 1;
+        if (strcmp(mn, "POP") == 0) { if (xcp_rest_has_pc(rest)) return 1; continue; }
+        if (strcmp(mn, "PUSH") == 0 || strcmp(mn, "CBZ") == 0 || strcmp(mn, "CBNZ") == 0 ||
+            strcmp(mn, "MOV") == 0 || strcmp(mn, "MOVW") == 0 || strcmp(mn, "MVN") == 0 ||
+            strcmp(mn, "ADD") == 0 || strcmp(mn, "SUB") == 0 || strcmp(mn, "AND") == 0 ||
+            strcmp(mn, "ORR") == 0 || strcmp(mn, "EOR") == 0 || strcmp(mn, "BIC") == 0 ||
+            strcmp(mn, "LSL") == 0 || strcmp(mn, "LSR") == 0 || strcmp(mn, "ASR") == 0 || strcmp(mn, "ROR") == 0 ||
+            strcmp(mn, "RSB") == 0 || strcmp(mn, "NEG") == 0 || strcmp(mn, "MUL") == 0 ||
+            strcmp(mn, "MLA") == 0 || strcmp(mn, "MLS") == 0 || strcmp(mn, "LDR") == 0 ||
+            strcmp(mn, "LDRB") == 0 || strcmp(mn, "LDRH") == 0 || strcmp(mn, "LDRSB") == 0 || strcmp(mn, "LDRSH") == 0 ||
+            strcmp(mn, "STR") == 0 || strcmp(mn, "STRB") == 0 || strcmp(mn, "STRH") == 0 ||
+            strcmp(mn, "UXTB") == 0 || strcmp(mn, "UXTH") == 0 || strcmp(mn, "SXTB") == 0 || strcmp(mn, "SXTH") == 0 ||
+            strcmp(mn, "NOP") == 0) continue;
+        { size_t ml = strlen(mn); if (ml > 1 && mn[ml - 1] == 'S') return 1; }
+        return 0; /* unknown: conservative */
+    }
+    return 1;
+}
+
+static int xcp_stage_c(const XcpVec *in, XcpVec *out) {
+    int i, n = in->n, cnt = 0;
+    xcp_vec_init(out);
+    i = 0;
+    while (i < n) {
+        int r_t = -1, ok = 0;
+        char tgt[160];
+        if (i + 3 < n) {
+            char b0[1024], b1[1024], b2[1024], b3[1024];
+            const char *s0 = xcp_trim_into(in->v[i], b0, sizeof b0);
+            const char *s1 = xcp_trim_into(in->v[i + 1], b1, sizeof b1);
+            const char *s2 = xcp_trim_into(in->v[i + 2], b2, sizeof b2);
+            const char *s3 = xcp_trim_into(in->v[i + 3], b3, sizeof b3);
+            char mn0[16], rest0[256], ops0[4][72]; int n0;
+            char mn1[16], rest1[256]; char mn2[16], rest2[256], ops2[4][72]; int n2, r;
+            unsigned int iv;
+            mn0[0] = 0; mn1[0] = 0; mn2[0] = 0;
+            xcp_mn_split(s0, mn0, sizeof mn0, rest0, sizeof rest0);
+            n0 = xcp_split_ops(rest0, ops0, 4);
+            xcp_mn_split(s1, mn1, sizeof mn1, rest1, sizeof rest1);
+            xcp_mn_split(s2, mn2, sizeof mn2, rest2, sizeof rest2);
+            n2 = xcp_split_ops(rest2, ops2, 4);
+            if (strcmp(mn0, "CMP") == 0 && n0 == 2 && xcp_parse_reg_tok(ops0[0], &r_t) &&
+                xcp_parse_imm_tok(ops0[1], 0, &iv) && iv == 0 &&
+                strcmp(mn1, "BNE") == 0 && xcp_is_token(rest1) &&
+                xcp_startswith(rest1, ".Lcp_") && strlen(rest1) < sizeof tgt) {
+                int digits = 1; const char *p = rest1 + 5;
+                if (!(*p >= '0' && *p <= '9')) digits = 0;
+                while (*p && digits) { if (*p < '0' || *p > '9') { digits = 0; break; } p++; }
+                if (digits) {
+                    strcpy(tgt, rest1);
+                    if (n2 == 2 && xcp_parse_reg_tok(ops2[0], &r) &&
+                        ((strcmp(mn2, "MOV") == 0 && ops2[1][0] == '#' && xcp_parse_imm_tok(ops2[1], 0, &iv)) ||
+                         (strcmp(mn2, "LDR") == 0 && xcp_is_lit_tok(ops2[1])))) {
+                        char want[162];
+                        { size_t tl = strlen(tgt); memcpy(want, tgt, tl); want[tl] = ':'; want[tl + 1] = 0; }
+                        if (strcmp(s3, want) == 0 && xcp_flags_safe_after(in, i + 4)) ok = 1;
+                    }
+                }
+            }
+        }
+        if (ok) {
+            char cbnz[256]; snprintf(cbnz, sizeof cbnz, "    CBNZ r%d, %s", r_t, tgt);
+            xcp_vec_push(out, cbnz);
+            xcp_vec_push(out, in->v[i + 2]);
+            xcp_vec_push(out, in->v[i + 3]);
+            cnt++; i += 4; continue;
+        }
+        xcp_vec_push(out, in->v[i]); i++;
+    }
+    return cnt;
+}
+
+/* ---------- Stage D: accumulator peepholes ---------- */
+static int xcp_mem_off0(const char *op, int *base_r) {
+    /* op is "[rB, #0]" */
+    char buf[64]; size_t L; char inner[64], *c; int r; unsigned int iv;
+    if (op[0] != '[' || op[strlen(op) - 1] != ']') return 0;
+    memcpy(buf, op + 1, strlen(op) - 2); buf[strlen(op) - 2] = 0;
+    L = strlen(buf); if (L >= sizeof inner) return 0;
+    memcpy(inner, buf, L + 1);
+    c = strchr(inner, ',');
+    if (!c) return 0;
+    *c = 0;
+    { char *a = inner, *b = c + 1;
+      while (*a == ' ') a++;
+      while (*b == ' ') b++;
+      if (!xcp_parse_reg_tok(a, &r)) return 0;
+      if (!xcp_parse_imm_tok(b, 1, &iv) || iv != 0) return 0;
+      *base_r = r; return 1; }
+}
+static int xcp_mem_single(const char *op, int *base_r) {
+    char buf[64];
+    if (op[0] != '[' || op[strlen(op) - 1] != ']') return 0;
+    if (strlen(op) - 2 >= sizeof buf) return 0;
+    memcpy(buf, op + 1, strlen(op) - 2); buf[strlen(op) - 2] = 0;
+    { char *a = buf; while (*a == ' ') a++;
+      if (strchr(a, ',')) return 0;
+      return xcp_parse_reg_tok(a, base_r); }
+}
+static int xcp_try_peephole5(const XcpVec *in, int i, char out_lines[4][128]) {
+    char b0[1024], b1[1024], b2[1024], b3[1024], b4[1024];
+    const char *s0 = xcp_trim_into(in->v[i], b0, sizeof b0);
+    const char *s1 = xcp_trim_into(in->v[i + 1], b1, sizeof b1);
+    const char *s2 = xcp_trim_into(in->v[i + 2], b2, sizeof b2);
+    const char *s3 = xcp_trim_into(in->v[i + 3], b3, sizeof b3);
+    const char *s4 = xcp_trim_into(in->v[i + 4], b4, sizeof b4);
+    char mn0[16], r0[256], o0[4][72]; int n0, rA, rB, rC, base;
+    char mn1[16], r1[256], o1[4][72]; int n1, ra, rc;
+    char mn2[16], r2[256], o2[4][72]; int n2, ra2, base2;
+    char mn3[16], r3[256], o3[4][72]; int n3, ra3, ra3b; unsigned int iv;
+    char mn4[16], r4[256], o4[4][72]; int n4, ra4, base4;
+    mn0[0] = 0; mn1[0] = 0; mn2[0] = 0; mn3[0] = 0; mn4[0] = 0;
+    xcp_mn_split(s0, mn0, sizeof mn0, r0, sizeof r0); n0 = xcp_split_ops(r0, o0, 4);
+    xcp_mn_split(s1, mn1, sizeof mn1, r1, sizeof r1); n1 = xcp_split_ops(r1, o1, 4);
+    xcp_mn_split(s2, mn2, sizeof mn2, r2, sizeof r2); n2 = xcp_split_ops(r2, o2, 4);
+    xcp_mn_split(s3, mn3, sizeof mn3, r3, sizeof r3); n3 = xcp_split_ops(r3, o3, 4);
+    xcp_mn_split(s4, mn4, sizeof mn4, r4, sizeof r4); n4 = xcp_split_ops(r4, o4, 4);
+    /* common tail: MOV rC,rA ; LDR rA,[rA] ; ORR rA,rA,#imm ; STR rA,[rC,#0] */
+    if (!(strcmp(mn1, "MOV") == 0 && n1 == 2 && xcp_parse_reg_tok(o1[0], &rc) && xcp_parse_reg_tok(o1[1], &ra) && rc != ra)) return 0;
+    if (!(strcmp(mn2, "LDR") == 0 && n2 == 2 && xcp_parse_reg_tok(o2[0], &ra2) && ra2 == ra && xcp_mem_single(o2[1], &base2) && base2 == ra)) return 0;
+    if (!(strcmp(mn3, "ORR") == 0 && n3 == 3 && xcp_parse_reg_tok(o3[0], &ra3) && ra3 == ra &&
+          xcp_parse_reg_tok(o3[1], &ra3b) && ra3b == ra && xcp_parse_imm_tok(o3[2], 1, &iv))) return 0;
+    if (!(strcmp(mn4, "STR") == 0 && n4 == 2 && xcp_parse_reg_tok(o4[0], &ra4) && ra4 == ra && xcp_mem_off0(o4[1], &base4) && base4 == rc)) return 0;
+    rC = rc;
+    if (strcmp(mn0, "ADD") == 0 && xcp_startswith(r0, "r")) {
+        if (!(n0 == 3 && xcp_parse_reg_tok(o0[0], &rA) && xcp_parse_reg_tok(o0[1], &rB) && xcp_parse_imm_tok(o0[2], 1, &iv))) return 0;
+        if (rA != ra || rC == ra) return 0;
+        snprintf(out_lines[0], 128, "    ADD r%d, r%d, %s", rC, rB, o0[2]);
+        snprintf(out_lines[1], 128, "    LDR r%d, [r%d]", ra, rC);
+        snprintf(out_lines[2], 128, "    ORR r%d, r%d, %s", ra, ra, o3[2]);
+        snprintf(out_lines[3], 128, "    STR r%d, [r%d, #0]", ra, rC);
+        return 1;
+    }
+    if (strcmp(mn0, "LDR") == 0) {
+        if (!(n0 == 2 && xcp_parse_reg_tok(o0[0], &rA) && rA == ra && xcp_mem_single(o0[1], &base))) return 0;
+        if (rC == ra) return 0;
+        snprintf(out_lines[0], 128, "    LDR r%d, [r%d]", rC, base);
+        snprintf(out_lines[1], 128, "    LDR r%d, [r%d]", ra, rC);
+        snprintf(out_lines[2], 128, "    ORR r%d, r%d, %s", ra, ra, o3[2]);
+        snprintf(out_lines[3], 128, "    STR r%d, [r%d, #0]", ra, rC);
+        return 1;
+    }
+    return 0;
+}
+static int xcp_stage_d(const XcpVec *in, XcpVec *out) {
+    int i = 0, n = in->n, cnt = 0;
+    xcp_vec_init(out);
+    while (i < n) {
+        char nl[4][128];
+        if (i + 4 < n && xcp_try_peephole5(in, i, nl)) {
+            int k; for (k = 0; k < 4; k++) xcp_vec_push(out, nl[k]);
+            cnt++; i += 5; continue;
+        }
+        xcp_vec_push(out, in->v[i]); i++;
+    }
+    return cnt;
+}
+
+/* ---------- Stage F: guarded range dispatch folding ---------- */
+
+#define XCP_RK_UNK 0
+#define XCP_RK_CONST 1
+#define XCP_RK_MEM 2
+
+typedef struct { unsigned char kind; unsigned int val; int cell; int epoch; } XcpFR;
+typedef struct { int epoch; unsigned char has_lo, has_hi; unsigned int lo, hi; } XcpFC;
+typedef struct { unsigned char valid, swapped; int cell; unsigned int cval; } XcpFCmp;
+typedef struct { XcpFR reg[16]; XcpFC cell[16]; XcpFCmp cmp; } XcpFState;
+typedef struct { int idx; char name[192]; } XcpFLab;
+typedef struct { int succ[2]; XcpFState st[2]; int ns; } XcpFOut;
+typedef struct { int pc; char name[192]; } XcpRLab;
+typedef struct { unsigned int *v; int n, cap; } XcpU32s;
+typedef struct { int s, e; XcpVec tpl; } XcpEdit;
+typedef struct { XcpEdit *v; int n, cap; } XcpEdits;
+
+static int xcp_f_ec = 1;
+
+static int xcp_f_is_label(const char *t) {
+    size_t n = strlen(t);
+    return n > 1 && t[n - 1] == ':';
+}
+static void xcp_f_label_name(const char *t, char *out, int cap) {
+    size_t n = strlen(t);
+    if (n > 1) n--;
+    if ((int)n >= cap) n = (size_t)(cap - 1);
+    memcpy(out, t, n); out[n] = 0;
+}
+static void xcp_u32_init(XcpU32s *a) { a->v = 0; a->n = 0; a->cap = 0; }
+static void xcp_u32_free(XcpU32s *a) { free(a->v); a->v = 0; a->n = 0; a->cap = 0; }
+static void xcp_u32_add(XcpU32s *a, unsigned int x) {
+    int i;
+    for (i = 0; i < a->n; i++) if (a->v[i] == x) return;
+    if (a->n >= a->cap) {
+        a->cap = a->cap ? a->cap * 2 : 128;
+        a->v = (unsigned int *)realloc(a->v, sizeof(unsigned int) * (size_t)a->cap);
+        if (!a->v) exit(1);
+    }
+    a->v[a->n++] = x;
+}
+static void xcp_u32_add6(XcpU32s *a, unsigned int c, unsigned int base) {
+    xcp_u32_add(a, c - 1u); xcp_u32_add(a, c); xcp_u32_add(a, c + 1u);
+    xcp_u32_add(a, base + c - 1u); xcp_u32_add(a, base + c); xcp_u32_add(a, base + c + 1u);
+}
+
+static void xcp_f_all_inval(XcpFState *st) {
+    int c;
+    memset(st->reg, 0, sizeof st->reg);
+    for (c = 0; c < 16; c++) {
+        st->cell[c].epoch = 0;
+        st->cell[c].has_lo = 0; st->cell[c].has_hi = 0;
+        st->cell[c].lo = 0; st->cell[c].hi = 0;
+    }
+    st->cmp.valid = 0; st->cmp.swapped = 0; st->cmp.cell = 0; st->cmp.cval = 0;
+}
+static void xcp_f_cell_inval(XcpFState *st, int rc, int epoch) {
+    int r;
+    (void)epoch;
+    if (rc < 0 || rc >= 16) return;
+    st->cell[rc].epoch = 0;
+    st->cell[rc].has_lo = 0; st->cell[rc].has_hi = 0;
+    st->cell[rc].lo = 0; st->cell[rc].hi = 0;
+    for (r = 0; r < 16; r++)
+        if (st->reg[r].kind == 2 && st->reg[r].cell == rc) memset(&st->reg[r], 0, sizeof st->reg[r]);
+    if (st->cmp.valid && st->cmp.cell == rc) st->cmp.valid = 0;
+}
+static void xcp_f_reg_wr(XcpFState *st, int rd) {
+    xcp_f_cell_inval(st, rd, xcp_f_ec++);
+    memset(&st->reg[rd], 0, sizeof st->reg[rd]);
+}
+
+static int xcp_f_reg_const(const XcpFState *st, const char *op, unsigned int *val) {
+    int r;
+    if (!xcp_parse_reg_tok(op, &r) || r < 0 || r >= 16) return 0;
+    if (st->reg[r].kind == 1) { *val = st->reg[r].val; return 1; }
+    return 0;
+}
+static int xcp_f_any_const(const XcpFState *st, const char *op, unsigned int *val) {
+    unsigned int v;
+    if (op[0] == '#') {
+        if (xcp_parse_imm_tok(op, 1, &v)) { *val = v; return 1; }
+        return 0;
+    }
+    return xcp_f_reg_const(st, op, val);
+}
+static int xcp_f_reg_mem(const XcpFState *st, const char *op, int *cell) {
+    int r;
+    if (!xcp_parse_reg_tok(op, &r) || r < 0 || r >= 16) return 0;
+    if (st->reg[r].kind == 2 && st->reg[r].cell >= 0 && st->reg[r].cell < 16) {
+        *cell = st->reg[r].cell; return 1;
+    }
+    return 0;
+}
+
+static void xcp_f_addsucc(XcpFOut *o, const XcpFState *st, int idx, int blen) {
+    if (idx < 0 || idx >= blen) return;
+    if (o->ns < 2) { o->succ[o->ns] = idx; o->st[o->ns] = *st; o->ns++; }
+}
+
+/* Ensure has_lo/has_hi represent bound intersection, return 0 if infeasible. */
+static void xcp_f_set_lo(XcpFC *c, unsigned int v) {
+    if (!c->has_lo || v > c->lo) c->lo = v;
+    c->has_lo = 1;
+}
+static void xcp_f_set_hi(XcpFC *c, unsigned int v) {
+    if (!c->has_hi || v < c->hi) c->hi = v;
+    c->has_hi = 1;
+}
+static int xcp_f_refine(XcpFState *st, const char *mn, int taken) {
+    XcpFCmp c = st->cmp;
+    XcpFC *cell;
+    const char *cond = mn;
+    int eq, feas = 1;
+    st->cmp.valid = 0;
+    if (!c.valid) return 1;
+    if (c.cell < 0 || c.cell >= 16) return 1;
+    cell = &st->cell[c.cell];
+    if (c.swapped) {
+        if (strcmp(mn, "BLS") == 0) cond = "BHS";
+        else if (strcmp(mn, "BHS") == 0) cond = "BLS";
+        else if (strcmp(mn, "BHI") == 0) cond = "BLO";
+        else if (strcmp(mn, "BLO") == 0) cond = "BHI";
+        else if (strcmp(mn, "BLT") == 0) cond = "BGT";
+        else if (strcmp(mn, "BGT") == 0) cond = "BLT";
+        else if (strcmp(mn, "BLE") == 0) cond = "BGE";
+        else if (strcmp(mn, "BGE") == 0) cond = "BLE";
+    }
+    eq = (strcmp(cond, "BEQ") == 0);
+    if (strcmp(cond, "BEQ") == 0 || strcmp(cond, "BNE") == 0) {
+        int exact = eq ? taken : !taken;
+        if (exact) { cell->has_lo = 1; cell->has_hi = 1; cell->lo = c.cval; cell->hi = c.cval; }
+    } else if (strcmp(cond, "BLS") == 0) {
+        if (taken) xcp_f_set_hi(cell, c.cval);
+        else { if (c.cval == 0xFFFFFFFFu) feas = 0; else xcp_f_set_lo(cell, c.cval + 1u); }
+    } else if (strcmp(cond, "BHI") == 0) {
+        if (taken) { if (c.cval == 0xFFFFFFFFu) feas = 0; else xcp_f_set_lo(cell, c.cval + 1u); }
+        else xcp_f_set_hi(cell, c.cval);
+    } else if (strcmp(cond, "BLO") == 0) {
+        if (taken) { if (c.cval == 0u) feas = 0; else xcp_f_set_hi(cell, c.cval - 1u); }
+        else xcp_f_set_lo(cell, c.cval);
+    } else if (strcmp(cond, "BHS") == 0) {
+        if (taken) xcp_f_set_lo(cell, c.cval);
+        else { if (c.cval == 0u) feas = 0; else xcp_f_set_hi(cell, c.cval - 1u); }
+    }
+    if (!feas) return 0;
+    if (cell->has_lo && cell->has_hi && cell->lo > cell->hi) return 0;
+    return 1;
+}
+
+static int xcp_f_mem_base(const char *op) {
+    size_t n = strlen(op);
+    char b[24]; const char *p; int k = 0, r;
+    if (n < 3 || op[0] != '[' || op[n - 1] != ']') return -1;
+    p = op + 1;
+    while (*p == ' ' || *p == '\t') p++;
+    while (*p && *p != ',' && *p != ']' && k < (int)sizeof b - 1) b[k++] = *p++;
+    while (k > 0 && (b[k - 1] == ' ' || b[k - 1] == '\t')) k--;
+    b[k] = 0;
+    if (!b[0]) return -1;
+    if (xcp_parse_reg_tok(b, &r) && r < 16) return r;
+    if (strcmp(b, "sp") == 0 || strcmp(b, "lr") == 0 || strcmp(b, "pc") == 0) return -2;
+    return -1;
+}
+
+static int xcp_f_lab_find(const XcpFLab *labs, int nlabs, const char *name, int b0) {
+    int i;
+    for (i = 0; i < nlabs; i++) if (strcmp(labs[i].name, name) == 0) return labs[i].idx - b0;
+    return -1;
+}
+
+static int xcp_mn_is_alu(const char *mn) {
+    static const char *al[] = {
+        "ADD", "ADDS", "SUB", "SUBS", "AND", "ANDS", "ORR", "ORRS", "EOR", "EORS", "BIC", "BICS",
+        "LSL", "LSLS", "LSR", "LSRS", "ASR", "ASRS", "ROR", "RORS", "RSB", "RSBS", "MVN", "MVNS",
+        "MUL", "MULS", "MLA", "MLS", "UXTB", "UXTH", "SXTB", "SXTH", "ADC", "ADCS", "SBC", "SBCS",
+        "RSC", "RSCS", "NEG", "NEGS", 0 };
+    int i; for (i = 0; al[i]; i++) if (strcmp(mn, al[i]) == 0) return 1;
+    return 0;
+}
+
+static void xcp_f_transfer(const XcpVec *L, int b0, int blen, int li, const XcpFState *in_st,
+                           const XcpFLab *labs, int nlabs, const XcpLits *lits, XcpFOut *o) {
+    char b[1024], mn[16], rest[256], ops[4][72];
+    const char *t;
+    int nops;
+    o->ns = 0;
+    if (li < 0 || li >= blen) return;
+    t = xcp_trim_into(L->v[b0 + li], b, sizeof b);
+    if (!t[0]) { xcp_f_addsucc(o, in_st, li + 1, blen); return; }
+    if (xcp_f_is_label(t)) { xcp_f_addsucc(o, in_st, li + 1, blen); return; }
+    if (t[0] == '.') {
+        if (xcp_startswith(t, ".cfi_endproc")) return;
+        xcp_f_addsucc(o, in_st, li + 1, blen); return;
+    }
+    xcp_mn_split(t, mn, sizeof mn, rest, sizeof rest);
+    nops = xcp_split_ops(rest, ops, 4);
+    if (strcmp(mn, "B") == 0 && xcp_is_token(rest)) {
+        int tl = xcp_f_lab_find(labs, nlabs, rest, b0);
+        if (tl >= 0) xcp_f_addsucc(o, in_st, tl, blen);
+        return;
+    }
+    if (xcp_mn_is_cond_branch(mn)) {
+        int tl = xcp_f_lab_find(labs, nlabs, rest, b0);
+        if (tl >= 0) {
+            XcpFState a = *in_st;
+            if (xcp_f_refine(&a, mn, 1)) xcp_f_addsucc(o, &a, tl, blen);
+        }
+        {
+            XcpFState f = *in_st;
+            if (xcp_f_refine(&f, mn, 0)) xcp_f_addsucc(o, &f, li + 1, blen);
+        }
+        return;
+    }
+    if (strcmp(mn, "CBZ") == 0 || strcmp(mn, "CBNZ") == 0) {
+        int r, tl = -1;
+        if (nops == 2 && xcp_parse_reg_tok(ops[0], &r)) {
+            XcpFState s2 = *in_st; s2.cmp.valid = 0;
+            if (xcp_is_token(ops[1])) tl = xcp_f_lab_find(labs, nlabs, ops[1], b0);
+            if (tl >= 0) xcp_f_addsucc(o, &s2, tl, blen);
+            xcp_f_addsucc(o, &s2, li + 1, blen);
+        }
+        return;
+    }
+    if (strcmp(mn, "BX") == 0) return;
+    if (strcmp(mn, "BL") == 0 || strcmp(mn, "BLX") == 0) {
+        XcpFState s2 = *in_st; int rr;
+        for (rr = 0; rr <= 3; rr++) xcp_f_reg_wr(&s2, rr);
+        xcp_f_reg_wr(&s2, 12);
+        s2.cmp.valid = 0;
+        xcp_f_addsucc(o, &s2, li + 1, blen);
+        return;
+    }
+    if (strcmp(mn, "PUSH") == 0) {
+        XcpFState s2 = *in_st; s2.cmp.valid = 0;
+        xcp_f_addsucc(o, &s2, li + 1, blen);
+        return;
+    }
+    if (strcmp(mn, "POP") == 0) {
+        XcpFState s2 = *in_st; unsigned char mask[16]; int rr;
+        memset(mask, 0, sizeof mask);
+        if (xcp_rest_has_pc(rest)) return;
+        xcp_scan_reg_tokens(rest, mask);
+        for (rr = 0; rr < 16; rr++) if (mask[rr]) xcp_f_reg_wr(&s2, rr);
+        s2.cmp.valid = 0;
+        xcp_f_addsucc(o, &s2, li + 1, blen);
+        return;
+    }
+    if (strcmp(mn, "CMP") == 0) {
+        XcpFState s2 = *in_st; int r0 = -1, r1 = -1; unsigned int v;
+        s2.cmp.valid = 0;
+        if (nops == 2) {
+            int mem0 = xcp_f_reg_mem(&s2, ops[0], &r0);
+            int mem1 = xcp_f_reg_mem(&s2, ops[1], &r1);
+            if (mem0 && xcp_f_any_const(&s2, ops[1], &v)) {
+                s2.cmp.valid = 1; s2.cmp.swapped = 0; s2.cmp.cell = r0; s2.cmp.cval = v;
+            } else if (mem1 && xcp_f_any_const(&s2, ops[0], &v)) {
+                s2.cmp.valid = 1; s2.cmp.swapped = 1; s2.cmp.cell = r1; s2.cmp.cval = v;
+            }
+        }
+        xcp_f_addsucc(o, &s2, li + 1, blen);
+        return;
+    }
+    if (strcmp(mn, "CMN") == 0 || strcmp(mn, "TST") == 0 || strcmp(mn, "TEQ") == 0) {
+        XcpFState s2 = *in_st; s2.cmp.valid = 0;
+        xcp_f_addsucc(o, &s2, li + 1, blen);
+        return;
+    }
+    if (strcmp(mn, "MOV") == 0 || strcmp(mn, "MOVW") == 0 || strcmp(mn, "MOVS") == 0) {
+        XcpFState s2 = *in_st; int rd = -1, rs = -1; unsigned int iv;
+        XcpFR oldr; int have_old = 0;
+        if (strcmp(mn, "MOVS") == 0) s2.cmp.valid = 0;
+        if (nops >= 1 && xcp_parse_reg_tok(ops[0], &rd) && rd < 16) {
+            if (strcmp(mn, "MOVW") != 0 && nops == 2 && xcp_parse_reg_tok(ops[1], &rs) && rs < 16) {
+                oldr = s2.reg[rs]; have_old = 1;
+            }
+            xcp_f_reg_wr(&s2, rd);
+            if (strcmp(mn, "MOVW") != 0 && nops == 2 && ops[1][0] == '#' && xcp_parse_imm_tok(ops[1], 1, &iv)) {
+                s2.reg[rd].kind = 1; s2.reg[rd].val = iv;
+            } else if (strcmp(mn, "MOVW") == 0 && nops == 2 && ops[1][0] == '#' && xcp_parse_imm_tok(ops[1], 1, &iv)) {
+                s2.reg[rd].kind = 1; s2.reg[rd].val = iv;
+            } else if (have_old) {
+                if (oldr.kind == 1) s2.reg[rd] = oldr;
+                else if (oldr.kind == 2 && oldr.cell >= 0 && oldr.cell < 16 && oldr.cell != rd) s2.reg[rd] = oldr;
+            }
+        }
+        xcp_f_addsucc(o, &s2, li + 1, blen);
+        return;
+    }
+    if (strcmp(mn, "MOVT") == 0) {
+        XcpFState s2 = *in_st; int rd = -1;
+        if (nops >= 1 && xcp_parse_reg_tok(ops[0], &rd) && rd < 16) xcp_f_reg_wr(&s2, rd);
+        xcp_f_addsucc(o, &s2, li + 1, blen);
+        return;
+    }
+    if (strcmp(mn, "LDR") == 0 || strcmp(mn, "LDRB") == 0 || strcmp(mn, "LDRH") == 0 ||
+        strcmp(mn, "LDRSB") == 0 || strcmp(mn, "LDRSH") == 0) {
+        XcpFState s2 = *in_st; int rd = -1;
+        if (nops >= 1 && xcp_parse_reg_tok(ops[0], &rd) && rd < 16) {
+            if (strcmp(mn, "LDR") == 0 && nops == 2 && xcp_is_lit_tok(ops[1])) {
+                unsigned int lv;
+                xcp_f_reg_wr(&s2, rd);
+                if (xcp_lits_get(lits, ops[1], &lv)) { s2.reg[rd].kind = 1; s2.reg[rd].val = lv; }
+            } else if (strcmp(mn, "LDR") == 0 && nops == 2) {
+                int base_r = -1;
+                if (xcp_mem_single(ops[1], &base_r) || xcp_mem_off0(ops[1], &base_r)) {
+                    if (base_r >= 0 && base_r < 16) {
+                        xcp_f_reg_wr(&s2, rd);
+                        s2.reg[rd].kind = 2; s2.reg[rd].cell = base_r; s2.reg[rd].epoch = 0;
+                    } else xcp_f_reg_wr(&s2, rd);
+                } else xcp_f_reg_wr(&s2, rd);
+            } else xcp_f_reg_wr(&s2, rd);
+        }
+        xcp_f_addsucc(o, &s2, li + 1, blen);
+        return;
+    }
+    if (strcmp(mn, "STR") == 0 || strcmp(mn, "STRB") == 0 || strcmp(mn, "STRH") == 0) {
+        XcpFState s2 = *in_st;
+        if (nops >= 2) {
+            int br = xcp_f_mem_base(ops[1]);
+            if (br == -1) xcp_f_all_inval(&s2);
+            else if (br >= 0) xcp_f_cell_inval(&s2, br, xcp_f_ec++);
+        } else xcp_f_all_inval(&s2);
+        xcp_f_addsucc(o, &s2, li + 1, blen);
+        return;
+    }
+    if (xcp_mn_is_alu(mn)) {
+        XcpFState s2 = *in_st; int rd = -1;
+        if (nops >= 1 && xcp_parse_reg_tok(ops[0], &rd) && rd < 16) xcp_f_reg_wr(&s2, rd);
+        s2.cmp.valid = 0;
+        xcp_f_addsucc(o, &s2, li + 1, blen);
+        return;
+    }
+    if (strcmp(mn, "NOP") == 0) {
+        XcpFState s2 = *in_st;
+        xcp_f_addsucc(o, &s2, li + 1, blen);
+        return;
+    }
+    { XcpFState s2 = *in_st; xcp_f_all_inval(&s2); xcp_f_addsucc(o, &s2, li + 1, blen); }
+}
+
+static int xcp_f_merge(XcpFState *d, const XcpFState *s) {
+    int changed = 0, r, c;
+    for (r = 0; r < 16; r++) {
+        if (d->reg[r].kind == 0) continue;
+        if (d->reg[r].kind == s->reg[r].kind) {
+            if (d->reg[r].kind == 1 && d->reg[r].val == s->reg[r].val) continue;
+            if (d->reg[r].kind == 2 && d->reg[r].cell == s->reg[r].cell) continue;
+        }
+        memset(&d->reg[r], 0, sizeof d->reg[r]); changed = 1;
+    }
+    for (c = 0; c < 16; c++) {
+        unsigned char nlo = (unsigned char)(d->cell[c].has_lo && s->cell[c].has_lo);
+        unsigned char nhi = (unsigned char)(d->cell[c].has_hi && s->cell[c].has_hi);
+        unsigned int nlov = 0, nhiv = 0;
+        if (nlo) nlov = d->cell[c].lo > s->cell[c].lo ? d->cell[c].lo : s->cell[c].lo;
+        if (nhi) nhiv = d->cell[c].hi < s->cell[c].hi ? d->cell[c].hi : s->cell[c].hi;
+        if (nlo && nhi && nlov > nhiv) { nlo = 0; nhi = 0; nlov = 0; nhiv = 0; }
+        if (!nlo) { if (d->cell[c].has_lo) { d->cell[c].has_lo = 0; d->cell[c].lo = 0; changed = 1; } }
+        else if (!d->cell[c].has_lo || d->cell[c].lo != nlov) { d->cell[c].has_lo = 1; d->cell[c].lo = nlov; changed = 1; }
+        if (!nhi) { if (d->cell[c].has_hi) { d->cell[c].has_hi = 0; d->cell[c].hi = 0; changed = 1; } }
+        else if (!d->cell[c].has_hi || d->cell[c].hi != nhiv) { d->cell[c].has_hi = 1; d->cell[c].hi = nhiv; changed = 1; }
+    }
+    if (d->cmp.valid != s->cmp.valid ||
+        (d->cmp.valid && (d->cmp.swapped != s->cmp.swapped || d->cmp.cell != s->cmp.cell || d->cmp.cval != s->cmp.cval))) {
+        if (d->cmp.valid) { d->cmp.valid = 0; d->cmp.swapped = 0; d->cmp.cell = 0; d->cmp.cval = 0; changed = 1; }
+    }
+    return changed;
+}
+
+static int xcp_f_solve(const XcpVec *L, int b0, int blen, const XcpFLab *labs, int nlabs,
+                       const XcpLits *lits, XcpFState *sin, unsigned char *has) {
+    int changed = 1, iters = 0, li;
+    has[0] = 1;
+    memset(&sin[0], 0, sizeof sin[0]);
+    while (changed) {
+        changed = 0;
+        for (li = 0; li < blen; li++) {
+            XcpFOut o; int k;
+            if (!has[li]) continue;
+            if (++iters > 200000) return 0;
+            xcp_f_transfer(L, b0, blen, li, &sin[li], labs, nlabs, lits, &o);
+            for (k = 0; k < o.ns; k++) {
+                int t = o.succ[k];
+                if (t < 0 || t >= blen) continue;
+                if (!has[t]) { has[t] = 1; sin[t] = o.st[k]; changed = 1; }
+                else if (xcp_f_merge(&sin[t], &o.st[k])) changed = 1;
+            }
+        }
+    }
+    return 1;
+}
+
+/* ---------- region value interpreter ---------- */
+typedef struct { unsigned char kind; unsigned int num; char tok[192]; } XcpIVal;
+
+static int xcp_f_iv_num(const XcpIVal *v, unsigned int *out) {
+    if (v->kind == 1 || v->kind == 2) { *out = v->num; return 1; }
+    return 0;
+}
+static int xcp_f_iv_op(const char *op, const XcpIVal *rv, unsigned int *out) {
+    int rr; unsigned int iv;
+    if (op[0] == '#') {
+        if (xcp_parse_imm_tok(op, 1, &iv)) { *out = iv; return 1; }
+        return 0;
+    }
+    if (xcp_parse_reg_tok(op, &rr) && rr >= 0 && rr < 16) return xcp_f_iv_num(&rv[rr], out);
+    return 0;
+}
+static int xcp_f_rlab_find(const XcpRLab *rl, int nrl, const char *name) {
+    int i;
+    for (i = 0; i < nrl; i++) if (strcmp(rl[i].name, name) == 0) return rl[i].pc;
+    return -1;
+}
+static int xcp_f_jlab_has(const char *const *jl, int njl, const char *name) {
+    int i;
+    for (i = 0; i < njl; i++) if (strcmp(jl[i], name) == 0) return 1;
+    return 0;
+}
+static int xcp_f_emit(const XcpIVal *v, char *tok_out, int tokcap) {
+    if (v->kind != 2) return 0;
+    if ((int)strlen(v->tok) >= tokcap) return 0;
+    strcpy(tok_out, v->tok);
+    return 1;
+}
+
+static int xcp_f_interp(const XcpVec *L, int s, int e, const XcpRLab *rl, int nrl,
+                        const char *const *jl, int njl,
+                        const XcpFState *st_s, const XcpLits *lits,
+                        int c_cell, int rT, int rA, int rB, int vdst,
+                        unsigned int X, unsigned int basev, char *tok_out, int tokcap) {
+    XcpIVal rv[16];
+    int i, pc = s, steps = 0;
+    int z = 0, c = 0, zv = 0, cv = 0;
+    if (tokcap > 0) tok_out[0] = 0;
+    for (i = 0; i < 16; i++) memset(&rv[i], 0, sizeof rv[i]);
+    for (i = 0; i < 16; i++) {
+        if (st_s->reg[i].kind == 1) { rv[i].kind = 1; rv[i].num = st_s->reg[i].val; }
+        else if (st_s->reg[i].kind == 2 && st_s->reg[i].cell == c_cell) { rv[i].kind = 1; rv[i].num = X; }
+    }
+    rv[rA].kind = 1; rv[rA].num = X;
+    rv[rB].kind = 1; rv[rB].num = basev;
+    memset(&rv[rT], 0, sizeof rv[rT]);
+    while (pc <= e) {
+        char b[1024], mn[16], rest[256], ops[4][72];
+        const char *t;
+        int nops;
+        if (++steps > 500) return 0;
+        t = xcp_trim_into(L->v[pc], b, sizeof b);
+        if (!t[0]) { pc++; continue; }
+        if (xcp_f_is_label(t)) { pc++; continue; }
+        if (t[0] == '.') { pc++; continue; }
+        xcp_mn_split(t, mn, sizeof mn, rest, sizeof rest);
+        nops = xcp_split_ops(rest, ops, 4);
+        if (strcmp(mn, "SUBS") == 0 || strcmp(mn, "SUB") == 0) {
+            unsigned int a, bv2, res; int rd;
+            if (!(nops == 3 && xcp_parse_reg_tok(ops[0], &rd) && rd >= 0 && rd < 16 &&
+                  xcp_f_iv_op(ops[1], rv, &a) && xcp_f_iv_op(ops[2], rv, &bv2))) return 0;
+            res = a - bv2;
+            rv[rd].kind = 1; rv[rd].num = res; memset(rv[rd].tok, 0, sizeof rv[rd].tok);
+            if (strcmp(mn, "SUBS") == 0) { z = (res == 0); c = (a >= bv2); zv = 1; cv = 1; }
+            pc++; continue;
+        }
+        if (strcmp(mn, "CMP") == 0) {
+            unsigned int a, bv2; int rr0;
+            if (!(nops == 2 && xcp_parse_reg_tok(ops[0], &rr0) && xcp_f_iv_op(ops[0], rv, &a) &&
+                  xcp_f_iv_op(ops[1], rv, &bv2))) return 0;
+            z = (a == bv2); c = (a >= bv2); zv = 1; cv = 1;
+            pc++; continue;
+        }
+        if (strcmp(mn, "MOV") == 0) {
+            int rd; unsigned int iv;
+            if (!(nops == 2 && xcp_parse_reg_tok(ops[0], &rd) && rd >= 0 && rd < 16 &&
+                  xcp_parse_imm_tok(ops[1], 1, &iv))) return 0;
+            memset(&rv[rd], 0, sizeof rv[rd]);
+            rv[rd].kind = 2; rv[rd].num = iv;
+            snprintf(rv[rd].tok, sizeof rv[rd].tok, "#%u", iv);
+            pc++; continue;
+        }
+        if (strcmp(mn, "LDR") == 0) {
+            int rd;
+            if (!(nops == 2 && xcp_parse_reg_tok(ops[0], &rd) && rd >= 0 && rd < 16)) return 0;
+            if (xcp_is_lit_tok(ops[1])) {
+                unsigned int lv;
+                if (!xcp_lits_get(lits, ops[1], &lv)) return 0;
+                memset(&rv[rd], 0, sizeof rv[rd]);
+                rv[rd].kind = 2; rv[rd].num = lv;
+                if (strlen(ops[1]) >= sizeof rv[rd].tok) return 0;
+                strcpy(rv[rd].tok, ops[1]);
+            } else {
+                int bp = -1;
+                if (!(xcp_mem_single(ops[1], &bp) || xcp_mem_off0(ops[1], &bp))) return 0;
+                if (bp != c_cell) return 0;
+                memset(&rv[rd], 0, sizeof rv[rd]);
+                rv[rd].kind = 1; rv[rd].num = X;
+            }
+            pc++; continue;
+        }
+        if (strcmp(mn, "B") == 0) {
+            int li2;
+            if (!xcp_is_token(rest)) return 0;
+            li2 = xcp_f_rlab_find(rl, nrl, rest);
+            if (li2 >= 0) { pc = li2; continue; }
+            if (xcp_f_jlab_has(jl, njl, rest)) return xcp_f_emit(&rv[vdst], tok_out, tokcap);
+            return 0;
+        }
+        if (strcmp(mn, "CBZ") == 0 || strcmp(mn, "CBNZ") == 0) {
+            unsigned int v; int taken, rr;
+            if (!(nops == 2 && xcp_parse_reg_tok(ops[0], &rr) && xcp_is_token(ops[1]))) return 0;
+            if (!xcp_f_iv_op(ops[0], rv, &v)) return 0;
+            taken = (strcmp(mn, "CBZ") == 0) ? (v == 0) : (v != 0);
+            if (!taken) { pc++; continue; }
+            { int li2 = xcp_f_rlab_find(rl, nrl, ops[1]);
+              if (li2 >= 0) { pc = li2; continue; }
+              if (xcp_f_jlab_has(jl, njl, ops[1])) return xcp_f_emit(&rv[vdst], tok_out, tokcap);
+              return 0; }
+        }
+        if (xcp_mn_is_cond_branch(mn)) {
+            int taken = 0, li2;
+            if (!xcp_is_token(rest)) return 0;
+            if (strcmp(mn, "BEQ") == 0) { if (!zv) return 0; taken = (z != 0); }
+            else if (strcmp(mn, "BNE") == 0) { if (!zv) return 0; taken = (z == 0); }
+            else if (strcmp(mn, "BLO") == 0 || strcmp(mn, "BCC") == 0) { if (!cv) return 0; taken = (!c); }
+            else if (strcmp(mn, "BHS") == 0 || strcmp(mn, "BCS") == 0) { if (!cv) return 0; taken = (c != 0); }
+            else if (strcmp(mn, "BLS") == 0) { if (!cv || !zv) return 0; taken = ((!c) || (z != 0)); }
+            else if (strcmp(mn, "BHI") == 0) { if (!cv || !zv) return 0; taken = (c != 0 && z == 0); }
+            else return 0;
+            if (!taken) { pc++; continue; }
+            li2 = xcp_f_rlab_find(rl, nrl, rest);
+            if (li2 >= 0) { pc = li2; continue; }
+            if (xcp_f_jlab_has(jl, njl, rest)) return xcp_f_emit(&rv[vdst], tok_out, tokcap);
+            return 0;
+        }
+        return 0;
+    }
+    if (rv[vdst].kind == 2) return xcp_f_emit(&rv[vdst], tok_out, tokcap);
+    return 0;
+}
+
+static int xcp_f_line_branch_target(const char *line, char *out, int cap) {
+    char b[1024], m[16], rs[256], op[4][72]; int nn;
+    const char *t = xcp_trim_into(line, b, sizeof b);
+    if (!t[0] || t[0] == '.' || xcp_f_is_label(t)) return 0;
+    xcp_mn_split(t, m, sizeof m, rs, sizeof rs);
+    nn = xcp_split_ops(rs, op, 4);
+    if (strcmp(m, "B") == 0 || xcp_mn_is_cond_branch(m)) {
+        if (!xcp_is_token(rs)) return 0;
+        xcp_copy(out, cap, rs); return 1;
+    }
+    if ((strcmp(m, "CBZ") == 0 || strcmp(m, "CBNZ") == 0) && nn == 2 && xcp_is_token(op[1])) {
+        xcp_copy(out, cap, op[1]); return 1;
+    }
+    return 0;
+}
+static int xcp_f_block_ref_count(const XcpVec *L, int b0, int b1, const char *name) {
+    int k, cnt = 0; char tgt[256];
+    for (k = b0; k <= b1; k++) {
+        if (xcp_f_line_branch_target(L->v[k], tgt, sizeof tgt) && strcmp(tgt, name) == 0) cnt++;
+    }
+    return cnt;
+}
+static void xcp_f_val_line(char *buf, int cap, int vdst, const char *tok) {
+    if (tok[0] == '#') snprintf(buf, cap, "    MOV r%d, %s", vdst, tok);
+    else snprintf(buf, cap, "    LDR r%d, %s", vdst, tok);
+}
+static int xcp_f_in_dom(unsigned int X, int has_lo, unsigned int lov, unsigned int hiv) {
+    if (has_lo && X < lov) return 0;
+    return X <= hiv;
+}
+
+typedef struct { char target[192]; } XcpRBr;
+
+static int xcp_f_try_candidate(const XcpVec *L, int b0, int b1, const XcpFLab *labs, int nlabs,
+                               const XcpFState *sin, const unsigned char *has,
+                               const XcpLits *lits, int s, XcpEdit *out_edit) {
+    char sb[1024], mn[16], rest[256], ops[4][72];
+    const char *t;
+    char jl[64][192]; const char *jlp[64]; int njl = 0;
+    int nops, rT = -1, rA = -1, rB = -1, j = -1, k, vdst = -1, ok = 0, di, d2;
+    unsigned int nd = 0, dlo = 0, dhi = 0, basev = 0, hiVal = 0, loVal = 0; int has_lo = 0;
+    int cell = -1, i, nkeys = 0, family = 0, Hreg = -1;
+    unsigned int keys[9], K = 0, H = 0, av = 0, bv = 0;
+    char deftok[192], join_used[192], vl[256];
+    char (*toks)[128] = 0;
+    XcpRLab *rl = 0; XcpRBr *br = 0; int nrl = 0, nbr = 0;
+    const XcpFState *st_s = 0;
+    XcpVec tpl;
+    XcpU32s smp, imms, lsmp;
+    memset(jl, 0, sizeof jl);
+    memset(deftok, 0, sizeof deftok); join_used[0] = 0;
+    xcp_vec_init(&tpl);
+    xcp_u32_init(&smp); xcp_u32_init(&imms); xcp_u32_init(&lsmp);
+    rl = (XcpRLab *)xcp_alloc(sizeof(XcpRLab) * 256);
+    br = (XcpRBr *)xcp_alloc(sizeof(XcpRBr) * 256);
+
+    t = xcp_trim_into(L->v[s], sb, sizeof sb);
+    xcp_mn_split(t, mn, sizeof mn, rest, sizeof rest);
+    if (strcmp(mn, "SUBS") != 0) goto cleanup;
+    nops = xcp_split_ops(rest, ops, 4);
+    if (!(nops == 3 && xcp_parse_reg_tok(ops[0], &rT) && xcp_parse_reg_tok(ops[1], &rA) &&
+          xcp_parse_reg_tok(ops[2], &rB))) goto cleanup;
+    if (rT == rA || rT == rB || rA == rB || rT >= 16 || rA >= 16 || rB >= 16) goto cleanup;
+    if (s + 1 >= b1) goto cleanup;
+    {
+        char b[1024], mn1[16], rs1[256];
+        const char *t1 = xcp_trim_into(L->v[s + 1], b, sizeof b);
+        xcp_mn_split(t1, mn1, sizeof mn1, rs1, sizeof rs1);
+        if (strcmp(mn1, "BEQ") != 0 || !xcp_is_token(rs1)) goto cleanup;
+    }
+    if (s < b0 || s >= b1 || !has[s - b0]) goto cleanup;
+    for (k = s + 2; k < b1; k++) {
+        char b[1024], b2[1024], m[16], rs[256], op[4][72];
+        const char *tk = xcp_trim_into(L->v[k], b, sizeof b);
+        int nn, rr; unsigned int iv; int isval = 0;
+        if (!tk[0]) continue;
+        xcp_mn_split(tk, m, sizeof m, rs, sizeof rs); nn = xcp_split_ops(rs, op, 4);
+        if (nn == 2 && xcp_parse_reg_tok(op[0], &rr) && rr < 16) {
+            if (strcmp(m, "MOV") == 0 && xcp_parse_imm_tok(op[1], 1, &iv)) isval = 1;
+            else if (strcmp(m, "LDR") == 0 && xcp_is_lit_tok(op[1])) isval = 1;
+            if (isval) {
+                const char *tnext = xcp_trim_into(L->v[k + 1], b2, sizeof b2);
+                if (xcp_f_is_label(tnext)) { j = k; vdst = rr; break; }
+            }
+        }
+    }
+    if (j < 0) goto cleanup;
+
+    /* region validation */
+    for (k = s; k <= j; k++) {
+        char b[1024], m[16], rs[256], op[4][72];
+        const char *tk = xcp_trim_into(L->v[k], b, sizeof b);
+        int nn;
+        if (!tk[0]) continue;
+        if (tk[0] == '.' && !xcp_f_is_label(tk)) {
+            if (!xcp_startswith(tk, ".loc")) goto cleanup;
+            continue;
+        }
+        if (xcp_f_is_label(tk)) {
+            if (nrl >= 256) goto cleanup;
+            rl[nrl].pc = k; xcp_f_label_name(tk, rl[nrl].name, sizeof rl[nrl].name); nrl++;
+            continue;
+        }
+        xcp_mn_split(tk, m, sizeof m, rs, sizeof rs); nn = xcp_split_ops(rs, op, 4);
+        if (strcmp(m, "SUBS") == 0 || strcmp(m, "SUB") == 0) {
+            int rr0, rr1, rr2; unsigned int iv;
+            if (!(nn == 3 && xcp_parse_reg_tok(op[0], &rr0) && xcp_parse_reg_tok(op[1], &rr1))) goto cleanup;
+            if (op[2][0] == '#') { if (!xcp_parse_imm_tok(op[2], 1, &iv)) goto cleanup; xcp_u32_add(&imms, iv); }
+            else if (!xcp_parse_reg_tok(op[2], &rr2)) goto cleanup;
+        } else if (strcmp(m, "CMP") == 0) {
+            int rr0, rr1; unsigned int iv;
+            if (!(nn == 2 && xcp_parse_reg_tok(op[0], &rr0))) goto cleanup;
+            if (op[1][0] == '#') { if (!xcp_parse_imm_tok(op[1], 1, &iv)) goto cleanup; xcp_u32_add(&imms, iv); }
+            else if (!xcp_parse_reg_tok(op[1], &rr1)) goto cleanup;
+        } else if (strcmp(m, "BEQ") == 0 || strcmp(m, "BNE") == 0) {
+            if (!xcp_is_token(rs) || nbr >= 256) goto cleanup;
+            xcp_copy(br[nbr].target, sizeof br[nbr].target, rs); nbr++;
+        } else if (strcmp(m, "B") == 0) {
+            if (!xcp_is_token(rs) || nbr >= 256) goto cleanup;
+            xcp_copy(br[nbr].target, sizeof br[nbr].target, rs); nbr++;
+        } else if (strcmp(m, "CBZ") == 0 || strcmp(m, "CBNZ") == 0) {
+            int rr;
+            if (!(nn == 2 && xcp_parse_reg_tok(op[0], &rr) && xcp_is_token(op[1])) || nbr >= 256) goto cleanup;
+            xcp_copy(br[nbr].target, sizeof br[nbr].target, op[1]); nbr++;
+        } else if (strcmp(m, "MOV") == 0) {
+            int rr; unsigned int iv;
+            if (!(nn == 2 && xcp_parse_reg_tok(op[0], &rr) && xcp_parse_imm_tok(op[1], 1, &iv))) goto cleanup;
+            xcp_u32_add(&imms, iv);
+            if (rr != vdst) {
+                char b2[1024], m2[16], r2[256], o2[4][72]; int n2, d2r;
+                const char *tn = xcp_trim_into(L->v[k + 1], b2, sizeof b2);
+                xcp_mn_split(tn, m2, sizeof m2, r2, sizeof r2); n2 = xcp_split_ops(r2, o2, 4);
+                if (!(strcmp(m2, "CMP") == 0 && n2 == 2 && xcp_parse_reg_tok(o2[1], &d2r) && d2r == rr)) goto cleanup;
+            }
+        } else if (strcmp(m, "LDR") == 0) {
+            int rr;
+            if (!(nn == 2 && xcp_parse_reg_tok(op[0], &rr))) goto cleanup;
+            if (xcp_is_lit_tok(op[1])) {
+                unsigned int lv;
+                if (!xcp_lits_get(lits, op[1], &lv)) goto cleanup;
+                xcp_u32_add(&lsmp, lv);
+                if (rr != vdst) {
+                    char b2[1024], m2[16], r2[256], o2[4][72]; int n2, d2r;
+                    const char *tn = xcp_trim_into(L->v[k + 1], b2, sizeof b2);
+                    xcp_mn_split(tn, m2, sizeof m2, r2, sizeof r2); n2 = xcp_split_ops(r2, o2, 4);
+                    if (!(strcmp(m2, "CMP") == 0 && n2 == 2 && xcp_parse_reg_tok(o2[1], &d2r) && d2r == rr)) goto cleanup;
+                }
+            } else {
+                int bp = -1;
+                if (!(xcp_mem_single(op[1], &bp) || xcp_mem_off0(op[1], &bp))) goto cleanup;
+            }
+        } else goto cleanup;
+    }
+    for (k = j + 1; k < L->n; k++) {
+        char b[1024]; const char *tk = xcp_trim_into(L->v[k], b, sizeof b);
+        if (!tk[0]) continue;
+        if (xcp_f_is_label(tk)) {
+            if (njl < 64) { xcp_f_label_name(tk, jl[njl], sizeof jl[njl]); njl++; }
+            continue;
+        }
+        break;
+    }
+    for (k = 0; k < njl; k++) jlp[k] = jl[k];
+    for (k = 0; k < nbr; k++) {
+        if (xcp_f_rlab_find(rl, nrl, br[k].target) < 0 && !xcp_f_jlab_has(jlp, njl, br[k].target)) goto cleanup;
+    }
+    for (k = 0; k < nrl; k++) {
+        int rcnt = 0, bcnt, m2;
+        for (m2 = 0; m2 < nbr; m2++) if (strcmp(br[m2].target, rl[k].name) == 0) rcnt++;
+        bcnt = xcp_f_block_ref_count(L, b0, b1, rl[k].name);
+        if (rcnt != bcnt) goto cleanup;
+    }
+    if (nrl == 0) goto cleanup;
+
+    st_s = &sin[s - b0];
+    if (st_s->reg[rA].kind != 2) goto cleanup;
+    cell = st_s->reg[rA].cell;
+    if (cell < 0 || cell >= 16) goto cleanup;
+    if (st_s->reg[rB].kind != 1) goto cleanup;
+    basev = st_s->reg[rB].val;
+    if (!st_s->cell[cell].has_hi) goto cleanup;
+    hiVal = st_s->cell[cell].hi;
+    if (hiVal < basev) goto cleanup;
+    has_lo = st_s->cell[cell].has_lo;
+    loVal = has_lo ? st_s->cell[cell].lo : 0;
+    if (has_lo && loVal < basev) goto cleanup;
+    dlo = has_lo ? loVal - basev : 0;
+    dhi = hiVal - basev;
+    if (dhi > 4096 || dlo > dhi) goto cleanup;
+    nd = dhi - dlo + 1;
+    toks = (char (*)[128])xcp_alloc(sizeof(char) * 128 * (size_t)nd);
+    memset(toks, 0, sizeof(char) * 128 * (size_t)nd);
+    for (di = 0; (unsigned)di < nd; di++) {
+        unsigned int d = dlo + (unsigned)di;
+        unsigned int X = basev + d;
+        if (!xcp_f_interp(L, s, j, rl, nrl, jlp, njl, st_s, lits, cell, rT, rA, rB, vdst,
+                          X, basev, toks[di], 128)) goto cleanup;
+    }
+    {
+        unsigned int defidx = 0; int best = -1;
+        for (di = 0; (unsigned)di < nd; di++) {
+            int cnt2 = 0;
+            for (d2 = 0; (unsigned)d2 < nd; d2++) if (strcmp(toks[di], toks[d2]) == 0) cnt2++;
+            if (cnt2 > best) { best = cnt2; defidx = (unsigned)di; }
+        }
+        for (di = 0; (unsigned)di < nd; di++) {
+            if (strcmp(toks[di], toks[defidx]) != 0) {
+                if (nkeys >= 8) { nkeys = 99; break; }
+                keys[nkeys++] = dlo + (unsigned)di;
+            }
+        }
+        strcpy(deftok, toks[defidx]);
+        if (nkeys == 0 || nkeys > 8) goto cleanup;
+    }
+    {
+        int join1_found = 0; char join1[192]; join1[0] = 0;
+        for (k = s; k <= j; k++) {
+            char b[1024], m[16], rs[256];
+            const char *tk = xcp_trim_into(L->v[k], b, sizeof b);
+            if (!tk[0] || tk[0] == '.' || xcp_f_is_label(tk)) continue;
+            xcp_mn_split(tk, m, sizeof m, rs, sizeof rs);
+            if (strcmp(m, "B") == 0 && xcp_is_token(rs)) {
+                xcp_copy(join1, sizeof join1, rs); join1_found = 1; break;
+            }
+        }
+        if (!join1_found) goto cleanup;
+        if (nkeys == 3) {
+            unsigned int i0, i1, i2;
+            H = keys[0]; av = keys[1] - keys[0]; bv = keys[2] - keys[0];
+            family = 1;
+            if (av == 0 || bv > 255) goto cleanup;
+            if (H < dlo || H + bv > dhi) goto cleanup;
+            i0 = H - dlo; i1 = H + av - dlo; i2 = H + bv - dlo;
+            if (strcmp(toks[i0], deftok) == 0 || strcmp(toks[i1], deftok) == 0 || strcmp(toks[i2], deftok) == 0) goto cleanup;
+            if (strcmp(toks[i0], toks[i1]) == 0 || strcmp(toks[i0], toks[i2]) == 0 ||
+                strcmp(toks[i1], toks[i2]) == 0) goto cleanup;
+            for (i = 0; i < 16; i++)
+                if (i != rT && i != rA && i != vdst && st_s->reg[i].kind == 1 && st_s->reg[i].val == H) { Hreg = i; break; }
+            if (Hreg < 0) goto cleanup;
+            xcp_vec_push(&tpl, L->v[s]);
+            xcp_vec_pushf(&tpl, "    CMP r%d, r%d", rT, Hreg);
+            xcp_vec_push(&tpl, "    BLO .Lor1_def");
+            xcp_vec_pushf(&tpl, "    SUBS r%d, r%d, r%d", rT, rT, Hreg);
+            xcp_vec_pushf(&tpl, "    CMP r%d, #%u", rT, av);
+            xcp_vec_push(&tpl, "    BEQ .Lor1_v2");
+            xcp_vec_pushf(&tpl, "    CMP r%d, #%u", rT, bv);
+            xcp_vec_push(&tpl, "    BEQ .Lor1_v3");
+            xcp_vec_pushf(&tpl, "    CBNZ r%d, .Lor1_def", rT);
+            xcp_f_val_line(vl, sizeof vl, vdst, toks[i0]); xcp_vec_push(&tpl, vl);
+            xcp_vec_pushf(&tpl, "    B %s", join1);
+            xcp_vec_push(&tpl, ".Lor1_v2:");
+            xcp_f_val_line(vl, sizeof vl, vdst, toks[i1]); xcp_vec_push(&tpl, vl);
+            xcp_vec_pushf(&tpl, "    B %s", join1);
+            xcp_vec_push(&tpl, ".Lor1_v3:");
+            xcp_f_val_line(vl, sizeof vl, vdst, toks[i2]); xcp_vec_push(&tpl, vl);
+            xcp_vec_pushf(&tpl, "    B %s", join1);
+            xcp_vec_push(&tpl, ".Lor1_def:");
+            xcp_f_val_line(vl, sizeof vl, vdst, deftok); xcp_vec_push(&tpl, vl);
+            strcpy(join_used, join1);
+        } else if (nkeys == 2) {
+            unsigned int i0 = keys[0] - dlo, ik;
+            int idx = -1;
+            K = keys[1];
+            family = 2;
+            if (keys[0] != 0 || K == 0 || K > 255 || K < dlo || K > dhi) goto cleanup;
+            ik = K - dlo;
+            if (strcmp(toks[i0], deftok) == 0 || strcmp(toks[ik], deftok) == 0 ||
+                strcmp(toks[i0], toks[ik]) == 0) goto cleanup;
+            for (k = 0; k < njl; k++) if (strcmp(jl[k], join1) == 0) { idx = k; break; }
+            if (idx < 0 || idx + 1 >= njl) goto cleanup;
+            strcpy(join_used, jl[idx + 1]);
+            xcp_vec_push(&tpl, L->v[s]);
+            xcp_vec_pushf(&tpl, "    CBNZ r%d, .Lor2_not0", rT);
+            xcp_f_val_line(vl, sizeof vl, vdst, toks[i0]); xcp_vec_push(&tpl, vl);
+            xcp_vec_pushf(&tpl, "    B %s", join_used);
+            xcp_vec_push(&tpl, ".Lor2_not0:");
+            xcp_vec_pushf(&tpl, "    CMP r%d, #%u", rT, K);
+            xcp_vec_push(&tpl, "    BNE .Lor2_def");
+            xcp_f_val_line(vl, sizeof vl, vdst, toks[ik]); xcp_vec_push(&tpl, vl);
+            xcp_vec_pushf(&tpl, "    B %s", join_used);
+            xcp_vec_push(&tpl, ".Lor2_def:");
+            xcp_f_val_line(vl, sizeof vl, vdst, deftok); xcp_vec_push(&tpl, vl);
+        } else goto cleanup;
+    }
+
+    /* threshold / boundary sample verification */
+    if (has_lo) { xcp_u32_add(&smp, loVal - 1u); xcp_u32_add(&smp, loVal); xcp_u32_add(&smp, loVal + 1u); }
+    xcp_u32_add(&smp, hiVal - 1u); xcp_u32_add(&smp, hiVal); xcp_u32_add(&smp, hiVal + 1u);
+    xcp_u32_add(&smp, 0u); xcp_u32_add(&smp, 1u); xcp_u32_add(&smp, 0xFFFFFFFFu); xcp_u32_add(&smp, 0xFFFFFFFEu);
+    xcp_u32_add(&smp, basev - 1u); xcp_u32_add(&smp, basev); xcp_u32_add(&smp, basev + 1u);
+    for (i = 0; i < imms.n; i++) xcp_u32_add6(&smp, imms.v[i], basev);
+    for (i = 0; i < lsmp.n; i++) xcp_u32_add6(&smp, lsmp.v[i], basev);
+    for (i = 0; i < lits->n; i++) xcp_u32_add6(&smp, lits->v[i].val, basev);
+    for (i = 0; i < 16; i++) if (st_s->reg[i].kind == 1) xcp_u32_add6(&smp, st_s->reg[i].val, basev);
+    if (family == 1) {
+        xcp_u32_add(&smp, basev + H); xcp_u32_add(&smp, basev + H + av); xcp_u32_add(&smp, basev + H + bv);
+        xcp_u32_add(&smp, basev + H - 1u); xcp_u32_add(&smp, basev + H + 1u);
+        xcp_u32_add(&smp, basev + H + av - 1u); xcp_u32_add(&smp, basev + H + av + 1u);
+        xcp_u32_add(&smp, basev + H + bv - 1u); xcp_u32_add(&smp, basev + H + bv + 1u);
+    } else {
+        xcp_u32_add(&smp, basev + K - 1u); xcp_u32_add(&smp, basev + K); xcp_u32_add(&smp, basev + K + 1u);
+    }
+    {
+        XcpRLab tlab[8]; int ntl = 0;
+        const char *tjl[1];
+        for (k = 0; k < tpl.n; k++) {
+            char b[1024]; const char *tk = xcp_trim_into(tpl.v[k], b, sizeof b);
+            if (xcp_f_is_label(tk) && ntl < 8) {
+                tlab[ntl].pc = k; xcp_f_label_name(tk, tlab[ntl].name, sizeof tlab[ntl].name); ntl++;
+            }
+        }
+        tjl[0] = join_used;
+        for (i = 0; i < smp.n; i++) {
+            unsigned int X = smp.v[i];
+            char to[192], tt[192];
+            if (!xcp_f_in_dom(X, has_lo, loVal, hiVal)) continue;
+            if (!xcp_f_interp(L, s, j, rl, nrl, jlp, njl, st_s, lits, cell, rT, rA, rB, vdst,
+                              X, basev, to, sizeof to)) goto cleanup;
+            if (!xcp_f_interp(&tpl, 0, tpl.n - 1, tlab, ntl, tjl, 1, st_s, lits, cell, rT, rA, rB, vdst,
+                              X, basev, tt, sizeof tt)) goto cleanup;
+            if (strcmp(to, tt) != 0) goto cleanup;
+        }
+    }
+    out_edit->s = s; out_edit->e = j;
+    out_edit->tpl = tpl; xcp_vec_init(&tpl);
+    ok = 1;
+
+cleanup:
+    xcp_vec_free(&tpl);
+    xcp_u32_free(&smp); xcp_u32_free(&imms); xcp_u32_free(&lsmp);
+    free(toks); free(rl); free(br);
+    return ok;
+}
+
+static int xcp_stage_f(const XcpVec *in, const XcpLits *lits, XcpVec *out) {
+    int i, n = in->n, cnt;
+    XcpEdits ev;
+    ev.v = 0; ev.n = 0; ev.cap = 0;
+    xcp_f_ec = 1;
+    for (i = 0; i < n; i++) {
+        char nm[128];
+        if (xcp_is_type_func(in->v[i], nm, sizeof nm)) {
+            int b0 = -1, b1 = -1, k, blen, has_cp = 0;
+            char want[200];
+            size_t ln = strlen(nm);
+            if (ln > sizeof want - 2) ln = sizeof want - 2;
+            memcpy(want, nm, ln); want[ln] = ':'; want[ln + 1] = 0;
+            for (k = i + 1; k < n; k++) { char b[1024]; if (strcmp(xcp_trim_into(in->v[k], b, sizeof b), want) == 0) { b0 = k; break; } }
+            if (b0 < 0) continue;
+            for (k = b0 + 1; k < n; k++) { char b[1024]; if (xcp_startswith(xcp_trim_into(in->v[k], b, sizeof b), ".cfi_endproc")) { b1 = k; break; } }
+            if (b1 < 0) continue;
+            i = b1;
+            for (k = b0; k <= b1; k++) if (xcp_is_cp_label(in->v[k])) { has_cp = 1; break; }
+            if (!has_cp) continue;
+            blen = b1 - b0 + 1;
+            {
+                XcpFLab *labs = (XcpFLab *)xcp_alloc(sizeof(XcpFLab) * (size_t)blen);
+                int nlabs = 0;
+                XcpFState *sin = (XcpFState *)xcp_alloc(sizeof(XcpFState) * (size_t)blen);
+                unsigned char *has = (unsigned char *)xcp_alloc((size_t)blen);
+                memset(sin, 0, sizeof(XcpFState) * (size_t)blen);
+                memset(has, 0, (size_t)blen);
+                for (k = b0; k <= b1; k++) {
+                    char b[1024]; const char *t = xcp_trim_into(in->v[k], b, sizeof b);
+                    if (xcp_f_is_label(t)) {
+                        labs[nlabs].idx = k; xcp_f_label_name(t, labs[nlabs].name, sizeof labs[nlabs].name); nlabs++;
+                    }
+                }
+                if (xcp_f_solve(in, b0, blen, labs, nlabs, lits, sin, has)) {
+                    for (k = b0; k < b1; k++) {
+                        XcpEdit ed;
+                        if (xcp_f_try_candidate(in, b0, b1, labs, nlabs, sin, has, lits, k, &ed)) {
+                            if (ev.n >= ev.cap) {
+                                ev.cap = ev.cap ? ev.cap * 2 : 8;
+                                ev.v = (XcpEdit *)realloc(ev.v, sizeof(XcpEdit) * (size_t)ev.cap);
+                                if (!ev.v) exit(1);
+                            }
+                            ev.v[ev.n++] = ed;
+                            k = ed.e;
+                        }
+                    }
+                }
+                free(labs); free(sin); free(has);
+            }
+        }
+    }
+    xcp_vec_init(out);
+    {
+        int ei = 0;
+        i = 0;
+        while (i < n) {
+            if (ei < ev.n && ev.v[ei].s == i) {
+                xcp_vec_append(out, &ev.v[ei].tpl);
+                i = ev.v[ei].e + 1; ei++;
+                continue;
+            }
+            xcp_vec_push(out, in->v[i]); i++;
+        }
+    }
+    cnt = ev.n;
+    for (i = 0; i < ev.n; i++) xcp_vec_free(&ev.v[i].tpl);
+    free(ev.v);
+    return cnt;
+}
+
+/* ---------- Stage E: MOVW immediate -> literal LDR + CMP merge ---------- */
+static int xcp_text_has_reg(const char *s, int rn) {
+    char tok[8]; size_t i, n, sl = strlen(s);
+    snprintf(tok, sizeof tok, "r%d", rn);
+    n = strlen(tok);
+    for (i = 0; i + n <= sl; i++) {
+        if (strncmp(s + i, tok, n) == 0 &&
+            (i == 0 || !xcp_is_wordch(s[i - 1])) &&
+            (i + n >= sl || !xcp_is_wordch(s[i + n]))) return 1;
+    }
+    return 0;
+}
+
+/* 1: line overwrites r without reading it; -1: uses/unsafe; 0: no mention. */
+static int xcp_line_reg_role(const char *raw, int r) {
+    char b[1024], mn[16], rest[256], ops[4][72];
+    const char *t = xcp_trim_into(raw, b, sizeof b);
+    int nn, rr, i, write_mn = 0;
+    static const char *wm[] = {
+        "MOV", "MOVS", "MOVW", "MOVT", "LDR", "LDRB", "LDRH", "LDRSB", "LDRSH",
+        "ADD", "ADDS", "SUB", "SUBS", "AND", "ANDS", "ORR", "ORRS", "EOR", "EORS",
+        "BIC", "BICS", "LSL", "LSLS", "LSR", "LSRS", "ASR", "ASRS", "ROR", "RORS",
+        "RSB", "RSBS", "MVN", "MVNS", "MUL", "MULS", "MLA", "MLS",
+        "UXTB", "UXTH", "SXTB", "SXTH", "NEG", "NEGS", 0 };
+    if (!t[0]) return 0;
+    if (t[0] == '.' || xcp_f_is_label(t)) return 0;
+    if (!xcp_text_has_reg(t, r)) return 0;
+    xcp_mn_split(t, mn, sizeof mn, rest, sizeof rest);
+    if (strcmp(mn, "POP") == 0 || xcp_startswith(mn, "LDM")) return 1;
+    nn = xcp_split_ops(rest, ops, 4);
+    if (nn < 1) return -1;
+    if (!xcp_parse_reg_tok(ops[0], &rr) || rr != r) return -1;
+    for (i = 0; wm[i]; i++) if (strcmp(mn, wm[i]) == 0) { write_mn = 1; break; }
+    if (!write_mn) return -1;
+    for (i = 1; i < nn; i++) if (xcp_text_has_reg(ops[i], r)) return -1;
+    return 1;
+}
+
+/* Scan forward from start; 1 if next mention of r is a pure overwrite (or none before block end). */
+static int xcp_reg_dead_from(const XcpVec *L, int start, int r) {
+    int k;
+    for (k = start; k < L->n; k++) {
+        char b[1024]; const char *t = xcp_trim_into(L->v[k], b, sizeof b);
+        if (!t[0]) continue;
+        if (xcp_startswith(t, ".cfi_endproc") || xcp_startswith(t, ".size ")) return 1;
+        if (t[0] == '.' || xcp_f_is_label(t)) continue;
+        {
+            int role = xcp_line_reg_role(L->v[k], r);
+            if (role == 1) return 1;
+            if (role == -1) return 0;
+        }
+    }
+    return 1;
+}
+
+static int xcp_e_label_find(const XcpVec *L, int b0, int b1, const char *name) {
+    int k;
+    for (k = b0; k <= b1; k++) {
+        char b[1024]; const char *t = xcp_trim_into(L->v[k], b, sizeof b);
+        if (xcp_f_is_label(t)) {
+            char nm[192]; xcp_f_label_name(t, nm, sizeof nm);
+            if (strcmp(nm, name) == 0) return k;
+        }
+    }
+    return -1;
+}
+
+/* Block-local fallthrough/branch successor computation for dominance BFS. */
+static int xcp_f_block_succ(const XcpVec *L, int b0, int b1, int k, int succ[2]) {
+    char b[1024], mn[16], rest[256], ops[4][72];
+    const char *t = xcp_trim_into(L->v[k], b, sizeof b);
+    int nn;
+    if (!t[0] || xcp_f_is_label(t) || t[0] == '.') {
+        if (xcp_startswith(t, ".cfi_endproc")) return 0;
+        if (k + 1 <= b1) { succ[0] = k + 1; return 1; }
+        return 0;
+    }
+    xcp_mn_split(t, mn, sizeof mn, rest, sizeof rest);
+    nn = xcp_split_ops(rest, ops, 4);
+    if (strcmp(mn, "B") == 0 && xcp_is_token(rest)) {
+        int tl = xcp_e_label_find(L, b0, b1, rest);
+        if (tl >= 0) { succ[0] = tl; return 1; }
+        return 0;
+    }
+    if (xcp_mn_is_cond_branch(mn)) {
+        int tl = xcp_e_label_find(L, b0, b1, rest), ns = 0;
+        if (tl >= 0) succ[ns++] = tl;
+        if (k + 1 <= b1) succ[ns++] = k + 1;
+        return ns;
+    }
+    if (strcmp(mn, "CBZ") == 0 || strcmp(mn, "CBNZ") == 0) {
+        int tl = -1, ns = 0;
+        if (nn == 2 && xcp_is_token(ops[1])) tl = xcp_e_label_find(L, b0, b1, ops[1]);
+        if (tl >= 0) succ[ns++] = tl;
+        if (k + 1 <= b1) succ[ns++] = k + 1;
+        return ns;
+    }
+    if (strcmp(mn, "BX") == 0) return 0;
+    if (strcmp(mn, "POP") == 0 && xcp_rest_has_pc(rest)) return 0;
+    if (k + 1 <= b1) { succ[0] = k + 1; return 1; }
+    return 0;
+}
+
+static int xcp_stage_e(const XcpVec *in, const XcpLits *lits, XcpVec *out) {
+    int n = in->n, i, changed = 0;
+    unsigned char *del = (unsigned char *)xcp_alloc((size_t)(n ? n : 1));
+    char **rep = (char **)xcp_alloc(sizeof(char *) * (size_t)(n ? n : 1));
+    memset(del, 0, (size_t)(n ? n : 1));
+    memset(rep, 0, sizeof(char *) * (size_t)(n ? n : 1));
+    for (i = 0; i < n; i++) {
+        char nm[128];
+        int b0 = -1, b1 = -1, k, m = -1, rH = -1, ok = 1;
+        int pL[64], pA[64], npairs = 0, rT = -1, firstk = -1;
+        char lit[192];
+        if (!xcp_is_type_func(in->v[i], nm, sizeof nm)) continue;
+        {
+            char want[200]; size_t ln = strlen(nm);
+            if (ln > sizeof want - 2) continue;
+            memcpy(want, nm, ln); want[ln] = ':'; want[ln + 1] = 0;
+            for (k = i + 1; k < n; k++) { char b[1024]; if (strcmp(xcp_trim_into(in->v[k], b, sizeof b), want) == 0) { b0 = k; break; } }
+        }
+        if (b0 < 0) continue;
+        for (k = b0 + 1; k < n; k++) { char b[1024]; if (xcp_startswith(xcp_trim_into(in->v[k], b, sizeof b), ".cfi_endproc")) { b1 = k; break; } }
+        if (b1 < 0) continue;
+        i = b1;
+        /* locate MOVW rH, #imm with block-unique rH token */
+        for (k = b0 + 1; k < b1; k++) {
+            char b[1024], mn[16], rest[256], ops[4][72], dummy[1024];
+            unsigned int iv; int nn, rr, j, cnt = 0;
+            const char *t = xcp_trim_into(in->v[k], b, sizeof b);
+            if (!t[0] || t[0] == '.' || xcp_f_is_label(t)) continue;
+            xcp_mn_split(t, mn, sizeof mn, rest, sizeof rest);
+            nn = xcp_split_ops(rest, ops, 4);
+            if (strcmp(mn, "MOVW") != 0 || nn != 2) continue;
+            if (!xcp_parse_reg_tok(ops[0], &rr) || rr < 0 || rr >= 16) continue;
+            if (!xcp_parse_imm_tok(ops[1], 0, &iv) && !xcp_parse_imm_tok(ops[1], 1, &iv)) continue;
+            for (j = b0; j <= b1; j++) if (xcp_text_has_reg(in->v[j], rr)) cnt++;
+            if (cnt != 1) continue;
+            (void)dummy;
+            m = k; rH = rr; break;
+        }
+        if (m < 0) continue;
+        /* collect all adjacent LDR rT,<lit> / CMP rA,rT pairs with the same literal label */
+        for (k = m + 1; k + 1 < b1; k++) {
+            char b0b[1024], b1b[1024], m0[16], rs0[256], o0[4][72], m1[16], rs1[256], o1[4][72];
+            int n0, n1, rt = -1, ra = -1, rb = -1; unsigned int lv;
+            const char *t0 = xcp_trim_into(in->v[k], b0b, sizeof b0b);
+            const char *t1 = xcp_trim_into(in->v[k + 1], b1b, sizeof b1b);
+            if (!t0[0] || !t1[0] || t0[0] == '.' || t1[0] == '.' || xcp_f_is_label(t0) || xcp_f_is_label(t1)) continue;
+            xcp_mn_split(t0, m0, sizeof m0, rs0, sizeof rs0); n0 = xcp_split_ops(rs0, o0, 4);
+            if (strcmp(m0, "LDR") != 0 || n0 != 2) continue;
+            if (!xcp_parse_reg_tok(o0[0], &rt) || rt < 0 || rt >= 16) continue;
+            if (!xcp_is_lit_tok(o0[1]) || !xcp_lits_get(lits, o0[1], &lv)) continue;
+            xcp_mn_split(t1, m1, sizeof m1, rs1, sizeof rs1); n1 = xcp_split_ops(rs1, o1, 4);
+            if (strcmp(m1, "CMP") != 0 || n1 != 2) continue;
+            if (!xcp_parse_reg_tok(o1[0], &ra) || ra < 0 || ra >= 16 || ra == rt) continue;
+            if (!xcp_parse_reg_tok(o1[1], &rb) || rb != rt) continue;
+            if (rt == rH || ra == rH) { ok = 0; continue; }
+            if (firstk < 0) {
+                firstk = k; rT = rt; strcpy(lit, o0[1]);
+                pL[0] = k; pA[0] = ra; npairs = 1;
+            } else if (rt == rT && strcmp(o0[1], lit) == 0) {
+                if (npairs < 64) { pL[npairs] = k; pA[npairs] = ra; npairs++; }
+            }
+        }
+        if (!ok || firstk < 0 || npairs < 2) continue;
+        for (k = 0; k < npairs && ok; k++) {
+            if (!xcp_reg_dead_from(in, pL[k] + 2, rT)) ok = 0;
+        }
+        if (ok) {
+            unsigned char *vis = (unsigned char *)xcp_alloc((size_t)(b1 - b0 + 1));
+            int *q = (int *)xcp_alloc(sizeof(int) * (size_t)(b1 - b0 + 1));
+            int qh = 0, qt = 0;
+            memset(vis, 0, (size_t)(b1 - b0 + 1));
+            vis[0] = 1; q[qt++] = b0;
+            while (qh < qt) {
+                int cur = q[qh++], succ[2], s2, ns;
+                if (cur == m) continue; /* MOVW node is a barrier: must dominate */
+                ns = xcp_f_block_succ(in, b0, b1, cur, succ);
+                for (s2 = 0; s2 < ns; s2++) {
+                    int nx = succ[s2];
+                    if (nx < b0 || nx > b1 || vis[nx - b0]) continue;
+                    vis[nx - b0] = 1; q[qt++] = nx;
+                }
+            }
+            for (k = 0; k < npairs && ok; k++) {
+                if (vis[pL[k] - b0] || vis[pL[k] + 1 - b0]) ok = 0;
+            }
+            free(vis); free(q);
+        }
+        if (!ok) continue;
+        {
+            char rl[512];
+            snprintf(rl, sizeof rl, "    LDR r%d, %s", rH, lit);
+            rep[m] = xcp_strdup(rl);
+            for (k = 0; k < npairs; k++) {
+                char rc[128];
+                del[pL[k]] = 1;
+                snprintf(rc, sizeof rc, "    CMP r%d, r%d", pA[k], rH);
+                rep[pL[k] + 1] = xcp_strdup(rc);
+            }
+            changed += 1 + 2 * npairs;
+        }
+    }
+    xcp_vec_init(out);
+    for (i = 0; i < n; i++) {
+        if (rep[i]) xcp_vec_push(out, rep[i]);
+        else if (!del[i]) xcp_vec_push(out, in->v[i]);
+    }
+    for (i = 0; i < n; i++) free(rep[i]);
+    free(rep); free(del);
+    return changed;
+}
+
+/* ---------- Stage G: dead literal CMP pairs ---------- */
+static int xcp_stage_g(const XcpVec *in, XcpVec *out) {
+    int n = in->n, i, cnt = 0;
+    unsigned char *del = (unsigned char *)xcp_alloc((size_t)(n ? n : 1));
+    memset(del, 0, (size_t)(n ? n : 1));
+    for (i = 0; i + 1 < n; i++) {
+        char b0[1024], b1[1024], m0[16], rs0[256], o0[4][72], m1[16], rs1[256], o1[4][72];
+        int n0, n1, rt = -1, ra = -1, rb = -1;
+        const char *t0 = xcp_trim_into(in->v[i], b0, sizeof b0);
+        const char *t1 = xcp_trim_into(in->v[i + 1], b1, sizeof b1);
+        if (!t0[0] || !t1[0] || t0[0] == '.' || t1[0] == '.' || xcp_f_is_label(t0) || xcp_f_is_label(t1)) continue;
+        xcp_mn_split(t0, m0, sizeof m0, rs0, sizeof rs0); n0 = xcp_split_ops(rs0, o0, 4);
+        if (strcmp(m0, "LDR") != 0 || n0 != 2) continue;
+        if (!xcp_parse_reg_tok(o0[0], &rt) || rt < 0 || rt >= 16) continue;
+        if (!xcp_is_lit_tok(o0[1]) || !xcp_startswith(o0[1], ".Llit_ps_")) continue;
+        xcp_mn_split(t1, m1, sizeof m1, rs1, sizeof rs1); n1 = xcp_split_ops(rs1, o1, 4);
+        if (strcmp(m1, "CMP") != 0 || n1 != 2) continue;
+        if (!xcp_parse_reg_tok(o1[0], &ra) || ra < 0 || ra >= 16 || ra == rt) continue;
+        if (!xcp_parse_reg_tok(o1[1], &rb) || rb != rt) continue;
+        if (!xcp_flags_safe_after(in, i + 2)) continue;
+        if (!xcp_reg_dead_from(in, i + 2, rt)) continue;
+        del[i] = 1; del[i + 1] = 1; cnt++; i++;
+    }
+    xcp_vec_init(out);
+    for (i = 0; i < n; i++) if (!del[i]) xcp_vec_push(out, in->v[i]);
+    free(del);
+    return cnt;
+}
+
+/* ---------- Stage H: drop unreferenced literal labels + word ---------- */
+static int xcp_count_word_occ(const char *s, const char *name) {
+    size_t nl = strlen(name), sl = strlen(s), i; int cnt = 0;
+    if (!nl) return 0;
+    for (i = 0; i + nl <= sl; i++) {
+        if (strncmp(s + i, name, nl) == 0 &&
+            (i == 0 || !xcp_is_wordch(s[i - 1])) &&
+            (i + nl >= sl || !xcp_is_wordch(s[i + nl]))) cnt++;
+    }
+    return cnt;
+}
+static int xcp_line_word_hex(const char *raw) {
+    size_t i, n;
+    if (strncmp(raw, "    .word 0x", 12) != 0) return 0;
+    n = strlen(raw);
+    if (n <= 12) return 0;
+    for (i = 12; i < n; i++) {
+        char c = raw[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return 0;
+    }
+    return 1;
+}
+static int xcp_stage_h(const XcpVec *in, XcpVec *out) {
+    int n = in->n, i, cnt = 0;
+    unsigned char *del = (unsigned char *)xcp_alloc((size_t)(n ? n : 1));
+    memset(del, 0, (size_t)(n ? n : 1));
+    for (i = 0; i + 1 < n; i++) {
+        char b[1024]; const char *t = xcp_trim_into(in->v[i], b, sizeof b);
+        size_t tl = strlen(t);
+        char nm[200]; int occ = 0, k;
+        if (tl < 2 || t[tl - 1] != ':') continue;
+        if (tl - 1 >= sizeof nm) continue;
+        memcpy(nm, t, tl - 1); nm[tl - 1] = 0;
+        if (nm[0] == '.' && !xcp_startswith(nm, ".Llit")) continue;
+        if (i + 1 >= n - 1) continue;
+        if (!xcp_line_word_hex(in->v[i + 1])) continue;
+        for (k = 0; k < n; k++) occ += xcp_count_word_occ(in->v[k], nm);
+        if (occ != 1) continue;
+        del[i] = 1; del[i + 1] = 1; cnt++; i++;
+    }
+    xcp_vec_init(out);
+    for (i = 0; i < n; i++) if (!del[i]) xcp_vec_push(out, in->v[i]);
+    free(del);
+    return cnt;
+}
+
+/* ---------- top-level driver ---------- */
+static int xcp_run(const char *in_buf, int in_len, char **out_buf, int *out_len) {
+    XcpVec lines, cur, tmp; XcpLits lits; XcpStats st;
+    xcp_split_lines(in_buf, in_len, &lines);
+    if (!xcp_stage_a(&lines, &lits, &cur, &st)) { xcp_vec_free(&lines); return 0; }
+    xcp_vec_free(&lines);
+    if (!xcp_stage_b(&cur, &tmp)) { /* keep cur */ xcp_vec_free(&tmp); }
+    else { xcp_vec_free(&cur); cur = tmp; }
+    xcp_stage_c(&cur, &tmp); xcp_vec_free(&cur); cur = tmp;
+    xcp_stage_d(&cur, &tmp); xcp_vec_free(&cur); cur = tmp;
+    xcp_stage_f(&cur, &lits, &tmp); xcp_vec_free(&cur); cur = tmp;
+    xcp_stage_e(&cur, &lits, &tmp); xcp_vec_free(&cur); cur = tmp;
+    xcp_stage_g(&cur, &tmp); xcp_vec_free(&cur); cur = tmp;
+    xcp_stage_h(&cur, &tmp); xcp_vec_free(&cur); cur = tmp;
+    {
+        int ol; char *s = xcp_join_lines(&cur, &ol);
+        int same = (ol == in_len && memcmp(s, in_buf, (size_t)ol) == 0);
+        xcp_vec_free(&cur); xcp_lits_free(&lits);
+        if (same) { free(s); return 0; }
+        *out_buf = s; *out_len = ol; return 1;
+    }
+}
+
+static void ark_chainpred_text(AsmBuffer *b) {
+    char *out = 0; int olen = 0;
+    if (!b || !b->buf || b->len <= 0) return;
+    if (xcp_run(b->buf, b->len, &out, &olen)) {
+        asmbuf_reserve(b, olen + 1);
+        memcpy(b->buf, out, (size_t)olen);
+        b->len = olen; b->buf[olen] = 0;
+        free(out);
+    }
+}
+#endif
 
 static const ArkBackend g_arm_backend = {
     "arm",

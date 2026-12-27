@@ -267,18 +267,166 @@ text and objects.
 
 ---
 
-## 5. Implementation record and measurements (filled after implementation)
+## 5. Implementation record and measurements
 
-(to be filled in after implementation.)
+### 5.1 Files changed and build
+
+- `src/backend/arm/backend_arm.c`: new chainpred text pass (pure additions from
+  `#if ARKCC_FEATURE_OPT_CHAINPRED`, about 2,367 lines) hooked into the existing
+  pass chain (see 6.1); stages A/B/C/D/E/F/G/H, `ark_chainpred_text` and
+  `xcp_run` all live here.
+- `include/arkcc_config.h`: new `ARKCC_FEATURE_OPT_CHAINPRED` (default 1; 0 for
+  `ARKCC_PROFILE_STM32_MIN`, `!SSA_EMIT` or `!POOLSHARE`); the EPIMERGE block
+  was moved after the CHAINPRED block with unchanged semantics.
+- `include/config.h` / `src/config.c`: new `enable_opt_chainpred` field, default
+  0, enabled at the end of the 66-chain, cleared by `config_apply_opt_all(0)`,
+  parsed as `-fopt-chainpred` / `-fno-opt-chainpred` (alias `chainpred`), `-v`
+  logs `opt_chainpred=%d`.
+- `src/main.c`: only the new `#if !ARKCC_FEATURE_OPT_CHAINPRED` C3900U refusal
+  branch; the pre-existing uncommitted WIP `-include/--preinclude` changes in
+  the same file are not committed and stay untouched.
+- `Makefile`: `test-chainpred` appended to `test:`, new `test-chainpred:` target.
+- `tests/run_chainpred_tests.py` (new); pin refreshes in
+  `tests/run_o2preset_tests.py` and `tests/run_opreset_tests.py` (5.5).
+- Build: host gcc, 0 new warnings.
+
+### 5.2 Measurements (95 TU, LF text convention)
+
+| Arm | Insns | Code bytes | Text bytes |
+| --- | ---: | ---: | ---: |
+| OFF (`-O2` + 81 explicit flags + `-fno-opt-chainpred`) | 5,060 | 12,488 | 215,168 |
+| ON (`-O2`) | 4,923 | 12,192 | 200,519 |
+| Delta | -137 | -296 | -13,646 |
+
+- off-is-off: the OFF arm is byte-identical per unit (`[insns, code, len, sha]`)
+  to the S217 pin (old exe `-O2`, before this pass): 0 differences.
+- ON changes only `stm32f4xx_hal_dma_ex.c`: OFF (621 / 1,428 / 40,204, text
+  sha256 `a693df24235fd58b01a0bfdc75d657afa7f388d2aa986b71ac299b9c13cf938b`)
+  -> ON (484 / 1,132 / 25,555, text sha256
+  `a9d125f196b61fbeddc3a6e31f0c7a16e01a40bd0711d5f9b3a25354ad65ed06`); the
+  other 94 units are byte-identical in `-S` text and `-c` code bytes (text
+  size convention deviation in 6.2).
+- Hard target met: **12,192 B <= 12,220 B** (GCC 13.2.1, 28 B to spare;
+  296 B / -2.37% vs S217's 12,488 B); **0.8759x** of armcc 5.06u7 (13,920 B).
+- Shape pins (`HAL_DMAEx_MultiBufferStart_IT`, OFF -> ON): `.Lcp_N:` labels
+  0 -> 51 (44 `BNE .Lcp_N` + 7 `CBNZ rD,.Lcp_N`); `CMP rD,#imm` 24 -> 49;
+  `CBNZ` 6 -> 12; unconditional `B .L` 80 -> 27; `SUBS rD,rX,rB` 19 -> 30;
+  `SUBS rD,rD,#imm` 19 -> 1; `LDR rD,.Llit_*` 92 -> 85; anchor head
+  `SUBS r7,r7,r11` count 10; 20 in-function `.Llit_` definitions, all before
+  `.cfi_endproc` in OFF (0 after), all 20 after in ON, `.align 4` 11 -> 1;
+  file-level `.Llit_*:` definitions 33 -> 31 (two dead pool words `ps_9` /
+  `ps_10` removed).
+- The other 3 functions in dma_ex differ in whitespace only (pre-line trim in
+  `xcp_split_units`, 4-space indent for non-label pre lines in
+  `xcp_transform_body`, verbatim tail moving `.cfi_endproc` to column 0);
+  after stripping they are line-identical; `xcp_run` adopts the transformed
+  text only when a TU actually changed, so the other 94 units stay
+  byte-identical.
+
+### 5.3 New gate `tests/run_chainpred_tests.py`
+
+- Checks: off-is-off totals; ON totals; 296 B saved; hard target <= 12,220;
+  beats armcc; exactly 1 unit changes (code/text); the other 94 units are
+  byte-identical; no unit grows; function set preserved; dma_ex two-arm pins
+  + sha; shape pins; anchor count 10; pool hoist to function tail; file-level
+  pool words 33 -> 31; the other 3 functions differ in whitespace only;
+  `.Lcp_` does not appear in other functions.
+- Negative fixture: `two_way` / `live_value` / `ordered` / `shared_skip` /
+  `or_mask` / `flags_used` + `main`; both arms produce identical text
+  (5,929 B) and code (472 B) with each function block unchanged; with unicorn
+  available it also compares val/snap/sp.
+- Cropped build (`-DARKCC_FEATURE_OPT_CHAINPRED=0`): `-fopt-chainpred` refused
+  by name (`C3900U`); `-fno-opt-chainpred` still accepted; `-O2` mask has
+  `chainpred=0` and the other 80 bits all 1; 95 TU `-O2` totals equal the OFF
+  pin.
+- Result: in-tree run **all checks passed (2 skipped: unicorn / gcc)**;
+  out-of-tree run (with ucrt64 gcc, so the cropped build runs) **all checks
+  passed (1 skipped: unicorn)**.
+
+### 5.4 Local regression (full `make test` not run; needs separate permission)
+
+| Script | Result |
+| --- | --- |
+| `run_opreset_tests.py` | PASS |
+| `run_o2preset_tests.py` | PASS (3 skipped) |
+| `run_cmphoist_tests.py` | PASS |
+| `run_reload_tests.py` | PASS |
+| `run_bytefold_tests.py` | PASS |
+| `run_chainpred_tests.py` | PASS (in-tree 2 skipped / out-of-tree 1 skipped) |
+
+Explicit-flag scripts such as `run_reload_tests.py` / `run_bytefold_tests.py`
+carry no `chainpred` in their flag chains, so their pins are unchanged and
+they pass.
+
+### 5.5 Pin refreshes
+
+- `tests/run_o2preset_tests.py`: `PASSES77/80` -> `PASSES78/81` (78 = S206 77 +
+  `chainpred`; 81 = 78 + `inline1`/`deadload`/`reload`); `ON_PIN` -> (4923,
+  12192, 200519); `OFF_PIN` (78 explicit flags, incl. chainpred) -> (5039,
+  12440, 206196); `noinline1` / `nodeadload` / `noreload` -> (4974, 12304,
+  204379) / (4948, 12252, 201568) / (4962, 12272, 201272); `O2NOALL_PIN` and
+  `O2NOFOLD_PIN` unchanged; `CHANGED['stm32f4xx_hal_dma_ex.c']` refreshed to the
+  78-chain vs ON pair (513, 484, 1200, 1132, 26685, 25555, sha); `LABELS_CHANGED`
+  now includes dma_ex (new `.Lcp_*`, dead labels removed). Assertion logic
+  unchanged.
+- `tests/run_opreset_tests.py`: `GROUP_B` gains `chainpred` (`len(PASSES)==78`);
+  the arms carrying the pass (`O2`/`O3`/`O2nofold`/`O1all`, etc.) are refreshed
+  from measurement; `O0`/`O1`/`O2noall` unchanged. Assertion logic unchanged.
 
 ---
 
-## 6. Criterion revisions and deviations (filled after implementation)
+## 6. Criterion revisions and deviations
 
-(to be filled in after implementation.)
+1. **Hook location (3.1)**: the pass is hooked after `ark_reload_text` (not
+   between `ark_cmphoist_function` and `ark_poolshare_text` as written in
+   3.1). It needs the `.Llit_ps_*` labels produced by poolshare and the
+   post-reload text shape, so sitting after it does not widen the semantic
+   surface; off-is-off and all 95 TU readings hold as measured.
+2. **Text byte convention (3.2)**: the frozen 201,522 / 26,609 are CRLF
+   figures; the measured LF figures are 200,519 / 25,555. The ON dma_ex
+   output has exactly 1,003 lines, accounting for 1,003 B; the remaining
+   +51 B come from the Stage H last-pool-word retention (`ps_11` kept, only
+   `ps_9`/`ps_10` removed) and `.loc`/`.cfi_endproc` indentation
+   normalisation, all pure text. Instruction and code bytes (4,923 / 12,192;
+   dma_ex 484 / 1,132) match the frozen values exactly. The ON text sha256
+   differs from the frozen `2f99ef30...` because of LF and indentation; use
+   the measured `a9d125f1...` in 5.2.
+3. **OR2 guarded form**: the general forward data-flow guard proof of 2.3.6
+   is implemented and, when it holds, the 18 B template is used (no fallback
+   to the 44 B template). The pre-existing semantic defect of 2.4 is not
+   fixed (`d=24` still falls to the default).
+4. **H removes 2 pool words**: consistent with the prototype Stage H
+   (1,140 -> 1,132, -8 B), the last pool word is retained; file-level
+   `.Llit_*:` goes 33 -> 31.
+5. **No synthetic C positive fixture**: repeated probes did not trigger
+   chainpred on minimal C fixtures (cmphoist/chainfold lifting and cmpbase
+   conditions), so the positive case uses the corpus unit dma_ex with its
+   totals and shape pins, while the negative fixture proves the boundary
+   does not trigger.
+6. **EPIMERGE macro block move**: in `include/arkcc_config.h` the EPIMERGE
+   block was moved after the CHAINPRED block; values and crop conditions are
+   unchanged, only the order.
+7. No code-byte or instruction change outside 3.2 was found; host build has
+   0 new warnings.
 
 ---
 
-## 7. Not done and limits (filled after implementation)
+## 7. Not done and limits
 
-(to be filled in after implementation.)
+- **Full `make test` not run**: it needs separate permission; only the local
+  regression of 5.4 was run.
+- **Execution fixture**: it needs unicorn, which is absent both in-tree and
+  out-of-tree here, so the check is skipped; the current negative fixture
+  also does not trigger chainpred. Semantic equivalence currently rests on
+  the model argument of 2.3 plus the dma_ex text shape pins, not yet on a
+  unicorn return-value comparison of the predicate chain.
+- **Synthetic C positive fixture** not done (6.5); the positive case is the
+  dma_ex corpus unit only.
+- The other 15 drifting scripts listed in 3.4 were not refreshed: their
+  explicit flag chains carry neither `-fopt-all` nor `chainpred`, so their
+  pins are unaffected (`run_reload_tests.py` and `run_bytefold_tests.py`
+  pass, confirming this); if the full gate exposes other drift, refresh
+  them by the 3.4 rule from measurement.
+- Scope: the conclusions hold only for these 95 TU,
+  `-target arm -O2 -mcpu Cortex-M4 --reloc-data` and the current codegen;
+  other targets/levels were not measured.
