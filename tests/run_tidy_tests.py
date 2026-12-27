@@ -152,6 +152,10 @@ SHAPE = {
 NEG_FIXTURE = r"""
 typedef unsigned int u32;
 typedef unsigned char u8;
+/* One bss global so the compiler emits __arkcc_init_globals (the startup
+   stub calls it); the image link needs that definition.  Its MOVW/MOVT
+   pair is also the R5 boundary: the stub must leave it alone. */
+volatile u32 neg_word;
 #define side (*(volatile u32 *)0x20000200u)
 __attribute__((noinline)) u32 vol_dup(u32 x, volatile u8 *p){
   u8 a = *p;
@@ -160,7 +164,8 @@ __attribute__((noinline)) u32 vol_dup(u32 x, volatile u8 *p){
   return a + b + x;
 }
 __attribute__((noinline)) u32 big_imm(void){
-  volatile u32 *p = (volatile u32 *)0x40020400u;
+  /* RAM address: the unicorn runner maps only flash and 0x20000000 RAM. */
+  volatile u32 *p = (volatile u32 *)0x20000400u;
   *p = 5;
   return *p;
 }

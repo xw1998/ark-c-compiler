@@ -342,9 +342,14 @@ WIP 的构建；HEAD 单独不能编译，因 `src/compiler.c` 使用了只在 W
    减少而代码字节不变。
 7. **IT 感知路径**：含 IT 块的函数（`ll_utils` 的 `LL_SetFlashLatency` 含
    `ITE NE`）只跑不依赖全量 liveness 的 R2/R6b，且只作用于 IT 块外指令。
-8. **负夹具**：要求两臂逐字节相同，故夹具不含 bss/data 全局（否则
-   `__arkcc_init_globals` 桩的 MOVW 会被 R5 stub 改写，即使修复后普通
-   `MOVW` 仍会被改写）。
+8. **负夹具**：运行期夹具在 unicorn 中执行，因此夹具只用一个 bss 全局
+   （`volatile u32 neg_word`）让编译器生成 `__arkcc_init_globals` 定义
+   （启动桩会调用它），并把原写外设地址 `0x40020400` 的 `big_imm` 改为
+   已映射 RAM 地址 `0x20000400`（unicorn 运行器只映射 flash 与
+   `0x20000000` 起 128 KiB RAM）。该 bss 全局的 `MOVW/MOVT` 对同时是 R5
+   行级 stub 的负边界：门禁确认 `__arkcc_init_globals` 中这对指令在两臂
+   逐字节不变。首次带 unicorn 的全量门禁暴露了原夹具（无全局、外设地址）
+   的两个问题，见 §8。
 9. **测试 pin 刷新**：`run_tidy_tests.py` 新建；`run_opreset_tests.py`、
    `run_o2preset_tests.py`、`run_chainpred_tests.py` 按实测刷新 pin/形状表；
    `run_o2preset_tests.py` 的「8 units change code bytes」文案改为 9（与其
@@ -357,8 +362,36 @@ WIP 的构建；HEAD 单独不能编译，因 `src/compiler.c` 使用了只在 W
 
 - R1 未触发（0 处）、R3 仅 2 处；若后续放宽 CBZ 变体（如长分支）可作为下一批
   候选。
-- 本机未装 unicorn：运行期语义检查（tidy 负夹具、o2preset 运行期夹具、
-  reload 夹具）为 skip；静态形状、off-is-off、裁剪构建与链接冒烟均已通过。
-- 仅跑局部回归（5 个脚本）；全量 `make test` / `ci_gate` 未跑（须另行请示）。
+- 运行期语义检查（tidy 负夹具、o2preset 运行期夹具、reload 夹具）需要
+  unicorn：项目专用 venv（Python 3.12，unicorn 2.1.4）具备；默认
+  Python 3.10 没有，用后者跑会 skip 这些检查。
+- 局部回归 5 个脚本已跑；获许可后全量 `make test` 经 `tools/gate_resume.py`
+  跑完 145 个目标，读数见 §8。
 - 16 个漂移脚本未逐个重跑，仅 grep 核对其 pin 不含本 pass。
 - 所有结论只对这 95 TU、这组旗标与当前 codegen 成立。
+
+---
+
+## 8. 全量 `make test` 门禁（获许可后）
+
+- 运行器：`tools/gate_resume.py`（串行、可断点续跑）；解释器用带 unicorn 的
+  项目 venv Python（3.12.16 + unicorn 2.1.4），`TMP/TEMP/TMPDIR` 指向工具
+  临时目录。
+- 首次全量：145 个目标，144 PASS / 1 FAIL（`test-tidy`），总耗时 231m58s
+  （约 3.87 h，145 个目标全部重跑）。
+- 唯一失败项 `test-tidy` 的原因：此前该脚本只在不带 unicorn 的 Python 下
+  跑过，unicorn 分支（负夹具镜像构建与执行）从未真正执行。带 unicorn 后
+  暴露夹具两处问题：
+  1. 夹具无任何全局，单文件镜像不生成 `__arkcc_init_globals` 定义，而启动
+     桩调用它，链接报 `1 reference(s) cannot be resolved ...
+     __arkcc_init_globals`；
+  2. `big_imm` 写外设地址 `0x40020400`，而 unicorn 运行器只映射 flash 与
+     `0x20000000` 起 128 KiB RAM，写操作触发未映射异常。
+- 修正（只改 `tests/run_tidy_tests.py` 的负夹具，不改断言与 pin）：加一个
+  bss 全局 `volatile u32 neg_word`；`big_imm` 地址改为 `0x20000400`。修正
+  后该夹具两臂逐字节相同（text 3,473 B、code 256 B），6 个边界函数不变，
+  返回值 64 与 512 B 快照、sp 一致；`__arkcc_init_globals` 的 `MOVW/MOVT`
+  对在两臂也逐字节不变。
+- 重跑（`gate_resume.py` 断点续跑，144 项缓存命中）：`test-tidy` PASS，
+  1m45s；全量门禁 145/145 PASS（1 项重跑 + 144 项缓存）。
+- 未改动 `arkcc.exe`、`Makefile` 或其他测试，其余 144 项指纹未变。

@@ -412,9 +412,16 @@ fix, see section 6.4).
 7. **IT-aware path**: functions with IT blocks (`ll_utils`
    `LL_SetFlashLatency` has `ITE NE`) run only R2/R6b (no full liveness) and
    only on instructions outside every IT block.
-8. **Negative fixtures**: they must be byte-identical in both arms, so they
-   carry no bss/data globals (the `__arkcc_init_globals` stub's MOVW would be
-   rewritten by R5 stub; even after the fix plain MOVWs are still rewritten).
+8. **Negative fixtures**: the runtime fixture runs under unicorn, so it carries
+   exactly one bss global (`volatile u32 neg_word`) that makes the compiler
+   emit the `__arkcc_init_globals` definition the startup stub calls, and the
+   `big_imm` store that used peripheral address `0x40020400` now targets RAM
+   address `0x20000400` (the unicorn runner maps only flash and the 128 KiB
+   RAM window at `0x20000000`).  That bss global's `MOVW/MOVT` pair is also
+   the R5 line-level stub boundary: the gate confirms the pair inside
+   `__arkcc_init_globals` is byte-identical in both arms.  The first full gate
+   run with unicorn exposed the two problems of the original fixture (no
+   global, peripheral address); see section 8.
 9. **Test pin refresh**: `run_tidy_tests.py` is new; `run_opreset_tests.py`,
    `run_o2preset_tests.py` and `run_chainpred_tests.py` have their pins and
    shape tables refreshed from the measurements; the `run_o2preset_tests.py`
@@ -428,12 +435,45 @@ fix, see section 6.4).
 
 - R1 fires 0 times and R3 only 2 times; relaxing CBZ variants (e.g. long
   branches) can be a later candidate.
-- Unicorn is not installed on this machine: runtime semantic checks (tidy
-  negative fixtures, o2preset runtime fixtures, reload fixtures) are skipped;
-  static shape, off-is-off, cropped builds and the link smoke all pass.
-- Only local regressions were run (5 scripts); the full `make test` /
-  `ci_gate` was not run (needs a separate request).
+- The runtime semantic checks (tidy negative fixtures, o2preset runtime
+  fixtures, reload fixtures) need unicorn: the project venv (Python 3.12,
+  unicorn 2.1.4) has it; the default Python 3.10 does not, and running under
+  the latter skips those checks.
+- The 5 local regression scripts were run; after permission was granted the
+  full `make test` ran all 145 targets through `tools/gate_resume.py`, see
+  section 8.
 - The 16 drift scripts were not re-run individually; grep confirmed their pins
   do not include this pass.
 - All conclusions hold only for these 95 TUs, this flag set and the current
   codegen.
+
+---
+
+## 8. Full `make test` gate (after permission was granted)
+
+- Runner: `tools/gate_resume.py` (serial, resumable); interpreter: the project
+  venv Python with unicorn (3.12.16 + unicorn 2.1.4), with `TMP/TEMP/TMPDIR`
+  pointing at the tool temp directory.
+- First full run: 145 targets, 144 PASS / 1 FAIL (`test-tidy`), total
+  231m58s (about 3.87 h; all 145 targets were re-run).
+- Cause of the single failure (`test-tidy`): the script had only ever run
+  under a Python without unicorn, so its unicorn branch (negative fixture
+  image build and execution) had never actually executed.  With unicorn it
+  exposed two fixture problems:
+  1. the fixture had no globals at all, so a single-file image does not emit
+     the `__arkcc_init_globals` definition the startup stub calls; the link
+     failed with `1 reference(s) cannot be resolved ... __arkcc_init_globals`;
+  2. `big_imm` stored to peripheral address `0x40020400`, which the unicorn
+     runner does not map (only flash and the 128 KiB RAM window at
+     `0x20000000`), so the store raised an unmapped exception.
+- Fix (only the negative fixture in `tests/run_tidy_tests.py`; assertions and
+  pins unchanged): add one bss global `volatile u32 neg_word`; change the
+  `big_imm` address to `0x20000400`.  With the fix the fixture is
+  byte-identical in both arms (text 3,473 B, code 256 B), the 6 boundary
+  functions are unchanged, and the return value 64, the 512 B snapshot and sp
+  all match; the `MOVW/MOVT` pair of `__arkcc_init_globals` is byte-identical
+  in both arms too.
+- Rerun (resume with `gate_resume.py`, 144 targets cached): `test-tidy` PASS
+  in 1m45s; the full gate is 145/145 PASS (1 re-run + 144 cached).
+- `arkcc.exe`, the `Makefile` and the other tests were not changed, so the
+  fingerprints of the other 144 targets are unchanged.
