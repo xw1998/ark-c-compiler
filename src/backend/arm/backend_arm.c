@@ -59517,6 +59517,11 @@ cleanup:
  * unit, run after ark_chainpred_text.  Reuses the S200 TlfCtx function
  * model (items, CFG successors, register/flag liveness) plus a TU-wide
  * line layout and label reference scanner.  Rules, in fixed order:
+ *   R11 AND(S) rD,rS,#(1<<k) ; BEQ/BNE|CBZ/CBNZ -> LSLS rD,rS,#(31-k) ; BPL/BMI
+ *   R12 ORR/AND/BIC/EOR rD,rS,#a ; same op #b -> single op #(a op b)
+ *   R14 UXTB/UXTH rD,rS ; STRB/STRH rD,[mem] -> STRB/STRH rS,[mem]
+ *   R15 UXTB/UXTH+ORR chain feeding STRB/STRH -> drop the narrows
+ *   R16 OP ... rT ; MOV rX,rT -> OP ... rX (rT dead; commutative 2-op swap)
  *   R1 CMP rX,#0 ; BEQ/BNE L        -> CBZ/CBNZ rX,L  (rX low, flags dead)
  *   R2 CMP/CMN/TST/TEQ with dead flags and unreferenced labels -> delete
  *   R5 MOVW rD,#imm8 (rD low, flags dead) -> MOVS rD,#imm8
@@ -60036,6 +60041,520 @@ static int tdy_live_after(TlfFn *fn, int i, int reg) {
     }
     free(seen);
     return r;
+}
+
+static int tdy_find_label(TlfCtx *c, const char *name);
+
+/* ---- S221: external shared-tail aware liveness ---------------------------
+ * tailfold merges common function tails into .Ltailfold_N blocks that sit
+ * outside every function's .cfi range.  A branch to such a label is an item
+ * whose target is not in fn->labs (kind==1 -> nsucc==0), so the plain
+ * successor walk would report every register dead.  The helpers below chase
+ * the target label in the TU line table and scan at most 8 instructions of
+ * the tail (POP writes, never reads; a branch/call/unknown line or an
+ * unknown label is conservatively reported live).  All S221 rules use the
+ * *2 liveness helpers. */
+
+static int tdy_ext_tail_reg(TlfCtx *c, const char *tgt, int reg,
+                            unsigned retmask) {
+    int tl = tdy_find_label(c, tgt), j, n = 0;
+    char mn[64], rest[512], lab[128], bt[128];
+    S199Ops ops;
+    unsigned R, W;
+    int wf, rf, kind;
+    if (tl < 0) return 1;
+    for (j = tl + 1; j < c->nlines && n < 8; j++) {
+        if (!tdy_split_line(c->cur[j], mn, sizeof mn, rest, sizeof rest))
+            continue;
+        if (tdy_label_line(c->cur[j], lab, sizeof lab)) continue;
+        if (mn[0] == '.') {
+            if (strncmp(mn, ".loc", 4) == 0 || strncmp(mn, ".file", 5) == 0)
+                continue;
+            return 1;
+        }
+        if (strcmp(mn, "POP") == 0) {
+            if (s199_regs_of(rest) & ((unsigned)1u << 15))
+                return (retmask & ((unsigned)1u << reg)) ? 1 : 0;
+            n++;
+            continue;
+        }
+        if (strcmp(mn, "PUSH") == 0) {
+            if (s199_regs_of(rest) & ((unsigned)1u << reg)) return 1;
+            n++;
+            continue;
+        }
+        if (!s199_split_ops(rest, &ops)) return 1;
+        if (!s199_rw(mn, &ops, &R, &W, &wf, &rf, &kind, bt, sizeof bt))
+            return 1;
+        if (R & ((unsigned)1u << reg)) return 1;
+        if (W & ((unsigned)1u << reg)) return 0;
+        if (kind == 5) return (retmask & ((unsigned)1u << reg)) ? 1 : 0;
+        if (kind != 0) return 1;
+        n++;
+    }
+    return 1;
+}
+
+static int tdy_ext_tail_flags(TlfCtx *c, const char *tgt) {
+    int tl = tdy_find_label(c, tgt), j, n = 0;
+    char mn[64], rest[512], lab[128], bt[128];
+    S199Ops ops;
+    unsigned R, W;
+    int wf, rf, kind;
+    if (tl < 0) return 1;
+    for (j = tl + 1; j < c->nlines && n < 8; j++) {
+        if (!tdy_split_line(c->cur[j], mn, sizeof mn, rest, sizeof rest))
+            continue;
+        if (tdy_label_line(c->cur[j], lab, sizeof lab)) continue;
+        if (mn[0] == '.') {
+            if (strncmp(mn, ".loc", 4) == 0 || strncmp(mn, ".file", 5) == 0)
+                continue;
+            return 1;
+        }
+        if (strcmp(mn, "POP") == 0) {
+            if (s199_regs_of(rest) & ((unsigned)1u << 15)) return 0;
+            n++;
+            continue;
+        }
+        if (strcmp(mn, "PUSH") == 0) { n++; continue; }
+        if (!s199_split_ops(rest, &ops)) return 1;
+        if (!s199_rw(mn, &ops, &R, &W, &wf, &rf, &kind, bt, sizeof bt))
+            return 1;
+        if (rf) return 1;
+        if (wf) return 0;
+        if (kind == 5) return 0;
+        if (kind != 0) return 1;
+        n++;
+    }
+    return 1;
+}
+
+/* 1 iff `reg` may be read after item i along some path, chasing branches
+ * whose target lies outside the function (shared tails). */
+static int tdy_live_at2(TlfCtx *c, TlfFn *fn, int i, int reg,
+                        unsigned char *seen) {
+    TlfItem *x;
+    unsigned R, rm;
+    int j;
+    if (i < 0 || i >= fn->n) return reg <= 1;
+    if (seen[i]) return 0;
+    seen[i] = 1;
+    x = &fn->it[i];
+    R = (x->kind == 4) ? tlf_R2(x) : x->R;
+    if (R & (1u << reg)) return 1;
+    if (x->W & (1u << reg)) return 0;
+    if (x->kind == 5) {
+        rm = tlf_retmask_of(fn->name);
+        return (rm & (1u << reg)) ? 1 : 0;
+    }
+    if ((x->kind == 1 || x->kind == 2 || x->kind == 3) && x->tgt[0] &&
+        s199_find_lab(fn->labs, fn->nlab, x->tgt) < 0) {
+        if (tdy_ext_tail_reg(c, x->tgt, reg, tlf_retmask_of(fn->name)))
+            return 1;
+    }
+    for (j = 0; j < x->nsucc; j++) {
+        if (tdy_live_at2(c, fn, x->succ[j], reg, seen)) return 1;
+    }
+    return 0;
+}
+
+static int tdy_live_after2(TlfCtx *c, TlfFn *fn, int i, int reg) {
+    unsigned char *seen;
+    TlfItem *x;
+    int j, r = 0;
+    if (i < 0 || i >= fn->n) return 0;
+    x = &fn->it[i];
+    if ((x->kind == 1 || x->kind == 2 || x->kind == 3) && x->tgt[0] &&
+        s199_find_lab(fn->labs, fn->nlab, x->tgt) < 0) {
+        if (tdy_ext_tail_reg(c, x->tgt, reg, tlf_retmask_of(fn->name)))
+            return 1;
+    }
+    if (x->nsucc == 0) return 0;
+    seen = (unsigned char *)calloc((size_t)fn->n, 1);
+    if (!seen) return 1;
+    for (j = 0; j < x->nsucc && !r; j++) {
+        if (tdy_live_at2(c, fn, x->succ[j], reg, seen)) r = 1;
+    }
+    free(seen);
+    return r;
+}
+
+static int tdy_flive_at(TlfCtx *c, TlfFn *fn, int i, unsigned char *seen) {
+    TlfItem *x;
+    int j;
+    if (i < 0 || i >= fn->n) return 0;
+    if (seen[i]) return 0;
+    seen[i] = 1;
+    x = &fn->it[i];
+    if ((x->kind == 1 || x->kind == 2 || x->kind == 3) && x->tgt[0] &&
+        s199_find_lab(fn->labs, fn->nlab, x->tgt) < 0) {
+        if (tdy_ext_tail_flags(c, x->tgt)) return 1;
+    }
+    if (x->rf) return 1;
+    if (x->wf) return 0;
+    for (j = 0; j < x->nsucc; j++) {
+        if (tdy_flive_at(c, fn, x->succ[j], seen)) return 1;
+    }
+    return 0;
+}
+
+static int tdy_flive_after(TlfCtx *c, TlfFn *fn, int i) {
+    unsigned char *seen;
+    TlfItem *x;
+    int j, r = 0;
+    if (i < 0 || i >= fn->n) return 0;
+    x = &fn->it[i];
+    if ((x->kind == 1 || x->kind == 2 || x->kind == 3) && x->tgt[0] &&
+        s199_find_lab(fn->labs, fn->nlab, x->tgt) < 0) {
+        if (tdy_ext_tail_flags(c, x->tgt)) return 1;
+    }
+    if (x->nsucc == 0) return 0;
+    seen = (unsigned char *)calloc((size_t)fn->n, 1);
+    if (!seen) return 1;
+    for (j = 0; j < x->nsucc && !r; j++) {
+        if (tdy_flive_at(c, fn, x->succ[j], seen)) r = 1;
+    }
+    free(seen);
+    return r;
+}
+
+/* R11: AND/ANDS rD,rS,#(1<<k) ; BEQ/BNE L | CBZ/CBNZ rD,L
+ *   -> LSLS rD,rS,#(31-k) ; BPL/BMI L  (rD,rS low, rD dead, flags dead). */
+static void tdy_rule_r11(TlfCtx *c, TlfFn *fn, unsigned char *del) {
+    int i;
+    for (i = 0; i + 1 < fn->n; i++) {
+        TlfItem *a = &fn->it[i], *b = &fn->it[i + 1];
+        int rd, rs, shift, nz = 0, k;
+        long long v, t;
+        char bmn[16];
+        S199Ops ops;
+        char out[256];
+        if (del[i] || del[i + 1]) continue;
+        if (a->kind != 0 || a->ops.n != 3) continue;
+        if (strcmp(a->mn, "AND") != 0 && strcmp(a->mn, "ANDS") != 0) continue;
+        if (!s199_is_low_tok(a->ops.v[0]) || !s199_is_low_tok(a->ops.v[1]))
+            continue;
+        rd = rl_regnum(a->ops.v[0]);
+        rs = rl_regnum(a->ops.v[1]);
+        if (!tlf_iv(a->ops.v[2], &v)) continue;
+        if (v < 1 || v > (1LL << 30)) continue;
+        if ((v & (v - 1)) != 0) continue;
+        k = 0;
+        t = v;
+        while (t > 1) { t >>= 1; k++; }
+        shift = 31 - k;
+        if (shift < 1 || shift > 31) continue;
+        if (b->kind == 2) {
+            if (b->ops.n != 1 || !b->tgt[0]) continue;
+            if (strcmp(b->mn, "BEQ") == 0) nz = 0;
+            else if (strcmp(b->mn, "BNE") == 0) nz = 1;
+            else continue;
+            if (!a->wf) continue;
+        } else if (b->kind == 3) {
+            if (b->ops.n != 2 || !b->tgt[0]) continue;
+            if (rl_regnum(b->ops.v[0]) != rd) continue;
+            if (strcmp(b->mn, "CBZ") == 0) nz = 0;
+            else if (strcmp(b->mn, "CBNZ") == 0) nz = 1;
+            else continue;
+        } else continue;
+        df_copy_n(bmn, sizeof bmn, nz ? "BMI" : "BPL");
+        if (tdy_live_after2(c, fn, i + 1, rd)) continue;
+        if (tdy_flive_after(c, fn, i + 1)) continue;
+        if (!tdy_lab_unref(c, fn, i + 1)) continue;
+        if (!tf_line_ok(c, a) || !tf_line_ok(c, b)) continue;
+        memset(&ops, 0, sizeof ops);
+        ops.n = 3;
+        snprintf(ops.v[0], sizeof ops.v[0], "r%d", rd);
+        snprintf(ops.v[1], sizeof ops.v[1], "r%d", rs);
+        snprintf(ops.v[2], sizeof ops.v[2], "#%d", shift);
+        if (!tf_fmt(out, sizeof out, "LSLS", &ops)) continue;
+        tlf_set_line(c->cur, a->line, out);
+        c->edited[a->line] = 1;
+        memset(&ops, 0, sizeof ops);
+        ops.n = 1;
+        df_copy_n(ops.v[0], sizeof ops.v[0], b->tgt);
+        if (!tf_fmt(out, sizeof out, bmn, &ops)) continue;
+        tlf_set_line(c->cur, b->line, out);
+        c->edited[b->line] = 1;
+    }
+}
+
+/* R12: OP rD,rS,#a ; OP rD,rS,#b (same OP in ORR/AND/BIC/EOR) ->
+ * OP rD,rS,#c when c = a op b is encodable as a 12-bit modified immediate. */
+static void tdy_rule_r12(TlfCtx *c, TlfFn *fn, unsigned char *del) {
+    int i;
+    for (i = 0; i + 1 < fn->n; i++) {
+        TlfItem *a = &fn->it[i], *b = &fn->it[i + 1];
+        long long va, vb;
+        unsigned ua, ub, uc, ea, eb, ec;
+        S199Ops ops;
+        char out[256];
+        if (del[i] || del[i + 1]) continue;
+        if (a->kind != 0 || b->kind != 0) continue;
+        if (a->ops.n != 3 || b->ops.n != 3) continue;
+        if (strcmp(a->mn, b->mn) != 0) continue;
+        if (strcmp(a->mn, "ORR") != 0 && strcmp(a->mn, "AND") != 0 &&
+            strcmp(a->mn, "BIC") != 0 && strcmp(a->mn, "EOR") != 0) continue;
+        if (strcmp(a->ops.v[0], b->ops.v[0]) != 0) continue;
+        if (strcmp(a->ops.v[1], b->ops.v[1]) != 0) continue;
+        if (!tlf_iv(a->ops.v[2], &va) || !tlf_iv(b->ops.v[2], &vb)) continue;
+        if (va < 0 || vb < 0 || va > 0xFFFFFFFFLL || vb > 0xFFFFFFFFLL)
+            continue;
+        ua = (unsigned)va;
+        ub = (unsigned)vb;
+        if (strcmp(a->mn, "AND") == 0) uc = ua & ub;
+        else if (strcmp(a->mn, "EOR") == 0) uc = ua ^ ub;
+        else uc = ua | ub;
+        if (!thumb_imm12_a(uc, &ea, &eb, &ec)) continue;
+        if (!tdy_lab_unref(c, fn, i + 1)) continue;
+        if (!tf_line_ok(c, a) || !tf_line_ok(c, b)) continue;
+        ops = a->ops;
+        snprintf(ops.v[2], sizeof ops.v[2], "#%u", uc);
+        if (!tf_fmt(out, sizeof out, a->mn, &ops)) continue;
+        tlf_set_line(c->cur, a->line, out);
+        c->edited[a->line] = 1;
+        tlf_set_line(c->cur, b->line, "");
+        c->edited[b->line] = 1;
+        del[i + 1] = 1;
+    }
+}
+
+static int tdy_is_narrow(const TlfItem *x) {
+    if (x->kind != 0 || x->ops.n != 2) return 0;
+    if (strcmp(x->mn, "UXTB") != 0 && strcmp(x->mn, "UXTH") != 0) return 0;
+    return s199_is_low_tok(x->ops.v[0]) && s199_is_low_tok(x->ops.v[1]);
+}
+
+/* R14: UXTB/UXTH rD,rS ; STRB/STRH rD,[mem] -> STRB/STRH rS,[mem]
+ * (rD dead after the store, flags dead, base != rD).  Iterates so a chain
+ * of narrows feeding one store collapses to the original source. */
+static void tdy_rule_r14(TlfCtx *c, TlfFn *fn, unsigned char *del) {
+    int changed = 1, guard = 0;
+    while (changed && guard++ < 16) {
+        int i;
+        changed = 0;
+        for (i = 0; i < fn->n; i++) {
+            TlfItem *a, *b;
+            int j, rd, rs, base, off;
+            char out[256];
+            S199Ops ops;
+            if (del[i]) continue;
+            a = &fn->it[i];
+            if (!tdy_is_narrow(a)) continue;
+            rd = rl_regnum(a->ops.v[0]);
+            rs = rl_regnum(a->ops.v[1]);
+            for (j = i + 1; j < fn->n && del[j]; j++) ;
+            if (j >= fn->n) continue;
+            b = &fn->it[j];
+            if (b->kind != 0 || b->ops.n != 2) continue;
+            if (strcmp(b->mn, "STRB") != 0 && strcmp(b->mn, "STRH") != 0)
+                continue;
+            if (rl_regnum(b->ops.v[0]) != rd) continue;
+            if (!rl_parse_mem(b->ops.v[1], &base, &off)) continue;
+            if (base == rd) continue;
+            if (!tdy_lab_unref(c, fn, i) || !tdy_lab_unref(c, fn, j))
+                continue;
+            if (!tf_line_ok(c, a)) continue;
+            if (!tlf_line_is_norm(c->cur[b->line], b->norm)) continue;
+            if (tdy_live_after2(c, fn, j, rd)) continue;
+            if (tdy_flive_after(c, fn, j)) continue;
+            ops = b->ops;
+            snprintf(ops.v[0], sizeof ops.v[0], "r%d", rs);
+            if (!tf_fmt(out, sizeof out, b->mn, &ops)) continue;
+            b->ops = ops;
+            tlf_set_line(c->cur, b->line, out);
+            tlf_norm(out, b->norm, sizeof b->norm);
+            c->edited[b->line] = 1;
+            tlf_set_line(c->cur, a->line, "");
+            c->edited[a->line] = 1;
+            del[i] = 1;
+            changed = 1;
+        }
+    }
+}
+
+/* R15: UXTB/UXTH t1,s ; ORR d1,t1 ; ... ; UXTB/UXTH tz,dm ; STRB/STRH tz,[mem]
+ * -> ORR d1,s ; ORR d2,d1 ; ... ; STRB/STRH dm,[mem]  (all low, 2-op).
+ * Low bits of the stored value are unchanged; every temporary is dead after
+ * the store, flags are dead after the store, and the base is not a temp. */
+static void tdy_rule_r15(TlfCtx *c, TlfFn *fn, unsigned char *del) {
+    int i;
+    for (i = 0; i < fn->n; i++) {
+        int idx, m = 0, ok = 1, prev, tz = -1, si = -1, base, off;
+        int k, nix[8], oix[8], dn[8], chn[20], nchn = 0;
+        int is16 = 0, firsts = -1;
+        unsigned tm = 0;
+        TlfItem *st;
+        if (del[i] || !tdy_is_narrow(&fn->it[i])) continue;
+        firsts = rl_regnum(fn->it[i].ops.v[1]);
+        prev = firsts;
+        idx = i;
+        while (ok) {
+            TlfItem *na, *nx;
+            int nt, nxt;
+            if (idx >= fn->n || del[idx]) { ok = 0; break; }
+            na = &fn->it[idx];
+            if (m >= 1 && na->kind == 0 && na->ops.n == 2 &&
+                (strcmp(na->mn, "STRB") == 0 || strcmp(na->mn, "STRH") == 0) &&
+                rl_regnum(na->ops.v[0]) == prev) {
+                tz = -1;
+                si = idx;
+                break;
+            }
+            if (!tdy_is_narrow(na) || rl_regnum(na->ops.v[1]) != prev) {
+                ok = 0;
+                break;
+            }
+            nt = rl_regnum(na->ops.v[0]);
+            nxt = idx + 1;
+            while (nxt < fn->n && del[nxt]) nxt++;
+            if (nxt >= fn->n) { ok = 0; break; }
+            nx = &fn->it[nxt];
+            if (nx->kind == 0 && nx->ops.n == 2 &&
+                (strcmp(nx->mn, "STRB") == 0 || strcmp(nx->mn, "STRH") == 0) &&
+                rl_regnum(nx->ops.v[0]) == nt) {
+                if (m < 1) { ok = 0; break; }
+                tz = nt;
+                chn[nchn++] = idx;
+                si = nxt;
+                break;
+            }
+            if (m >= 8 || nchn + 2 > 20) { ok = 0; break; }
+            if (nx->kind != 0 || strcmp(nx->mn, "ORR") != 0 ||
+                nx->ops.n != 2 || !s199_is_low_tok(nx->ops.v[0]) ||
+                rl_regnum(nx->ops.v[1]) != nt) { ok = 0; break; }
+            nix[m] = idx;
+            oix[m] = nxt;
+            dn[m] = rl_regnum(nx->ops.v[0]);
+            chn[nchn++] = idx;
+            chn[nchn++] = nxt;
+            prev = dn[m];
+            m++;
+            idx = nxt + 1;
+        }
+        if (!ok || si < 0) continue;
+        st = &fn->it[si];
+        if (!rl_parse_mem(st->ops.v[1], &base, &off)) continue;
+        /* a halfword store needs every mask to keep at least 16 bits */
+        if (strcmp(st->mn, "STRH") == 0) {
+            is16 = 1;
+            for (k = 0; k < m; k++)
+                if (strcmp(fn->it[nix[k]].mn, "UXTH") != 0) is16 = 0;
+            if (tz >= 0 && strcmp(fn->it[chn[nchn - 1]].mn, "UXTH") != 0)
+                is16 = 0;
+            if (!is16) continue;
+        }
+        for (k = 0; k < m; k++) {
+            tm |= (unsigned)1u << rl_regnum(fn->it[nix[k]].ops.v[0]);
+            tm |= (unsigned)1u << dn[k];
+        }
+        if (tz >= 0) tm |= (unsigned)1u << tz;
+        if (tm & ((unsigned)1u << base)) continue;
+        if (tdy_flive_after(c, fn, si)) continue;
+        for (k = 0; k < nchn && ok; k++)
+            if (!tdy_lab_unref(c, fn, chn[k]) ||
+                !tf_line_ok(c, &fn->it[chn[k]]))
+                ok = 0;
+        if (!ok) continue;
+        if (!tdy_lab_unref(c, fn, si) || !tf_line_ok(c, st)) continue;
+        for (k = 0; k < m && ok; k++)
+            if (tdy_live_after2(c, fn, si,
+                                rl_regnum(fn->it[nix[k]].ops.v[0])))
+                ok = 0;
+        for (k = 0; k < m && ok; k++)
+            if (tdy_live_after2(c, fn, si, dn[k])) ok = 0;
+        if (!ok) continue;
+        if (tz >= 0 && tdy_live_after2(c, fn, si, tz)) continue;
+        for (k = 0; k < m && ok; k++) {
+            TlfItem *o = &fn->it[oix[k]];
+            S199Ops ops;
+            char out[256];
+            ops = o->ops;
+            snprintf(ops.v[1], sizeof ops.v[1], "r%d",
+                     k == 0 ? firsts : dn[k - 1]);
+            if (!tf_fmt(out, sizeof out, "ORR", &ops)) { ok = 0; break; }
+            tlf_set_line(c->cur, o->line, out);
+            c->edited[o->line] = 1;
+        }
+        if (!ok) continue;
+        for (k = 0; k < m; k++) {
+            TlfItem *a = &fn->it[nix[k]];
+            tlf_set_line(c->cur, a->line, "");
+            c->edited[a->line] = 1;
+            del[nix[k]] = 1;
+        }
+        if (tz >= 0) {
+            TlfItem *a = &fn->it[chn[nchn - 1]];
+            S199Ops ops = st->ops;
+            char out[256];
+            tlf_set_line(c->cur, a->line, "");
+            c->edited[a->line] = 1;
+            del[chn[nchn - 1]] = 1;
+            snprintf(ops.v[0], sizeof ops.v[0], "r%d", dn[m - 1]);
+            if (!tf_fmt(out, sizeof out, st->mn, &ops)) continue;
+            tlf_set_line(c->cur, st->line, out);
+            c->edited[st->line] = 1;
+        }
+    }
+}
+
+/* R16: OP ... rT ; MOV rX,rT (rT dead after the MOV) -> OP ... rX.
+ * Allowed: UXTB/UXTH, UDIV, LDR (memory or literal pool), and commutative
+ * 2-operand ALU ops (AND/ORR/EOR/ADD/MUL with optional S suffix) when
+ * rX is the old first operand of OP. */
+static int tdy_r16_comm(const char *mn) {
+    static const char *const l[] = {
+        "AND", "ANDS", "ORR", "ORRS", "EOR", "EORS",
+        "ADD", "ADDS", "MUL", "MULS", 0
+    };
+    return rl_mn_in(mn, l);
+}
+
+static void tdy_rule_r16(TlfCtx *c, TlfFn *fn, unsigned char *del) {
+    int i;
+    for (i = 0; i + 1 < fn->n; i++) {
+        TlfItem *a = &fn->it[i], *b = &fn->it[i + 1];
+        int rt, rx, rb, ro;
+        S199Ops ops;
+        char out[256];
+        if (del[i] || del[i + 1]) continue;
+        if (a->kind != 0 || b->kind != 0) continue;
+        if (strcmp(b->mn, "MOV") != 0 || b->ops.n != 2) continue;
+        if (!s199_is_low_tok(b->ops.v[0])) continue;
+        rx = rl_regnum(b->ops.v[0]);
+        rt = rl_regnum(b->ops.v[1]);
+        if (rt < 0 || rt > 12 || rx == rt) continue;
+        if (a->ops.n < 1 || rl_regnum(a->ops.v[0]) != rt) continue;
+        if (!tdy_lab_unref(c, fn, i + 1)) continue;
+        if (!tf_line_ok(c, a) || !tf_line_ok(c, b)) continue;
+        if (tdy_live_after2(c, fn, i + 1, rt)) continue;
+        ops = a->ops;
+        if (strcmp(a->mn, "UXTB") == 0 || strcmp(a->mn, "UXTH") == 0) {
+            if (a->ops.n != 2 || !s199_is_low_tok(a->ops.v[1])) continue;
+            snprintf(ops.v[0], sizeof ops.v[0], "r%d", rx);
+        } else if (strcmp(a->mn, "UDIV") == 0) {
+            if (a->ops.n != 3) continue;
+            snprintf(ops.v[0], sizeof ops.v[0], "r%d", rx);
+        } else if (strcmp(a->mn, "LDR") == 0) {
+            if (a->ops.n != 2) continue;
+            if (!rl_parse_mem(a->ops.v[1], &rb, &ro) &&
+                !(a->ops.v[1][0] == '.' &&
+                  strncmp(a->ops.v[1], ".Llit", 5) == 0))
+                continue;
+            snprintf(ops.v[0], sizeof ops.v[0], "r%d", rx);
+        } else if (tdy_r16_comm(a->mn)) {
+            if (a->ops.n != 2 || !s199_is_low_tok(a->ops.v[1])) continue;
+            if (rl_regnum(a->ops.v[1]) != rx) continue;
+            snprintf(ops.v[0], sizeof ops.v[0], "r%d", rx);
+            snprintf(ops.v[1], sizeof ops.v[1], "r%d", rt);
+        } else continue;
+        if (!tf_fmt(out, sizeof out, a->mn, &ops)) continue;
+        tlf_set_line(c->cur, a->line, out);
+        c->edited[a->line] = 1;
+        tlf_set_line(c->cur, b->line, "");
+        c->edited[b->line] = 1;
+        del[i + 1] = 1;
+    }
 }
 
 /* R7: MOV rH,rL ; CMP rH,#imm8 (rH high, rL low) -> CMP rL,#imm8. */
@@ -60564,6 +61083,11 @@ static void ark_tidy_text(AsmBuffer *b) {
             free(del);
             continue;
         }
+        tdy_rule_r15(&c, fn, del);
+        tdy_rule_r14(&c, fn, del);
+        tdy_rule_r11(&c, fn, del);
+        tdy_rule_r12(&c, fn, del);
+        tdy_rule_r16(&c, fn, del);
         tdy_rule_r7(&c, fn, del);
         tdy_rule_r8(&c, fn, del);
         tdy_rule_r9(&c, fn, del, rec);
