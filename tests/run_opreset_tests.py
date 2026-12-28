@@ -150,11 +150,11 @@ PINS = [
     # S213: -O2/-O3 carry inline1+deadload+reload; -O2 -fno-opt-fold is
     # 68 chain flags (the 11 folds stay off; S219: the 79 chain minus
     # the 11 folds) + those three.
-    ('O2', ['-O2'], (4908, 12156, 200167)),
-    ('O3', ['-O3'], (4908, 12156, 200167)),
+    ('O2', ['-O2'], (4897, 12124, 199995)),
+    ('O3', ['-O3'], (4897, 12124, 199995)),
     ('O2noall', ['-O2', '-fno-opt-all'], (47386, 106620, 894165)),
-    ('O2nofold', ['-O2', '-fno-opt-fold'], (5675, 14480, 226431)),
-    ('O1all', ['-O1', '-fopt-all'], (5103, 12656, 209233)),
+    ('O2nofold', ['-O2', '-fno-opt-fold'], (5659, 14412, 226159)),
+    ('O1all', ['-O1', '-fopt-all'], (5091, 12620, 209051)),
 ]
 
 KEY_UNITS = {'stm32f4xx_hal_dma.c', 'stm32f4xx_hal_dma_ex.c',
