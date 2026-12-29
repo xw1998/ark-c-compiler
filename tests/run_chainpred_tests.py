@@ -80,7 +80,8 @@ OFF_PIN = (5060, 12488, 215168)
 # With chainpred in the S218 `-O2` preset (tidy pinned off, see ON_FLAGS).
 ON_PIN = (4923, 12192, 200519)
 # Cropped build (chainpred feature off) at `-O2`: 81 flags with tidy on.
-CROP_PIN = (5017, 12364, 214347)
+# S222 refresh: tidy R17-R20 moves it to 5,014 / 12,352 / 214,295.
+CROP_PIN = (5014, 12352, 214295)
 # GCC 13.2.1 -O2 frozen baseline (docs/GCC_BASELINE.md).
 GCC_PIN = 12220
 # armcc 5.06u7 baseline.

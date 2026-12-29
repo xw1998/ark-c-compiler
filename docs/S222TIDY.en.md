@@ -296,16 +296,197 @@ approval), and no files are deleted.
 
 ## 5. Implementation record and measured readings
 
-(Filled in after implementation and local verification.)
+### 5.1 Implementation locations
+
+- New rules are all inside the `#if ARKCC_FEATURE_OPT_TIDY` section of
+  `src/backend/arm/backend_arm.c`:
+  - `tdy_rule_r17` (in-function, 3-operand logical op + `MOV` fold);
+  - `tdy_rule_r18` (in-function, `AND` single-bit mask + `CMP` + branch
+    inversion);
+  - `tdy_rule_r20` (in-function, same-target conditional branch + `B` merge);
+  - `tdy_rule_r19` (TU-level, `MOVW` small constant -> 16-bit `LDR` from a
+    forward literal pool word).
+- Hookup order in `ark_tidy_text` matches the frozen §3.1: in-function
+  `r15 -> r14 -> r11 -> r12 -> r16 -> r17 -> r18 -> r7 -> r8 -> r9 -> r10
+  -> r1 -> r2 -> r5 -> r6a -> r6b -> r3 -> r20`; TU-level
+  `r5_stub -> r4 -> r19`, then join output and run
+  `ark_brnext_sweep_text`; IT-containing functions still run only R2/R6b.
+- Reuses the existing `tdy_live_after2`, `tdy_flive_after`, `tdy_lab_unref`,
+  `tf_line_ok`, `tf_fmt`, `tdy_line_movt_pair`, `tlf_cur_pos`; no new flag
+  or switch, still controlled by `-fopt-tidy` / `ARKCC_FEATURE_OPT_TIDY`;
+  under `-fno-opt-tidy` the OFF arm is byte-identical to S221.
+
+### 5.2 Host build
+
+- Direct host build with 32-bit mingw gcc, exit 0; 103 warnings in total,
+  all from pre-existing code, zero warnings in the new code. Same warning
+  count as the pre-change build under the same toolchain (the 104 quoted in
+  §3.7 was an earlier baseline from another toolchain; see §6).
+
+### 5.3 95 TU `-O2` measured readings
+
+| Arm | Insns | Code bytes | Text bytes |
+| --- | ---: | ---: | ---: |
+| S221 ON | 4,876 | 12,060 | 199,649 |
+| S222 ON | **4,873** | **12,048** | **199,597** |
+| Delta (S222 - S221) | -3 | -12 B | -52 B |
+| S222 OFF (`-fno-opt-tidy`) | 4,923 | 12,192 | 200,519 |
+
+- The OFF arm is byte-identical to S221 OFF (4,923 / 12,192 / 200,519), so
+  off-is-off holds.
+- Against the reference baselines: 172 B below GCC 13.2.1 `-O2` 12,220 B
+  (0.9859x); 1,872 B below armcc 5.06u7 13,920 B (0.8655x).
+- Against the S222 OFF arm: -50 insns, -144 B code, -922 B text.
+- Goal met: 12,048 B is at the frozen 12,048 B cap and strictly below S221's
+  12,060 B.
+
+### 5.4 Per-TU changes (relative to S221 ON; the other 91 TUs' `-c` objects and `-S` text are byte-identical)
+
+| TU | Rule | ON insns | ON code | ON text | Delta insns | Delta code | Delta text |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `stm32f4xx_hal_dma.c` | R20 x1 | 836 | 1,864 | 27,792 | -1 | -4 B | -31 |
+| `stm32f4xx_hal_dma_ex.c` | R19 x2 | 473 | 1,104 | 25,418 | 0 | -4 B | +12 |
+| `stm32f4xx_hal_flash_ex.c` | R17 x1 | 357 | 884 | 12,715 | -1 | 0 | -14 |
+| `stm32f4xx_hal_rcc_ex.c` | R18 x1 | 345 | 928 | 12,609 | -1 | -4 B | -19 |
+
+(Deltas are relative to S221 ON; old ON readings: dma 837/1,868/27,823;
+dma_ex 473/1,108/25,406; flash_ex 358/884/12,729; rcc_ex 346/932/12,628.)
+
+Full ON-object sha256 for the 4 changed units:
+
+- `stm32f4xx_hal_dma.c`:
+  `6d29ffb051e1896b2ac20b8d4bba42d79c4805ed503209227c09107bf12282ee`
+- `stm32f4xx_hal_dma_ex.c`:
+  `b1f54ba39615098d650115e40627686788febbd9b642153a19859d02a121e638`
+- `stm32f4xx_hal_flash_ex.c`:
+  `a99effa69e9bd86058fded6597b296c5b7626832f8be1fd4656737b1d59660f3`
+- `stm32f4xx_hal_rcc_ex.c`:
+  `9972deb32aed5d76881c4abc5f5d0312af74286f3597b9a6d6c9117aa27106d6`
+
+### 5.5 `tests/run_tidy_tests.py` refresh and negative fixtures
+
+- Refreshed `ON_PIN = (4873, 12048, 199597)` and `GOAL = 12048` from
+  measurement; OFF_PIN unchanged; the header comment updated to the S222
+  readings and R17-R20 description.
+- `CHANGED` refreshed for the 4 measured units (dma, dma_ex, flash_ex,
+  rcc_ex); rcc_ex newly enters the code-change set. The full change table
+  has 14 text-changing units / 13 code-changing units; the text line-count
+  assertion was synced to 144.
+- `SHAPE` adds R17-R20 pattern assertions and adjusts the dma BEQ counts
+  etc. per measurement.
+- Six negative fixture functions added: `n17_src` (R17 source/temporary
+  relationship not satisfied), `n17_live_c`, `n17_live_d` (R17 temporary
+  still live after `MOV`), `n18_multi` (R18 multi-bit mask), `n19_lit` (R19
+  no matching forward pool word), `n20_targets` (R20 branches with
+  different targets).
+- Measured: OFF/ON arms have identical text and code of 1192 B; every
+  NEG_FUNCS function block is identical; unicorn run returns 52 with
+  identical sp and 512 B snapshot.
+- Calls to the new negative fixture functions in main are assigned
+  independently, avoiding the whole large expression in main triggering an
+  R16 rewrite that would make the two arms differ (see §6.6).
+
+### 5.6 Local regression results (all exit 0 / all checks passed; no full `make test`)
+
+- `tests/run_tidy_tests.py`: all checks passed.
+- `tests/run_o2preset_tests.py`: all checks passed; refreshed OFF_PIN
+  `(4980, 12276, 205139)`, ON_PIN `(4873, 12048, 199597)`, O2NOFOLD_PIN
+  `(5626, 14312, 225626)`, NOINLINE1_PIN `(4916, 12132, 203348)`,
+  NODEADLOAD_PIN `(4900, 12116, 200664)`, NORELOAD_PIN `(4910, 12124,
+  200321)`, plus the CHANGED rows and detail text for dma / dma_ex /
+  flash_ex; changed_code has 8 units.
+- `tests/run_opreset_tests.py`: all checks passed (1 skipped, pre-existing
+  skip); refreshed O2 / O3 `(4873, 12048, 199597)`, O2nofold `(5626, 14312,
+  225626)`, O1all `(5059, 12516, 208526)`.
+- `tests/run_chainpred_tests.py`: all checks passed (1 skipped, pre-existing
+  skip); refreshed the crop arm `CROP_PIN = (5014, 12352, 214295)`.
+- `tests/run_reload_tests.py`: all checks passed (3 skipped, all pre-existing
+  skips); its BASE_ARGS do not include tidy, so no change was needed.
 
 ---
 
 ## 6. Criteria revisions and deviations
 
-(Filled in after implementation and local verification.)
+1. **Hard readings match expectations**: 95 TU ON measured 4,873 insns /
+   12,048 code bytes / 199,597 text bytes; -3 insns and -12 B code match the
+   §2.2 predictions exactly; text -52 B is filled in from measurement as
+   agreed in §3.2. No encoding-width widening deviation occurred, so no
+   extra deviation entry under §3.6 is needed.
+2. **Per-TU matches §2.2**: dma (R20 x1, -1 insn / -4 B / -31 text), dma_ex
+   (R19 x2, 0 / -4 B / +12 text), flash_ex (R17 x1, -1 / 0 / -14 text),
+   rcc_ex (R18 x1, -1 / -4 B / -19 text); the other 91 TUs are
+   byte-identical; the OFF arm is byte-identical to S221. The dma_ex text
+   +12 B comes from two `MOVW` (4 B each, 12 char-level) replaced by
+   `LDR rD, .Llit_*` (longer label text) while the object code shrinks by
+   4 B, an expected difference between text and object conventions.
+3. **Warning baseline**: the "baseline 104 warnings" in §3.7 was carried
+   over from an earlier record; under the same toolchain on this host, the
+   pre-change build measured 103 warnings and this batch also measures 103
+   with 0 warnings in new code, satisfying "0 new warnings".
+4. **Negative fixture coverage**: the main boundary shapes per §3.4 were
+   added (R17 non-matching source and live temporary, R18 multi-bit mask,
+   R19 no matching forward pool word, R20 different targets). Some
+   subclasses listed with "e.g." in §3.4 were not individually constructed
+   as natural-C fixtures: R19 `.arkdata` pool-word protection, beyond-1020
+   range or non-word alignment, MOVT half pair, high-register `MOVW`; R18
+   `CMP` value differs / flags live after branch / `CMP` line has a
+   referenced label; R20 conditional branch line has a referenced label.
+   All these cases retain conservative checks in the implementation but are
+   guaranteed only by code review, not executed by negative fixtures.
+5. **One abandoned negative fixture**: a 6-argument function
+   `n19_highmovw` was planned to cover high-register `MOVW`, but it
+   actually emitted low-register `MOVW r7,#4660` (not a real high-register
+   boundary), and when merged into the main fixture both arms faulted under
+   unicorn execution. The function, its call and its NEG_FUNCS entry were
+   removed; `n19_lit` and the existing `big_movw` were kept. The docstring
+   description was synced to the actual covered shapes and does not claim
+   high-register coverage.
+6. **Fixture main restructuring**: the new negative fixture calls were
+   initially folded into main's original expression, which made main's
+   inlining trigger an R16 rewrite and made the two arms differ. Moving the
+   original expression result into `u32 r` first and then assigning each
+   negative fixture call independently and returning their sum restored
+   byte-identical arms. This is a fixture restructuring, not a change to
+   assertion logic or expected values.
+7. **Assertion logic unchanged**: the five regression scripts only refreshed
+   measured pins / CHANGED / SHAPE values and description text, without
+   changing assertion logic or relaxing checks; `saved == 144` in
+   `run_tidy_tests.py` was synced to the new measurement.
 
 ---
 
 ## 7. Not done and limitations
 
-(Filled in after implementation and local verification.)
+1. **No full gate**: per the constraints, full `make test` / `ci_gate` was
+   not run (needs separate approval); only the five local regressions were
+   run. The full result is to be run after approval.
+2. **Untouched scope**: no flag, preset, `Makefile`, `config` or `main`
+   changes; existing uncommitted worktree WIP was not touched (not
+   committed, not reverted, not deleted); no files were deleted; this batch
+   commits only implementation, test and documentation files.
+3. **Scope of conclusions**: all readings hold only for these 95 TUs,
+   `-target arm -O2 -mcpu Cortex-M4 --reloc-data` and the current codegen;
+   changing the corpus, flags or backend version requires re-measurement.
+4. **Inherent rule limits**:
+   - R17 handles only low registers, non-S suffix, 3 operands, adjacent
+     lines where the second has no referenced label, and a temporary dead
+     afterwards; it does not fire when interrupted by a consumer other than
+     `MOV` or when the temporary is still live;
+   - R18 accepts only single-bit masks (1..1<<30), encodable 12-bit modified
+     immediates, equal `CMP` immediate, `BEQ/BNE` branch, and flags dead
+     after the branch; multi-bit masks or live flags do not fire;
+   - R19 is a TU-level forward scan depending on `tlf_cur_pos` layout and
+     recomputing after each rewrite (worst-case O(n^2)); it handles only low
+     registers, `imm <= 0xFFFF`, non-MOVT pairs, non-`.arkdata*` immediately
+     preceding line, and forward pool words with delta in 0..1020 and
+     4-byte aligned; high registers or backward pools do not fire;
+   - R20 requires the two branches to share a target, be adjacent and
+     unedited, and the deleted line to have no referenced label; different
+     targets or referenced labels do not fire.
+5. **Fixture coverage limit**: see §6.4; some boundary subclasses are
+   guaranteed only by conservative checks in the implementation without a
+   matching negative fixture.
+6. **Convention note**: `-S` text and `-c` object use different encoding
+   width conventions (reassembling branches and literal `LDR` from text
+   takes conservative wide encodings); size comparisons use the `-c` object
+   `code_len`.

@@ -120,14 +120,15 @@ NOINLINE1_VEC = vec82(PASSES79 + ['deadload', 'reload'])
 
 # S221 refresh: tidy R11/R12/R14/R15/R16 moves every arm that carries
 # `-fopt-tidy` (ON, OFF, O2nofold, single-off); O2noall stays.
-# S221 ON pin is 12,060 B.
-OFF_PIN = (4982, 12284, 205183)
-ON_PIN = (4876, 12060, 199649)
+# S222 refresh: tidy R17/R18/R19/R20 moves the same tidy-carrying arms
+# again; O2noall stays.  S222 ON pin is 12,048 B.
+OFF_PIN = (4980, 12276, 205139)
+ON_PIN = (4873, 12048, 199597)
 O2NOALL_PIN = (47386, 106620, 894165)
-O2NOFOLD_PIN = (5636, 14344, 225798)
-NOINLINE1_PIN = (4919, 12148, 203400)
-NODEADLOAD_PIN = (4903, 12124, 200722)
-NORELOAD_PIN = (4912, 12132, 200359)
+O2NOFOLD_PIN = (5626, 14312, 225626)
+NOINLINE1_PIN = (4916, 12132, 203348)
+NODEADLOAD_PIN = (4900, 12116, 200664)
+NORELOAD_PIN = (4910, 12124, 200321)
 
 # unit: (off insns, on insns, off code, on code, off text, on text,
 #        on text sha256) -- section 2.6 table.
@@ -136,11 +137,11 @@ CHANGED = {
         319, 313, 804, 792, 13920, 12762,
         '664ef94c543f40d16cc64581603e13b41dd6badb92ec72131caa812628ef211d'),
     'stm32f4xx_hal_dma.c': (
-        851, 837, 1896, 1868, 28100, 27823,
-        '30524817d658e6ac3b837cb2315bab9fc9264522fba1cadba4be43652d364c02'),
+        850, 836, 1896, 1864, 28069, 27792,
+        '6d29ffb051e1896b2ac20b8d4bba42d79c4805ed503209227c09107bf12282ee'),
     'stm32f4xx_hal_dma_ex.c': (
-        506, 473, 1188, 1108, 26592, 25406,
-        '14c6fe7db15b9d1d35e141abf1bf26ec7ab8f9e55c8146af2bd2ee253638c565'),
+        506, 473, 1184, 1104, 26598, 25418,
+        'b1f54ba39615098d650115e40627686788febbd9b642153a19859d02a121e638'),
     'stm32f4xx_hal_exti.c': (
         243, 241, 568, 564, 8563, 8523,
         '7859d7fb4145bb4807dc5f76c773c55f1ed4f32e0a54628c9daa2d484affcd37'),
@@ -148,8 +149,8 @@ CHANGED = {
         335, 331, 824, 816, 12909, 12821,
         'fbb8a0b6bac106321863aa447ea042221d6a70b935073f7e2e18a04e29bb4554'),
     'stm32f4xx_hal_flash_ex.c': (
-        384, 358, 936, 884, 14180, 12729,
-        '3c4c79f4b231669a7ce2609751340a7a6639a0fae8265b95b7e513c80e505dfc'),
+        384, 357, 936, 884, 14180, 12715,
+        'a99effa69e9bd86058fded6597b296c5b7626832f8be1fd4656737b1d59660f3'),
     'stm32f4xx_hal_gpio.c': (
         355, 351, 876, 868, 10316, 10234,
         '65fad335078c5c4e4ef32f758a4e34b2d4a8fd1b60c9c5df97e9bd1e1cfc2dd2'),
@@ -487,7 +488,7 @@ def main():
                 bad.append('%s %s want %s' % (k, got, pin[:6]))
         check(not bad, 'the 9 changed units move by their pinned amounts',
               '; '.join(bad[:2]) if bad else
-              'insns -106, code -224 B, text -5,534')
+              'insns -107, code -228 B, text -5,542')
         grew = [k for k in on_c if on_c[k] > off_c[k]]
         check(not grew, 'no unit grows in code bytes',
               ', '.join(grew) if grew else '95 units')
