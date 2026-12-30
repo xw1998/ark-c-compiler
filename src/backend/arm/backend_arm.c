@@ -1448,7 +1448,23 @@ static int cp_mentions(const char *t, int r) {
     return 0;
 }
 
-static int cp_writes(const cp_ins *o, int *r);   /* defined below */
+/* Does this line fully overwrite its first operand?  MOVT is excluded: it
+ * writes only the top half, so it does not kill the low half MOVW produced. */
+static int cp_writes(const cp_ins *o, int *r) {
+    static const char *W[] = {
+        "MOV", "MOVW", "MVN", "ADD", "SUB", "AND", "ORR", "EOR", "BIC", "ORN",
+        "LSL", "LSR", "ASR", "RSB", "SBC", "ADC", "RSC", "MUL", "UDIV", "SDIV",
+        "UXTB", "UXTH", "SXTB", "SXTH", "REV", "REV16", "REVSH", "RRX", "CLZ",
+        "LDR", "LDRB", "LDRH", "LDRSB", "LDRSH", "LDRD", NULL
+    };
+    int i = 0, n;
+    if (o->nops < 1) return 0;
+    while (W[i] && strcmp(o->mn, W[i])) i++;
+    if (!W[i]) return 0;
+    if (!cp_reg(o->op[0], &n)) return 0;
+    *r = n;
+    return 1;
+}
 
 /* Is the first operand of this op write-only?  A three-operand ALU/load form
  * names its destination there; a two-operand form may well read it as well
@@ -1552,24 +1568,6 @@ static int cp_is_boundary(const cp_ins *o) {
     if (m[0] == 'B' && m[2] && !m[3] && !strcmp(m + 1, "VS")) return 1;
     if (m[0] == 'B' && m[2] && !m[3] && !strcmp(m + 1, "VC")) return 1;
     return 0;
-}
-
-/* Does this line fully overwrite its first operand?  MOVT is excluded: it
- * writes only the top half, so it does not kill the low half MOVW produced. */
-static int cp_writes(const cp_ins *o, int *r) {
-    static const char *W[] = {
-        "MOV", "MOVW", "MVN", "ADD", "SUB", "AND", "ORR", "EOR", "BIC", "ORN",
-        "LSL", "LSR", "ASR", "RSB", "SBC", "ADC", "RSC", "MUL", "UDIV", "SDIV",
-        "UXTB", "UXTH", "SXTB", "SXTH", "REV", "REV16", "REVSH", "RRX", "CLZ",
-        "LDR", "LDRB", "LDRH", "LDRSB", "LDRSH", "LDRD", NULL
-    };
-    int i = 0, n;
-    if (o->nops < 1) return 0;
-    while (W[i] && strcmp(o->mn, W[i])) i++;
-    if (!W[i]) return 0;
-    if (!cp_reg(o->op[0], &n)) return 0;
-    *r = n;
-    return 1;
 }
 
 /* Three-operand ALU ops that may absorb the copy.  CMP/CMN/TST are left out
@@ -10413,7 +10411,9 @@ static int rme_ak_wide(long long v)
     if (thumb_imm12_a(~u, &i, &i3, &i8)) return 0;
     return 1;
 }
+#endif /* ARKCC_FEATURE_OPT_ADDRKEEP (shared helper below) */
 
+#if ARKCC_FEATURE_OPT_ADDRKEEP || ARKCC_FEATURE_OPT_GVN
 /* Definition `a` is executed before definition `b` on every path. */
 static int rme_ak_first(int ba, int ia, int bb, int ib,
                         const unsigned long long *dom, int Wb)
@@ -10422,7 +10422,9 @@ static int rme_ak_first(int ba, int ia, int bb, int ib,
     if (ba < 0 || bb < 0) return 0;
     return RME_BGET(dom + (size_t)bb * Wb, ba) ? 1 : 0;
 }
+#endif /* ARKCC_FEATURE_OPT_ADDRKEEP || ARKCC_FEATURE_OPT_GVN */
 
+#if ARKCC_FEATURE_OPT_ADDRKEEP
 /* Returns the number of definitions folded away (0 when nothing merged). */
 static int rme_addrkeep(RmeFn *F, const char *fname)
 {
@@ -57486,6 +57488,9 @@ static int tf_is_target(const TlfFn *fn, int idx) {
     return 0;
 }
 
+#endif /* ARKCC_FEATURE_OPT_TRIMFOLD (tf_line_ok/tf_fmt shared with TIDY) */
+
+#if ARKCC_FEATURE_OPT_TRIMFOLD || ARKCC_FEATURE_OPT_TIDY
 static int tf_line_ok(const TlfCtx *c, const TlfItem *x) {
     int ln = x->line;
     if (ln < 0 || ln >= c->nlines) return 0;
@@ -57517,7 +57522,9 @@ static int tf_fmt(char *dst, size_t cap, const char *mn, const S199Ops *o) {
     dst[n] = 0;
     return 1;
 }
+#endif /* ARKCC_FEATURE_OPT_TRIMFOLD || ARKCC_FEATURE_OPT_TIDY */
 
+#if ARKCC_FEATURE_OPT_TRIMFOLD
 /* lexical register set of an instruction item's operands (comments cut) */
 static unsigned tf_item_regs(const TlfItem *x) {
     char buf[512];
@@ -58451,6 +58458,9 @@ static int rl_state_eq(const RlState *a, const RlState *b) {
     return 1;
 }
 
+#endif /* ARKCC_FEATURE_OPT_RELOAD (shared helpers below) */
+
+#if ARKCC_FEATURE_OPT_RELOAD || ARKCC_FEATURE_OPT_TIDY
 /* r0-r12 / sp / lr / pc -> 0..15, anything else -1 */
 static int rl_regnum(const char *t) {
     if (!t || !*t) return -1;
@@ -58551,6 +58561,9 @@ static int rl_is_alu(const char *mn) {
     return rl_mn_in(mn, l);
 }
 
+#endif /* ARKCC_FEATURE_OPT_RELOAD || ARKCC_FEATURE_OPT_TIDY (rl_is_pure_nf) */
+
+#if ARKCC_FEATURE_OPT_RELOAD
 /* Plain data instructions that do not touch the flags and have no side
  * effects: their result can be dropped when the destination is dead. */
 static int rl_is_pure_nf(const char *mn) {
@@ -58561,7 +58574,9 @@ static int rl_is_pure_nf(const char *mn) {
     };
     return rl_mn_in(mn, l);
 }
+#endif /* ARKCC_FEATURE_OPT_RELOAD (rl_is_pure_nf) */
 
+#if ARKCC_FEATURE_OPT_RELOAD || ARKCC_FEATURE_OPT_TIDY
 /* Precise register reads/writes of a plain (kind 0) instruction.
  * Returns 0 for anything not modelled (branch, call, push/pop, IT, ...). */
 static int rl_rw(const TlfItem *x, unsigned *preads, unsigned *pwrites) {
@@ -58626,7 +58641,9 @@ static int rl_rw(const TlfItem *x, unsigned *preads, unsigned *pwrites) {
     }
     return 0;
 }
+#endif /* ARKCC_FEATURE_OPT_RELOAD || ARKCC_FEATURE_OPT_TIDY */
 
+#if ARKCC_FEATURE_OPT_RELOAD
 static int rl_sub_add(RlSubList *l, int item, int from, int to, int src_only) {
     if (l->n >= l->cap) {
         int nc = l->cap ? l->cap * 2 : 32;
@@ -59291,6 +59308,9 @@ done:
     free(blk);
 }
 
+#endif /* ARKCC_FEATURE_OPT_RELOAD (shared sweep helper below) */
+
+#if ARKCC_FEATURE_OPT_RELOAD || ARKCC_FEATURE_OPT_TIDY
 /* After a reload deletion a plain "B .Lx" can find its target label right
  * after the branch: the intervening instruction was removed and labels are
  * zero-width.  The branch is then a no-op (taken or not, the next executed
@@ -59376,7 +59396,9 @@ static void ark_brnext_sweep_text(AsmBuffer *b) {
     free(del);
     df_lines_free(&L);
 }
+#endif /* ARKCC_FEATURE_OPT_RELOAD || ARKCC_FEATURE_OPT_TIDY */
 
+#if ARKCC_FEATURE_OPT_RELOAD
 static void ark_reload_text(AsmBuffer *b) {
     DfLines L;
     TlfCtx c;

@@ -185,16 +185,73 @@ WIP `include/compiler.h` 里的 `opts->preinclude` 字段）。承接上一轮�
 
 ## 5. 实现记录与实测读数
 
-（实现与局部验证后回填）
+### 5.1 改动清单
+
+只改 `src/backend/arm/backend_arm.c`（相对 `01baa11` 为 +41 / −19 行），并回填中英文文档。未改 `tests/`、`include/arkcc_config.h`、旗标表、预设、`Makefile` 与 `main`；未删任何文件；未改写任何函数体语义。
+
+| 辅助函数 | 守卫 / 位置调整 | 函数体 |
+| --- | --- | --- |
+| `rme_ak_first` | 移出 `#if ARKCC_FEATURE_OPT_ADDRKEEP` 块，单独用 `#if ARKCC_FEATURE_OPT_ADDRKEEP \|\| ARKCC_FEATURE_OPT_GVN` 包住；`rme_ak_wide`、`rme_addrkeep` 仍在 ADDRKEEP 块内 | 逐字未变 |
+| `cp_writes` | 定义从 `#if ARKCC_FEATURE_OPT_COPYPROP` 规则块移到 `#if ARKCC_NEED_LV` 区内 `cp_dest_only` / `cp_reads` 之前，并删去原前向声明；COPYPROP 规则函数仍在 COPYPROP 块内 | 逐字未变 |
+| `tf_line_ok`、`tf_fmt` | 守卫改为 `#if ARKCC_FEATURE_OPT_TRIMFOLD \|\| ARKCC_FEATURE_OPT_TIDY`；`tf_is_target`、`tf_item_regs` 等仍在 TRIMFOLD 块内 | 逐字未变 |
+| `rl_regnum`、`rl_parse_mem`、`rl_mn_in`、`rl_is_unary`、`rl_is_alu` | 共享块守卫 `#if ARKCC_FEATURE_OPT_RELOAD \|\| ARKCC_FEATURE_OPT_TIDY`；`rl_is_pure_nf` 仍仅在 `ARKCC_FEATURE_OPT_RELOAD` 下 | 逐字未变 |
+| `rl_rw`、`ark_brnext_sweep_text` | 各自共享块守卫 `#if ARKCC_FEATURE_OPT_RELOAD \|\| ARKCC_FEATURE_OPT_TIDY`；reload 数据流实现与 `ark_reload_text`、`ark_trimfold_text` 仍在原专属宏下 | 逐字未变 |
+
+守卫 `#if` / `#endif` 全部平衡；`arkcc_config.h` 的特性默认值与依赖关系未改。
+
+### 5.2 诊断构建
+
+同源 32 位 mingw gcc 16.2.0，按 §0.2 的源文件集合与参数完整编译并链接；诊断时**未传**
+`-Wno-unused-function`（比 §0.2 脚本命令更严），以确认共享辅助函数在裁剪配置下不产生未使用函数告警。
+
+| 宏组合 | 退出码 | error | warning 总数 | 共享辅助函数未使用 / 隐式声明告警 |
+| --- | ---: | ---: | ---: | ---: |
+| `ADDRKEEP=0` | 0 | 0 | 118 | 0 |
+| `COPYPROP=0` | 0 | 0 | 118 | 0 |
+| `LASTFOLD=0` | 0 | 0 | 119 | 0 |
+| `TRIMFOLD=0` | 0 | 0 | 119 | 0 |
+| `BOOLBR=0 + TRIMFOLD=0` | 0 | 0 | 119 | 0 |
+| `RELOAD=0` | 0 | 0 | 119 | 0 |
+| `INLINE1=0 + DEADLOAD=0 + RELOAD=0` | 0 | 0 | 119 | 0 |
+| `INLINE1=0`（对照） | 0 | 0 | 119 | 0 |
+| 默认（全开） | 0 | 0 | 119 | 0 |
+
+118 / 119 条为既有代码告警。默认全开构建 `arkcc.exe` 重建后 103 条 warning，与 S222 §5.2 记录的基线一致（0 新增）。
+
+### 5.3 测试结果与 skip 计数
+
+按 §0.2 同源工具链环境逐脚本运行 `tests/run_*_tests.py ./arkcc.exe`。
+
+| 测试 | 裁剪宏 | 修复前 skip | 修复后 skip | 结果 | 原 skip 子检查实测 |
+| --- | --- | ---: | ---: | --- | --- |
+| `test-addrkeep` | `ADDRKEEP=0` | 1 | 0 | PASS | 裁剪版按名拒绝 `-fopt-addrkeep`；off 文本与完整构建逐字节一致（1506/1506 bytes） |
+| `test-copyprop` | `COPYPROP=0` | 1 | 0 | PASS | 裁剪版按名拒绝 `-fopt-copyprop`（rc=1）；不带该旗标时编译通过（rc=0） |
+| `test-lastfold` | `LASTFOLD=0` | 4 | 3 | PASS | 裁剪版按名拒绝 `-fopt-lastfold`、接受 `-fno-opt-lastfold`、off 时 `.s` / `.o` 与完整构建一致 |
+| `test-o2preset` | `INLINE1=0 + DEADLOAD=0 + RELOAD=0` | 1 | 0 | PASS | crop3 `-O2` 保留 79 旗标掩码，95 TU 等于 OFF pin（4,980 / 12,276 / 205,139）；crop1 保留 81 旗标，等于 noinline1 pin（4,916 / 12,132 / 203,348） |
+| `test-opreset` | `BOOLBR=0 + TRIMFOLD=0` | 1 | 0 | PASS | 裁剪版 `-O2` 为除 `boolbr` / `trimfold` 外的 77 旗标，`-O2 -fopt-all` 掩码相同 |
+| `test-reload` | `RELOAD=0` | 3 | 2 | PASS | 裁剪版按名拒绝 `-fopt-reload`、接受 `-fno-opt-reload`、off 时文本与对象一致 |
+| `test-trimfold` | `TRIMFOLD=0` | 4 | 3 | PASS | 裁剪版按名拒绝 `-fopt-trimfold`、接受 `-fno-opt-trimfold`、off 时文本与对象一致 |
+| `test-tidy`（回归） | 默认 | 0 | 0 | PASS | ON pin 4,873 / 12,048 / 199,597，OFF pin 4,923 / 12,192 / 200,519；裁剪版 95 TU 等于 OFF pin |
+
+剩余 skip（`test-lastfold` 3、`test-reload` 2、`test-trimfold` 3）与 §2.1 预计一致，均为既有结构性不可达负夹具，不属于本批范围。
 
 ---
 
 ## 6. 判据修订与偏差说明
 
-（实现与局部验证后回填）
+1. **无判据修订**：§3 冻结判据在实现后未改动，§5 读数逐条满足。
+2. **诊断构建比 §0.2 更严**：诊断时省略了 `-Wno-unused-function`，以便直接看到共享辅助函数产生的未使用函数告警；7 个测试脚本内部的裁剪构建仍按各脚本自带的 `build_arkcc` 参数执行。
+3. **未走 `tools/gate_resume.py`**：本轮环境（Git Bash）下 make 收不到 `OS=Windows_NT`，`ifeq ($(OS),Windows_NT)` 失效导致 `gate_resume` 内部的 make 走非 Windows 分支；未改 `Makefile`、`gate_resume.py` 或任何测试脚本，改为在上一轮同源工具链包装环境中直接逐脚本运行 python 测试入口。
+4. **`test-o2preset` 耗时增加**：修复后新增执行原被 skip 的 crop3（95 TU 汇总）测量，脚本运行时间比修复前更长，属预期。
+5. **命令输出中的注入提示**：测试日志中的 `[inject] ... continuing without delete protection` 来自同源工具链测试包装器，与本批改动无关，不影响 rc 与断言结果。
 
 ---
 
 ## 7. 未做与限制
 
-（实现与局部验证后回填）
+- **未跑全量 `make test` / `ci_gate`**：按 §3.6 须另行请示；本批只跑 7 个目标脚本与 `tests/run_tidy_tests.py`，全部 PASS。全量 145 项是否仍全绿待另行验证。
+- **未改 `tests/`**：本批未编辑 `tests/` 下任何文件；工作区中 `tests/` 的既有未提交修改属于本批开始前的 WIP，保持原样且未纳入提交。
+- **未改特性依赖**：`ARKCC_FEATURE_OPT_TIDY` 仍不默认依赖 `TRIMFOLD` / `RELOAD`，共享辅助函数只靠 `A || B` 守卫编译进需要的配置；各专属 pass 主体仍在原宏下。
+- **结论边界**：结果只适用于 §0.3 的 8 组裁剪宏组合、当前同源工具链与当前 codegen；新增或改变宏组合、或后端实现变动后须重测。
+- **未处理剩余结构性 skip**：`test-lastfold` 3、`test-reload` 2、`test-trimfold` 3 项为既有负夹具，本批未动。
+- **构建产物未提交**：仓库根的 `arkcc.exe` 为本地构建产物，未随本批提交（`01baa11` 同样未包含）。
