@@ -60537,6 +60537,61 @@ static void tdy_rule_r15(TlfCtx *c, TlfFn *fn, unsigned char *del) {
  * Allowed: UXTB/UXTH, UDIV, LDR (memory or literal pool), and commutative
  * 2-operand ALU ops (AND/ORR/EOR/ADD/MUL with optional S suffix) when
  * rX is the old first operand of OP. */
+/* S226 R16 local liveness: tlf_sem counts the UDIV destination as a read
+ * (R |= regs_of(joined) where v0 is the destination).  For the 3-operand
+ * UDIV form the destination is write-only, so mask it out of R while
+ * walking successors; the global semantics are left untouched so the
+ * existing pins do not move. */
+static int tdy_r16_live_at(TlfCtx *c, TlfFn *fn, int i, int reg,
+                           unsigned char *seen) {
+    TlfItem *x;
+    unsigned R, rm;
+    int j;
+    if (i < 0 || i >= fn->n) return reg <= 1;
+    if (seen[i]) return 0;
+    seen[i] = 1;
+    x = &fn->it[i];
+    R = (x->kind == 4) ? tlf_R2(x) : x->R;
+    if (x->kind == 0 && strcmp(x->mn, "UDIV") == 0 && x->ops.n == 3)
+        R &= ~x->W;
+    if (R & (1u << reg)) return 1;
+    if (x->W & (1u << reg)) return 0;
+    if (x->kind == 5) {
+        rm = tlf_retmask_of(fn->name);
+        return (rm & (1u << reg)) ? 1 : 0;
+    }
+    if ((x->kind == 1 || x->kind == 2 || x->kind == 3) && x->tgt[0] &&
+        s199_find_lab(fn->labs, fn->nlab, x->tgt) < 0) {
+        if (tdy_ext_tail_reg(c, x->tgt, reg, tlf_retmask_of(fn->name)))
+            return 1;
+    }
+    for (j = 0; j < x->nsucc; j++) {
+        if (tdy_r16_live_at(c, fn, x->succ[j], reg, seen)) return 1;
+    }
+    return 0;
+}
+
+static int tdy_r16_live_after(TlfCtx *c, TlfFn *fn, int i, int reg) {
+    unsigned char *seen;
+    TlfItem *x;
+    int j, r = 0;
+    if (i < 0 || i >= fn->n) return 0;
+    x = &fn->it[i];
+    if ((x->kind == 1 || x->kind == 2 || x->kind == 3) && x->tgt[0] &&
+        s199_find_lab(fn->labs, fn->nlab, x->tgt) < 0) {
+        if (tdy_ext_tail_reg(c, x->tgt, reg, tlf_retmask_of(fn->name)))
+            return 1;
+    }
+    if (x->nsucc == 0) return 0;
+    seen = (unsigned char *)calloc((size_t)fn->n, 1);
+    if (!seen) return 1;
+    for (j = 0; j < x->nsucc && !r; j++) {
+        if (tdy_r16_live_at(c, fn, x->succ[j], reg, seen)) r = 1;
+    }
+    free(seen);
+    return r;
+}
+
 static int tdy_r16_comm(const char *mn) {
     static const char *const l[] = {
         "AND", "ANDS", "ORR", "ORRS", "EOR", "EORS",
@@ -60547,48 +60602,119 @@ static int tdy_r16_comm(const char *mn) {
 
 static void tdy_rule_r16(TlfCtx *c, TlfFn *fn, unsigned char *del) {
     int i;
-    for (i = 0; i + 1 < fn->n; i++) {
-        TlfItem *a = &fn->it[i], *b = &fn->it[i + 1];
-        int rt, rx, rb, ro;
+    for (i = 0; i < fn->n; i++) {
+        TlfItem *a = &fn->it[i];
+        int rt, rx, d, k, rb, ro;
         S199Ops ops;
         char out[256];
-        if (del[i] || del[i + 1]) continue;
-        if (a->kind != 0 || b->kind != 0) continue;
-        if (strcmp(b->mn, "MOV") != 0 || b->ops.n != 2) continue;
-        if (!s199_is_low_tok(b->ops.v[0])) continue;
-        rx = rl_regnum(b->ops.v[0]);
-        rt = rl_regnum(b->ops.v[1]);
-        if (rt < 0 || rt > 12 || rx == rt) continue;
-        if (a->ops.n < 1 || rl_regnum(a->ops.v[0]) != rt) continue;
-        if (!tdy_lab_unref(c, fn, i + 1)) continue;
-        if (!tf_line_ok(c, a) || !tf_line_ok(c, b)) continue;
-        if (tdy_live_after2(c, fn, i + 1, rt)) continue;
-        ops = a->ops;
-        if (strcmp(a->mn, "UXTB") == 0 || strcmp(a->mn, "UXTH") == 0) {
-            if (a->ops.n != 2 || !s199_is_low_tok(a->ops.v[1])) continue;
-            snprintf(ops.v[0], sizeof ops.v[0], "r%d", rx);
-        } else if (strcmp(a->mn, "UDIV") == 0) {
-            if (a->ops.n != 3) continue;
-            snprintf(ops.v[0], sizeof ops.v[0], "r%d", rx);
-        } else if (strcmp(a->mn, "LDR") == 0) {
-            if (a->ops.n != 2) continue;
-            if (!rl_parse_mem(a->ops.v[1], &rb, &ro) &&
-                !(a->ops.v[1][0] == '.' &&
-                  strncmp(a->ops.v[1], ".Llit", 5) == 0))
-                continue;
-            snprintf(ops.v[0], sizeof ops.v[0], "r%d", rx);
-        } else if (tdy_r16_comm(a->mn)) {
-            if (a->ops.n != 2 || !s199_is_low_tok(a->ops.v[1])) continue;
-            if (rl_regnum(a->ops.v[1]) != rx) continue;
-            snprintf(ops.v[0], sizeof ops.v[0], "r%d", rx);
-            snprintf(ops.v[1], sizeof ops.v[1], "r%d", rt);
-        } else continue;
-        if (!tf_fmt(out, sizeof out, a->mn, &ops)) continue;
-        tlf_set_line(c->cur, a->line, out);
-        c->edited[a->line] = 1;
-        tlf_set_line(c->cur, b->line, "");
-        c->edited[b->line] = 1;
-        del[i + 1] = 1;
+        if (del[i] || a->kind != 0 || a->ops.n < 1) continue;
+        rt = rl_regnum(a->ops.v[0]);
+        if (rt < 0 || rt > 12) continue;
+        if (!tf_line_ok(c, a)) continue;
+        /* The producer line label is intentionally not checked: the
+         * baseline R16 kept folding a producer that is a jump target
+         * (e.g. hal.c .Ltailfold_1), and the rewrite stays valid when
+         * entered there. */
+        /* S226: the MOV may be up to the 4th instruction after the
+         * producer (0..3 plain same-block instructions in between that
+         * touch neither rT nor rX). */
+        for (d = 1; d <= 4 && i + d < fn->n; d++) {
+            TlfItem *b = &fn->it[i + d];
+            int ok = 1;
+            if (del[i + d]) continue;
+            if (b->kind != 0) continue;
+            if (strcmp(b->mn, "MOV") == 0 && b->ops.n == 2) {
+                if (!s199_is_low_tok(b->ops.v[0])) continue;
+                rx = rl_regnum(b->ops.v[0]);
+                if (rl_regnum(b->ops.v[1]) != rt) continue;
+                if (rx < 0 || rx == rt) continue;
+            } else if (strcmp(b->mn, "AND") == 0 && b->ops.n == 3 &&
+                       strcmp(a->mn, "UBFX") == 0 && a->ops.n == 4) {
+                /* Pre-R23 form of the same move: UBFX rT,rS,#l,#w ;
+                 * AND rX,rT,#imm where every low w bit of imm is set.
+                 * The AND is then a pure copy (R23 would turn it into
+                 * MOV); fold it directly into the UBFX destination. */
+                long long l, w, imm;
+                unsigned long long mask;
+                if (!s199_is_low_tok(b->ops.v[0])) continue;
+                rx = rl_regnum(b->ops.v[0]);
+                if (rl_regnum(b->ops.v[1]) != rt) continue;
+                if (rx < 0 || rx == rt) continue;
+                if (!tlf_iv(a->ops.v[2], &l) ||
+                    !tlf_iv(a->ops.v[3], &w)) continue;
+                if (l < 0 || w < 1 || l + w > 32) continue;
+                if (!tlf_iv(b->ops.v[2], &imm) || imm < 0) continue;
+                mask = (w >= 32) ? 0xFFFFFFFFULL : ((1ULL << w) - 1ULL);
+                if (((unsigned long long)imm & mask) != mask) continue;
+            } else continue;
+            {
+                unsigned midmask = 0, delmask = 0;
+                for (k = i + 1; k < i + d; k++) {
+                    TlfItem *m = &fn->it[k];
+                    unsigned mm;
+                    if (del[k]) {
+                        /* Item deleted by an earlier R16/R17 fold: its
+                         * write has been hoisted to its own producer.
+                         * Every register it touched must be disjoint from
+                         * the current pair and all other intermediates. */
+                        mm = m->R | m->W;
+                        if (mm & delmask) { ok = 0; break; }
+                        delmask |= mm;
+                        continue;
+                    }
+                    if (m->kind != 0 || !tf_line_ok(c, m)) {
+                        ok = 0;
+                        break;
+                    }
+                    if (!tdy_lab_unref(c, fn, k)) { ok = 0; break; }
+                    mm = m->R | m->W;
+                    if (mm & (((unsigned)1u << rt) |
+                              ((unsigned)1u << rx))) {
+                        ok = 0;
+                        break;
+                    }
+                    midmask |= mm;
+                }
+                if (ok && (delmask & (midmask | a->R | a->W |
+                                      b->R | b->W))) ok = 0;
+            }
+            if (!ok) continue;
+            if (!tdy_lab_unref(c, fn, i + d)) continue;
+            if (!tf_line_ok(c, b)) continue;
+            if (tdy_r16_live_after(c, fn, i + d, rt)) continue;
+            ops = a->ops;
+            if (strcmp(a->mn, "UXTB") == 0 || strcmp(a->mn, "UXTH") == 0) {
+                if (a->ops.n != 2 || !s199_is_low_tok(a->ops.v[1]))
+                    continue;
+                snprintf(ops.v[0], sizeof ops.v[0], "r%d", rx);
+            } else if (strcmp(a->mn, "UDIV") == 0) {
+                if (a->ops.n != 3) continue;
+                snprintf(ops.v[0], sizeof ops.v[0], "r%d", rx);
+            } else if (strcmp(a->mn, "LDR") == 0) {
+                if (a->ops.n != 2) continue;
+                if (!rl_parse_mem(a->ops.v[1], &rb, &ro) &&
+                    !(a->ops.v[1][0] == '.' &&
+                      strncmp(a->ops.v[1], ".Llit", 5) == 0))
+                    continue;
+                snprintf(ops.v[0], sizeof ops.v[0], "r%d", rx);
+            } else if (strcmp(a->mn, "UBFX") == 0) {
+                if (a->ops.n != 4) continue;
+                snprintf(ops.v[0], sizeof ops.v[0], "r%d", rx);
+            } else if (tdy_r16_comm(a->mn)) {
+                if (a->ops.n != 2 || !s199_is_low_tok(a->ops.v[1]))
+                    continue;
+                if (rl_regnum(a->ops.v[1]) != rx) continue;
+                snprintf(ops.v[0], sizeof ops.v[0], "r%d", rx);
+                snprintf(ops.v[1], sizeof ops.v[1], "r%d", rt);
+            } else continue;
+            if (!tf_fmt(out, sizeof out, a->mn, &ops)) continue;
+            tlf_set_line(c->cur, a->line, out);
+            c->edited[a->line] = 1;
+            tlf_set_line(c->cur, b->line, "");
+            c->edited[b->line] = 1;
+            del[i + d] = 1;
+            break;
+        }
     }
 }
 
@@ -61555,6 +61681,169 @@ static void tdy_rule_r19(TlfCtx *c) {
     free(pos);
 }
 
+/* R25 (S226): .arkdata MOVW/MOVT address pair -> LDR of an existing
+ * .arkdataw pool word + ADD/SUB with the immediate difference.  Both the
+ * type-6 MOVW/MOVT relocation and the type-16 .arkdataw word add the same
+ * per-object data delta in the linker, so (V + delta) +- diff equals the
+ * original T + delta.  Whole-TU line pass (covers init stubs without
+ * .cfi).  Only narrow forward LDR offsets 0..1020 that stay 4-aligned are
+ * accepted; the layout is recomputed after each tentative rewrite and the
+ * rewrite is rolled back when the offset does not fit. */
+static void tdy_rule_r25(TlfCtx *c) {
+    int i;
+    for (i = 0; i < c->nlines; i++) {
+        char t[512];
+        int j, k, jw, jt, wl = -1, best_abs = 0, best_diff = 0, best_rd = 0;
+        char best_lab[128];
+        char mn[64], rest[512];
+        S199Ops ops, o2;
+        long long lo, hi, target, best_v = 0;
+        int rd, pend = 0;
+        char curlab[128];
+        char *save_i, *save_j, *save_k;
+        char ldr[256], addl[256];
+        int *pos = 0;
+        if (c->edited[i]) continue;
+        df_trim_copy(c->cur[i], t, sizeof t);
+        if (strcmp(t, ".arkdata") != 0) continue;
+        if (c->ln_fn[i] >= 0) continue;
+        j = i + 1;
+        while (j < c->nlines) {
+            df_trim_copy(c->cur[j], t, sizeof t);
+            if (!t[0] || strncmp(t, ".loc", 4) == 0 ||
+                strncmp(t, ".file", 5) == 0) { j++; continue; }
+            break;
+        }
+        if (j >= c->nlines || c->ln_fn[j] >= 0 || c->edited[j]) continue;
+        if (!tdy_split_line(c->cur[j], mn, sizeof mn, rest, sizeof rest) ||
+            strcmp(mn, "MOVW") != 0) continue;
+        if (!s199_split_ops(rest, &ops) || ops.n != 2) continue;
+        rd = rl_regnum(ops.v[0]);
+        if (rd < 0 || rd > 7) continue;
+        if (!s199_parse_hash_imm(ops.v[1], &lo) || lo < 0 || lo > 0xFFFF)
+            continue;
+        k = j + 1;
+        while (k < c->nlines) {
+            df_trim_copy(c->cur[k], t, sizeof t);
+            if (!t[0] || strncmp(t, ".loc", 4) == 0 ||
+                strncmp(t, ".file", 5) == 0) { k++; continue; }
+            break;
+        }
+        if (k >= c->nlines || c->ln_fn[k] >= 0 || c->edited[k]) continue;
+        if (!tdy_split_line(c->cur[k], mn, sizeof mn, rest, sizeof rest) ||
+            strcmp(mn, "MOVT") != 0) continue;
+        if (!s199_split_ops(rest, &ops) || ops.n != 2) continue;
+        if (rl_regnum(ops.v[0]) != rd) continue;
+        if (!s199_parse_hash_imm(ops.v[1], &hi) || hi < 0 || hi > 0xFFFF)
+            continue;
+        target = (hi << 16) | lo;
+        jw = j;
+        jt = k;
+        /* find forward .arkdataw pool words (type 16 only) */
+        pend = 0;
+        curlab[0] = 0;
+        for (j = k + 1; j < c->nlines; j++) {
+            char labj[128];
+            long long wv;
+            df_trim_copy(c->cur[j], t, sizeof t);
+            if (!t[0]) continue;
+            if (strncmp(t, ".arkdataw", 9) == 0 &&
+                (t[9] == 0 || df_is_ws(t[9]))) {
+                pend = 16;
+                curlab[0] = 0;
+                continue;
+            }
+            if (strncmp(t, ".arkdata", 8) == 0) {
+                pend = 17;
+                curlab[0] = 0;
+                continue;
+            }
+            if (tdy_label_line(c->cur[j], labj, sizeof labj)) {
+                if (strncmp(labj, ".Llit", 5) == 0)
+                    df_copy_n(curlab, sizeof curlab, labj);
+                continue;
+            }
+            if (strncmp(t, ".word", 5) == 0 &&
+                (t[5] == 0 || df_is_ws(t[5]))) {
+                const char *q = t + 5;
+                while (*q && df_is_ws(*q)) q++;
+                if (pend == 16 && curlab[0] && df_py_int0(q, &wv)) {
+                    long long d;
+                    int ad;
+                    wv &= 0xFFFFFFFFLL;
+                    d = target - wv;
+                    ad = (int)(d < 0 ? -d : d);
+                    if (ad <= 4095 && (wl < 0 || ad < best_abs)) {
+                        wl = j;
+                        best_abs = ad;
+                        best_diff = (int)d;
+                        best_v = wv;
+                        best_rd = rd;
+                        df_copy_n(best_lab, sizeof best_lab, curlab);
+                        if (ad == 0) { pend = 0; curlab[0] = 0; break; }
+                    }
+                }
+                pend = 0;
+                curlab[0] = 0;
+                continue;
+            }
+            curlab[0] = 0;
+        }
+        if (wl < 0) continue;
+        (void)best_v;
+        memset(&o2, 0, sizeof o2);
+        o2.n = 2;
+        snprintf(o2.v[0], sizeof o2.v[0], "r%d", best_rd);
+        df_copy_n(o2.v[1], sizeof o2.v[1], best_lab);
+        if (!tf_fmt(ldr, sizeof ldr, "LDR", &o2)) continue;
+        addl[0] = 0;
+        if (best_diff != 0) {
+            int ad = best_diff < 0 ? -best_diff : best_diff;
+            memset(&o2, 0, sizeof o2);
+            o2.n = 3;
+            snprintf(o2.v[0], sizeof o2.v[0], "r%d", best_rd);
+            snprintf(o2.v[1], sizeof o2.v[1], "r%d", best_rd);
+            snprintf(o2.v[2], sizeof o2.v[2], "#%d", ad);
+            if (!tf_fmt(addl, sizeof addl,
+                        best_diff < 0 ? "SUB" : "ADD", &o2)) continue;
+        }
+        save_i = df_strdup(c->cur[i]);
+        save_j = df_strdup(c->cur[jw]);
+        save_k = df_strdup(c->cur[jt]);
+        if (!save_i || !save_j || !save_k) {
+            free(save_i); free(save_j); free(save_k);
+            continue;
+        }
+        tlf_set_line(c->cur, i, "");
+        tlf_set_line(c->cur, jw, ldr);
+        tlf_set_line(c->cur, jt, addl);
+        if (!tlf_cur_pos(c, &pos)) {
+            tlf_set_line(c->cur, i, save_i);
+            tlf_set_line(c->cur, jw, save_j);
+            tlf_set_line(c->cur, jt, save_k);
+            free(save_i); free(save_j); free(save_k);
+            continue;
+        }
+        {
+            int base = (pos[jw] + 4) & ~3;
+            int delta = pos[wl] - base;
+            if (delta < 0 || delta > 1020 || (delta & 3) != 0) {
+                tlf_set_line(c->cur, i, save_i);
+                tlf_set_line(c->cur, jw, save_j);
+                tlf_set_line(c->cur, jt, save_k);
+                free(pos);
+                free(save_i); free(save_j); free(save_k);
+                continue;
+            }
+        }
+        free(pos);
+        free(save_i); free(save_j); free(save_k);
+        c->edited[i] = 1;
+        c->edited[jw] = 1;
+        c->edited[jt] = 1;
+    }
+}
+
 static void ark_tidy_text(AsmBuffer *b) {
     DfLines L;
     TlfCtx c;
@@ -61679,6 +61968,7 @@ static void ark_tidy_text(AsmBuffer *b) {
     }
     tdy_rule_r5_stub(&c, rec);
     tdy_rule_r4(&c, pos);
+    tdy_rule_r25(&c);
     tdy_rule_r19(&c);
     {
         DfLines out;

@@ -82,7 +82,9 @@ ON_PIN = (4923, 12192, 200519)
 # Cropped build (chainpred feature off) at `-O2`: 81 flags with tidy on.
 # S222 refresh: tidy R17-R20 moves it to 5,014 / 12,352 / 214,295.
 # S224 refresh: tidy R21-R24 moves it to 4,999 / 12,308 / 214,088.
-CROP_PIN = (4999, 12308, 214088)
+# S226 refresh: tidy R16 extension + R25 moves it to 4,994 / 12,288 /
+# 214,008.
+CROP_PIN = (4994, 12288, 214008)
 # GCC 13.2.1 -O2 frozen baseline (docs/GCC_BASELINE.md).
 GCC_PIN = 12220
 # armcc 5.06u7 baseline.

@@ -124,13 +124,16 @@ NOINLINE1_VEC = vec82(PASSES79 + ['deadload', 'reload'])
 # again; O2noall stays.  S222 ON pin is 12,048 B.
 # S224 refresh: tidy R21-R24 moves the same tidy-carrying arms again;
 # O2noall stays.  S224 ON pin is 12,004 B.
-OFF_PIN = (4965, 12236, 204932)
-ON_PIN = (4858, 12004, 199390)
+# S226 refresh: tidy R16 extension + R25 moves the same tidy-carrying arms
+# again (-5 insns / -20 B / -80 text); O2noall stays.  S226 ON pin is
+# 11,984 B.
+OFF_PIN = (4960, 12216, 204852)
+ON_PIN = (4853, 11984, 199310)
 O2NOALL_PIN = (47386, 106620, 894165)
-O2NOFOLD_PIN = (5614, 14288, 225464)
-NOINLINE1_PIN = (4901, 12092, 203141)
-NODEADLOAD_PIN = (4885, 12072, 200457)
-NORELOAD_PIN = (4895, 12084, 200114)
+O2NOFOLD_PIN = (5602, 14228, 225226)
+NOINLINE1_PIN = (4896, 12072, 203061)
+NODEADLOAD_PIN = (4880, 12052, 200377)
+NORELOAD_PIN = (4890, 12064, 200034)
 
 # unit: (off insns, on insns, off code, on code, off text, on text,
 #        on text sha256) -- section 2.6 table.
@@ -148,8 +151,8 @@ CHANGED = {
         238, 236, 556, 552, 8493, 8453,
         'acffd9579d47315c7bfd69abd42902f16ab1068fb4b6dcd9929df7e8a130222d'),
     'stm32f4xx_hal_flash.c': (
-        335, 331, 824, 816, 12909, 12821,
-        'fbb8a0b6bac106321863aa447ea042221d6a70b935073f7e2e18a04e29bb4554'),
+        334, 330, 824, 816, 12895, 12807,
+        'd0a9ddd1de0410bdfa74566b0e9004c75b98b8d3b328109548598189bff2df88'),
     'stm32f4xx_hal_flash_ex.c': (
         384, 357, 936, 884, 14180, 12715,
         'a99effa69e9bd86058fded6597b296c5b7626832f8be1fd4656737b1d59660f3'),
@@ -157,8 +160,8 @@ CHANGED = {
         351, 347, 864, 856, 10260, 10178,
         '1a87d3a5cfba1a2b62ae2204905cdf6ac0ce62780c68663b458d8e2cc46baae6'),
     'stm32f4xx_hal_rcc.c': (
-        720, 719, 1828, 1828, 25938, 25918,
-        'b0b2fcf7ad8f281345be26f71d699478ea93a437e5fa9c7868193f9019b002cc'),
+        717, 716, 1820, 1820, 25896, 25876,
+        'f771a3370485b46d17694a4e3ae32d50b5ccb62d75c0ec3a430ab4814bf71b9e'),
     'stm32f4xx_ll_utils.c': (
         286, 270, 720, 684, 12296, 11064,
         'e111c52a913d66ec381b33cee2822dedb51ff172026020af1b21812d9a99c9d6'),

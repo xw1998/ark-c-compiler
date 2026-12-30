@@ -293,16 +293,193 @@ ALU。真实 `-O2` 中有 5 处命中需要两类扩展：
 
 ## 5. 实现记录与实测读数
 
-（实现与局部验证后回填）
+### 5.1 源码改动
+
+只改 `src/backend/arm/backend_arm.c` 的 `#if ARKCC_FEATURE_OPT_TIDY` 段，
+未新增旗标/开关（仍由 `-fopt-tidy` 控制）：
+
+- **`tdy_rule_r16`（扩展）**：新增 `UBFX` 生产者分支（改目的为 `rX`）；
+  把紧邻 `MOV` 放宽为 `d = 1..4` 的搜索（`MOV` 在生产者的后第 1 至第 4
+  条指令位置，即最多 3 条中间指令）。中间项要求：同基本块、普通数据/
+  访存指令（`kind == 0`）、行未编辑且标签无引用、读/写掩码不触碰
+  `rT`/`rX`，并且所有中间项之间读/写掩码两两不相交（含已被更早
+  R16/R17 折叠删除的 `del[k]` 项）。生产者行标签不要求无引用（沿用
+  基线行为，例如 `hal.c` 的 `.Ltailfold_1` 是跳入点，改写后仍成立）。
+  `rT` 在消费者之后 dead 的检查用局部按写回分析的 `tdy_r16_live_after`。
+  除 `MOV rX,rT` 外，同时接受 pre-R23 形态
+  `UBFX rT,rS,#l,#w ; AND rX,rT,#imm`（`imm` 的低 `w` 位全为 1 时
+  `AND` 是纯拷贝），直接改写 `UBFX` 的目的寄存器为 `rX`。
+- **新增 `tdy_rule_r25`（整 TU 行级）**：识别无 `.cfi` 函数内
+  （`ln_fn < 0`）的 `.arkdata` + `MOVW rD,#lo` + `MOVT rD,#hi`
+  （`rD` 为 `r0..r7`，`MOVW`/`MOVT` 之间只允许空行与 `.loc`/`.file`），
+  向前搜索带 `.arkdataw` 标记的 `.Llit` 池字 `.word`（只认类型 16 池字，
+  不碰 `.arkdatasymw`），取 `|diff| ≤ 4095` 的最小者（同值优先）；
+  把 `MOVW` 行改写为 `LDR rD,.Llit_X`，`MOVT` 行改写为
+  `ADD rD,rD,#diff` / `SUB rD,rD,#|diff|`（`diff == 0` 时置空），
+  `.arkdata` 行置空；用 `tlf_cur_pos` 重算布局，若 `LDR` 的 PC 相对
+  偏移不在 0..1020 或非 4 字节对齐则整组行回滚（不标记 edited）。
+  在 `ark_tidy_text` 的全局阶段调用，顺序为
+  `r5_stub, r4, r25, r19`。
+
+### 5.2 95 TU 实测
+
+`-target arm -O2 -mcpu Cortex-M4 --reloc-data`，同一组 `-I` 与宏：
+
+| 臂 | 指令 | 代码字节 | 文本字节 |
+| --- | ---: | ---: | ---: |
+| OFF（`-O2` + 82 显式 + `-fno-opt-tidy`） | 4,923 | 12,192 | 200,519 |
+| ON（`-O2`） | 4,853 | 11,984 | 199,310 |
+| 差（ON − OFF） | −70 | −208 B（−1.71%） | −1,209 |
+
+- OFF 与 S224 逐字节相同，off-is-off 成立；相对 S224 的 ON
+  （4,858 / 12,004 / 199,390）本批为 **−5 指令 / −20 代码字节 /
+  −80 文本字节**。
+- 硬目标（代码 ≤ 11,984 B 且严格小于 12,004 B）**恰好达标**
+  （11,984 B）；距 GCC 13.2.1（12,220 B）少 236 B（0.9807×），
+  相对 armcc 5.06u7（13,920 B）为 0.8609×；未达 §1 的 11,980 B 预期
+  （差 4 B，见 §6）。
+
+逐 TU 实测（ON 臂，基线为 S224；只有 §2.6 的 5 个 TU 变化，其余 90 个
+TU 的 `-c` 代码字节与 `-S` 文本逐字节不变）：
+
+| TU | S224 指令 / 代码 | S226 实测指令 / 代码 | Δ 指令 / Δ 代码 | §2.6 预期 | 归因 |
+| --- | --- | --- | ---: | ---: | --- |
+| `stm32f4xx_hal_rcc.c` | 719 / 1,828 | 716 / 1,820 | −3 / −8 B | −8 B | R16 扩展 3 处命中 |
+| `stm32f4xx_hal_rcc_ex.c` | 343 / 920 | 342 / 916 | −1 / −4 B | −4 B | R16 扩展 1 处（`UBFX; AND` 形态） |
+| `stm32f4xx_hal_flash.c` | 331 / 816 | 330 / 816 | −1 / 0 B | −4 B | R16 扩展 1 处，删 2 B 被对齐吸收 |
+| `system_stm32f4xx.c` | 73 / 208 | 73 / 204 | 0 / −4 B | −4 B | R25 1 处（2 条 → 2 条） |
+| `stm32f4xx_hal.c` | 184 / 496 | 184 / 492 | 0 / −4 B | −4 B | R25 1 处（2 条 → 2 条） |
+| 合计 | 4,858 / 12,004 | 4,853 / 11,984 | −5 / −20 B | −7 / −24 B | 见 §6 |
+
+命中明细（与 §2.3 / §2.4 对应）：
+
+- R16 扩展 5 处 / 3 个 TU：`rcc_ex` 1 处（`UBFX r3,r3,#28,#3 ;
+  AND r1,r3,#7` → `UBFX r1,r3,#28,#3`）；`flash` 1 处
+  （`LDR r7,[r6,#12] ; LDRB r1,[r6,#8] ; MOV r0,r7` →
+  `LDR r0,[r6,#12]`）；`rcc` 3 处（`LDR r5,.Llit_ps_19 … MOV r0,r5`
+  → `LDR r0,.Llit_ps_19`，以及两处 `UBFX r4,r4,#6,#9 … MOV r2,r4`
+  → `UBFX r2,r4,#6,#9`）。
+- R25 2 处 / 2 个 TU：`system_stm32f4xx.c`（`.arkdata`; `MOVW r1,#20`;
+  `MOVT r1,#8192` → `LDR r1,.Llit_ps_6` ; `ADD r1,r1,#16`，池字
+  `.Llit_ps_6 = 0x20000004`，diff +16）与 `stm32f4xx_hal.c`
+  （`.arkdata`; `MOVW r1,#12`; `MOVT r1,#8192` → `LDR r1,.Llit_ps_12` ;
+  `ADD r1,r1,#4`，池字 `.Llit_ps_12 = 0x20000008`，diff +4）。
+- 与 tidy 关闭臂（OFF）相比，15 个 TU 的 `-S` 文本变化（`main.c` 及
+  14 个 HAL TU，含 `pwr_ex` 只变文本不变代码），14 个 TU 代码字节变化；
+  这是 R1–R24 既有规则与本批 R16 扩展/R25 的累计效果。
+
+### 5.3 测试与负夹具
+
+- `tests/run_tidy_tests.py` 按实测刷新：`ON_PIN = (4853, 11984, 199310)`、
+  `GOAL = 11984`、15 单元 `CHANGED` 表（off/on 三元组与 ON 文本 sha256，
+  新增 `stm32f4xx_hal.c` 与 `system_stm32f4xx.c`）、`SHAPE`（追加 R16
+  扩展与 R25 的 `UBFX`/`LDR .Llit_ps_*`/`ADD`/`.arkdata`/`MOVW`/`MOVT`
+  计数）、文档头；断言逻辑未改。全部检查通过（含裁剪构建 95 TU `-O2`
+  等于 OFF pin 4,923 / 12,192 / 200,519）。
+- 负夹具（两臂 tidy 关/开，逐项检查 `-S` 文本与代码字节一致、函数块
+  不变、unicorn 返回值 / 512 B 快照 / sp 一致）：
+  - `NEG_FIXTURE` 内嵌 `r25_far`（池字与两处绝对地址 stub 的差
+    4,100 / 4,104 > 4,095，拒绝）；以及 6 个 naked 内联汇编 R16 否定
+    函数：`r16_asm_tlive`（`MOV` 后 `rT` 仍活）、`r16_asm_mreadt` /
+    `r16_asm_mreadx`（中间指令读 `rT` / `rX`）、`r16_asm_mwritet`
+    （中间指令写 `rT`）、`r16_asm_mbranch`（中间有分支）、
+    `r16_asm_far`（5 条中间指令，超 3 条上限）。正对照
+    `r16_asm_pos` 被折叠，证明否定函数是由各自守卫拒绝。
+  - `NEG_EXTRA_FIXTURES`：`neg_r25_nopool`（无 `.arkdataw` 池字）、
+    `neg_r25_off`（`LDR` 偏移约 1,600 B > 1020）、`neg_r25_shape`
+    （地址对用高寄存器 `r8`；`MOVW`/`MOVT` 不连续）。
+
+### 5.4 局部回归（未跑全量 `make test`）
+
+- `tests/run_tidy_tests.py` → rc=0，all checks passed。
+- `tests/run_o2preset_tests.py` → rc=0，all checks passed；其中第 7 步
+  把 95 个 ON / OFF 对象加 AEABI 以 `--reloc-data` 链接成单一镜像成功
+  （ON 23,928 B ≤ OFF 24,160 B），覆盖 R25 改写对象后续的类型 6/16
+  数据重定位。
+- `tests/run_opreset_tests.py` → rc=0，all checks passed。
+- `tests/run_chainpred_tests.py` → rc=0，all checks passed（裁剪臂
+  `CROP_PIN` 刷新为 4,994 / 12,288 / 214,008）。
+- `tests/run_reload_tests.py` → rc=0，all checks passed（2 个既有 skip）。
+- `tests/run_install_tests.py --arkcc ./arkcc.exe` → rc=0（含
+  `--reloc-data` 链接与模拟器运行）。
+- `tests/run_linkage_tests.py`（rc=0，1 个因缺外部 arm-none-eabi binutils
+  的既有 skip）、`tests/run_partiallink_tests.py`（rc=0）、
+  `tests/run_reloc_text_tests.py`（rc=0，all `--reloc-text` checks passed）。
+- 刷新的 pin：`run_o2preset_tests.py`（ON 4,853/11,984/199,310；
+  OFF 4,960/12,216/204,852；O2nofold 5,602/14,228/225,226；
+  noinline1 4,896/12,072/203,061；nodeadload 4,880/12,052/200,377；
+  noreload 4,890/12,064/200,034；CHANGED 表 flash 与 rcc 两行；
+  O2noall 不变）；`run_opreset_tests.py`（O2/O3 4,853/11,984/199,310；
+  O2nofold 5,602/14,228/225,226；O1all 5,037/12,456/208,211；
+  O0/O1/O2noall 不变）；`run_chainpred_tests.py`（仅 CROP_PIN）。
+  均只改 pin 与注释，未改断言逻辑。
 
 ---
 
 ## 6. 判据修订与偏差说明
 
-（实现与局部验证后回填）
+均为实测与 §2/§3 期望的差异或实现细节澄清，按 §3.6 如实记录，不回头
+修改冻结期望值：
+
+1. **R25 指令数不变（预期 −1 指令/处，实测 0）**：§2.6 把 `system` 与
+   `hal` 记为各 −1 指令，但改写是 `MOVW`+`MOVT`（2 条）→ `LDR`+`ADD`
+   （仍 2 条），指令数不变；代码字节各仍 −4 B（8 B → 6 B，且 `pad`
+   2 → 0）。合计指令 +2（预期 4,851，实测 4,853）。
+2. **`flash` 对齐吸收（预期 −4 B，实测 0 B）**：`flash` 删 1 条 2 B
+   的 `MOV` 后，原 `pad = 0`、新 `pad = 2`，代码字节 816 → 816
+   （指令 331 → 330）。合计代码 +4 B（预期 11,980，实测 11,984）。
+   总代码仍严格小于 12,004 B 且满足硬目标上限 11,984 B。
+3. **`saved` 数字**：§3.4 写 `saved（212 B）`；实测 OFF 与 ON 之差为
+   **208 B**（S224 为 188 B，本批净省 20 B）。测试 pin 按实测 208 刷新。
+4. **`rcc_ex` 命中形态**：§2.3 记为 `UBFX r3,r3,#28,#3 ; MOV r1,r3`；
+   真实 `-O2` 在该处为 pre-R23 形态 `UBFX r3,r3,#28,#3 ;
+   AND r1,r3,#7`（`AND` 低 3 位全 1，即纯拷贝）。实现同时接受
+   `MOV rX,rT` 与满足低 `w` 位全 1 的 `AND rX,rT,#imm`，改写结果与
+   §2.3 相同：`UBFX r1,r3,#28,#3`。
+5. **中间被删项**：允许中间位置存在已被更早 R16/R17 折叠删除的项
+   （`del[k]`），条件是这些项的读/写掩码两两不相交，且不与当前
+   `rT`/`rX` 及生产者/消费者相交；这是对 §2.3「中间指令为普通数据/
+   访存指令」的放宽（被删项已无独立代码），用于 `rcc` 相邻折叠共享
+   中间项的场景；不满足时保守跳过。
+6. **生产者行标签**：§2.3 要求生产者行也做标签检查；实现沿用基线
+   R16 的做法，不要求生产者行标签无引用（例如 `hal.c` 的
+   `.Ltailfold_1` 是跳入点，改写后入口语义仍成立），消费者行与中间行
+   仍要求标签无引用。负夹具的 6 个 `r16_asm_*` 覆盖实际生效的守卫。
+7. **中间距离表述**：§2.3 写「隔 1–4 条普通指令（…最多 3 条中间
+   指令）」，两句不一致；实现与 §3.1 一致：`MOV` 在生产者的后第 1 至
+   第 4 条指令位置，中间最多 3 条指令（含 0 条）。
+8. **负夹具可达性**：R25 的四类否定形状无法用单一 C 夹具同时构造，
+   除内嵌 `NEG_FIXTURE` 的 `r25_far`（`diff > 4095`）外，另设
+   `NEG_EXTRA_FIXTURES` 三个独立小夹具（无池字、`LDR` 偏移超限、非低
+   寄存器/不连续对）；R16 否定形状用 naked 内联汇编精确合成，避免被
+   后端提前删死指令或被 R24 等其它规则改写，并配正对照
+   `r16_asm_pos`。
+9. **链接器路径实测**：§2.4 的同一数据增量论证由 `run_o2preset_tests.py`
+   第 7 步（95 TU ON/OFF 对象 + AEABI 以 `--reloc-data` 链接成单一
+   镜像，ON 23,928 B ≤ OFF 24,160 B）与 `run_install_tests.py`
+   （`--reloc-data` 链接 + 模拟器运行）覆盖，均通过，未出现
+   `patched == 0` 类重定位失败。
+
+§2 其余负结论与 §3 其它判据（不新增旗标、off-is-off OFF pin 不变、
+无规则外改写、不删文件、逐文件 add、不暴露本机路径）均满足。
 
 ---
 
 ## 7. 未做与限制
 
-（实现与局部验证后回填）
+1. **未跑全量 `make test`**（按约定须另行请示）；本批只跑了 §5.4 列出
+   的局部门禁与链接/重定位回归。
+2. **适用范围**：所有读数只对这 95 个 TU、这组 `-I`/宏、`-target arm
+   -O2/-O3 -mcpu Cortex-M4 --reloc-data` 与当前 codegen 成立；
+   `-O1`、其它 MCU/架构（RV32 等）与裁剪构建组合未逐一重测。
+3. **R25 覆盖范围**：只匹配无 `.cfi` 函数内、`MOVW`/`MOVT` 之间只有
+   空行/`.loc`/`.file` 的 `.arkdata` 地址对，只使用向前扫描到的
+   `.arkdataw` 类型 16 池字；函数内同类地址对、`.arkdatasymw` 与
+   偏移超 1020 / 非 4 对齐情形保守跳过。
+4. **R16 扩展的保守边界**：含 `IT` 的函数仍只跑 R2/R6b，不进入 R16；
+   中间项与 `MOV` 的合法性按基本块与寄存器读/写掩码保守判断，不做
+   内存别名分析；`rT` 在消费者之后 dead 由局部活跃性判定。
+5. **距离目标**：实测 11,984 B 恰好等于硬目标上限，比 §1 的 11,980 B
+   预期多 4 B（§6 第 1、2 条）；相对 GCC 13.2.1 少 236 B（0.9807×）。
+6. **未改既有语义缺陷、未删任何文件**；`arkcc.exe` 构建产物按惯例不
+   提交；既有未提交 WIP 保持原样。

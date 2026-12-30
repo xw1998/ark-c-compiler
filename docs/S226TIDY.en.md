@@ -353,16 +353,232 @@ text.
 
 ## 5. Implementation log and measured readings
 
-(filled in after implementation and local validation)
+### 5.1 Source changes
+
+Only the `#if ARKCC_FEATURE_OPT_TIDY` section of
+`src/backend/arm/backend_arm.c` changed; no new flag or switch (still
+`-fopt-tidy`):
+
+- **`tdy_rule_r16` (extended)**: adds a `UBFX` producer branch (retargets
+  the destination to `rX`); relaxes the adjacent `MOV` to a search over
+  `d = 1..4` (the `MOV` sits at the 1st..4th position after the producer,
+  i.e. at most 3 intermediate instructions). Intermediate items must be
+  plain data/memory instructions (`kind == 0`) in the same basic block,
+  unedited, with unreferenced labels and read/write masks that touch
+  neither `rT` nor `rX`; and all intermediates (including items already
+  deleted by earlier R16/R17 folds, `del[k]`) must have pairwise disjoint
+  read/write masks. The producer line's label is not required to be
+  unreferenced (baseline R16 behaviour kept: e.g. `hal.c`'s
+  `.Ltailfold_1` is a jump target, and the rewrite stays valid when
+  entered there). `rT` dead after the consumer is checked with the local
+  write-back-aware `tdy_r16_live_after`. Besides `MOV rX,rT`, the pre-R23
+  form `UBFX rT,rS,#l,#w ; AND rX,rT,#imm` is also accepted (when the low
+  `w` bits of `imm` are all set, the `AND` is a pure copy): the `UBFX`
+  destination is retargeted to `rX`.
+- **New `tdy_rule_r25` (whole-TU line pass)**: recognises `.arkdata` +
+  `MOVW rD,#lo` + `MOVT rD,#hi` outside `.cfi` functions (`ln_fn < 0`,
+  `rD` in `r0..r7`, only blank/`.loc`/`.file` lines between `MOVW` and
+  `MOVT`), scans forward for `.Llit` pool `.word` lines tagged
+  `.arkdataw` (type 16 only, never `.arkdatasymw`), and picks the smallest
+  `|diff| <= 4095` (equal values first). It rewrites the `MOVW` line to
+  `LDR rD,.Llit_X`, the `MOVT` line to `ADD rD,rD,#diff` /
+  `SUB rD,rD,#|diff|` (empty when `diff == 0`), and clears the `.arkdata`
+  line; it recomputes the layout with `tlf_cur_pos` and rolls back the
+  whole group when the `LDR` PC-relative offset is outside 0..1020 or not
+  4-byte aligned (none of the three lines is marked edited). It runs in
+  the global phase of `ark_tidy_text`, order `r5_stub, r4, r25, r19`.
+
+### 5.2 Measured 95-TU readings
+
+`-target arm -O2 -mcpu Cortex-M4 --reloc-data`, same `-I` list and macros:
+
+| Arm | Insns | Code bytes | Text bytes |
+| --- | ---: | ---: | ---: |
+| OFF (`-O2` + 82 explicit + `-fno-opt-tidy`) | 4,923 | 12,192 | 200,519 |
+| ON (`-O2`) | 4,853 | 11,984 | 199,310 |
+| Delta (ON - OFF) | -70 | -208 B (-1.71%) | -1,209 |
+
+- OFF is byte-identical to S224 (off-is-off holds). Against S224 ON
+  (4,858 / 12,004 / 199,390) this batch gives **-5 insns / -20 code bytes
+  / -80 text bytes**.
+- The hard goal (code <= 11,984 B and strictly below 12,004 B) is **met
+  exactly** (11,984 B); 236 B below GCC 13.2.1 (12,220 B, 0.9807x) and
+  0.8609x of armcc 5.06u7 (13,920 B); 4 B above the 11,980 B expectation
+  in section 1 (see section 6).
+
+Per-TU readings (ON arm, baseline S224; only the five TUs of section 2.6
+change, the other 90 TUs are byte-identical in `-c` code bytes and `-S`
+text):
+
+| TU | S224 insns / code | S226 actual insns / code | d insns / d code | Sec 2.6 expected | Cause |
+| --- | --- | --- | ---: | ---: | --- |
+| `stm32f4xx_hal_rcc.c` | 719 / 1,828 | 716 / 1,820 | -3 / -8 B | -8 B | R16 extension, 3 hits |
+| `stm32f4xx_hal_rcc_ex.c` | 343 / 920 | 342 / 916 | -1 / -4 B | -4 B | R16 extension, 1 hit (`UBFX; AND` form) |
+| `stm32f4xx_hal_flash.c` | 331 / 816 | 330 / 816 | -1 / 0 B | -4 B | R16 extension, 1 hit; 2 B absorbed by alignment |
+| `system_stm32f4xx.c` | 73 / 208 | 73 / 204 | 0 / -4 B | -4 B | R25, 1 hit (2 insns -> 2 insns) |
+| `stm32f4xx_hal.c` | 184 / 496 | 184 / 492 | 0 / -4 B | -4 B | R25, 1 hit (2 insns -> 2 insns) |
+| Total | 4,858 / 12,004 | 4,853 / 11,984 | -5 / -20 B | -7 / -24 B | see section 6 |
+
+Hit details (matching sections 2.3 / 2.4):
+
+- R16 extension, 5 hits in 3 TUs: `rcc_ex` 1 hit
+  (`UBFX r3,r3,#28,#3 ; AND r1,r3,#7` -> `UBFX r1,r3,#28,#3`);
+  `flash` 1 hit (`LDR r7,[r6,#12] ; LDRB r1,[r6,#8] ; MOV r0,r7` ->
+  `LDR r0,[r6,#12]`); `rcc` 3 hits (`LDR r5,.Llit_ps_19 ... MOV r0,r5`
+  -> `LDR r0,.Llit_ps_19`, plus two `UBFX r4,r4,#6,#9 ... MOV r2,r4` ->
+  `UBFX r2,r4,#6,#9`).
+- R25, 2 hits in 2 TUs: `system_stm32f4xx.c` (`.arkdata`; `MOVW r1,#20`;
+  `MOVT r1,#8192` -> `LDR r1,.Llit_ps_6` ; `ADD r1,r1,#16`, pool word
+  `.Llit_ps_6 = 0x20000004`, diff +16) and `stm32f4xx_hal.c`
+  (`.arkdata`; `MOVW r1,#12`; `MOVT r1,#8192` -> `LDR r1,.Llit_ps_12` ;
+  `ADD r1,r1,#4`, pool word `.Llit_ps_12 = 0x20000008`, diff +4).
+- Against the tidy-off arm (OFF), 15 TUs change `-S` text (`main.c` plus
+  14 HAL TUs; `pwr_ex` changes text only, not code) and 14 TUs change code
+  bytes; this is the cumulative effect of rules R1-R24 and this batch's
+  R16 extension / R25.
+
+### 5.3 Tests and negative fixtures
+
+- `tests/run_tidy_tests.py` refreshed from measurements: `ON_PIN =
+  (4853, 11984, 199310)`, `GOAL = 11984`, the 15-unit `CHANGED` table
+  (off/on triples and ON text sha256; `stm32f4xx_hal.c` and
+  `system_stm32f4xx.c` added), `SHAPE` (R16 extension and R25
+  `UBFX`/`LDR .Llit_ps_*`/`ADD`/`.arkdata`/`MOVW`/`MOVT` counts), and the
+  module docstring; assertion logic unchanged. All checks pass (including
+  the cropped build 95 TU `-O2` equal to the OFF pin 4,923 / 12,192 /
+  200,519).
+- Negative fixtures (both arms, tidy off/on; per fixture: `-S` text and
+  code bytes identical, function block untouched, unicorn return value /
+  512 B snapshot / sp identical):
+  - `NEG_FIXTURE` embeds `r25_far` (pool word is 4,100 / 4,104 away from
+    the two absolute-address stubs, > 4,095: rejected) and six naked
+    inline-assembly R16 negative functions: `r16_asm_tlive` (`rT` still
+    live after `MOV`), `r16_asm_mreadt` / `r16_asm_mreadx` (an
+    intermediate reads `rT` / `rX`), `r16_asm_mwritet` (an intermediate
+    writes `rT`), `r16_asm_mbranch` (a branch in between),
+    `r16_asm_far` (5 intermediates, above the limit of 3). The positive
+    control `r16_asm_pos` is folded, proving each negative is rejected by
+    its own guard.
+  - `NEG_EXTRA_FIXTURES`: `neg_r25_nopool` (no `.arkdataw` pool word),
+    `neg_r25_off` (`LDR` offset about 1,600 B > 1020), `neg_r25_shape`
+    (address pair in high register `r8`; non-adjacent `MOVW`/`MOVT`).
+
+### 5.4 Local regression (no full `make test`)
+
+- `tests/run_tidy_tests.py` -> rc=0, all checks passed.
+- `tests/run_o2preset_tests.py` -> rc=0, all checks passed; step 7 links
+  the 95 ON / OFF objects plus the AEABI runtime into one image with
+  `--reloc-data` (ON 23,928 B <= OFF 24,160 B), covering the type 6/16
+  data relocations of the R25-rewritten objects.
+- `tests/run_opreset_tests.py` -> rc=0, all checks passed.
+- `tests/run_chainpred_tests.py` -> rc=0, all checks passed (cropped-arm
+  `CROP_PIN` refreshed to 4,994 / 12,288 / 214,008).
+- `tests/run_reload_tests.py` -> rc=0, all checks passed (2 pre-existing
+  skips).
+- `tests/run_install_tests.py --arkcc ./arkcc.exe` -> rc=0 (includes
+  `--reloc-data` linking and emulator execution).
+- `tests/run_linkage_tests.py` (rc=0; 1 pre-existing skip for missing
+  external arm-none-eabi binutils), `tests/run_partiallink_tests.py`
+  (rc=0), `tests/run_reloc_text_tests.py` (rc=0, all `--reloc-text`
+  checks passed).
+- Refreshed pins: `run_o2preset_tests.py` (ON 4,853/11,984/199,310;
+  OFF 4,960/12,216/204,852; O2nofold 5,602/14,228/225,226; noinline1
+  4,896/12,072/203,061; nodeadload 4,880/12,052/200,377; noreload
+  4,890/12,064/200,034; `CHANGED` rows for flash and rcc; O2noall
+  unchanged); `run_opreset_tests.py` (O2/O3 4,853/11,984/199,310;
+  O2nofold 5,602/14,228/225,226; O1all 5,037/12,456/208,211;
+  O0/O1/O2noall unchanged); `run_chainpred_tests.py` (`CROP_PIN` only).
+  Only pins and comments changed; assertion logic unchanged.
 
 ---
 
 ## 6. Criteria revisions and deviations
 
-(filled in after implementation and local validation)
+These are the actual readings versus the section 2 / section 3
+expectations, or implementation clarifications. Per section 3.6 they are
+recorded here as-is; the frozen expectations are not rewritten:
+
+1. **R25 keeps the instruction count (expected -1 insn per site, actual
+   0)**: section 2.6 recorded `system` and `hal` as -1 insn each, but the
+   rewrite is `MOVW`+`MOVT` (2 insns) -> `LDR`+`ADD` (still 2 insns);
+   code bytes are still -4 B each (8 B -> 6 B and `pad` 2 -> 0). Total
+   insns +2 (expected 4,851, actual 4,853).
+2. **`flash` alignment absorption (expected -4 B, actual 0 B)**:
+   after removing one 2 B `MOV`, `flash` had `pad = 0` before and
+   `pad = 2` after; code bytes 816 -> 816 (insns 331 -> 330). Total code
+   +4 B (expected 11,980, actual 11,984), still strictly below 12,004 B
+   and within the hard cap of 11,984 B.
+3. **`saved` figure**: section 3.4 wrote `saved (212 B)`; the measured
+   OFF - ON difference is **208 B** (188 B at S224, net 20 B more this
+   batch). The test pin is refreshed to the measured 208.
+4. **`rcc_ex` hit form**: section 2.3 recorded `UBFX r3,r3,#28,#3 ;
+   MOV r1,r3`; real `-O2` has the pre-R23 form `UBFX r3,r3,#28,#3 ;
+   AND r1,r3,#7` there (`AND` low 3 bits all set, a pure copy). The
+   implementation accepts both `MOV rX,rT` and `AND rX,rT,#imm` with the
+   low `w` bits all set; the rewrite equals section 2.3:
+   `UBFX r1,r3,#28,#3`.
+5. **Deleted intermediates**: an intermediate position may hold an item
+   already deleted by an earlier R16/R17 fold (`del[k]`), provided the
+   read/write masks of those items are pairwise disjoint and disjoint
+   from the current `rT`/`rX`, producer and consumer. This relaxes
+   section 2.3's "intermediate is a plain data/memory instruction" (a
+   deleted item has no separate code) for adjacent `rcc` folds sharing an
+   intermediate; otherwise the fold is conservatively skipped.
+6. **Producer line label**: section 2.3 required a label check on the
+   producer line; the implementation keeps baseline R16 (the producer
+   line label is not required to be unreferenced, e.g. `hal.c`'s
+   `.Ltailfold_1` is a jump target and entry semantics still hold);
+   consumer and intermediate lines still require unreferenced labels. The
+   six `r16_asm_*` fixtures cover the guards that are actually enforced.
+7. **Intermediate-distance wording**: section 2.3 wrote "1-4 plain
+   instructions in between (... at most 3 intermediate instructions)",
+   which is inconsistent; the implementation matches section 3.1: the
+   `MOV` is at the 1st to 4th position after the producer, at most 3
+   intermediates (0 allowed).
+8. **Negative-fixture reachability**: the four R25 negative shapes cannot
+   all be built in one C fixture, so besides `r25_far` embedded in
+   `NEG_FIXTURE` (`diff > 4095`), three separate small fixtures in
+   `NEG_EXTRA_FIXTURES` cover no pool word, `LDR` offset over range, and
+   high-register / non-adjacent pair; the R16 negatives are synthesised
+   with naked inline assembly (so the backend does not delete dead
+   instructions early and R24 and other rules do not disturb them), with
+   the positive control `r16_asm_pos`.
+9. **Linker path measured**: the shared data-delta argument of section
+   2.4 is covered by `run_o2preset_tests.py` step 7 (95 TU ON/OFF objects
+   + AEABI linked into one image with `--reloc-data`, ON 23,928 B <= OFF
+   24,160 B) and by `run_install_tests.py` (`--reloc-data` link plus
+   emulator run); both pass with no `patched == 0` style relocation
+   failure.
+
+The remaining negative conclusions of section 2 and the other criteria of
+section 3 hold (no new flag, off-is-off OFF pin unchanged, no
+out-of-rule rewrite, no file deletion, per-file `git add`, no local
+paths in documents).
 
 ---
 
 ## 7. Not done and limitations
 
-(filled in after implementation and local validation)
+1. **Full `make test` not run** (requires separate approval per
+   convention); only the local gates and the link/relocation regressions
+   listed in section 5.4 were run.
+2. **Scope**: all readings hold only for these 95 TUs, this `-I`/macro
+   set, `-target arm -O2/-O3 -mcpu Cortex-M4 --reloc-data` and the
+   current codegen; `-O1`, other MCUs/architectures (RV32 etc.) and
+   cropped-build combinations were not re-measured.
+3. **R25 coverage**: only `.arkdata` address pairs outside `.cfi`
+   functions with only blank/`.loc`/`.file` lines between `MOVW` and
+   `MOVT`, using forward `.arkdataw` type 16 pool words; in-function
+   pairs, `.arkdatasymw` and offsets beyond 1020 / not 4-aligned are
+   conservatively skipped.
+4. **Conservative boundaries of the R16 extension**: functions with `IT`
+   still run only R2/R6b and skip R16; intermediate and `MOV` legality is
+   judged conservatively from the basic block and register read/write
+   masks with no memory alias analysis; `rT` dead after the consumer is
+   decided by local liveness.
+5. **Distance to target**: the measured 11,984 B sits exactly at the hard
+   cap, 4 B above the 11,980 B expectation in section 1 (section 6 items
+   1 and 2); 236 B below GCC 13.2.1 (0.9807x).
+6. **No pre-existing semantic defect changed, no file deleted**; the
+   `arkcc.exe` build artifact is not committed per convention; existing
+   uncommitted WIP is untouched.

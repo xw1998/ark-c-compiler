@@ -28,7 +28,8 @@ S224 batch of docs/S224TIDY.md:
   R15  UXTB/UXTH + ORR chain ending in STRB/STRH -> drop the narrows and
        retarget the ORRs and the store (all temporaries dead after store)
   R16  OP ... rT + MOV rX,rT -> retarget OP to rX and delete the MOV
-       (rT dead after the MOV; UXTB/UXTH, UDIV, LDR and commutative ALU)
+       (rT dead after the MOV; UXTB/UXTH, UDIV, LDR and commutative ALU;
+       S226: UBFX producer and up to 3 plain instructions in between)
   R17  AND/ORR/EOR/BIC rT,rS,X + MOV rX,rT -> OP rX,rS,X (rT dead)
   R18  AND rD,rS,#(1<<k) + CMP rD,#(1<<k) + BEQ/BNE -> ANDS rD,rS,#(1<<k)
        + BNE/BEQ (single-bit mask, flags dead after branch)
@@ -44,6 +45,9 @@ S224 batch of docs/S224TIDY.md:
        field -> MOV rDst,rD or drop the AND
   R24  CMP rX,#0 + BEQ/BLS -> CBZ rX; CMP rX,#0 + BNE/BHI -> CBNZ rX
        (low register, in-range forward target, flags dead)
+  R25  S226: `.arkdata` MOVW/MOVT address pair (low register 0..7) ->
+       LDR rD of a forward .arkdataw pool word + ADD/SUB immediate
+       difference (the pool word and the pair carry the same data delta)
 
 R13 was withdrawn: its candidate LDR/STR copy shape had no corpus hit.
 
@@ -52,12 +56,12 @@ What this gate pins:
   1. OFF IS OFF.  `-O2` + the 82 explicit flags + `-fno-opt-tidy` (the
      pre-S219 `-O2` preset: 81 flags) reproduces the S218 totals 4,923
      instructions / 12,192 code bytes / 200,519 text bytes.
-  2. WHAT IT IS WORTH.  `-O2` moves the 95 TU corpus to 4,858 instructions
-     / 12,004 code bytes / 199,390 text bytes (-188 B, -1.54%), clearing
-     the frozen hard goal <= 12,012 B and 216 B below GCC 13.2.1 (12,220 B);
-     armcc 5.06u7 is 13,920 B.  Exactly 14 units change text and 13 change
+  2. WHAT IT IS WORTH.  `-O2` moves the 95 TU corpus to 4,853 instructions
+     / 11,984 code bytes / 199,310 text bytes (-208 B, -1.71%), clearing
+     the frozen hard goal <= 11,984 B and 236 B below GCC 13.2.1 (12,220 B);
+     armcc 5.06u7 is 13,920 B.  Exactly 15 units change text and 14 change
      code bytes, by their pinned (insns, code bytes, text bytes) and ON
-     text sha256; no unit grows in code bytes or instructions; the other 81
+     text sha256; no unit grows in code bytes or instructions; the other 80
      are byte-identical in text and code; the function and label sets are
      preserved in every changed unit.
   3. THE TEXT SHAPE IS WHAT THE PRE-REGISTRATION ALLOWS.  Per-unit
@@ -68,12 +72,15 @@ What this gate pins:
      duplicate AND; S221 R11 LSLS/BPL/BMI shapes in dma, flash, flash_ex,
      pwr, rcc, rcc_ex; R12 merged ORR immediate in hal; R14/R15
      narrow-store collapses in cortex and flash_ex; R16 temp-MOV folds in
-     hal, dma, flash, flash_ex and ll_utils; S222 R17 logical+MOV fold in
+     hal, dma, flash, flash_ex and ll_utils, S226 R16 UBFX plus
+     intervening-instruction folds in rcc and rcc_ex; S222 R17 logical+MOV
+     fold in
      flash_ex, R18 ANDS/branch inversion in rcc_ex, R19 MOVW->LDR pool
      loads in dma_ex, R20 same-target branch merge in dma; S224 R21
      MVN+AND->BIC in exti/gpio/pwr, R22 MOVW mask+AND->UBFX in rcc and
-     ll_utils, R23 UBFX redundant-mask drop/MOV in rcc_ex, and R24
-     CMP #0+branch->CBZ in hal).
+     ll_utils, R23 UBFX redundant-mask drop/MOV in rcc_ex, R24
+     CMP #0+branch->CBZ in hal, and S226 R25 MOVW/MOVT pair -> LDR pool +
+     ADD/SUB immediate in hal, flash, rcc, rcc_ex and system_stm32f4xx).
   4. IT DECLINES WHEN IT MUST.  Negative fixtures (volatile duplicate load,
      large-immediate MOVW, duplicate mask with live result, mask after a
      clobber, tail chain, plus the R7 imm>255, R8 live result, R9 clobbered
@@ -81,12 +88,17 @@ What this gate pins:
      S221 R11 non-power-of-two / live result / high register, R12
      mismatched destination or source, R14 live narrow result, R15 chain
      with live stored value / non-ORR chain, R16 non-commutative shift
-     result copied by MOV boundaries, and S222 R17 non-matching source /
+     result copied by MOV boundaries, S226 R16 rT live after MOV /
+     intermediate reads or writes rX or rT / branch in between / distance
+     over 3, and S222 R17 non-matching source /
      live temp, R18 multi-bit mask, R19 MOVW with no matching pool word,
      R20 different branch targets, and S224 R21 live temp / destination
      mismatch / call in range / rT read, R22 non-contiguous mask / high
      register / live temp / live flags, R23 mask not covering the field,
-     R24 non-zero immediate / backward branch target)
+     R24 non-zero immediate / backward branch target; and S226 R25 pair
+     difference over 4095, no .arkdataw pool word, LDR offset over 1020,
+     non-low register and non-contiguous pair -- the last three in their
+     own small fixtures)
      stay byte-identical in both arms and
      return the same value, snapshot and sp (unicorn part skipped if
      missing).
@@ -129,13 +141,13 @@ OFF_FLAGS = ['-O2'] + list(N.F82) + [NOFLAG]
 # Pre-S219 `-O2` (the S218 pin; 81 flags): instructions / code / text.
 OFF_PIN = (4923, 12192, 200519)
 # With tidy in the `-O2` preset.
-ON_PIN = (4858, 12004, 199390)
+ON_PIN = (4853, 11984, 199310)
 # GCC 13.2.1 -O2 frozen baseline (docs/GCC_BASELINE.md).
 GCC_PIN = 12220
 # armcc 5.06u7 baseline.
 ARMCC_PIN = 13920
 # Frozen hard goal.
-GOAL = 12012
+GOAL = 11984
 
 # unit: (off insns, off code, off text, on insns, on code, on text,
 #        on text sha256) -- section 2.2 / section 5 table.
@@ -144,8 +156,8 @@ CHANGED = {
         65, 180, 2180, 62, 172, 2138,
         '262268f3ba891bafab036331afcf420d2f84ef41583f3f50c2e8275134e2f87d'),
     'stm32f4xx_hal.c': (
-        189, 508, 9529, 184, 496, 9457,
-        '44f673d8f2806622a8419d301c7de7a53d0b309e5a822b919c05493bb8617f4f'),
+        189, 508, 9529, 184, 492, 9452,
+        '4e578f631f30567dd0797b6049e7ce3eb02b8f6c13cfce15d17df78c0f65b0c2'),
     'stm32f4xx_hal_cortex.c': (
         318, 800, 12849, 313, 792, 12762,
         '664ef94c543f40d16cc64581603e13b41dd6badb92ec72131caa812628ef211d'),
@@ -159,8 +171,8 @@ CHANGED = {
         241, 568, 8532, 236, 552, 8453,
         'acffd9579d47315c7bfd69abd42902f16ab1068fb4b6dcd9929df7e8a130222d'),
     'stm32f4xx_hal_flash.c': (
-        333, 828, 12872, 331, 816, 12821,
-        'fbb8a0b6bac106321863aa447ea042221d6a70b935073f7e2e18a04e29bb4554'),
+        333, 828, 12872, 330, 816, 12807,
+        'd0a9ddd1de0410bdfa74566b0e9004c75b98b8d3b328109548598189bff2df88'),
     'stm32f4xx_hal_flash_ex.c': (
         370, 912, 12913, 357, 884, 12715,
         'a99effa69e9bd86058fded6597b296c5b7626832f8be1fd4656737b1d59660f3'),
@@ -174,14 +186,17 @@ CHANGED = {
         118, 312, 6690, 117, 312, 6655,
         '3296281030994a15f13c719b01f0935189b2c02487ff835069e4e58a6b5c45e4'),
     'stm32f4xx_hal_rcc.c': (
-        725, 1844, 26091, 719, 1828, 25918,
-        'b0b2fcf7ad8f281345be26f71d699478ea93a437e5fa9c7868193f9019b002cc'),
+        725, 1844, 26091, 716, 1820, 25876,
+        'f771a3370485b46d17694a4e3ae32d50b5ccb62d75c0ec3a430ab4814bf71b9e'),
     'stm32f4xx_hal_rcc_ex.c': (
-        346, 932, 12627, 343, 920, 12574,
-        '27bee7f2ac0476da835f41107d54957e9d1ee4e91de8351ce5ed039e0cb843af'),
+        346, 932, 12627, 342, 916, 12560,
+        '182bbf6b906854fb1c6c85b4b9e4531b7ff38f953f27cb251b52b51284cba5f8'),
     'stm32f4xx_ll_utils.c': (
         274, 696, 11126, 270, 684, 11064,
         'e111c52a913d66ec381b33cee2822dedb51ff172026020af1b21812d9a99c9d6'),
+    'system_stm32f4xx.c': (
+        73, 208, 2656, 73, 204, 2651,
+        '76db49cc0257610df08063af446557a74498217a74cc37877310b1b8208d78ee'),
 }
 
 CHANGED_CODE = sorted(k for k, pin in CHANGED.items()
@@ -212,6 +227,11 @@ SHAPE = {
         (r'^\s*CBZ r0, \.L_HAL_InitTick_0$', 0, 1),
         (r'^\s*BLS \.L_HAL_InitTick_0$', 1, 0),
         (r'^\s*CMP r0, #0$', 1, 0),
+        (r'^\s*\.arkdata$', 1, 0),
+        (r'^\s*MOVW r1, #12$', 1, 0),
+        (r'^\s*MOVT r1, #8192$', 1, 0),
+        (r'^\s*LDR r1, \.Llit_ps_12$', 1, 2),
+        (r'^\s*ADD r1, r1, #4$', 0, 1),
     ],
     'stm32f4xx_hal_cortex.c': [
         (r'^\s*B \.Ltailfold_0$', 1, 0),
@@ -274,6 +294,9 @@ SHAPE = {
         (r'^\s*LDR r1, \[r0, #28\]$', 1, 0),
         (r'^\s*LDR r0, \[r0, #28\]$', 0, 1),
         (r'^\s*MOV r0, r1$', 1, 0),
+        (r'^\s*LDR r7, \[r6, #12\]$', 1, 0),
+        (r'^\s*LDR r0, \[r6, #12\]$', 2, 3),
+        (r'^\s*MOV r0, r7$', 1, 0),
         (r'^\s*AND r2, r1, #65536$', 1, 0),
         (r'^\s*LSLS r2, r1, #15$', 0, 1),
         (r'^\s*CBZ r2, \.L_FLASH_WaitForLastOperation_1$', 1, 0),
@@ -364,6 +387,12 @@ SHAPE = {
         (r'^\s*UBFX r6, r0, #6, #9$', 0, 1),
         (r'^\s*MOVW r1, #32704$', 1, 0),
         (r'^\s*AND r6, r0, r1$', 1, 0),
+        (r'^\s*LDR r5, \.Llit_ps_19$', 1, 0),
+        (r'^\s*LDR r0, \.Llit_ps_19$', 1, 2),
+        (r'^\s*UBFX r4, r4, #6, #9$', 2, 0),
+        (r'^\s*UBFX r2, r4, #6, #9$', 0, 2),
+        (r'^\s*MOV r0, r5$', 2, 1),
+        (r'^\s*MOV r2, r4$', 2, 0),
     ],
     'stm32f4xx_hal_rcc_ex.c': [
         (r'^\s*ANDS r1, r0, #8$', 1, 0),
@@ -378,7 +407,8 @@ SHAPE = {
         (r'^\s*MOVW r4, #511$', 1, 0),
         (r'^\s*AND r3, r4$', 1, 0),
         (r'^\s*AND r1, r3, #7$', 1, 0),
-        (r'^\s*MOV r1, r3$', 0, 1),
+        (r'^\s*UBFX r3, r3, #28, #3$', 2, 1),
+        (r'^\s*UBFX r1, r3, #28, #3$', 0, 1),
     ],
     'stm32f4xx_ll_utils.c': [
         (r'^\s*CMP r3, #49152$', 1, 0),
@@ -389,6 +419,13 @@ SHAPE = {
         (r'^\s*UBFX r0, r0, #0, #9$', 0, 1),
         (r'^\s*MOVW r3, #511$', 1, 0),
         (r'^\s*AND r0, r3$', 1, 0),
+    ],
+    'system_stm32f4xx.c': [
+        (r'^\s*\.arkdata$', 1, 0),
+        (r'^\s*MOVW r1, #20$', 1, 0),
+        (r'^\s*MOVT r1, #8192$', 1, 0),
+        (r'^\s*LDR r1, \.Llit_ps_6$', 2, 3),
+        (r'^\s*ADD r1, r1, #16$', 0, 1),
     ],
 }
 
@@ -679,6 +716,71 @@ __attribute__((noinline)) u32 r24_b2(u32 n, volatile u32 *p){
   do { n--; s += *p++; } while (n == 0u);
   return s;
 }
+volatile u32 r25_pad1[1025];
+volatile u32 r25_mid;
+volatile u32 r25_pad2[1025];
+__attribute__((noinline)) u32 r25_far(u32 i){ return r25_mid + i; }
+__attribute__((naked, noinline)) u32 r16_asm_tlive(void){
+  __asm__ volatile(
+    "UBFX r1, r0, #6, #9\n"
+    "MOV r2, r1\n"
+    "ADD r0, r1, r2\n"
+    "BX lr\n"
+  );
+}
+__attribute__((naked, noinline)) u32 r16_asm_mreadt(void){
+  __asm__ volatile(
+    "UBFX r1, r0, #6, #9\n"
+    "ADD r3, r1, #1\n"
+    "MOV r2, r1\n"
+    "ADD r0, r3, r2\n"
+    "BX lr\n"
+  );
+}
+__attribute__((naked, noinline)) u32 r16_asm_mreadx(void){
+  __asm__ volatile(
+    "UBFX r1, r0, #6, #9\n"
+    "ADD r3, r2, r0\n"
+    "MOV r2, r1\n"
+    "ADD r0, r3, r2\n"
+    "BX lr\n"
+  );
+}
+__attribute__((naked, noinline)) u32 r16_asm_mwritet(void){
+  __asm__ volatile(
+    "UBFX r1, r0, #6, #9\n"
+    "ADD r1, r1, #1\n"
+    "MOV r2, r1\n"
+    "ADD r0, r2, r0\n"
+    "BX lr\n"
+  );
+}
+__attribute__((naked, noinline)) u32 r16_asm_mbranch(void){
+  __asm__ volatile(
+    "UBFX r1, r0, #6, #9\n"
+    "CMP r0, #5\n"
+    "BEQ .L16_b\n"
+    "MOV r2, r1\n"
+    "ADD r0, r2, r0\n"
+    "BX lr\n"
+    ".L16_b:\n"
+    "MOV r0, r0\n"
+    "BX lr\n"
+  );
+}
+__attribute__((naked, noinline)) u32 r16_asm_far(void){
+  __asm__ volatile(
+    "UBFX r1, r0, #6, #9\n"
+    "ADD r3, r0, #1\n"
+    "ADD r4, r3, #1\n"
+    "ADD r5, r4, #1\n"
+    "ADD r6, r5, #1\n"
+    "ADD r7, r6, #1\n"
+    "MOV r2, r1\n"
+    "ADD r0, r2, r7\n"
+    "BX lr\n"
+  );
+}
 int main(void){
   u32 v = 7;
   u32 buf[8];
@@ -715,6 +817,7 @@ int main(void){
   side = r23_hit_high(v);
   side = r24_nonzero(v);
   side = r24_b2(5u, p32);
+  side = r25_far(v);
   return (int)((r + side) & 0x7f);
 }
 """
@@ -730,7 +833,53 @@ NEG_FUNCS = ('vol_dup', 'big_imm', 'big_movw', 'same_mask_twice',
              'r22_noncontig', 'r22_2op_high', 'r22_live6',
              'r22_flags_live', 'r23_smallmask2', 'r23_mov2',
              'r23_A_bad2', 'r23_A_bad3', 'r23_hit_high',
-             'r24_nonzero', 'r24_b2')
+             'r24_nonzero', 'r24_b2',
+             'r25_far', 'r16_asm_tlive', 'r16_asm_mreadt',
+             'r16_asm_mreadx', 'r16_asm_mwritet', 'r16_asm_mbranch',
+             'r16_asm_far')
+
+# S226 R25 boundaries that need their own pools or layout: the no-pool-word
+# case, the pool word beyond the 1020-byte narrow LDR offset, the high
+# register pair and a non-contiguous pair.
+NEG_EXTRA_FIXTURES = [
+    ('neg_r25_nopool', r"""
+typedef unsigned int u32;
+u32 r25_g = 7u;
+int main(void){ return 0; }
+""", ('main',)),
+    ('neg_r25_off', r"""
+typedef unsigned int u32;
+u32 r25_arr[400] = { 1u };
+__attribute__((noinline)) u32 r25_index(u32 i){ return r25_arr[i]; }
+int main(void){ return 0; }
+""", ('r25_index',)),
+    ('neg_r25_shape', r"""
+typedef unsigned int u32;
+volatile u32 r25_z;
+__attribute__((naked, noinline)) void n_high(void){
+  __asm__ volatile(
+    ".cfi_endproc\n"
+    ".arkdata\n"
+    "MOVW r8, #20\n"
+    "MOVT r8, #8192\n"
+    ".cfi_startproc\n"
+    "BX lr\n"
+  );
+}
+__attribute__((naked, noinline)) void n_split(void){
+  __asm__ volatile(
+    ".cfi_endproc\n"
+    ".arkdata\n"
+    "NOP\n"
+    "MOVW r1, #20\n"
+    "MOVT r1, #8192\n"
+    ".cfi_startproc\n"
+    "BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n_high', 'n_split')),
+]
 
 # --- helpers ---------------------------------------------------------------
 
@@ -868,10 +1017,10 @@ def main():
         check(on_tot == ON_PIN, 'the -O2 arm is the pinned total',
               '%d instructions / %d code bytes / %d text bytes' % on_tot)
         saved = OFF_PIN[1] - on_tot[1]
-        check(saved == 188, 'the switch saves the pinned 188 code bytes',
+        check(saved == 208, 'the switch saves the pinned 208 code bytes',
               '-%d B (%.2f%%)' % (saved, 100.0 * saved / OFF_PIN[1]))
         check(on_tot[1] <= GOAL,
-              'the -O2 code total clears the frozen goal (<= 12,012 B)',
+              'the -O2 code total clears the frozen goal (<= 11,984 B)',
               '%d B vs %d B (margin %d B)' %
               (on_tot[1], GOAL, GOAL - on_tot[1]))
         check(on_tot[1] < GCC_PIN,
@@ -885,16 +1034,16 @@ def main():
 
         changed = sorted(k for k in offb if offb[k] != onb[k])
         check(changed == CHANGED_CODE,
-              'exactly the pinned 13 units change code bytes',
+              'exactly the pinned 14 units change code bytes',
               '%d unit(s): %s' % (len(changed), ', '.join(changed)))
         tchanged = sorted(k for k in offt if offt[k] != ont[k])
         check(tchanged == sorted(CHANGED),
-              'exactly the pinned 14 units change text',
+              'exactly the pinned 15 units change text',
               '%d unit(s)' % len(tchanged))
         other = [k for k in offt if k not in CHANGED]
         check(all(offt[k] == ont[k] and offb[k] == onb[k] for k in other),
-              'the other 81 units are byte-identical in text and code',
-              '81 units')
+              'the other 80 units are byte-identical in text and code',
+              '80 units')
         grew = [k for k in onb if onb[k] > offb[k]]
         check(not grew, 'no unit grows in code bytes',
               ', '.join(grew) if grew else 'none')
@@ -905,11 +1054,11 @@ def main():
         fn_lost = [k for k in CHANGED
                    if MF.function_names(offt[k]) != MF.function_names(ont[k])]
         check(not fn_lost, 'every changed unit keeps its function set',
-              ', '.join(fn_lost) if fn_lost else '14 units')
+              ', '.join(fn_lost) if fn_lost else '15 units')
         lab_lost = [k for k in CHANGED
                     if MF.labels_of(offt[k]) != MF.labels_of(ont[k])]
         check(not lab_lost, 'every changed unit keeps its label set',
-              ', '.join(lab_lost) if lab_lost else '14 units')
+              ', '.join(lab_lost) if lab_lost else '15 units')
         bad = []
         for k, pin in CHANGED.items():
             got = (H.insn_count(offt.get(k, '')),
@@ -920,10 +1069,10 @@ def main():
                        ont.get(k, '').encode('utf-8')).hexdigest())
             if got != pin:
                 bad.append('%s %s != %s' % (k, got[:6], pin[:6]))
-        check(not bad, 'the 14 changed units move by their pinned amounts '
+        check(not bad, 'the 15 changed units move by their pinned amounts '
               'and ON text sha256',
               '; '.join(bad[:2]) if bad else
-              'insns -65, code -188 B, text -1129 B')
+              'insns -70, code -208 B, text -1209 B')
 
         # --- 3. text shape -------------------------------------------------
         sbad = []
@@ -937,7 +1086,7 @@ def main():
         check(not sbad,
               'the changed units match the pinned rule text shapes',
               '; '.join(sbad[:3]) if sbad else
-              'R1-R24 shape counts off/on pinned across 14 units')
+              'R1-R25 shape counts off/on pinned across 15 units')
 
         # --- 4. negative fixtures ------------------------------------------
         if not H.HAVE_UNICORN:
@@ -969,6 +1118,32 @@ def main():
                       'the negative fixture returns the same answer',
                       'value %d, 512 B snapshot and sp identical' %
                       got['on']['val'])
+
+        for name, body, funcs in NEG_EXTRA_FIXTURES:
+            got = run_fixture(arkcc, work, name, body)
+            if isinstance(got, str):
+                check(False, 'the extra R25 decline fixture %s builds in '
+                      'both arms' % name, got)
+                continue
+            check(got['off']['text'] == got['on']['text'] and
+                  got['off']['cb'] == got['on']['cb'],
+                  'the extra R25 decline fixture %s is byte-identical in '
+                  'both arms' % name,
+                  'text %d B, code %d B' % (len(got['on']['text']),
+                                            got['on']['cb']))
+            badf = [fn for fn in funcs
+                    if function_block(got['off']['text'], fn) !=
+                    function_block(got['on']['text'], fn)]
+            check(not badf, 'the extra R25 decline fixture %s keeps its '
+                  'boundary functions' % name,
+                  ', '.join(badf) if badf else '/'.join(funcs))
+            if H.HAVE_UNICORN:
+                check(got['off']['val'] == got['on']['val'] and
+                      got['off']['snap'] == got['on']['snap'] and
+                      got['off']['sp'] == got['on']['sp'],
+                      'the extra R25 decline fixture %s returns the same '
+                      'answer' % name,
+                      'value %d' % got['on']['val'])
 
         # --- 5. cropped out, refused ---------------------------------------
         cropped, err = H.build_arkcc(
