@@ -8,7 +8,7 @@ English | [中文](S225SRCMAPWORK.md)
 `include/compiler.h`). It follows the full `make test` result of this round,
 144/145 PASS with `test-srcmap` as the only FAIL. The frozen criteria in §3
 are written before any test or source change and committed/pushed on their own
-first; §5 / §6 / §7 are filled in after implementation and local
+first; §5 / §6 / §7 have been filled in after implementation and local
 verification. No new full `make test` (needs separate approval), no files are
 deleted, and no assertion logic is changed.
 
@@ -140,3 +140,89 @@ invocation; other cached targets are unaffected.
    `gate_resume.py --no-build --only test-srcmap`; record PASS and duration.
 4. Fill in §5 / §6 / §7, commit file by file and push to `origin master`;
    report changes, readings and remaining risks.
+
+---
+
+## 5. Implementation record and measured readings
+
+### 5.1 Change list
+
+Only `tests/run_srcmap_tests.py` was modified (+7 / -4 lines) plus the
+backfill of this bilingual doc; no changes to `src/`, `include/`, `Makefile`
+or other `tests/` scripts; no files deleted; pre-existing uncommitted WIP
+untouched.
+
+| Location | Change |
+| --- | --- |
+| Imports | Added `import tempfile` |
+| Work-directory creation | Removed the fixed repo-relative `.tmp_scan/srcmap_gate` path (including `rmtree` then `makedirs`), replaced with `work = tempfile.mkdtemp(prefix='arkcc_srcmap_')`, and updated the comment on the ASCII temp path |
+| Before returning on cropped-build failure | Remove `work` before printing `FAIL` and returning 1 |
+| Before the normal return | Remove `work` before returning 0 / 1 |
+
+Fixture file names, `run()` arguments and working directory, and the 14
+`check()` calls with their expected text are kept verbatim.
+
+### 5.2 Measured readings
+
+Environment as in §0.2 (same-source 32-bit mingw gcc 16.2.0, `TMP` / `TEMP` /
+`TMPDIR` pointing at an ASCII temp directory, `OS=Windows_NT`).
+
+| Verification | Command | Result |
+| --- | --- | --- |
+| Direct run | `tests/run_srcmap_tests.py ./arkcc.exe` | Exit 0; 14 `[ok  ]` lines, 0 failures, ending with `0 failed` |
+| Temp directory location | Same | Work directory lands under the ASCII temp directory given by `TMP` (`arkcc_srcmap_` prefix); removed after the run; `.tmp_scan/srcmap_gate` is no longer created in the repo |
+| Gate target rerun | `gate_resume.py --no-build --only test-srcmap` | `PASS`, 1m03s |
+| Full status summary | `gate_resume.py --status` | `total 145 | passed 145 | failed 0 | pending 0 | stale 0` |
+
+The 14 checks are identical to before: main-file line number, header line
+number and echo, `#if 0` line number, `#line` remapping, OFF restoring the old
+numbers, `-S` and `-c` byte-identity, and `.loc` presence.
+
+### 5.3 Criteria check
+
+- §3.1 Scope: only `tests/run_srcmap_tests.py` + this bilingual doc; met.
+- §3.2 Work directory: `mkdtemp` + cleanup on both exit paths; met.
+- §3.3 Assertions: the 14 `check()` calls unchanged; met.
+- §3.4 Test criterion: both the direct run and the `gate_resume` rerun pass;
+  met.
+- §3.5 No regression: `arkcc.exe` not rebuilt, other scripts unchanged; met.
+- §3.6 Local boundary: only the two `test-srcmap` verifications were run, no
+  new full command; met.
+- §3.7 Worktree and delivery: file-by-file commit, pushed only to
+  `origin master`; met.
+
+---
+
+## 6. Criteria revisions and deviations
+
+1. **No criteria revision**: §3 is unchanged after implementation, and every
+   §5 reading satisfies it.
+2. **Cleanup timing**: the old script cleaned the fixed directory before
+   creating it; since each run now gets a unique directory, cleanup happens on
+   the cropped-build-failure and normal-finish return paths instead,
+   semantically equivalent (no temp directory left behind).
+3. **Leftover old directory**: earlier failing runs left `.tmp_scan/srcmap_gate`
+   in the repo (already ignored by `.gitignore`); this batch neither modifies
+   nor deletes it, leaving cleanup for when explicit permission is given.
+4. **Script error output unchanged**: on link failure the script still prints
+   only the last line; the error capture in `build_arkcc` was not widened, to
+   keep the diff minimal.
+
+---
+
+## 7. Not done and limitations
+
+- **No new full `make test`**: per §3.6 this needs separate approval; the gate
+  status is back to 145/145 PASS (only `test-srcmap` was rerun).
+- **Depends on a writable ASCII temp directory**: the 32-bit `ld.exe` cannot
+  open output paths with non-ASCII characters; if the runtime points `TMP` /
+  `TEMP` at a directory with non-ASCII characters, the same failure recurs.
+  The gate environment already points `TMP` at an ASCII path, and other tests
+  share this precondition.
+- **No `--keep` switch**: the script still always cleans its work directory;
+  debugging requires copying fixtures or temporarily keeping the directory.
+- **Toolchain/environment issues untouched**: this batch only moves the build
+  directory; it does not change the toolchain, `Makefile` or other tests.
+- **Scope of conclusions**: results hold only for the current same-source
+  32-bit mingw toolchain, a workspace path with non-ASCII characters, and the
+  §0.2 environment.

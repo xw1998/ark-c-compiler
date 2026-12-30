@@ -34,6 +34,7 @@ Exit 0 = every check behaved, 1 = a check failed, 2 = setup problem.
 import os
 import shutil
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -63,13 +64,14 @@ def main():
         print('FAIL no such arkcc: %s' % on)
         return 2
 
-    # Deliberately not tempfile.mkdtemp(): scratch files do not land on C:.
-    work = os.path.abspath(os.path.join('.tmp_scan', 'srcmap_gate'))
-    shutil.rmtree(work, ignore_errors=True)
-    os.makedirs(work, exist_ok=True)
+    # Scratch goes under the system temp dir (TMP/TEMP first) so the output
+    # path stays ASCII; a repo-relative path can carry non-ASCII characters
+    # that the 32-bit linker cannot open (docs/S225SRCMAPWORK.md).
+    work = tempfile.mkdtemp(prefix='arkcc_srcmap_')
 
     off, why = build_arkcc(work, ['-DARKCC_FEATURE_LINE_MAP=0'], 'arkcc_off')
     if off is None:
+        shutil.rmtree(work, ignore_errors=True)
         print('FAIL the -DARKCC_FEATURE_LINE_MAP=0 build did not link: %s' % why)
         return 1
 
@@ -187,6 +189,7 @@ def main():
     bad = len(H.failures)
     print('')
     print('%d failed' % bad)
+    shutil.rmtree(work, ignore_errors=True)
     return 0 if bad == 0 else 1
 
 
