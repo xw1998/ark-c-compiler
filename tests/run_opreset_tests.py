@@ -150,17 +150,20 @@ THIN_ONLY = vec(['thinfold'])
 # S222 refresh: tidy R17-R20 moves the same arms: O2/O3
 # 4,873/12,048/199,597, O2nofold 5,626/14,312/225,626,
 # O1all 5,059/12,516/208,526; O0/O1/O2noall unchanged.
+# S224 refresh: tidy R21-R24 moves the same arms: O2/O3
+# 4,858/12,004/199,390, O2nofold 5,614/14,288/225,464,
+# O1all 5,044/12,476/208,319; O0/O1/O2noall unchanged.
 PINS = [
     ('O0', ['-O0'], (67368, 148076, 1196765)),
     ('O1', ['-O1'], (8656, 22694, 342401)),
     # S213: -O2/-O3 carry inline1+deadload+reload; -O2 -fno-opt-fold is
     # 68 chain flags (the 11 folds stay off; S219: the 79 chain minus
     # the 11 folds) + those three.
-    ('O2', ['-O2'], (4873, 12048, 199597)),
-    ('O3', ['-O3'], (4873, 12048, 199597)),
+    ('O2', ['-O2'], (4858, 12004, 199390)),
+    ('O3', ['-O3'], (4858, 12004, 199390)),
     ('O2noall', ['-O2', '-fno-opt-all'], (47386, 106620, 894165)),
-    ('O2nofold', ['-O2', '-fno-opt-fold'], (5626, 14312, 225626)),
-    ('O1all', ['-O1', '-fopt-all'], (5059, 12516, 208526)),
+    ('O2nofold', ['-O2', '-fno-opt-fold'], (5614, 14288, 225464)),
+    ('O1all', ['-O1', '-fopt-all'], (5044, 12476, 208319)),
 ]
 
 KEY_UNITS = {'stm32f4xx_hal_dma.c', 'stm32f4xx_hal_dma_ex.c',

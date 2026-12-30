@@ -8,7 +8,7 @@ WIP 的构建；HEAD 单独不能编译，因 `src/compiler.c` 使用了只在 W
 `make test` 145/145 PASS（ON 4,873 指令 / 12,048 代码字节 / 199,597 文本
 字节）之后用户的「接着开下一批，继续收窄和 GCC 的差距，先冻判据文档推
 gitee 再实现」。§3 的冻结判据在**改动任何源码之前**写死并先单独提交、
-推送；§5 / §6 / §7 在实现与局部验证后回填。不跑全量 `make test`（须另行
+推送；§5 / §6 / §7 已在实现与局部验证后回填。不跑全量 `make test`（须另行
 请示），不删除任何文件。
 
 ---
@@ -271,16 +271,130 @@ gitee 再实现」。§3 的冻结判据在**改动任何源码之前**写死并
 
 ## 5. 实现记录与实测读数
 
-（实现与局部验证后回填）
+### 5.1 源码改动与构建
+
+- 仅改 `src/backend/arm/backend_arm.c`（`#if ARKCC_FEATURE_OPT_TIDY` 段）：
+  - `tdy_rule_r1`：R24 扩展（`BEQ|BLS -> CBZ`、`BNE|BHI -> CBNZ`）；沿用
+    `CMP rX,#0`、低寄存器、`!fn->flo[i+1]`、`tdy_lab_unref`、目标索引
+    > i+1、前向 delta 4..66（偶数）、无 `.align`、`tf_line_ok` 等条件。
+  - 新增 `tdy_r21_use` / `tdy_rule_r21`：单用与 multi 链两种形态，改写为
+    `BIC/BICS` 并置空删除 `MVN` 行。
+  - 新增 `tdy_rule_r23`：形态 (A) 删 `MOVW`+`AND`，形态 (B) 改 `MOV` 或删
+    `AND`。
+  - 新增 `tdy_contig_field` / `tdy_rule_r22`：连续位段 `MOVW`+`AND(S)` ->
+    `UBFX`（2/3 操作数两形态），置空删除 `MOVW` 行。
+  - `ark_tidy_text` 驱动按 `r15 r14 r11 r12 r16 r17 r18 r21 r23 r22 r7 r8
+    r9 r10 r1 r2 r5 r6a r6b r3 r20` 调用；含 `IT` 函数仍只跑 `r2/r6b`；
+    段头规则注释清单补 R21–R24。不新增旗标/开关，不改 config/main/预设/
+    `Makefile` 旗标表。
+- 宿主构建（32 位 mingw gcc 交叉宿主构建命令：`make OS=Windows_NT
+  CC=<gcc> arkcc.exe`，命令行传入 `TMP/TEMP/TMPDIR`）0 错误，103 warning
+  （与基线同数，新增代码区零新增警告）；根 `arkcc.exe` 已重建。
+
+### 5.2 95 TU 实测（`-target arm -O2 -mcpu Cortex-M4 --reloc-data`）
+
+- **OFF**（`-O2` + 82 显式旗标 + `-fno-opt-tidy`）：**4,923 / 12,192 /
+  200,519**，与 S223 逐项一致（off-is-off）。
+- **ON**（`-O2`）：**4,858 指令 / 12,004 代码字节 / 199,390 文本字节**
+  （S223：4,873 / 12,048 / 199,597；Δ **−15 指令 / −44 B / −207 文本字节**）。
+- 达标：硬目标 ≤ 12,012 B（余量 8 B）且严格低于 12,048 B；对 GCC 13.2.1
+  （12,220 B）低 216 B（**0.9823×**）；对 armcc 5.06u7（13,920 B）低
+  1,916 B（**0.8624×**）。
+- 范围：13 个 TU 变代码字节、14 个 TU 变文本、其余 81 个逐字节相同；无
+  单元增长；全部 changed unit 函数集与标签集保持；14 个 `CHANGED` 合计
+  **−65 指令 / −188 B / −1,129 文本字节**。
+
+逐 TU（S223 ON -> S224 ON）：
+
+| TU | 规则命中 | S223 指令/代码/文本 | S224 指令/代码/文本 | Δ 指令 / Δ 代码 | ON 文本 sha256（前 12 位） |
+| --- | --- | --- | --- | ---: | --- |
+| `stm32f4xx_hal.c` | R24×1 | 185 / 496 / 9,467 | 184 / 496 / 9,457 | −1 / 0 | `44f673d8f280` |
+| `stm32f4xx_hal_exti.c` | R21 单用×5 | 241 / 564 / 8,523 | 236 / 552 / 8,453 | −5 / −12 B | `acffd9579d47` |
+| `stm32f4xx_hal_gpio.c` | R21 单用×3 + multi×1 | 351 / 868 / 10,234 | 347 / 856 / 10,178 | −4 / −12 B | `1a87d3a5cfba` |
+| `stm32f4xx_hal_pwr.c` | R21 单用×1 | 151 / 392 / 7,201 | 150 / 388 / 7,187 | −1 / −4 B | `26e50719f2ed` |
+| `stm32f4xx_hal_rcc.c` | R22 3-op×1 | 720 / 1,832 / 25,932 | 719 / 1,828 / 25,918 | −1 / −4 B | `b0b2fcf7ad8f` |
+| `stm32f4xx_hal_rcc_ex.c` | R23 (A)×1 + (B)×1 | 345 / 928 / 12,609 | 343 / 920 / 12,574 | −2 / −8 B | `27bee7f2ac04` |
+| `stm32f4xx_ll_utils.c` | R22 2-op×1 | 271 / 688 / 11,072 | 270 / 684 / 11,064 | −1 / −4 B | `e111c52a913d` |
+| 合计 | — | — | — | **−15 / −44 B** | — |
+
+其余 7 个在 S223 已变化的单元（`main.c`、`stm32f4xx_hal_cortex.c`、
+`stm32f4xx_hal_dma.c`、`stm32f4xx_hal_dma_ex.c`、
+`stm32f4xx_hal_flash.c`、`stm32f4xx_hal_flash_ex.c`、
+`stm32f4xx_hal_pwr_ex.c`）的 ON 元组与 sha256 不变。
+
+### 5.3 测试与 pin 刷新
+
+- `tests/run_tidy_tests.py`：`ON_PIN=(4858,12004,199390)`、`GOAL=12012`、
+  `saved 144->188`、7 个目标 TU 的 ON 元组与 sha256、`SHAPE` 追加 R21–R24
+  形状、文档头注释；`OFF_PIN` 不变、断言逻辑不改。
+- 负夹具新增 15 个函数覆盖 §3.4：`r21_live`、`r21_mismatch`、`r21_call`、
+  `r21_read`；`r22_noncontig`、`r22_2op_high`、`r22_live6`、
+  `r22_flags_live`；`r23_smallmask2`、`r23_mov2`、`r23_A_bad2`、
+  `r23_A_bad3`、`r23_hit_high`；`r24_nonzero`、`r24_b2`。两臂整段文本与
+  代码逐字节一致，每个函数块 untouched，unicorn 返回值 / 512 B 快照 / sp
+  相同。
+- 其余脚本按实测刷新 pin（断言逻辑不改）：`run_o2preset_tests.py`
+  （`OFF_PIN=(4965,12236,204932)`、`ON_PIN=(4858,12004,199390)`、
+  `O2NOFOLD=(5614,14288,225464)`、`NOINLINE1=(4901,12092,203141)`、
+  `NODEADLOAD=(4885,12072,200457)`、`NORELOAD=(4895,12084,200114)`；
+  `O2NOALL` 不变；`CHANGED` 的 exti/gpio/rcc/ll_utils 项更新）；
+  `run_opreset_tests.py`（O2/O3 `(4858,12004,199390)`、O2nofold
+  `(5614,14288,225464)`、O1all `(5044,12476,208319)`；O0/O1/O2noall 不变）；
+  `run_chainpred_tests.py`（`CROP_PIN=(4999,12308,214088)`）；
+  `run_reload_tests.py` 无 pin 变化。
+
+### 5.4 局部回归（不含全量 `make test`）
+
+- `tests/run_tidy_tests.py`：all checks passed（含裁剪构建子检查）。
+- `tests/run_o2preset_tests.py`：all checks passed。
+- `tests/run_opreset_tests.py`：all checks passed。
+- `tests/run_chainpred_tests.py`：all checks passed（含裁剪构建子检查）。
+- `tests/run_reload_tests.py`：all checks passed（2 skipped，为脚本既有的
+  自然 C 夹具零命中项）。
 
 ---
 
 ## 6. 判据修订与偏差说明
 
-（实现与局部验证后回填）
+§3.2 期望表保持原样、未回头修改。实际 12,004 B 比期望 12,012 B 少 8 B，
+指令 4,858 比期望 4,856 多 2 条；逐 TU 偏差与归因：
+
+1. **`stm32f4xx_hal.c`（实际 184/496/9,457，期望 183/492）**：R22 被保守
+   跳过。该处原形为 `AND r1, r0` + `MOV r0, r1`（`MOVW r0, #4095` 之后，
+   掩码目的寄存器形态），R16（交换律 + MOV 折叠）先把它改写为
+   `AND r0, r1` 并删除 `MOV`，同时把该行标记为已编辑；随后 R22 的
+   `tf_line_ok` 因该行已被编辑返回假而放弃（同轮内被先前规则改写的行，
+   后续规则自动保守放弃）。因此该单元仅 R24（`CMP r0, #0` + `BLS
+   .L_HAL_InitTick_0` -> `CBZ r0, .L_HAL_InitTick_0`）命中：指令 −1，
+   代码 0 B（对齐 / 池吸收）。
+2. **`stm32f4xx_hal_exti.c`（实际 236/552/8,453，期望 235/552）**：R21
+   multi 被保守跳过。multi 扫描对每个匹配指令先查写源寄存器（`W rs`）再
+   查写临时寄存器（`W rt`）；本例链首 `MVN r4, r4` 满足 `rt == rs`，每次
+   匹配的写集合都含 `rs` 位，扫描提前放弃。仅 5 处单用 `BIC` 命中：指令
+   −5、代码 −12 B（代码与期望一致）。
+3. **`stm32f4xx_hal_gpio.c` / `stm32f4xx_hal_pwr.c` /
+   `stm32f4xx_ll_utils.c` 各比期望表多省 4 B**（gpio −12 B vs −8 B；pwr
+   −4 B vs 0；ll_utils −4 B vs 0）：按 §0.5 口径以 `-c` 对象实测的编码
+   宽度与对齐吸收为准，读数见 §5.2 逐 TU 表。
+4. `stm32f4xx_hal_rcc.c` 与 `stm32f4xx_hal_rcc_ex.c` 与期望完全一致。仅
+   §3.2 表列 7 个 TU 变化，其余 88 个 TU 的 `-c` 对象与 `-S` 文本逐字节
+   不变（满足 §3.6）。
+
+合计：总代码 12,004 B 严格低于 12,048 B、且达冻结上限 12,012 B（余量
+8 B）；所有偏离均为保守跳过或实测编码宽度，未改 §3.2 期望。
 
 ---
 
 ## 7. 未做与限制
 
-（实现与局部验证后回填）
+- 全量 `make test` / `ci_gate` 须用户明确许可，本批未跑；本批只跑 §3.5
+  的 5 个局部回归。
+- 未增强 R21 multi（未调整 `W rs` 检查顺序以放行 `rt == rs` 链），未重排
+  R22 与 R16 的先后：本批已满足预注册目标且有余量，避免引入未预注册的
+  规则交互语义；列为后续候选。
+- R21 multi 扫描保守上限为 use ≤ 16、branch ≤ 8，遇 `CALL`/`RET`/`BAR`
+  或未匹配读 `rT`、写 `rS` 即放弃；单用要求 `rT` 在消费者后 dead。
+- 不修既有语义缺陷、不改其它 pass、不新增旗标或开关；工作区既有未提交
+  WIP 保持原样，未删除任何文件。
+- 结论只对这 95 个 TU、`-target arm -O2 -mcpu Cortex-M4 --reloc-data`
+  成立。

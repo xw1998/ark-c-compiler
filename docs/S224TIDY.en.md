@@ -332,16 +332,149 @@ change them)
 
 ## 5. Implementation record and measured readings
 
-(to be filled in after implementation and local verification)
+### 5.1 Source changes and build
+
+- Only `src/backend/arm/backend_arm.c` was changed (the
+  `#if ARKCC_FEATURE_OPT_TIDY` section):
+  - `tdy_rule_r1`: R24 extension (`BEQ|BLS -> CBZ`, `BNE|BHI -> CBNZ`),
+    keeping the existing guards (`CMP rX,#0`, low registers,
+    `!fn->flo[i+1]`, `tdy_lab_unref`, target index > i+1, forward delta
+    4..66 even, no `.align`, `tf_line_ok`).
+  - New `tdy_r21_use` / `tdy_rule_r21`: single-use and multi-use chain
+    forms, rewritten to `BIC/BICS` with the `MVN` line blanked out.
+  - New `tdy_rule_r23`: form (A) drops `MOVW`+`AND`, form (B) rewrites to
+    `MOV` or drops the `AND`.
+  - New `tdy_contig_field` / `tdy_rule_r22`: contiguous-field `MOVW`+`AND(S)`
+    -> `UBFX` (2/3-operand forms), blanking the `MOVW` line.
+  - `ark_tidy_text` driver order: `r15 r14 r11 r12 r16 r17 r18 r21 r23 r22
+    r7 r8 r9 r10 r1 r2 r5 r6a r6b r3 r20`; functions with `IT` still run only
+    `r2/r6b`; the header rule list now includes R21-R24. No new flag or
+    switch; config/main/preset/`Makefile` flag tables untouched.
+- Host build (32-bit mingw gcc cross-host command: `make OS=Windows_NT
+  CC=<gcc> arkcc.exe`, with `TMP/TEMP/TMPDIR` passed on the command line):
+  0 errors, 103 warnings (same count as baseline, zero new warnings in the
+  added code); the root `arkcc.exe` was rebuilt.
+
+### 5.2 Measured 95 TU readings (`-target arm -O2 -mcpu Cortex-M4
+--reloc-data`)
+
+- **OFF** (`-O2` + 82 explicit flags + `-fno-opt-tidy`): **4,923 / 12,192 /
+  200,519**, identical to S223 item by item (off-is-off).
+- **ON** (`-O2`): **4,858 insns / 12,004 code bytes / 199,390 text bytes**
+  (S223: 4,873 / 12,048 / 199,597; delta **-15 insns / -44 B / -207 text
+  bytes**).
+- Goal met: hard goal <= 12,012 B (margin 8 B) and strictly below 12,048 B;
+  216 B below GCC 13.2.1 (12,220 B, **0.9823x**) and 1,916 B below armcc
+  5.06u7 (13,920 B, **0.8624x**).
+- Scope: 13 TUs change code bytes, 14 change text, the other 81 are
+  byte-identical; no unit grows; function and label sets are preserved in
+  every changed unit; the 14 `CHANGED` units total **-65 insns / -188 B /
+  -1,129 text bytes**.
+
+Per TU (S223 ON -> S224 ON):
+
+| TU | Rule hits | S223 insns/code/text | S224 insns/code/text | Delta insns / code | ON text sha256 (first 12) |
+| --- | --- | --- | --- | ---: | --- |
+| `stm32f4xx_hal.c` | R24 x1 | 185 / 496 / 9,467 | 184 / 496 / 9,457 | -1 / 0 | `44f673d8f280` |
+| `stm32f4xx_hal_exti.c` | R21 single x5 | 241 / 564 / 8,523 | 236 / 552 / 8,453 | -5 / -12 B | `acffd9579d47` |
+| `stm32f4xx_hal_gpio.c` | R21 single x3 + multi x1 | 351 / 868 / 10,234 | 347 / 856 / 10,178 | -4 / -12 B | `1a87d3a5cfba` |
+| `stm32f4xx_hal_pwr.c` | R21 single x1 | 151 / 392 / 7,201 | 150 / 388 / 7,187 | -1 / -4 B | `26e50719f2ed` |
+| `stm32f4xx_hal_rcc.c` | R22 3-op x1 | 720 / 1,832 / 25,932 | 719 / 1,828 / 25,918 | -1 / -4 B | `b0b2fcf7ad8f` |
+| `stm32f4xx_hal_rcc_ex.c` | R23 (A) x1 + (B) x1 | 345 / 928 / 12,609 | 343 / 920 / 12,574 | -2 / -8 B | `27bee7f2ac04` |
+| `stm32f4xx_ll_utils.c` | R22 2-op x1 | 271 / 688 / 11,072 | 270 / 684 / 11,064 | -1 / -4 B | `e111c52a913d` |
+| Total | - | - | - | **-15 / -44 B** | - |
+
+The other 7 units already changed in S223 (`main.c`,
+`stm32f4xx_hal_cortex.c`, `stm32f4xx_hal_dma.c`,
+`stm32f4xx_hal_dma_ex.c`, `stm32f4xx_hal_flash.c`,
+`stm32f4xx_hal_flash_ex.c`, `stm32f4xx_hal_pwr_ex.c`) keep their ON tuples
+and sha256.
+
+### 5.3 Tests and pin refreshes
+
+- `tests/run_tidy_tests.py`: `ON_PIN=(4858,12004,199390)`, `GOAL=12012`,
+  `saved 144->188`, ON tuple and sha256 for the 7 target TUs, R21-R24 shapes
+  appended to `SHAPE`, header docstring; `OFF_PIN` unchanged, assertion logic
+  unchanged.
+- The negative fixture adds 15 functions covering §3.4: `r21_live`,
+  `r21_mismatch`, `r21_call`, `r21_read`; `r22_noncontig`, `r22_2op_high`,
+  `r22_live6`, `r22_flags_live`; `r23_smallmask2`, `r23_mov2`,
+  `r23_A_bad2`, `r23_A_bad3`, `r23_hit_high`; `r24_nonzero`, `r24_b2`. Both
+  arms are byte-identical in whole text and code bytes, every function block
+  is untouched, and the unicorn return value / 512 B snapshot / sp match.
+- Other scripts refreshed from measurement (assertion logic unchanged):
+  `run_o2preset_tests.py` (`OFF_PIN=(4965,12236,204932)`,
+  `ON_PIN=(4858,12004,199390)`, `O2NOFOLD=(5614,14288,225464)`,
+  `NOINLINE1=(4901,12092,203141)`, `NODEADLOAD=(4885,12072,200457)`,
+  `NORELOAD=(4895,12084,200114)`; `O2NOALL` unchanged; exti/gpio/rcc/ll_utils
+  entries in `CHANGED` updated); `run_opreset_tests.py` (O2/O3
+  `(4858,12004,199390)`, O2nofold `(5614,14288,225464)`, O1all
+  `(5044,12476,208319)`; O0/O1/O2noall unchanged); `run_chainpred_tests.py`
+  (`CROP_PIN=(4999,12308,214088)`); `run_reload_tests.py` no pin changes.
+
+### 5.4 Local regressions (no full `make test`)
+
+- `tests/run_tidy_tests.py`: all checks passed (including the cropped-build
+  subchecks).
+- `tests/run_o2preset_tests.py`: all checks passed.
+- `tests/run_opreset_tests.py`: all checks passed.
+- `tests/run_chainpred_tests.py`: all checks passed (including the
+  cropped-build subchecks).
+- `tests/run_reload_tests.py`: all checks passed (2 skipped: the script's
+  existing zero-hit natural-C fixture items).
 
 ---
 
 ## 6. Criteria deviations and explanations
 
-(to be filled in after implementation and local verification)
+The §3.2 expectation table is unchanged. The measured 12,004 B is 8 B below
+the expected 12,012 B, and 4,858 insns is 2 above the expected 4,856.
+Per-unit deviations and their causes:
+
+1. **`stm32f4xx_hal.c` (actual 184/496/9,457 vs expected 183/492)**: R22 was
+   conservatively skipped. The original shape is `AND r1, r0` + `MOV r0, r1`
+   (after `MOVW r0, #4095`, the mask-in-destination form). R16 (commutative
+   swap + MOV fold) first rewrote it to `AND r0, r1` and deleted the `MOV`,
+   marking that line as edited; R22's `tf_line_ok` then returned false for
+   the already-edited line and skipped (a line edited by an earlier rule in
+   the same round is conservatively abandoned by later rules). So only R24
+   (`CMP r0, #0` + `BLS .L_HAL_InitTick_0` -> `CBZ r0, ...`) hits here:
+   insns -1, code 0 B (alignment/pool absorption).
+2. **`stm32f4xx_hal_exti.c` (actual 236/552/8,453 vs expected 235/552)**:
+   R21 multi was conservatively skipped. The multi scan checks the write set
+   for the source register (`W rs`) before the temporary register (`W rt`);
+   the chain head here is `MVN r4, r4` with `rt == rs`, so every matched
+   instruction's write set has the `rs` bit and the scan abandons early.
+   Only the 5 single-use `BIC` hits fire: insns -5, code -12 B (code matches
+   the expectation).
+3. **`stm32f4xx_hal_gpio.c` / `stm32f4xx_hal_pwr.c` /
+   `stm32f4xx_ll_utils.c` each save 4 B more than the expectation table**
+   (gpio -12 B vs -8 B; pwr -4 B vs 0; ll_utils -4 B vs 0): per §0.5 the
+   measured encoding widths and alignment absorption from the `-c` object
+   are authoritative; readings are in the §5.2 per-TU table.
+4. `stm32f4xx_hal_rcc.c` and `stm32f4xx_hal_rcc_ex.c` match the expectation
+   exactly. Only the 7 TUs listed in §3.2 change; the other 88 TUs are
+   byte-identical in `-c` object and `-S` text (satisfying §3.6).
+
+Total: code 12,004 B is strictly below 12,048 B and clears the frozen
+12,012 B upper bound (margin 8 B); all deviations are conservative skips or
+measured encoding widths, and §3.2 was not revised.
 
 ---
 
 ## 7. Not done and limitations
 
-(to be filled in after implementation and local verification)
+- Full `make test` / `ci_gate` needs explicit user approval and was not run;
+  only the 5 local regressions of §3.5 were run.
+- R21 multi was not strengthened (the `W rs` check order was not relaxed for
+  `rt == rs` chains), and R22 was not reordered ahead of R16: this batch
+  clears the pre-registered goal with margin, avoiding unregistered
+  rule-interaction semantics; both are follow-up candidates.
+- R21 multi scan keeps conservative bounds (use <= 16, branch <= 8) and
+  abandons on `CALL`/`RET`/`BAR`, unmatched reads of `rT`, or writes of
+  `rS`; single-use requires `rT` dead after the consumer.
+- No existing semantic defects are fixed, no other pass is changed, no flag
+  or switch is added; existing uncommitted worktree WIP is left untouched
+  and no files are deleted.
+- Conclusions hold only for these 95 TUs and `-target arm -O2 -mcpu
+  Cortex-M4 --reloc-data`.

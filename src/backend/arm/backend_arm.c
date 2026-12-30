@@ -59544,7 +59544,14 @@ cleanup:
  *   R14 UXTB/UXTH rD,rS ; STRB/STRH rD,[mem] -> STRB/STRH rS,[mem]
  *   R15 UXTB/UXTH+ORR chain feeding STRB/STRH -> drop the narrows
  *   R16 OP ... rT ; MOV rX,rT -> OP ... rX (rT dead; commutative 2-op swap)
- *   R1 CMP rX,#0 ; BEQ/BNE L        -> CBZ/CBNZ rX,L  (rX low, flags dead)
+ *   R17 OP rT,rS,X ; MOV rX,rT -> OP rX,rS,X (rT dead)
+ *   R18 AND rD,rS,#1<<k ; CMP rD,#1<<k ; BEQ/BNE -> ANDS + inverted branch
+ *   R21 MVN rT,rS ; AND(S) using rT as mask -> BIC(S) ... rS, MVN deleted
+ *       (single use: adjacent + rT dead; multi: chain up to rT overwrite)
+ *   R23 UBFX rD,rS,#l,#w ; redundant full mask of the w bits -> drop mask
+ *       (MOVW+AND deleted, or AND 3-op -> MOV rDst,rD / deleted)
+ *   R22 MOVW rT,#contiguous mask ; AND(S) using rT -> UBFX (MOVW deleted)
+ *   R1 CMP rX,#0 ; BEQ/BLS/BNE/BHI L -> CBZ/CBNZ rX,L  (rX low, flags dead)
  *   R2 CMP/CMN/TST/TEQ with dead flags and unreferenced labels -> delete
  *   R5 MOVW rD,#imm8 (rD low, flags dead) -> MOVS rD,#imm8
  *   R6a duplicate narrow load with no intervening store/branch/call -> delete
@@ -59686,7 +59693,9 @@ static int tdy_brace_reg(const char *s, int *pr) {
     return 1;
 }
 
-/* R1: CMP rX,#0 + BEQ/BNE L -> CBZ/CBNZ rX,L (assembler CBZ range 0..62). */
+/* R1/R24: CMP rX,#0 + BEQ/BLS|BNE/BHI L -> CBZ/CBNZ rX,L (assembler
+ * CBZ range 0..62).  After CMP rX,#0, C=1 always, so BLS (C==0||Z==1) is
+ * Z==1 (== 0, CBZ) and BHI (C==1&&Z==0) is Z==0 (!= 0, CBNZ). */
 static void tdy_rule_r1(TlfCtx *c, TlfFn *fn, const int *pos,
                         unsigned char *del) {
     int i;
@@ -59695,12 +59704,17 @@ static void tdy_rule_r1(TlfCtx *c, TlfFn *fn, const int *pos,
         int t, delta, ln;
         long long v;
         char out[256];
+        const char *cbmn;
         S199Ops ops;
         if (del[i] || del[i + 1]) continue;
         if (strcmp(a->mn, "CMP") != 0 || a->ops.n != 2) continue;
         if (!s199_is_low_tok(a->ops.v[0])) continue;
         if (!tlf_iv(a->ops.v[1], &v) || v != 0) continue;
-        if (strcmp(b->mn, "BEQ") != 0 && strcmp(b->mn, "BNE") != 0) continue;
+        if (strcmp(b->mn, "BEQ") == 0 || strcmp(b->mn, "BLS") == 0)
+            cbmn = "CBZ";
+        else if (strcmp(b->mn, "BNE") == 0 || strcmp(b->mn, "BHI") == 0)
+            cbmn = "CBNZ";
+        else continue;
         if (!b->tgt[0]) continue;
         if (fn->flo[i + 1]) continue;
         if (!tdy_lab_unref(c, fn, i)) continue;
@@ -59715,8 +59729,7 @@ static void tdy_rule_r1(TlfCtx *c, TlfFn *fn, const int *pos,
         ops.n = 2;
         df_copy_n(ops.v[0], sizeof ops.v[0], a->ops.v[0]);
         df_copy_n(ops.v[1], sizeof ops.v[1], b->tgt);
-        if (!tf_fmt(out, sizeof out,
-                    strcmp(b->mn, "BEQ") == 0 ? "CBZ" : "CBNZ", &ops))
+        if (!tf_fmt(out, sizeof out, cbmn, &ops))
             continue;
         ln = b->line;
         tlf_set_line(c->cur, ln, out);
@@ -60674,6 +60687,343 @@ static void tdy_rule_r18(TlfCtx *c, TlfFn *fn, unsigned char *del) {
     }
 }
 
+/* Low register token (r0..r7), returns its number or -1. */
+static int tdy_lowreg(const char *t) {
+    int r;
+    if (!s199_is_low_tok(t)) return -1;
+    r = rl_regnum(t);
+    return (r >= 0 && r <= 7) ? r : -1;
+}
+
+/* R21 helper: match one AND/ANDS that uses the inverted mask rT as operand.
+ * Returns 0 = not a supported mask use, 1 = 2-operand form rewritten (the
+ * 16-bit BIC(S) writes the same N/Z as the original AND(S)), 2 = 3-operand
+ * form rewritten (BIC.W leaves flags alone, like the original AND.W).
+ * out receives the new line; *pwnz tells whether the rewrite re-writes the
+ * flags with the same value (1) or does not touch them (0). */
+static int tdy_r21_use(const TlfItem *b, int rt, int rs,
+                       char out[256], int *pwnz) {
+    int rd, r1, r2, rx;
+    S199Ops ops;
+    const char *nm;
+    if (b->kind != 0) return 0;
+    if (strcmp(b->mn, "AND") != 0 && strcmp(b->mn, "ANDS") != 0) return 0;
+    if (b->ops.n == 2) {
+        rd = tdy_lowreg(b->ops.v[0]);
+        r1 = rl_regnum(b->ops.v[1]);
+        if (rd < 0 || r1 != rt || rd == rt) return 0;
+        nm = (strcmp(b->mn, "ANDS") == 0) ? "BICS" : "BIC";
+        memset(&ops, 0, sizeof ops);
+        ops.n = 2;
+        snprintf(ops.v[0], sizeof ops.v[0], "r%d", rd);
+        snprintf(ops.v[1], sizeof ops.v[1], "r%d", rs);
+        if (!tf_fmt(out, 256, nm, &ops)) return 0;
+        *pwnz = 1;
+        return 1;
+    }
+    if (b->ops.n == 3 && strcmp(b->mn, "AND") == 0) {
+        rd = tdy_lowreg(b->ops.v[0]);
+        r1 = tdy_lowreg(b->ops.v[1]);
+        r2 = tdy_lowreg(b->ops.v[2]);
+        if (rd < 0 || r1 < 0 || r2 < 0 || rd == rt) return 0;
+        if (r1 == rt && r2 != rt) rx = r2;
+        else if (r2 == rt && r1 != rt) rx = r1;
+        else return 0;
+        memset(&ops, 0, sizeof ops);
+        ops.n = 3;
+        snprintf(ops.v[0], sizeof ops.v[0], "r%d", rd);
+        snprintf(ops.v[1], sizeof ops.v[1], "r%d", rx);
+        snprintf(ops.v[2], sizeof ops.v[2], "r%d", rs);
+        if (!tf_fmt(out, 256, "BIC", &ops)) return 0;
+        *pwnz = 0;
+        return 2;
+    }
+    return 0;
+}
+
+/* R21: MVN rT,rS ; AND(S) using rT as mask -> BIC(S) ... rS, MVN deleted.
+ * Single-use: the AND immediately follows and rT is dead after it.
+ * Multi-use: scan linearly until rT is overwritten; every AND in the window
+ * uses rT as mask.  Branches in the window must be local forward branches
+ * jumping past the window with rT dead at their targets; calls, returns,
+ * barriers, unmatched reads of rT and writes of rS abandon the chain.  The
+ * MVN's N/Z write is dropped, so while flags have diverged any read of the
+ * flags abandons the chain (a rewritten 2-operand BIC(S) re-writes the same
+ * N/Z as the original AND(S) and re-synchronises them). */
+static void tdy_rule_r21(TlfCtx *c, TlfFn *fn, unsigned char *del) {
+    int i, j, k;
+    /* single-use form */
+    for (i = 0; i + 1 < fn->n; i++) {
+        TlfItem *a = &fn->it[i], *b = &fn->it[i + 1];
+        int rt, rs, form, wnz = 0, ln;
+        char out[256];
+        if (del[i] || del[i + 1]) continue;
+        if (a->kind != 0 || strcmp(a->mn, "MVN") != 0 || a->ops.n != 2)
+            continue;
+        rt = tdy_lowreg(a->ops.v[0]);
+        rs = tdy_lowreg(a->ops.v[1]);
+        if (rt < 0 || rs < 0) continue;
+        if (!tf_line_ok(c, a)) continue;
+        if (!tdy_lab_unref(c, fn, i) || !tdy_lab_unref(c, fn, i + 1))
+            continue;
+        form = tdy_r21_use(b, rt, rs, out, &wnz);
+        if (!form) continue;
+        if (!tf_line_ok(c, b)) continue;
+        if (tdy_live_after2(c, fn, i + 1, rt)) continue;
+        if (form == 2 && tdy_flive_after(c, fn, i + 1)) continue;
+        ln = b->line;
+        tlf_set_line(c->cur, ln, out);
+        c->edited[ln] = 1;
+        ln = a->line;
+        tlf_set_line(c->cur, ln, "");
+        c->edited[ln] = 1;
+        del[i] = 1;
+    }
+    /* multi-use chain */
+    for (i = 0; i < fn->n; i++) {
+        TlfItem *a = &fn->it[i];
+        int rt, rs, nuse = 0, nbr = 0, ok = 1, endj = -1, last = -1;
+        int flag_div = 1;
+        int use_i[16], br_i[8];
+        char use_out[16][256];
+        unsigned char *seen;
+        if (del[i] || a->kind != 0 || strcmp(a->mn, "MVN") != 0 ||
+            a->ops.n != 2)
+            continue;
+        rt = tdy_lowreg(a->ops.v[0]);
+        rs = tdy_lowreg(a->ops.v[1]);
+        if (rt < 0 || rs < 0) continue;
+        if (!tf_line_ok(c, a) || !tdy_lab_unref(c, fn, i)) continue;
+        for (j = i + 1; j < fn->n && ok; j++) {
+            TlfItem *x = &fn->it[j];
+            int form, wnz = 0;
+            char out[256];
+            if (del[j]) { ok = 0; break; }
+            if (x->kind == 4 || x->kind == 5 || x->kind == 6) {
+                ok = 0; break;
+            }
+            if (x->kind == 1 || x->kind == 2 || x->kind == 3) {
+                int t;
+                if (x->rf && flag_div) { ok = 0; break; }
+                if (!x->tgt[0] || nbr >= 8) { ok = 0; break; }
+                t = s199_find_lab(fn->labs, fn->nlab, x->tgt);
+                if (t < 0 || t <= j) { ok = 0; break; }
+                br_i[nbr++] = j;
+                continue;
+            }
+            form = tdy_r21_use(x, rt, rs, out, &wnz);
+            if (form) {
+                if (nuse >= 16 || !tf_line_ok(c, x) ||
+                    !tdy_lab_unref(c, fn, j))
+                    { ok = 0; break; }
+                if (x->W & (1u << rs)) { ok = 0; break; }
+                memcpy(use_out[nuse], out, sizeof out);
+                use_i[nuse++] = j;
+                last = j;
+                if (wnz) flag_div = 0;
+                continue;
+            }
+            if (x->rf && flag_div) { ok = 0; break; }
+            if (x->wf) flag_div = 0;
+            if (x->R & (1u << rt)) { ok = 0; break; }
+            if (x->W & (1u << rs)) { ok = 0; break; }
+            if (x->W & (1u << rt)) { endj = j; break; }
+        }
+        if (!ok || nuse < 2) continue;
+        if (tdy_live_after2(c, fn, last, rt)) continue;
+        {
+            int endi = (endj >= 0) ? endj : fn->n - 1;
+            int bad = 0;
+            seen = (unsigned char *)calloc((size_t)fn->n, 1);
+            if (!seen) continue;
+            for (k = 0; k < nbr && !bad; k++) {
+                int t = s199_find_lab(fn->labs, fn->nlab,
+                                      fn->it[br_i[k]].tgt);
+                if (t <= endi) { bad = 1; break; }
+                memset(seen, 0, (size_t)fn->n);
+                if (tdy_live_at2(c, fn, t, rt, seen)) bad = 1;
+            }
+            free(seen);
+            if (bad) continue;
+        }
+        for (k = 0; k < nuse; k++) {
+            int ln = fn->it[use_i[k]].line;
+            tlf_set_line(c->cur, ln, use_out[k]);
+            c->edited[ln] = 1;
+        }
+        tlf_set_line(c->cur, a->line, "");
+        c->edited[a->line] = 1;
+        del[i] = 1;
+    }
+}
+
+/* R23: redundant mask after UBFX narrowing (runs before R22).
+ *  (A) UBFX rD,rS,#l,#w ; MOVW rT,#((1<<w)-1) ; AND(S) rD,rT -> delete the
+ *      MOVW and the AND (UBFX already zeroes the bits above w).
+ *  (B) UBFX rD,rS,#l,#w ; AND rDst,rD,#imm with all w low bits set ->
+ *      MOV rDst,rD (rDst != rD) or delete the AND (rDst == rD).
+ *  The 16-bit MOV on the rewrite sets N/Z, so flags must be dead after. */
+static void tdy_rule_r23(TlfCtx *c, TlfFn *fn, unsigned char *del) {
+    int i;
+    /* (A) UBFX ; MOVW full mask ; AND(S) */
+    for (i = 0; i + 2 < fn->n; i++) {
+        TlfItem *a = &fn->it[i], *b = &fn->it[i + 1];
+        TlfItem *d = &fn->it[i + 2];
+        int rd, rs, rt;
+        long long l, w, v;
+        unsigned long long mask;
+        if (del[i] || del[i + 1] || del[i + 2]) continue;
+        if (a->kind != 0 || b->kind != 0 || d->kind != 0) continue;
+        if (strcmp(a->mn, "UBFX") != 0 || a->ops.n != 4) continue;
+        rd = tdy_lowreg(a->ops.v[0]);
+        rs = tdy_lowreg(a->ops.v[1]);
+        if (rd < 0 || rs < 0) continue;
+        if (!tlf_iv(a->ops.v[2], &l) || !tlf_iv(a->ops.v[3], &w)) continue;
+        if (l < 0 || w < 1 || l + w > 32) continue;
+        mask = (w >= 32) ? 0xFFFFFFFFULL : ((1ULL << w) - 1ULL);
+        if (strcmp(b->mn, "MOVW") != 0 || b->ops.n != 2) continue;
+        rt = rl_regnum(b->ops.v[0]);
+        if (rt < 0 || rt > 15) continue;
+        if (!tlf_iv(b->ops.v[1], &v) || v < 0) continue;
+        if ((unsigned long long)v != mask) continue;
+        if (strcmp(d->mn, "AND") != 0 && strcmp(d->mn, "ANDS") != 0)
+            continue;
+        if (d->ops.n != 2) continue;
+        if (rl_regnum(d->ops.v[0]) != rd) continue;
+        if (rl_regnum(d->ops.v[1]) != rt) continue;
+        if (rt == rd) continue;
+        if (!tdy_lab_unref(c, fn, i + 1) || !tdy_lab_unref(c, fn, i + 2))
+            continue;
+        if (!tf_line_ok(c, a) || !tf_line_ok(c, b) || !tf_line_ok(c, d))
+            continue;
+        if (tdy_live_after2(c, fn, i + 2, rt)) continue;
+        if (tdy_flive_after(c, fn, i + 2)) continue;
+        tlf_set_line(c->cur, b->line, "");
+        c->edited[b->line] = 1;
+        tlf_set_line(c->cur, d->line, "");
+        c->edited[d->line] = 1;
+        del[i + 1] = 1;
+        del[i + 2] = 1;
+    }
+    /* (B) UBFX ; AND rDst,rD,#imm */
+    for (i = 0; i + 1 < fn->n; i++) {
+        TlfItem *a = &fn->it[i], *d = &fn->it[i + 1];
+        int rd, rs, dst;
+        long long l, w, imm;
+        unsigned long long mask;
+        char out[256];
+        S199Ops ops;
+        if (del[i] || del[i + 1]) continue;
+        if (a->kind != 0 || d->kind != 0) continue;
+        if (strcmp(a->mn, "UBFX") != 0 || a->ops.n != 4) continue;
+        rd = tdy_lowreg(a->ops.v[0]);
+        rs = tdy_lowreg(a->ops.v[1]);
+        if (rd < 0 || rs < 0) continue;
+        if (!tlf_iv(a->ops.v[2], &l) || !tlf_iv(a->ops.v[3], &w)) continue;
+        if (l < 0 || w < 1 || l + w > 32) continue;
+        mask = (w >= 32) ? 0xFFFFFFFFULL : ((1ULL << w) - 1ULL);
+        if (strcmp(d->mn, "AND") != 0 || d->ops.n != 3) continue;
+        dst = tdy_lowreg(d->ops.v[0]);
+        if (dst < 0) continue;
+        if (rl_regnum(d->ops.v[1]) != rd) continue;
+        if (!tlf_iv(d->ops.v[2], &imm) || imm < 0) continue;
+        if (((unsigned long long)imm & mask) != mask) continue;
+        if (!tdy_lab_unref(c, fn, i + 1)) continue;
+        if (!tf_line_ok(c, a) || !tf_line_ok(c, d)) continue;
+        if (tdy_flive_after(c, fn, i + 1)) continue;
+        if (dst == rd) {
+            tlf_set_line(c->cur, d->line, "");
+            c->edited[d->line] = 1;
+            del[i + 1] = 1;
+        } else {
+            memset(&ops, 0, sizeof ops);
+            ops.n = 2;
+            snprintf(ops.v[0], sizeof ops.v[0], "r%d", dst);
+            snprintf(ops.v[1], sizeof ops.v[1], "r%d", rd);
+            if (!tf_fmt(out, sizeof out, "MOV", &ops)) continue;
+            tlf_set_line(c->cur, d->line, out);
+            c->edited[d->line] = 1;
+        }
+    }
+}
+
+/* R22: MOVW rT,#mask (contiguous bit field) ; AND(S) using rT as mask ->
+ * UBFX, MOVW deleted.  2-operand AND rD,rN: mask in rD (rD == rT) gives
+ * UBFX rD,rN, mask in rN (rN == rT) gives UBFX rD,rD; 3-operand non-S
+ * AND rD,rX,rT gives UBFX rD,rX.  rT must be dead after the AND (except
+ * when it is the overwritten destination) and flags dead after. */
+static int tdy_contig_field(unsigned long long mask, int *plsb, int *pw) {
+    int lsb = 0, w = 0;
+    unsigned long long x;
+    if (mask == 0 || (mask >> 32) != 0) return 0;
+    x = mask;
+    while ((x & 1ULL) == 0) { x >>= 1; lsb++; }
+    while (x & 1ULL) { x >>= 1; w++; }
+    if (x != 0) return 0;
+    if (lsb + w > 32) return 0;
+    *plsb = lsb;
+    *pw = w;
+    return 1;
+}
+
+static void tdy_rule_r22(TlfCtx *c, TlfFn *fn, unsigned char *del) {
+    int i;
+    for (i = 0; i + 1 < fn->n; i++) {
+        TlfItem *a = &fn->it[i], *b = &fn->it[i + 1];
+        int rt, rd, rx, r1, r2, lsb, w;
+        long long v;
+        unsigned long long mask;
+        char out[256];
+        S199Ops ops;
+        if (del[i] || del[i + 1]) continue;
+        if (a->kind != 0 || b->kind != 0) continue;
+        if (strcmp(a->mn, "MOVW") != 0 || a->ops.n != 2) continue;
+        rt = tdy_lowreg(a->ops.v[0]);
+        if (rt < 0) continue;
+        if (!tlf_iv(a->ops.v[1], &v) || v < 0) continue;
+        mask = (unsigned long long)v;
+        if (!tdy_contig_field(mask, &lsb, &w)) continue;
+        if (strcmp(b->mn, "AND") != 0 && strcmp(b->mn, "ANDS") != 0)
+            continue;
+        if (b->ops.n == 2) {
+            rd = tdy_lowreg(b->ops.v[0]);
+            r1 = tdy_lowreg(b->ops.v[1]);
+            if (rd < 0 || r1 < 0) continue;
+            if (r1 == rt && rd != rt) {
+                if (tdy_live_after2(c, fn, i + 1, rt)) continue;
+                rx = rd;
+            } else if (rd == rt && r1 != rt) {
+                rx = r1;
+            } else continue;
+        } else if (b->ops.n == 3 && strcmp(b->mn, "AND") == 0) {
+            rd = tdy_lowreg(b->ops.v[0]);
+            r1 = tdy_lowreg(b->ops.v[1]);
+            r2 = tdy_lowreg(b->ops.v[2]);
+            if (rd < 0 || r1 < 0 || r2 < 0 || rd == rt) continue;
+            if (r1 == rt && r2 != rt) rx = r2;
+            else if (r2 == rt && r1 != rt) rx = r1;
+            else continue;
+            if (tdy_live_after2(c, fn, i + 1, rt)) continue;
+        } else continue;
+        if (!tf_line_ok(c, a) || !tf_line_ok(c, b)) continue;
+        if (!tdy_lab_unref(c, fn, i) || !tdy_lab_unref(c, fn, i + 1))
+            continue;
+        if (tdy_flive_after(c, fn, i + 1)) continue;
+        memset(&ops, 0, sizeof ops);
+        ops.n = 4;
+        snprintf(ops.v[0], sizeof ops.v[0], "r%d", rd);
+        snprintf(ops.v[1], sizeof ops.v[1], "r%d", rx);
+        snprintf(ops.v[2], sizeof ops.v[2], "#%d", lsb);
+        snprintf(ops.v[3], sizeof ops.v[3], "#%d", w);
+        if (!tf_fmt(out, sizeof out, "UBFX", &ops)) continue;
+        tlf_set_line(c->cur, b->line, out);
+        c->edited[b->line] = 1;
+        tlf_set_line(c->cur, a->line, "");
+        c->edited[a->line] = 1;
+        del[i] = 1;
+    }
+}
+
 /* R20: Bcc L / CBZ L ; B L -> delete the conditional branch, keep B L. */
 static void tdy_rule_r20(TlfCtx *c, TlfFn *fn, unsigned char *del) {
     int i;
@@ -61311,6 +61661,9 @@ static void ark_tidy_text(AsmBuffer *b) {
         tdy_rule_r16(&c, fn, del);
         tdy_rule_r17(&c, fn, del);
         tdy_rule_r18(&c, fn, del);
+        tdy_rule_r21(&c, fn, del);
+        tdy_rule_r23(&c, fn, del);
+        tdy_rule_r22(&c, fn, del);
         tdy_rule_r7(&c, fn, del);
         tdy_rule_r8(&c, fn, del);
         tdy_rule_r9(&c, fn, del, rec);
