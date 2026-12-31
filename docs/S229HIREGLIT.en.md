@@ -16,12 +16,26 @@ supports only low registers, so they cannot be narrowed directly) in the
 95 TU `-O2` corpus into low-register narrow `LDR`s (2 B) through
 equivalent copy elimination / adjacent base-load fusion / adjacent copy
 swap / base read-write block sinking / region swap plus pool-island moves
-(the rule family R29a-R29f). Six of the 9 sites are covered by the rules,
-one is rejected because its net saving is 0, and two have no safe scheme
-and are excluded. The frozen criteria in section 3 are written before any
+(the rule family R29a-R29f). Seven of the 9 sites are covered by the
+rules and two have no safe scheme and are excluded (the `rcc` 29 R29c /
+R29d candidates are rejected because the pool distance exceeds narrow
+`LDR` reach). The frozen criteria in section 3 are written before any
 source change and committed/pushed separately; sections 5 / 6 / 7 are
 filled in after implementation and local validation. No full `make test`
 (needs separate approval), no file deletions.
+
+**Revised once before implementation** (after the `4ce9b23` freeze and
+before any source change): re-checking the 9 wide sites in the section
+2.3 fixed order showed that `dma_ex` 156 also satisfies **R29d** besides
+the R29c shape (1 copy at 157 + two one-item base-access blocks at
+617/751, scratch r1 free in the block-head `li`), and R29d precedes R29c
+in the fixed order; re-simulated with the same layout model and real
+reassembly, the `dma_ex` final state is **473 / 1,096 / 25,432** (sha256
+`d7f666ef02ef925a3bc25b7576e6a6e8e7b29562bc9a1c2ab243c84b2990a79b`) and
+the 95 TU totals become **4,847 / 11,920 / 199,346** (-1 instruction /
+-32 B / +23 text vs S228). The section 2.3 rule text is unchanged; this
+revision updates the readings and shape notes in sections 0.5 / 1 / 2.2 /
+2.4 / 2.5 / 2.6 / 3.2 / 3.4.
 
 ---
 
@@ -61,8 +75,8 @@ filled in after implementation and local validation. No full `make test`
    the same model and are cross-checked by real reassembly (section 2.4).
 5. **Baselines**: GCC 13.2.1 `-O2` 95 TU code **12,220 B**
    (`docs/GCC_BASELINE.md`), armcc 5.06u7 **13,920 B**; after S228 arkcc
-   at 11,952 B is 268 B below GCC (0.9781x); S229 expects 11,924 B, 296 B
-   below GCC (0.9758x) and 0.8566x of armcc.
+   at 11,952 B is 268 B below GCC (0.9781x); S229 expects 11,920 B, 300 B
+   below GCC (0.9755x) and 0.8563x of armcc.
 6. **Boundary**: all conclusions hold only for these 95 TUs, this flag
    set and the current codegen.
 
@@ -74,10 +88,10 @@ filled in after implementation and local validation. No full `make test`
 > criteria document, push it to gitee, then implement."
 
 **Hard goal**: the 95 TU `-O2` code bytes strictly below S228's 11,952 B
-and <= **11,924 B** (at least 28 B more saved); the section 2 measurement
-predicts **11,924 B** (296 B below GCC 13.2.1, 0.9758x; 0.8566x of armcc
-5.06u7). Instructions expected 4,846 (-2); text bytes are filled in from
-the measurement (expected 199,318). If a candidate is skipped by a
+and <= **11,920 B** (at least 32 B more saved); the section 2 measurement
+predicts **11,920 B** (300 B below GCC 13.2.1, 0.9755x; 0.8563x of armcc
+5.06u7). Instructions expected 4,847 (-1); text bytes are filled in from
+the measurement (expected 199,346). If a candidate is skipped by a
 conservative check, the deviation rule of section 3.6 applies, but total
 code must stay strictly below 11,952 B.
 
@@ -123,10 +137,10 @@ section 2.3 rules do.
 | ---: | --- | ---: | --- | --- | --- | --- | --- |
 | 1 | `dma_ex` / `HAL_DMAEx_MultiBufferStart_IT` | 69 | `LDR r9, .Llit_ps_0` | `ps_0` `0x40026010` unmarked | 92 / 1064 / 972 | 67 PUSH, 150 `MOV r2, r9`, 902 POP (only these) | **R29b -4 B** |
 | 2 | same | 152 | `LDR r12, .Llit_ps_2` | `ps_2` `0x40026458` unmarked | 210 / 1072 / 862 | 155/291/426 `CMP r4, r12`, 587/721 `CMP r5, r12` (5 CMPs) | excluded |
-| 3 | same | 156 | `LDR r10, .Llit_ps_3` | `ps_3` `0x4002640c` unmarked | 218 / 1076 / 858 | 157 `MOV r5, r10`, 617/751 `STR r0, [r10, #0]` | R29c candidate net 0, rejected |
+| 3 | same | 156 | `LDR r10, .Llit_ps_3` | `ps_3` `0x4002640c` unmarked | 218 / 1076 / 858 | 157 `MOV r5, r10`, 617/751 `STR r0, [r10, #0]` | **R29d -4 B** (R29c alone net 0, rejected) |
 | 4 | `flash` / `HAL_FLASH_Program` | 17 | `LDR r8, .Llit_ps_0` | `ps_0` `0x20000000` `.arkdataw` | 12 / 772 / 760 | 18 `LDR r0, [r8, #24]`, 25/72 `STR r0, [r8, #24]` | **R29a type 2 -4 B** |
 | 5 | `flash_ex` / `HAL_FLASHEx_Erase` | 34 | `LDR r8, .Llit_ps_1` | `ps_1` `0x40023c10` unmarked | 40 / 856 / 816 | 42 `MOV r4, r8`, 72 `LDR r0, [r8, #0]`, 74 `STR r1, [r8]` | **R29d -8 B** |
-| 6 | `rcc` / `HAL_RCC_OscConfig` | 29 | `LDR r11, .Llit_ps_0` | `ps_0` `0x40023800` unmarked | 18 / 1724 / 1706 | 30/126/182 `MOV r5, r11`; 87/108/168/196/411 `LDR r6, [r11, #0]`; 449/470 `LDR r5, [r11, #0]` | excluded |
+| 6 | `rcc` / `HAL_RCC_OscConfig` | 29 | `LDR r11, .Llit_ps_0` | `ps_0` `0x40023800` unmarked | 18 / 1724 / 1706 | 30/126/182 `MOV r5, r11`; 87/108/168/196/411 `LDR r6, [r11, #0]`; 449/470 `LDR r5, [r11, #0]` | excluded (R29c/R29d candidates rejected) |
 | 7 | same | 293 | `LDR r8, .Llit_ps_7` | `ps_7` `0x40007000` unmarked | 420 / 1740 / 1320 | 294 `MOV r7, r8`; 295/299 `[r7]`; 297 BMI->317; 300 BL; 301 `MOV r7, r0`; 303 `[r8]`; 305 BMI->317; 307 `SUB r1, r0, r7`; 309 BHI->epi; 312 B->303 | **R29e + R29f -4 B** |
 | 8 | `rcc` / `HAL_RCC_MCOConfig` | 739 | `LDR r8, .Llit_ps_1` | `ps_1` `0x40023808` unmarked | 1154 / 1728 / 574 | 733 PUSH, 748/775 `MOV r6, r8`, 796 POP (only these) | **R29b -4 B** |
 | 9 | `ll_utils` / `UTILS_EnablePLLAndSwitchSystem` | 360 | `LDR r10, .Llit_ps_5` | `ps_5` `0x00000000` `.arkdatasymw SystemCoreClock` | 496 / 648 / 152 | 361 `LDR r0, [r10]`, 416 `MOV r4, r10` | **R29a type 1 -4 B** |
@@ -142,15 +156,22 @@ Negative results:
    low-register decomposition (CMP low/high register encodings plus the 5
    scattered branches), so no valid candidate is constructed.
 3. **`rcc` 29 / `r11` excluded**: `r11` has 3 copies and 7 `[r11, #0]`
-   base loads spread over the whole function, and the pool distance
-   1,706 B is far over 1020 B; no safe scheme.
-4. **`dma_ex` 156 / `r10` net 0, rejected**: the R29c adjacent copy swap
-   candidate text (the two lines become `LDR r5, .Llit_ps_3` /
-   `MOV r10, r5`) is 25,417 text bytes, sha256
+   base loads spread over the whole function; R29e is rejected because
+   `r11` is still live at the `BPL` target (line 126 `MOV r5, r11`); the
+   R29d and R29c candidates write `LDR r5/r0, .Llit_ps_0` whose distance
+   to the pool is 1,706 B, beyond 1020 B (4 B), rejected by the common
+   validation; no safe scheme.
+4. **`dma_ex` 156 / `r10` is hit by R29d**: shape is 1 copy (157
+   `MOV r5, r10`) plus 2 one-item base blocks (617, 751
+   `STR r0, [r10, #0]`); dominance reachable uses = 0, both block-head
+   `li` have r1 free and the block `STR` does not touch r1, so scratch =
+   r1 (see section 2.4). The R29c adjacent copy swap simulated alone is
+   25,417 text bytes, sha256
    `24703f024858cd929189fb69d3b2cedfdb789759698fc1b8f5a752e69f0e900a`,
-   but the -2 B from the 4->2 B site is absorbed by alignment, so the TU
-   code stays 1,104 -> 1,104 (+0); the acceptance condition rejects it and
-   the text is unchanged.
+   where the -2 B from the 4->2 B site is absorbed by alignment (code
+   1,104 -> 1,104, +0) and would be rejected; but R29d precedes R29c in
+   the fixed order, so once R29d hits, the site is no longer processed by
+   R29c.
 5. **`rcc` 293 without a pool island net 0, rejected**: the R29e candidate
    text is 25,950 bytes, sha256
    `ca5b0b4fc01af3e73d2c981dd2f409ed8e8783d1fde7424c70d7548462527736`;
@@ -242,8 +263,9 @@ Rules:
     `    MOV rH, rL` (adjacent lines, final state rL = rH = constant as
     in the original two lines; the intermediate state is unobservable).
   - No extra restriction on later uses; acceptance is decided by the
-    common validation. The `dma_ex` 156 candidate is net 0 and rejected
-    (negative result 4).
+    common validation. The `dma_ex` 156 R29c-only candidate is net 0 and
+    would be rejected, but R29d hits that site first in the fixed order
+    (negative result 4, section 2.4).
 - **R29d base read-write block sinking**:
   - Shape: every other reference to rH in the function (PUSH/POP and the
     site line excepted) is exactly: k >= 1 copies `MOV rL, rH` (low
@@ -266,7 +288,8 @@ Rules:
     before the block-first item line and replace base rH by rS in the
     block's base-access lines (`[r8, #0]`->`[r2, #0]`, `[r8]`->`[r2]`).
   - All blocks are built and validated together; any failure discards the
-    whole candidate. Hit: `flash_ex` 34.
+    whole candidate. Hits: `flash_ex` 34, `dma_ex` 156 (copy 157, blocks
+    617 and 751, scratch r1 in both).
 - **R29e copy elimination + region swap**:
   - Shape: the line right after the site is `MOV rL, rH` (`rL` low
     register, normal line).
@@ -336,7 +359,7 @@ rules, is really reassembled with
 
 | TU | S228 ON insns / code / text | S229 simulated insns / code / text | delta insns / code / text | ON text sha256 |
 | --- | --- | --- | --- | --- |
-| `stm32f4xx_hal_dma_ex.c` | 473 / 1,104 / 25,418 | **472 / 1,100 / 25,404** | -1 / -4 B / -14 | `8584806c4e553f7b9bc7d32329875a2792806da613e3b99ccd084b96604b511f` |
+| `stm32f4xx_hal_dma_ex.c` | 473 / 1,104 / 25,418 | **473 / 1,096 / 25,432** | 0 / -8 B / +14 | `d7f666ef02ef925a3bc25b7576e6a6e8e7b29562bc9a1c2ab243c84b2990a79b` |
 | `stm32f4xx_hal_flash.c` | 329 / 812 / 12,782 | **330 / 808 / 12,797** | +1 / -4 B / +15 | `e79d4512d3b489cf01231c996977513013ce5e27f3b766d31fd7f8e913a1c7ec` |
 | `stm32f4xx_hal_flash_ex.c` | 357 / 884 / 12,715 | **357 / 876 / 12,724** | 0 / -8 B / +9 | `f6509f6c3663ccf2adec285d82ebe955ecd69246a3e193ece97d5880f1d0d340` |
 | `stm32f4xx_hal_rcc.c` | 714 / 1,800 / 25,964 | **712 / 1,792 / 25,944** | -2 / -8 B / -20 | `8e3ac0d5ae89fd86aa3041396150c19cba28ca303683e04ab539c1c5485609d6` |
@@ -344,12 +367,25 @@ rules, is really reassembled with
 
 Per-unit notes:
 
-- **`dma_ex`** (R29b, site 69): line 69 blanked; line 150
-  `    MOV r2, r9` -> `    LDR r2, .Llit_ps_0`. 4 B instructions 29->28,
-  2 B instructions stay 444, total -1 instruction; align points
-  (904/956), (971/1048), (983/1064) become (904/952), (971/1044),
-  (983/1060), code -4; text -14 (the blanked line keeps one newline, the
-  rewritten line grows).
+- **`dma_ex`** (R29b site 69 + R29d site 156):
+  - R29b: line 69 blanked; line 150 `    MOV r2, r9` ->
+    `    LDR r2, .Llit_ps_0`. With this step alone: 472 / 1,100 / 25,404
+    (sha
+    `8584806c4e553f7b9bc7d32329875a2792806da613e3b99ccd084b96604b511f`),
+    4 B instructions 29->28, 2 B instructions stay 444, total -1; align
+    points (904/956), (971/1048), (983/1064) -> (904/952), (971/1044),
+    (983/1060), code -4; text -14.
+  - R29d: line 156 blanked; line 157 `    MOV r5, r10` ->
+    `    LDR r5, .Llit_ps_3`; the two one-item base blocks (617, 751,
+    scratch r1) each insert `    LDR r1, .Llit_ps_3` before
+    `    STR r0, [r10, #0]` and rewrite it to `    STR r0, [r1, #0]`.
+    Relative to the R29b-only text: 4 B instructions 28->25, 2 B
+    444->448, total +1; align points (904/952), (971/1044), (983/1060)
+    -> (906/948), (973/1040), (985/1056), code 1,100->1,096 (this step
+    another -4); text 25,404->25,432 (+28).
+  - Combined final state: 473 / 1,096 / 25,432 (delta 0 / -8 B / +14),
+    sha256
+    `d7f666ef02ef925a3bc25b7576e6a6e8e7b29562bc9a1c2ab243c84b2990a79b`.
 - **`flash`** (R29a type 2, site 17): lines 17-18 become three lines
   `    LDR r0, .Llit_ps_0` / `    MOV r8, r0` / `    LDR r0, [r0, #24]`.
   4 B instructions 53->51, 2 B 276->279, total +1; align points
@@ -396,10 +432,11 @@ unchanged):
 
 - `dma_ex` R29c alone (156): 473 / 1,104 / 25,417, sha
   `24703f024858cd929189fb69d3b2cedfdb789759698fc1b8f5a752e69f0e900a`
-  (code +0); E1+E2 together: 472 / 1,100 / 25,403, sha
+  (code +0); E1+R29c together: 472 / 1,100 / 25,403, sha
   `bb60d9f115ad656580c2ae9d6cd041226860bc2cbdd333c3a12340a40e80ec866`
-  (E2 adds no code gain and fails the shape's strict-shrink validation,
-  rejected).
+  (R29c adds no code gain and fails the shape's strict-shrink validation,
+  rejected). In the fixed order R29d precedes R29c and hits 156, so these
+  two values are recorded only as R29c-alone negative results.
 - `rcc` R29e without pool island: 714->713 instructions, code 1,800 (+0),
   text 25,950, sha `ca5b0b4f...`, rejected; R29b+R29e without pool
   island: 712 / 1,796 / 25,944, sha `187b7f72...`, rejected.
@@ -409,8 +446,8 @@ unchanged):
 ### 2.5 Directions not included
 
 - `dma_ex` 152 / `r12` (5 CMPs, negative result 2).
-- `rcc` 29 / `r11` (10 uses, pool distance 1,706 B, negative result 3).
-- `dma_ex` 156 / `r10`: R29c candidate net 0, rejected (negative result 4).
+- `rcc` 29 / `r11` (R29e branch target keeps `r11` live; R29c/R29d
+  candidates rejected by the 1,706 B pool distance, negative result 3).
 - `rcc` 293 without pool island (net 0, rejected, negative result 5).
 - Others: no cleanup of unreferenced source pool words (source `ps_*`
   label and `.word` stay); no moving `.arkdata*`-marked pool words; no
@@ -421,13 +458,13 @@ unchanged):
 
 | TU | S228 ON insns / code / text | S229 expected insns / code / text | delta | basis |
 | --- | --- | --- | --- | --- |
-| `stm32f4xx_hal_dma_ex.c` | 473 / 1,104 / 25,418 | 472 / 1,100 / 25,404 | -1 / -4 B / -14 | R29b (69) |
+| `stm32f4xx_hal_dma_ex.c` | 473 / 1,104 / 25,418 | 473 / 1,096 / 25,432 | 0 / -8 B / +14 | R29b (69) + R29d (156) |
 | `stm32f4xx_hal_flash.c` | 329 / 812 / 12,782 | 330 / 808 / 12,797 | +1 / -4 B / +15 | R29a type 2 (17) |
 | `stm32f4xx_hal_flash_ex.c` | 357 / 884 / 12,715 | 357 / 876 / 12,724 | 0 / -8 B / +9 | R29d (34) |
 | `stm32f4xx_hal_rcc.c` | 714 / 1,800 / 25,964 | 712 / 1,792 / 25,944 | -2 / -8 B / -20 | R29b (739) + R29e/R29f (293) |
 | `stm32f4xx_ll_utils.c` | 270 / 684 / 11,064 | 270 / 680 / 11,069 | 0 / -4 B / +5 | R29a type 1 (360) |
 | other 90 TUs | - | unchanged | 0 | - |
-| total | 4,848 / 11,952 / 199,323 | **4,846 / 11,924 / 199,318** | **-2 / -28 B / -5** | |
+| total | 4,848 / 11,952 / 199,323 | **4,847 / 11,920 / 199,346** | **-1 / -32 B / +23** | |
 
 ---
 
@@ -452,11 +489,11 @@ unchanged):
      not committed as usual.
 2. **Hard readings (expected values; measurement decides; deviations per
    section 3.6)**:
-   - 95 TU `-O2` ON arm: expected **4,846 instructions / 11,924 code
-     bytes / text filled in from measurement** (expected 199,318); hard
-     goal **code <= 11,924 B and strictly below 11,952 B**.
+   - 95 TU `-O2` ON arm: expected **4,847 instructions / 11,920 code
+     bytes / text filled in from measurement** (expected 199,346); hard
+     goal **code <= 11,920 B and strictly below 11,952 B**.
    - Only 5 TUs change (ON tuple / ON text sha256):
-     - `stm32f4xx_hal_dma_ex.c`: `(472, 1100, 25404, 8584806c4e553f7b9bc7d32329875a2792806da613e3b99ccd084b96604b511f)`;
+     - `stm32f4xx_hal_dma_ex.c`: `(473, 1096, 25432, d7f666ef02ef925a3bc25b7576e6a6e8e7b29562bc9a1c2ab243c84b2990a79b)`;
      - `stm32f4xx_hal_flash.c`: `(330, 808, 12797, e79d4512d3b489cf01231c996977513013ce5e27f3b766d31fd7f8e913a1c7ec)`;
      - `stm32f4xx_hal_flash_ex.c`: `(357, 876, 12724, f6509f6c3663ccf2adec285d82ebe955ecd69246a3e193ece97d5880f1d0d340)`;
      - `stm32f4xx_hal_rcc.c`: `(712, 1792, 25944, 8e3ac0d5ae89fd86aa3041396150c19cba28ca303683e04ab539c1c5485609d6)`;
@@ -495,14 +532,17 @@ unchanged):
    existing `.Llit_lp_*` layout, no new warnings.
 4. **Tests and pins**:
    - `tests/run_tidy_tests.py`: refresh `ON_PIN` from measurement
-     (expected `(4846, 11924, 199318)`), `GOAL` (<= 11,924 B), `saved`
-     (expected `268`); `OFF_PIN` must stay unchanged; `CHANGED` refreshes
+     (expected `(4847, 11920, 199346)`), `GOAL` (<= 11,920 B), `saved`
+     (expected `272`); `OFF_PIN` must stay unchanged; `CHANGED` refreshes
      the 5 units' ON tuples and sha256 (`dma_ex`, `flash`, `flash_ex`,
      `rcc`, `ll_utils`, expected per section 3.2), the other 10 rows stay;
      still 15 text-changed / 14 code-changed units; `SHAPE` appends R29
      text-shape counts (filled from measurement: e.g. `dma_ex`
      `LDR r9, .Llit_ps_0` 1->0, `MOV r2, r9` 1->0, `LDR r2, .Llit_ps_0`
-     0->1; `flash` `LDR r8, .Llit_ps_0` 1->0, `LDR r0, .Llit_ps_0` 0->1,
+     0->1, `LDR r10, .Llit_ps_3` 1->0, `MOV r5, r10` 1->0,
+     `LDR r5, .Llit_ps_3` 0->1, `LDR r1, .Llit_ps_3` 0->2,
+     `STR r0, [r10, #0]` 2->0, `STR r0, [r1, #0]` +2 (existing lines
+     17->19); `flash` `LDR r8, .Llit_ps_0` 1->0, `LDR r0, .Llit_ps_0` 0->1,
      `MOV r8, r0` 0->1, `LDR r0, [r0, #24]` 0->1; `flash_ex`
      `LDR r8, .Llit_ps_1` 1->0, `MOV r4, r8` 1->0, `LDR r4, .Llit_ps_1`
      0->1, `LDR r2, .Llit_ps_1` 0->1, `LDR r0, [r2, #0]` 0->1,
@@ -530,7 +570,7 @@ unchanged):
      available). Assertions logic unchanged; docstring gains R29.
    - `tests/run_o2preset_tests.py`, `tests/run_opreset_tests.py`,
      `tests/run_chainpred_tests.py`: if a tidy-carrying arm is affected,
-     refresh its pins from measurement (expected -28 B code led by the 5
+     refresh its pins from measurement (expected -32 B code led by the 5
      units, etc.), no assertion logic change.
 5. **Local regressions (full `make test` needs separate approval)**:
    `tests/run_tidy_tests.py`, `tests/run_o2preset_tests.py`,
@@ -588,7 +628,7 @@ unchanged):
      stay untouched); allocation failure safely abandons the pass without
      half edits.
 2. Host build `arkcc.exe` (0 new warnings) -> re-measure the 95 TUs
-   ON/OFF with the measurement script: check ON `(4846, 11924, 199318)`,
+   ON/OFF with the measurement script: check ON `(4847, 11920, 199346)`,
    the 5 unit tuples and sha256 (section 2.4), OFF unchanged (4,923 /
    12,192 / 200,519), the other 90 TUs byte identical -> refresh
    `tests/run_tidy_tests.py` pins/GOAL/saved/CHANGED/SHAPE/negative
