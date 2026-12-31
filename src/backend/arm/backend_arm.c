@@ -36676,6 +36676,7 @@ static void ark_chainpred_text(AsmBuffer *b);
 #if ARKCC_FEATURE_OPT_TIDY && ARKCC_FEATURE_OPT_TAILFOLD
 static void ark_tidy_text(AsmBuffer *b);
 static void ark_locpool_text(AsmBuffer *b);
+static void ark_hireglit_text(AsmBuffer *b);
 #endif
 
 /* S207: write the quoted template of an extended-asm IR_ASM name (the '@'
@@ -41274,6 +41275,7 @@ arm_skip_frame_opts:
 #if ARKCC_FEATURE_OPT_TIDY && ARKCC_FEATURE_OPT_TAILFOLD
     if (g_config.enable_opt_tidy && buf.len > 0) ark_tidy_text(&buf);
     if (g_config.enable_opt_tidy && buf.len > 0) ark_locpool_text(&buf);
+    if (g_config.enable_opt_tidy && buf.len > 0) ark_hireglit_text(&buf);
 #endif
     return buf.buf;
 }
@@ -62548,6 +62550,1044 @@ done:
     free(fn_s);
     free(fn_e);
     free(rec);
+    df_lines_free(&cur);
+    df_lines_free(&L);
+}
+
+/* ============ S229 R29: high-register wide literal LDR bridging ========
+ *
+ * A wide literal load (4 B) into a high register r8..r12 cannot use
+ * the 16-bit LDR (literal) T1 form, which only encodes low registers.
+ * R29 redirects it to a low-register narrow LDR and bridges the value:
+ *   R29b  copy elimination (high load + MOV low, high -> low load)
+ *   R29a  adjacent base-load fusion (type 1 and type 2)
+ *   R29e  copy elimination + region register swap (+ R29f pool island)
+ *   R29d  base access block sink (per-block scratch low register)
+ *   R29c  adjacent copy swap
+ * Each round accepts at most one edit; the whole TU is iterated to a
+ * fixed point (16 rounds max).  A candidate is accepted only when a
+ * full-text relayout makes the code strictly smaller and every newly
+ * written or narrowed literal/base access line is really 2 B wide.
+ * Any doubt leaves the text untouched.
+ */
+typedef struct {
+    char *text;
+    int pos;
+} HrgIns;
+
+typedef struct {
+    unsigned char isins;
+    int idx;
+} HrgNeed;
+
+typedef struct {
+    int n;
+    char **repl;
+    unsigned char *del;
+    HrgIns *ins;
+    int nins, inscap;
+    HrgNeed *need;
+    int nneed, needcap;
+} HrgCand;
+
+typedef struct {
+    const DfLines *cur;
+    const TlfFn *fn;
+    const LplEntry *pool;
+    int si;
+    int line;
+    char rh[16];
+    int hreg;
+    unsigned hbit;
+    int kill_pop;
+    int cur_size;
+    char lit[64];
+    int pool_ei;
+} HrgCtx;
+
+typedef struct {
+    int first, last;
+    int scratch;
+} HrgBlock;
+
+static int hrg_cand_init(HrgCand *cd, int n) {
+    int m = n > 0 ? n : 1;
+    memset(cd, 0, sizeof *cd);
+    cd->n = n;
+    cd->repl = (char **)calloc((size_t)m, sizeof(char *));
+    cd->del = (unsigned char *)calloc((size_t)m, 1);
+    if (!cd->repl || !cd->del) {
+        free(cd->repl);
+        free(cd->del);
+        memset(cd, 0, sizeof *cd);
+        return 0;
+    }
+    return 1;
+}
+
+static void hrg_cand_free(HrgCand *cd) {
+    int i;
+    if (!cd) return;
+    if (cd->repl) {
+        for (i = 0; i < cd->n; i++) free(cd->repl[i]);
+        free(cd->repl);
+    }
+    free(cd->del);
+    for (i = 0; i < cd->nins; i++) free(cd->ins[i].text);
+    free(cd->ins);
+    free(cd->need);
+    memset(cd, 0, sizeof *cd);
+}
+
+static int hrg_cand_set(HrgCand *cd, int line, const char *text) {
+    char *cp;
+    if (!cd || line < 0 || line >= cd->n) return 0;
+    cp = df_strdup(text);
+    if (!cp) return 0;
+    free(cd->repl[line]);
+    cd->repl[line] = cp;
+    return 1;
+}
+
+static void hrg_cand_del(HrgCand *cd, int line) {
+    if (cd && line >= 0 && line < cd->n) cd->del[line] = 1;
+}
+
+static int hrg_cand_ins(HrgCand *cd, int pos, const char *text) {
+    char *cp;
+    if (!cd || pos < 0 || pos > cd->n) return 0;
+    cp = df_strdup(text);
+    if (!cp) return 0;
+    if (cd->nins >= cd->inscap) {
+        int nc = cd->inscap ? cd->inscap * 2 : 4;
+        HrgIns *ni = (HrgIns *)realloc(cd->ins,
+                                       (size_t)nc * sizeof(HrgIns));
+        if (!ni) { free(cp); return 0; }
+        cd->ins = ni;
+        cd->inscap = nc;
+    }
+    cd->ins[cd->nins].text = cp;
+    cd->ins[cd->nins].pos = pos;
+    cd->nins++;
+    return 1;
+}
+
+static int hrg_cand_need(HrgCand *cd, int isins, int idx) {
+    if (!cd) return 0;
+    if (cd->nneed >= cd->needcap) {
+        int nc = cd->needcap ? cd->needcap * 2 : 4;
+        HrgNeed *nn = (HrgNeed *)realloc(cd->need,
+                                         (size_t)nc * sizeof(HrgNeed));
+        if (!nn) return 0;
+        cd->need = nn;
+        cd->needcap = nc;
+    }
+    cd->need[cd->nneed].isins = (unsigned char)(isins ? 1 : 0);
+    cd->need[cd->nneed].idx = idx;
+    cd->nneed++;
+    return 1;
+}
+
+/* Build the candidate lines and verify them with a full relayout.
+ * Returns 1 accepted, 0 rejected, -1 out of memory. */
+static int hrg_cand_try(const DfLines *cur, int cur_size, HrgCand *cd,
+                        DfLines *out, int probe_line, int *probe_rec) {
+    DfLines cand;
+    int *m_orig = 0, *m_ins = 0, *crec = 0;
+    char *joined = 0;
+    int k, j, ci, csize, ok = 0, rc = 0, i;
+    memset(&cand, 0, sizeof cand);
+    if (probe_rec) *probe_rec = -1;
+    if (!cur || !cd || cd->n != cur->n) return 0;
+    m_orig = (int *)malloc((size_t)(cur->n > 0 ? cur->n : 1) * sizeof(int));
+    m_ins = (int *)malloc((size_t)(cd->nins > 0 ? cd->nins : 1) * sizeof(int));
+    if (!m_orig || !m_ins) { rc = -1; goto cleanup; }
+    for (k = 0; k < cur->n; k++) m_orig[k] = -1;
+    for (j = 0; j < cd->nins; j++) m_ins[j] = -1;
+    for (k = 0; k <= cd->n; k++) {
+        for (j = 0; j < cd->nins; j++) {
+            char *cp;
+            if (cd->ins[j].pos != k) continue;
+            cp = df_strdup(cd->ins[j].text);
+            if (!cp) { rc = -1; goto cleanup; }
+            if (!df_lines_push(&cand, cp)) { free(cp); rc = -1; goto cleanup; }
+            m_ins[j] = cand.n - 1;
+        }
+        if (k == cd->n) break;
+        if (cd->del[k]) continue;
+        {
+            const char *src = cd->repl[k] ? cd->repl[k] : cur->v[k];
+            char *cp = df_strdup(src);
+            if (!cp) { rc = -1; goto cleanup; }
+            if (!df_lines_push(&cand, cp)) { free(cp); rc = -1; goto cleanup; }
+            m_orig[k] = cand.n - 1;
+        }
+    }
+    joined = df_lines_join(&cand, 0);
+    if (!joined) { rc = -1; goto cleanup; }
+    crec = (int *)calloc((size_t)(cand.n > 0 ? cand.n : 1), sizeof(int));
+    if (!crec) { rc = -1; goto cleanup; }
+    csize = df_layout_text(joined, crec, cand.n);
+    if (probe_rec && probe_line >= 0 && probe_line < cd->n &&
+        m_orig[probe_line] >= 0)
+        *probe_rec = crec[m_orig[probe_line]];
+    if (csize <= 0 || csize >= cur_size) goto cleanup;
+    for (i = 0; i < cd->nneed; i++) {
+        HrgNeed *nd = &cd->need[i];
+        if (nd->isins) {
+            if (nd->idx < 0 || nd->idx >= cd->nins) goto cleanup;
+            ci = m_ins[nd->idx];
+        } else {
+            if (nd->idx < 0 || nd->idx >= cd->n) goto cleanup;
+            ci = m_orig[nd->idx];
+        }
+        if (ci < 0 || crec[ci] != 2) goto cleanup;
+    }
+    *out = cand;
+    memset(&cand, 0, sizeof cand);
+    ok = 1;
+cleanup:
+    free(joined);
+    free(crec);
+    free(m_orig);
+    free(m_ins);
+    df_lines_free(&cand);
+    return rc < 0 ? -1 : (ok ? 1 : 0);
+}
+
+static int hrg_set_ldr_lit(HrgCand *cd, int line, const char *reg,
+                           const char *lit) {
+    char buf[256];
+    snprintf(buf, sizeof buf, "    LDR %s, %s", reg, lit);
+    if (!hrg_cand_set(cd, line, buf)) return 0;
+    return hrg_cand_need(cd, 0, line);
+}
+
+static int hrg_ins_ldr(HrgCand *cd, int pos, const char *reg,
+                       const char *lit) {
+    char buf[256];
+    snprintf(buf, sizeof buf, "    LDR %s, %s", reg, lit);
+    if (!hrg_cand_ins(cd, pos, buf)) return 0;
+    return hrg_cand_need(cd, 1, cd->nins - 1);
+}
+
+static int hrg_replace_reg(HrgCand *cd, const DfLines *cur, int line,
+                           const char *from, const char *to, int need) {
+    char *np;
+    int ok;
+    if (!cur || line < 0 || line >= cur->n) return 0;
+    np = df_replace_reg_in_line(cur->v[line], from, to);
+    if (!np) return 0;
+    ok = hrg_cand_set(cd, line, np);
+    free(np);
+    if (!ok) return 0;
+    if (need) return hrg_cand_need(cd, 0, line);
+    return 1;
+}
+
+static int hrg_high_reg(const char *s) {
+    return strcmp(s, "r8") == 0 || strcmp(s, "r9") == 0 ||
+           strcmp(s, "r10") == 0 || strcmp(s, "r11") == 0 ||
+           strcmp(s, "r12") == 0;
+}
+
+static int hrg_is_pushpop(const TlfItem *x) {
+    return strcmp(x->mn, "PUSH") == 0 || strcmp(x->mn, "POP") == 0;
+}
+
+static int hrg_item_has_reg(const TlfItem *x, const char *reg) {
+    int j;
+    for (j = 0; j < x->ops.n; j++)
+        if (df_contains_word(x->ops.v[j], reg)) return 1;
+    return 0;
+}
+
+static int hrg_kill_pop(const TlfFn *fn, const char *rh) {
+    int i;
+    for (i = 0; i < fn->n; i++) {
+        const TlfItem *x = &fn->it[i];
+        if (strcmp(x->mn, "POP") == 0 &&
+            (hrg_item_has_reg(x, rh) || hrg_item_has_reg(x, "pc")))
+            return i;
+    }
+    return fn->n;
+}
+
+/* MOV rL, rH with a low destination and the canonical text shape. */
+static int hrg_copy_low(const DfLines *cur, const TlfFn *fn, int i,
+                        const char *rh, char *rlo, size_t cap) {
+    const TlfItem *x = &fn->it[i];
+    char norm[128];
+    if (strcmp(x->mn, "MOV") != 0 || x->ops.n != 2) return 0;
+    if (strcmp(x->ops.v[1], rh) != 0) return 0;
+    if (!df_is_low(x->ops.v[0])) return 0;
+    snprintf(norm, sizeof norm, "MOV %.8s, %.8s", x->ops.v[0], rh);
+    if (!tlf_line_is_norm(cur->v[x->line], norm)) return 0;
+    if (rlo && cap) df_copy_n(rlo, cap, x->ops.v[0]);
+    return 1;
+}
+
+/* LDR/STR rD, [rH] or [rH, #imm] with low rD and imm = 4*k in 0..124. */
+static int hrg_base_item(const TlfFn *fn, int i, int hreg, int allow_str,
+                         char *rd, size_t rd_cap, int *poff) {
+    const TlfItem *x = &fn->it[i];
+    int base, off;
+    if (allow_str) {
+        if (strcmp(x->mn, "LDR") != 0 && strcmp(x->mn, "STR") != 0)
+            return 0;
+    } else if (strcmp(x->mn, "LDR") != 0) {
+        return 0;
+    }
+    if (x->ops.n != 2) return 0;
+    if (!df_is_low(x->ops.v[0])) return 0;
+    if (!rl_parse_mem(x->ops.v[1], &base, &off)) return 0;
+    if (base != hreg) return 0;
+    if (off < 0 || off > 124 || (off & 3) != 0) return 0;
+    if (rd && rd_cap) df_copy_n(rd, rd_cap, x->ops.v[0]);
+    if (poff) *poff = off;
+    return 1;
+}
+
+/* 1 when a call clobbering reg sits strictly between items a and b. */
+static int hrg_call_between(const TlfFn *fn, int reg, int a, int b) {
+    int i;
+    if (reg < 0 || !tlf_call_clobbers_src(reg)) return 0;
+    for (i = a + 1; i < b; i++)
+        if (i >= 0 && i < fn->n && fn->it[i].kind == 4) return 1;
+    return 0;
+}
+
+/* Delete the site item and walk the CFG from the entry; no reachable
+ * non-PUSH/POP rH use may remain. */
+static int hrg_dominated(const TlfFn *fn, int si, unsigned hbit) {
+    int n = fn->n;
+    unsigned char *vis;
+    int *stk;
+    int sp = 0, x;
+    if (n <= 0) return 1;
+    vis = (unsigned char *)calloc((size_t)n, 1);
+    stk = (int *)malloc((size_t)n * sizeof(int));
+    if (!vis || !stk) { free(vis); free(stk); return 0; }
+    vis[0] = 1;
+    stk[sp++] = 0;
+    while (sp > 0) {
+        const TlfItem *it;
+        int j;
+        x = stk[--sp];
+        if (x == si) continue;
+        it = &fn->it[x];
+        if (!hrg_is_pushpop(it) && ((it->R | it->W) & hbit)) {
+            free(vis);
+            free(stk);
+            return 0;
+        }
+        for (j = 0; j < it->nsucc; j++) {
+            int s = it->succ[j];
+            if (s >= 0 && s < n && !vis[s]) {
+                vis[s] = 1;
+                stk[sp++] = s;
+            }
+        }
+    }
+    free(vis);
+    free(stk);
+    return 1;
+}
+
+/* Swap word tokens a and b in the code part of a line, keeping any
+ * trailing @ comment and the original indentation. */
+static char *hrg_swap_regs_line(const char *line, const char *a,
+                                const char *b) {
+    const char *at = strchr(line, '@');
+    size_t codelen = at ? (size_t)(at - line) : strlen(line);
+    size_t al = strlen(a), bl = strlen(b), i = 0, n = 0;
+    char *out = (char *)malloc(strlen(line) * 2 + 64);
+    if (!out) return 0;
+    while (i < codelen) {
+        if (i + al <= codelen && strncmp(line + i, a, al) == 0 &&
+            (i == 0 || !df_wordch(line[i - 1])) &&
+            (i + al == codelen || !df_wordch(line[i + al]))) {
+            memcpy(out + n, b, bl);
+            n += bl;
+            i += al;
+        } else if (i + bl <= codelen && strncmp(line + i, b, bl) == 0 &&
+                   (i == 0 || !df_wordch(line[i - 1])) &&
+                   (i + bl == codelen || !df_wordch(line[i + bl]))) {
+            memcpy(out + n, a, al);
+            n += al;
+            i += bl;
+        } else {
+            out[n++] = line[i++];
+        }
+    }
+    if (at) {
+        size_t rn = strlen(at);
+        memcpy(out + n, at, rn);
+        n += rn;
+    }
+    out[n] = 0;
+    return out;
+}
+
+/* First qualifying dead slot: a `.align 4` whose preceding non-blank
+ * non-label line is a terminal instruction and whose intervening labels
+ * are unreferenced in the whole TU. */
+static int hrg_find_dead_slot(const DfLines *cur) {
+    int ai;
+    for (ai = 0; ai < cur->n; ai++) {
+        char tr[128], t[256];
+        char labs[16][128];
+        int lablines[16];
+        int j, nlab = 0, ok = 1, l, q;
+        char mn[64], ops[512];
+        df_trim_copy(cur->v[ai], tr, sizeof tr);
+        if (strcmp(tr, ".align 4") != 0) continue;
+        j = ai - 1;
+        while (j >= 0) {
+            char lab[128];
+            if (lpl_is_blank(cur->v[j])) { j--; continue; }
+            df_trim_copy(cur->v[j], t, sizeof t);
+            if (df_lbl_match(t, lab, sizeof lab)) {
+                if (nlab < 16) {
+                    df_copy_n(labs[nlab], sizeof labs[nlab], lab);
+                    lablines[nlab] = j;
+                    nlab++;
+                } else {
+                    ok = 0;
+                }
+                j--;
+                continue;
+            }
+            break;
+        }
+        if (!ok || j < 0) continue;
+        if (!df_ins_match(cur->v[j], mn, sizeof mn, ops, sizeof ops))
+            continue;
+        if (!df_is_terminal_p(mn, ops)) continue;
+        for (l = 0; l < nlab && ok; l++) {
+            for (q = 0; q < cur->n; q++) {
+                if (q == lablines[l]) continue;
+                if (df_contains_word(cur->v[q], labs[l])) { ok = 0; break; }
+            }
+        }
+        if (ok) return ai;
+    }
+    return -1;
+}
+
+/* R29b: copy elimination. */
+static int hrg_r29b(const HrgCtx *c, DfLines *out, int dom) {
+    const TlfFn *fn = c->fn;
+    const DfLines *cur = c->cur;
+    int *copies;
+    int i, j, ncopy = 0, bad = 0, r;
+    HrgCand cd;
+    if (!dom) return 0;
+    copies = (int *)malloc((size_t)(fn->n > 0 ? fn->n : 1) * sizeof(int));
+    if (!copies) return -1;
+    for (i = 0; i < fn->n && !bad; i++) {
+        const TlfItem *x = &fn->it[i];
+        char rlo[16];
+        if (i == c->si) continue;
+        if (hrg_is_pushpop(x)) continue;
+        if (!hrg_item_has_reg(x, c->rh)) continue;
+        if (i <= c->si || i >= c->kill_pop) bad = 1;
+        else if (!hrg_copy_low(cur, fn, i, c->rh, rlo, sizeof rlo))
+            bad = 1;
+        else if (hrg_call_between(fn, c->hreg, c->si, i)) bad = 1;
+        else copies[ncopy++] = i;
+    }
+    if (bad || ncopy < 1) { free(copies); return 0; }
+    if (!hrg_cand_init(&cd, cur->n)) { free(copies); return -1; }
+    r = 1;
+    if (!hrg_cand_set(&cd, c->line, "")) r = -1;
+    for (j = 0; j < ncopy && r > 0; j++) {
+        char rlo[16];
+        int ci = copies[j];
+        if (!hrg_copy_low(cur, fn, ci, c->rh, rlo, sizeof rlo)) r = 0;
+        else if (!hrg_set_ldr_lit(&cd, fn->it[ci].line, rlo, c->lit))
+            r = -1;
+    }
+    free(copies);
+    if (r > 0) r = hrg_cand_try(cur, c->cur_size, &cd, out, -1, 0);
+    hrg_cand_free(&cd);
+    return r;
+}
+
+static int hrg_r29a_base(const HrgCtx *c, char *rd, size_t cap) {
+    const TlfFn *fn = c->fn;
+    if (c->si + 1 >= fn->n) return 0;
+    if (fn->it[c->si + 1].line != c->line + 1) return 0;
+    return hrg_base_item(fn, c->si + 1, c->hreg, 0, rd, cap, 0);
+}
+
+/* R29a type 1: adjacent base load fusion with copy elimination. */
+static int hrg_r29a_type1(const HrgCtx *c, DfLines *out, int dom) {
+    const TlfFn *fn = c->fn;
+    const DfLines *cur = c->cur;
+    char rd[16];
+    int *copies;
+    int i, j, ncopy = 0, bad = 0, r;
+    HrgCand cd;
+    if (!dom) return 0;
+    if (!hrg_r29a_base(c, rd, sizeof rd)) return 0;
+    copies = (int *)malloc((size_t)(fn->n > 0 ? fn->n : 1) * sizeof(int));
+    if (!copies) return -1;
+    for (i = 0; i < fn->n && !bad; i++) {
+        const TlfItem *x = &fn->it[i];
+        char rlo[16];
+        if (i == c->si || i == c->si + 1) continue;
+        if (hrg_is_pushpop(x)) continue;
+        if (!hrg_item_has_reg(x, c->rh)) continue;
+        if (i <= c->si || i >= c->kill_pop) bad = 1;
+        else if (!hrg_copy_low(cur, fn, i, c->rh, rlo, sizeof rlo))
+            bad = 1;
+        else if (hrg_call_between(fn, c->hreg, c->si, i)) bad = 1;
+        else copies[ncopy++] = i;
+    }
+    if (bad || ncopy < 1) { free(copies); return 0; }
+    if (!hrg_cand_init(&cd, cur->n)) { free(copies); return -1; }
+    r = 1;
+    if (r > 0 && !hrg_replace_reg(&cd, cur, c->line, c->rh, rd, 1))
+        r = -1;
+    if (r > 0 && !hrg_replace_reg(&cd, cur, fn->it[c->si + 1].line,
+                                  c->rh, rd, 1))
+        r = -1;
+    for (j = 0; j < ncopy && r > 0; j++) {
+        char rlo[16];
+        int ci = copies[j];
+        if (!hrg_copy_low(cur, fn, ci, c->rh, rlo, sizeof rlo)) r = 0;
+        else if (!hrg_set_ldr_lit(&cd, fn->it[ci].line, rlo, c->lit))
+            r = -1;
+    }
+    free(copies);
+    if (r > 0) r = hrg_cand_try(cur, c->cur_size, &cd, out, -1, 0);
+    hrg_cand_free(&cd);
+    return r;
+}
+
+/* R29a type 2: adjacent base load fusion with MOV rH, rD restore. */
+static int hrg_r29a_type2(const HrgCtx *c, DfLines *out, int dom) {
+    const TlfFn *fn = c->fn;
+    const DfLines *cur = c->cur;
+    char rd[16], ins[64];
+    int r;
+    HrgCand cd;
+    if (!dom) return 0;
+    if (!hrg_r29a_base(c, rd, sizeof rd)) return 0;
+    if (!hrg_cand_init(&cd, cur->n)) return -1;
+    r = 1;
+    if (r > 0 && !hrg_replace_reg(&cd, cur, c->line, c->rh, rd, 1))
+        r = -1;
+    if (r > 0) {
+        snprintf(ins, sizeof ins, "    MOV %s, %s", c->rh, rd);
+        if (!hrg_cand_ins(&cd, c->line + 1, ins)) r = -1;
+    }
+    if (r > 0 && !hrg_replace_reg(&cd, cur, fn->it[c->si + 1].line,
+                                  c->rh, rd, 1))
+        r = -1;
+    if (r > 0) r = hrg_cand_try(cur, c->cur_size, &cd, out, -1, 0);
+    hrg_cand_free(&cd);
+    return r;
+}
+
+static int hrg_r29a(const HrgCtx *c, DfLines *out, int dom) {
+    int r = hrg_r29a_type1(c, out, dom);
+    if (r != 0) return r;
+    return hrg_r29a_type2(c, out, dom);
+}
+
+/* Build the R29e candidate (copy elimination + region register swap). */
+static int hrg_r29e_build(const HrgCtx *c, HrgCand *cd) {
+    const TlfFn *fn = c->fn;
+    const DfLines *cur = c->cur;
+    int n = fn->n;
+    int ci, di = -1, i, j, a, b, rlreg;
+    unsigned lbit;
+    char rl[16];
+    unsigned char *inreg = 0;
+    int *stk = 0;
+    int sp = 0, r = 0;
+    if (c->si + 1 >= n) return 0;
+    ci = c->si + 1;
+    if (fn->it[ci].line != c->line + 1) return 0;
+    if (!hrg_copy_low(cur, fn, ci, c->rh, rl, sizeof rl)) return 0;
+    rlreg = rl_regnum(rl);
+    if (rlreg < 0 || rlreg > 7) return 0;
+    lbit = (unsigned)1u << rlreg;
+    for (i = ci + 1; i < n; i++) {
+        if (fn->it[i].W & lbit) { di = i; break; }
+    }
+    if (di < 0) return 0;
+    if ((fn->it[di].R & (lbit | c->hbit)) != 0) return 0;
+    if (fn->it[di].kind != 0) return 0;
+    a = ci + 1;
+    b = di - 1;
+    for (i = a; i <= b; i++) {
+        const TlfItem *x = &fn->it[i];
+        if ((x->R | x->W) & c->hbit) return 0;
+        if (x->W & lbit) return 0;
+        if (hrg_is_pushpop(x) && (hrg_item_has_reg(x, rl) ||
+                                  hrg_item_has_reg(x, c->rh))) return 0;
+        if (x->kind == 5 || x->kind == 6) return 0;
+        if (x->kind == 1 || x->kind == 2 || x->kind == 3) {
+            int t = x->tgt[0] ?
+                s199_find_lab(fn->labs, fn->nlab, x->tgt) : -1;
+            if (t == di) continue;
+            if (t >= a && t <= b) return 0;
+            if (t < 0 || t >= n) return 0;
+            if (fn->li[t] & c->hbit) return 0;
+        }
+        if (x->kind == 4) {
+            if (tlf_call_clobbers_src(rlreg) ||
+                tlf_call_clobbers_src(c->hreg)) return 0;
+        }
+    }
+    for (j = 0; j < fn->nlab; j++) {
+        int idx = fn->labs[j].idx;
+        if (idx >= a && idx <= b) return 0;
+    }
+    inreg = (unsigned char *)calloc((size_t)(n > 0 ? n : 1), 1);
+    stk = (int *)malloc((size_t)(n > 0 ? n : 1) * sizeof(int));
+    if (!inreg || !stk) { r = -1; goto cleanup; }
+    inreg[di] = 1;
+    stk[sp++] = di;
+    while (sp > 0) {
+        int x = stk[--sp];
+        const TlfItem *it = &fn->it[x];
+        for (j = 0; j < it->nsucc; j++) {
+            int s = it->succ[j];
+            if (s >= 0 && s < n && !inreg[s] &&
+                (fn->li[s] & (lbit | c->hbit)) != 0) {
+                inreg[s] = 1;
+                stk[sp++] = s;
+            }
+        }
+    }
+    for (i = 0; i < n; i++) {
+        const TlfItem *x = &fn->it[i];
+        if (!inreg[i]) continue;
+        if (i <= ci) { r = 0; goto cleanup; }
+        if (x->kind == 5 || x->kind == 6) { r = 0; goto cleanup; }
+        if (hrg_is_pushpop(x) && (hrg_item_has_reg(x, rl) ||
+                                  hrg_item_has_reg(x, c->rh))) {
+            r = 0; goto cleanup;
+        }
+        if (x->kind == 4 &&
+            (tlf_call_clobbers_src(rlreg) ||
+             tlf_call_clobbers_src(c->hreg))) { r = 0; goto cleanup; }
+        if (x->kind == 1 || x->kind == 2 || x->kind == 3) {
+            int t = x->tgt[0] ?
+                s199_find_lab(fn->labs, fn->nlab, x->tgt) : -1;
+            if (x->tgt[0] && (t < 0 || t >= n)) { r = 0; goto cleanup; }
+            if (t >= 0 && t < n && !inreg[t] &&
+                (fn->li[t] & (lbit | c->hbit)) != 0) {
+                r = 0; goto cleanup;
+            }
+        }
+    }
+    for (i = 0; i < n; i++) {
+        const TlfItem *x = &fn->it[i];
+        for (j = 0; j < x->nsucc; j++) {
+            int s = x->succ[j];
+            if (s >= 0 && s < n && inreg[s] && !inreg[i] && i != di - 1) {
+                r = 0; goto cleanup;
+            }
+            if (s >= a && s <= b) {
+                if (!(i == ci || (i >= a && i <= b))) {
+                    r = 0; goto cleanup;
+                }
+            }
+        }
+    }
+    if (!hrg_cand_set(cd, fn->it[ci].line, "")) { r = -1; goto cleanup; }
+    if (!hrg_replace_reg(cd, cur, c->line, c->rh, rl, 1)) {
+        r = -1; goto cleanup;
+    }
+    for (i = 0; i < n; i++) {
+        const TlfItem *x = &fn->it[i];
+        char *np;
+        int isbase = 0;
+        if (!inreg[i]) continue;
+        for (j = 0; j < x->ops.n; j++) {
+            int bb, oo;
+            if (rl_parse_mem(x->ops.v[j], &bb, &oo) && bb == c->hreg) {
+                isbase = 1;
+                break;
+            }
+        }
+        np = hrg_swap_regs_line(cur->v[x->line], rl, c->rh);
+        if (!np) { r = -1; goto cleanup; }
+        if (!hrg_cand_set(cd, x->line, np)) { free(np); r = -1; goto cleanup; }
+        free(np);
+        if (isbase && !hrg_cand_need(cd, 0, x->line)) {
+            r = -1; goto cleanup;
+        }
+    }
+    r = 1;
+cleanup:
+    free(inreg);
+    free(stk);
+    return r;
+}
+
+/* R29e + R29f pool island on demand. */
+static int hrg_r29e(const HrgCtx *c, DfLines *out) {
+    HrgCand cd;
+    int r, probe = -1;
+    if (!hrg_cand_init(&cd, c->cur->n)) return -1;
+    r = hrg_r29e_build(c, &cd);
+    if (r == 1) {
+        r = hrg_cand_try(c->cur, c->cur_size, &cd, out, c->line, &probe);
+        if (r == 1) { hrg_cand_free(&cd); return 1; }
+        if (r == 0 && probe >= 0 && probe != 2) {
+            const LplEntry *e = &c->pool[c->pool_ei];
+            int ai = -1;
+            if (e->has_val && !e->marked && e->lab_line >= 0 &&
+                e->word_line >= 0 &&
+                lpl_count_other(c->cur, e, &c->line, 1) == 0) {
+                ai = hrg_find_dead_slot(c->cur);
+            }
+            if (ai >= 0) {
+                char labln[128], wordln[96];
+                int ok = 1;
+                snprintf(labln, sizeof labln, "%s:", e->lab);
+                snprintf(wordln, sizeof wordln, "    .word 0x%08x", e->val);
+                if (!hrg_cand_ins(&cd, ai + 1, labln)) ok = 0;
+                if (ok && !hrg_cand_ins(&cd, ai + 1, wordln)) ok = 0;
+                if (!ok) { hrg_cand_free(&cd); return -1; }
+                hrg_cand_del(&cd, e->lab_line);
+                hrg_cand_del(&cd, e->word_line);
+                r = hrg_cand_try(c->cur, c->cur_size, &cd, out, -1, 0);
+                hrg_cand_free(&cd);
+                return r;
+            }
+        }
+        hrg_cand_free(&cd);
+        return 0;
+    }
+    hrg_cand_free(&cd);
+    return r;
+}
+
+/* R29d: base access block sink. */
+static int hrg_r29d(const HrgCtx *c, DfLines *out, int dom) {
+    const TlfFn *fn = c->fn;
+    const DfLines *cur = c->cur;
+    int *copies, *bases;
+    HrgBlock *blk;
+    int i, j, ncopy = 0, nb = 0, nblk = 0, bad = 0, r;
+    HrgCand cd;
+    if (!dom) return 0;
+    copies = (int *)malloc((size_t)(fn->n > 0 ? fn->n : 1) * sizeof(int));
+    bases = (int *)malloc((size_t)(fn->n > 0 ? fn->n : 1) * sizeof(int));
+    blk = (HrgBlock *)malloc((size_t)(fn->n > 0 ? fn->n : 1) *
+                             sizeof(HrgBlock));
+    if (!copies || !bases || !blk) {
+        free(copies); free(bases); free(blk);
+        return -1;
+    }
+    for (i = 0; i < fn->n && !bad; i++) {
+        const TlfItem *x = &fn->it[i];
+        char tmp[16];
+        int off = 0;
+        if (i == c->si) continue;
+        if (hrg_is_pushpop(x)) continue;
+        if (!hrg_item_has_reg(x, c->rh)) continue;
+        if (hrg_copy_low(cur, fn, i, c->rh, tmp, sizeof tmp)) {
+            if (i <= c->si || i >= c->kill_pop) bad = 1;
+            else if (hrg_call_between(fn, c->hreg, c->si, i)) bad = 1;
+            else copies[ncopy++] = i;
+        } else if (hrg_base_item(fn, i, c->hreg, 1, tmp, sizeof tmp, &off)) {
+            if (hrg_call_between(fn, c->hreg, c->si, i)) bad = 1;
+            else bases[nb++] = i;
+        } else {
+            bad = 1;
+        }
+    }
+    if (bad || ncopy < 1 || nb < 1) {
+        free(copies); free(bases); free(blk);
+        return 0;
+    }
+    blk[0].first = bases[0];
+    blk[0].last = bases[0];
+    blk[0].scratch = -1;
+    nblk = 1;
+    for (i = 1; i < nb; i++) {
+        int prev = bases[i - 1], cb = bases[i];
+        int ok = 1, q, l;
+        for (q = prev + 1; q < cb && ok; q++) {
+            const TlfItem *x = &fn->it[q];
+            if (x->kind != 0) ok = 0;
+            else if (hrg_is_pushpop(x)) ok = 0;
+            else if ((x->R | x->W) & c->hbit) ok = 0;
+        }
+        for (l = 0; l < fn->nlab && ok; l++) {
+            int idx = fn->labs[l].idx;
+            if (idx > prev && idx <= cb) ok = 0;
+        }
+        if (ok) {
+            blk[nblk - 1].last = cb;
+        } else {
+            blk[nblk].first = cb;
+            blk[nblk].last = cb;
+            blk[nblk].scratch = -1;
+            nblk++;
+        }
+    }
+    for (i = 0; i < nblk; i++) {
+        int first = blk[i].first, last = blk[i].last;
+        int s, found = -1;
+        for (s = 0; s < 8 && found < 0; s++) {
+            unsigned sb = (unsigned)1u << s;
+            int ok = 1, q;
+            if (fn->li2[first] & sb) continue;
+            for (q = first; q <= last; q++) {
+                if ((fn->it[q].R | fn->it[q].W) & sb) { ok = 0; break; }
+            }
+            if (ok) found = s;
+        }
+        if (found < 0) {
+            free(copies); free(bases); free(blk);
+            return 0;
+        }
+        blk[i].scratch = found;
+    }
+    if (!hrg_cand_init(&cd, cur->n)) {
+        free(copies); free(bases); free(blk);
+        return -1;
+    }
+    r = 1;
+    if (!hrg_cand_set(&cd, c->line, "")) r = -1;
+    for (j = 0; j < ncopy && r > 0; j++) {
+        char rlo[16];
+        int ci = copies[j];
+        if (!hrg_copy_low(cur, fn, ci, c->rh, rlo, sizeof rlo)) r = 0;
+        else if (!hrg_set_ldr_lit(&cd, fn->it[ci].line, rlo, c->lit))
+            r = -1;
+    }
+    for (i = 0; i < nblk && r > 0; i++) {
+        char rs[8];
+        int first = blk[i].first, last = blk[i].last;
+        snprintf(rs, sizeof rs, "r%d", blk[i].scratch);
+        if (!hrg_ins_ldr(&cd, fn->it[first].line, rs, c->lit)) {
+            r = -1;
+            break;
+        }
+        for (j = 0; j < nb && r > 0; j++) {
+            int bi = bases[j];
+            if (bi < first || bi > last) continue;
+            if (!hrg_replace_reg(&cd, cur, fn->it[bi].line, c->rh, rs, 1))
+                r = -1;
+        }
+    }
+    free(copies);
+    free(bases);
+    free(blk);
+    if (r > 0) r = hrg_cand_try(cur, c->cur_size, &cd, out, -1, 0);
+    hrg_cand_free(&cd);
+    return r;
+}
+
+/* R29c: adjacent copy swap. */
+static int hrg_r29c(const HrgCtx *c, DfLines *out, int dom) {
+    const TlfFn *fn = c->fn;
+    const DfLines *cur = c->cur;
+    HrgCand cd;
+    char rl[16];
+    int ci, r;
+    if (!dom) return 0;
+    if (c->si + 1 >= fn->n) return 0;
+    ci = c->si + 1;
+    if (fn->it[ci].line != c->line + 1) return 0;
+    if (!hrg_copy_low(cur, fn, ci, c->rh, rl, sizeof rl)) return 0;
+    if (!hrg_cand_init(&cd, cur->n)) return -1;
+    r = 1;
+    if (r > 0 && !hrg_replace_reg(&cd, cur, c->line, c->rh, rl, 1))
+        r = -1;
+    if (r > 0) {
+        char *np = hrg_swap_regs_line(cur->v[fn->it[ci].line], rl, c->rh);
+        if (!np) r = -1;
+        else {
+            if (!hrg_cand_set(&cd, fn->it[ci].line, np)) r = -1;
+            free(np);
+        }
+    }
+    if (r > 0) r = hrg_cand_try(cur, c->cur_size, &cd, out, -1, 0);
+    hrg_cand_free(&cd);
+    return r;
+}
+
+static int hrg_try_site(const HrgCtx *c, DfLines *out) {
+    int dom, r;
+    dom = hrg_dominated(c->fn, c->si, c->hbit);
+    r = hrg_r29b(c, out, dom);
+    if (r != 0) return r;
+    r = hrg_r29a(c, out, dom);
+    if (r != 0) return r;
+    r = hrg_r29e(c, out);
+    if (r != 0) return r;
+    r = hrg_r29d(c, out, dom);
+    if (r != 0) return r;
+    r = hrg_r29c(c, out, dom);
+    if (r != 0) return r;
+    return 0;
+}
+
+/* Try to apply at most one R29 edit to cur.  Returns 1 accepted (out
+ * takes the new lines), 0 none, -1 out of memory. */
+static int hrg_one_round(const DfLines *cur, DfLines *out) {
+    int *rec = 0, *fn_s = 0, *fn_e = 0;
+    char *joined = 0;
+    LplEntry *pool = 0;
+    int npool = 0, maxlp = -1;
+    int olen = 0, cur_size, nfn = 0, fncap = 0, start = -1;
+    int i, k, r = 0;
+    if (!cur || cur->n <= 0) return 0;
+    joined = df_lines_join(cur, &olen);
+    if (!joined) return -1;
+    rec = (int *)calloc((size_t)cur->n, sizeof(int));
+    if (!rec) { free(joined); return -1; }
+    cur_size = df_layout_text(joined, rec, cur->n);
+    free(joined);
+    if (cur_size <= 0) { free(rec); return 0; }
+    lpl_scan_pool(cur, &pool, &npool, &maxlp);
+    for (i = 0; i < cur->n; i++) {
+        if (strstr(cur->v[i], ".cfi_startproc")) {
+            start = i;
+        } else if (strstr(cur->v[i], ".cfi_endproc")) {
+            if (start >= 0) {
+                if (nfn >= fncap) {
+                    int nc = fncap ? fncap * 2 : 32;
+                    int *ns = (int *)realloc(fn_s,
+                                             (size_t)nc * sizeof(int));
+                    int *ne2;
+                    if (!ns) { r = -1; goto done; }
+                    fn_s = ns;
+                    ne2 = (int *)realloc(fn_e, (size_t)nc * sizeof(int));
+                    if (!ne2) { r = -1; goto done; }
+                    fn_e = ne2;
+                    fncap = nc;
+                }
+                fn_s[nfn] = start;
+                fn_e[nfn] = i;
+                nfn++;
+            }
+            start = -1;
+        }
+    }
+    for (k = nfn - 1; k >= 0; k--) {
+        TlfFn fn;
+        int fs = fn_s[k], fe = fn_e[k];
+        int si;
+        if (!tlf_parse_fn(cur, rec, fs, fe, &fn)) continue;
+        if (fn.has_it || fn.n <= 0 || !tlf_analyze(&fn)) {
+            tlf_fn_free(&fn);
+            continue;
+        }
+        for (si = 0; si < fn.n; si++) {
+            TlfItem *x = &fn.it[si];
+            char rd[16], lab[128];
+            int ei, hreg, tr;
+            unsigned hbit;
+            HrgCtx c;
+            if (strcmp(x->mn, "LDR") != 0) continue;
+            if (x->line < 0 || x->line >= cur->n) continue;
+            if (rec[x->line] != 4) continue;
+            if (!tlf_ldr_lab_parse(cur->v[x->line], rd, sizeof rd,
+                                   lab, sizeof lab)) continue;
+            if (!hrg_high_reg(rd)) continue;
+            if (strncmp(lab, ".Llit_ps_", 9) != 0) continue;
+            ei = lpl_find_entry(pool, npool, lab);
+            if (ei < 0 || !pool[ei].has_val) continue;
+            hreg = rl_regnum(rd);
+            if (hreg < 8 || hreg > 12) continue;
+            hbit = (unsigned)1u << hreg;
+            memset(&c, 0, sizeof c);
+            c.cur = cur;
+            c.fn = &fn;
+            c.pool = pool;
+            c.si = si;
+            c.line = x->line;
+            df_copy_n(c.rh, sizeof c.rh, rd);
+            c.hreg = hreg;
+            c.hbit = hbit;
+            c.kill_pop = hrg_kill_pop(&fn, c.rh);
+            c.cur_size = cur_size;
+            df_copy_n(c.lit, sizeof c.lit, lab);
+            c.pool_ei = ei;
+            tr = hrg_try_site(&c, out);
+            if (tr == 1) {
+                tlf_fn_free(&fn);
+                r = 1;
+                goto done;
+            }
+            if (tr < 0) {
+                tlf_fn_free(&fn);
+                r = -1;
+                goto done;
+            }
+        }
+        tlf_fn_free(&fn);
+    }
+done:
+    free(rec);
+    free(pool);
+    free(fn_s);
+    free(fn_e);
+    return r;
+}
+
+static int hrg_quick_screen(const DfLines *L) {
+    int i;
+    for (i = 0; i < L->n; i++) {
+        char rd[16], lab[128];
+        if (tlf_ldr_lab_parse(L->v[i], rd, sizeof rd, lab, sizeof lab) &&
+            hrg_high_reg(rd) && strncmp(lab, ".Llit_ps_", 9) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static void ark_hireglit_text(AsmBuffer *b) {
+    DfLines L, cur;
+    int changed = 0, round;
+    memset(&L, 0, sizeof L);
+    memset(&cur, 0, sizeof cur);
+    if (!b || !b->buf || b->len <= 0) return;
+    if (!df_lines_split(b->buf, b->len, &L)) return;
+    if (!hrg_quick_screen(&L)) { df_lines_free(&L); return; }
+    if (!df_lines_clone(&cur, &L)) { df_lines_free(&L); return; }
+    for (round = 0; round < 16; round++) {
+        DfLines out;
+        int r;
+        memset(&out, 0, sizeof out);
+        r = hrg_one_round(&cur, &out);
+        if (r == 1) {
+            df_lines_free(&cur);
+            cur = out;
+            changed = 1;
+        } else if (r < 0) {
+            df_lines_free(&out);
+            goto done;
+        } else {
+            break;
+        }
+    }
+    if (changed) {
+        int olen = 0;
+        char *out = df_lines_join(&cur, &olen);
+        if (out) {
+            if (olen != b->len || memcmp(out, b->buf, (size_t)olen) != 0) {
+                asmbuf_reserve(b, olen);
+                memcpy(b->buf, out, (size_t)olen);
+                b->len = olen;
+                b->buf[olen] = 0;
+            }
+            free(out);
+        }
+    }
+done:
     df_lines_free(&cur);
     df_lines_free(&L);
 }

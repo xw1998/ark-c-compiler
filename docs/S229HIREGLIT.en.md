@@ -642,16 +642,276 @@ unchanged):
 
 ## 5. Implementation record and measurements
 
-(To be filled in after implementation and local validation.)
+### 5.1 Source changes
+
+- Only `src/backend/arm/backend_arm.c` changed (net +1,040 lines); the
+  config/main/preset/`Makefile` flag table is untouched and no flag or
+  switch was added:
+  - Forward declaration `static void ark_hireglit_text(AsmBuffer *b);`
+    sits with `ark_locpool_text` / `ark_tidy_text` (line 36679); in
+    `codegen_arm`, after the `ark_locpool_text(&buf)` call, under the
+    same `#if ARKCC_FEATURE_OPT_TIDY && ARKCC_FEATURE_OPT_TAILFOLD` guard
+    and the same `enable_opt_tidy && buf.len > 0` condition it calls
+    `ark_hireglit_text(&buf);` (line 41278).
+  - The definition sits after `ark_locpool_text` and before
+    `#endif /* ARKCC_FEATURE_OPT_TIDY */` (lines 62557-63593).
+    Structures `HrgIns` / `HrgNeed` / `HrgCand` / `HrgCtx`; candidate
+    line copies and validation `hrg_cand_init/free/set/del/ins/need/try`
+    (re-layout via `df_layout_text`, requiring candidate code strictly
+    smaller than current and `rec == 2` for every new/narrowed literal
+    `LDR` line and narrowed base-access line); line rewrites
+    `hrg_set_ldr_lit` / `hrg_ins_ldr` / `hrg_replace_reg`; analysis
+    helpers `hrg_high_reg` / `hrg_is_pushpop` / `hrg_item_has_reg` /
+    `hrg_kill_pop` / `hrg_copy_low` / `hrg_base_item` /
+    `hrg_call_between` / `hrg_dominated` / `hrg_swap_regs_line` /
+    `hrg_find_dead_slot`; rules `hrg_r29b`, `hrg_r29a_base` /
+    `hrg_r29a_type1` / `hrg_r29a_type2` / `hrg_r29a`,
+    `hrg_r29e_build` / `hrg_r29e` (including the R29f dead-slot pool
+    island), `hrg_r29d`, `hrg_r29c`; drivers `hrg_try_site` (fixed order
+    R29b -> R29a type 1/type 2 -> R29e(+R29f) -> R29d -> R29c),
+    `hrg_one_round` (at most one accepted edit per round),
+    `hrg_quick_screen` (text quick screen for high-register
+    `.Llit_ps_*` wide sites) and `ark_hireglit_text` (outer 16-round
+    fixpoint over `.cfi_startproc`..`.cfi_endproc` function ranges
+    bottom-up; write-back matches the existing tidy passes).
+  - Reuses `tlf_parse_fn` / `tlf_analyze` / `tlf_ldr_lab_parse` /
+    `df_layout_text` / `df_lines_*` / `lpl_scan_pool` /
+    `lpl_find_entry` / `lpl_count_other` / `df_is_terminal_p` /
+    `df_contains_word` etc.; allocation failure abandons the pass safely
+    without half edits.
+  - No hard-coded function names or offsets; other passes, the existing
+    `.Llit_lp_*` layout, source pool words and `.arkdata*` markers are
+    unchanged; no new flags.
+- Host build passes (0 errors); the new S229 range (lines 62557-63593)
+  has 0 compiler warnings; pre-existing source warnings are unchanged
+  (see section 6.4).
+
+### 5.2 Measured readings (95 TU, `-O2`, `-target arm -mcpu Cortex-M4 --reloc-data`)
+
+| Arm | Insns | Code bytes | Text bytes |
+| --- | ---: | ---: | ---: |
+| OFF (`-O2` + 82 explicit flags + `-fno-opt-tidy`) | 4,923 | 12,192 | 200,519 |
+| ON (`-O2`, S229) | **4,847** | **11,920** | **199,346** |
+| S228 ON (reference) | 4,848 | 11,952 | 199,323 |
+
+- OFF is byte-identical to S228 (off-is-off OK); ON vs S228: -1 insn /
+  -32 B (-0.27%) / +23 text bytes; clears the hard goal **code <= 11,920
+  B** and matches the section 2.6 / 3.2 expectations item by item.
+- Reference: GCC 13.2.1 12,220 B (300 B smaller, 0.9755x); armcc 5.06u7
+  13,920 B (0.8563x).
+- Relative to S228 only the 5 TUs expected by section 3.2 change (the
+  other 90 TUs are byte-identical in `-S` text and `-c` object), matching
+  section 2.6:
+
+| TU | S228 ON insns / code / text | S229 ON insns / code / text | Delta | Rules hit | ON text sha256 |
+| --- | --- | --- | --- | --- | --- |
+| `stm32f4xx_hal_dma_ex.c` | 473 / 1,104 / 25,418 | 473 / 1,096 / 25,432 | 0 / -8 B / +14 | R29b (69) + R29d (156) | `d7f666ef02ef925a3bc25b7576e6a6e8e7b29562bc9a1c2ab243c84b2990a79b` |
+| `stm32f4xx_hal_flash.c` | 329 / 812 / 12,782 | 330 / 808 / 12,797 | +1 / -4 B / +15 | R29a type 2 (17) | `e79d4512d3b489cf01231c996977513013ce5e27f3b766d31fd7f8e913a1c7ec` |
+| `stm32f4xx_hal_flash_ex.c` | 357 / 884 / 12,715 | 357 / 876 / 12,724 | 0 / -8 B / +9 | R29d (34) | `f6509f6c3663ccf2adec285d82ebe955ecd69246a3e193ece97d5880f1d0d340` |
+| `stm32f4xx_hal_rcc.c` | 714 / 1,800 / 25,964 | 712 / 1,792 / 25,944 | -2 / -8 B / -20 | R29b (739) + R29e/R29f (293) | `8e3ac0d5ae89fd86aa3041396150c19cba28ca303683e04ab539c1c5485609d6` |
+| `stm32f4xx_ll_utils.c` | 270 / 684 / 11,064 | 270 / 680 / 11,069 | 0 / -4 B / +5 | R29a type 1 (360) | `e25a63b2bb1cdfd73dd476bfb7ca7eace2c7fa8aa9e34146c6014c7240e19660` |
+
+- Rule hits (7 sites, 5 TUs): R29b `dma_ex` 69 (copy 150) and `rcc` 739
+  (copy 748, 775); R29a type 1 `ll_utils` 360; R29a type 2 `flash` 17;
+  R29e + R29f `rcc` 293 (region
+  `{301, 303, 304, 305, 306, 307, 308, 309, 312}`, `ps_7` =
+  `0x40007000` moved after line 424 `.align 4` and the two pool-tail
+  lines deleted); R29d `dma_ex` 156 (copy 157, blocks 617/751, scratch
+  r1) and `flash_ex` 34 (scratch r2); R29c has no hits (`dma_ex` 156 is
+  handled earlier by R29d in the fixed order). `dma_ex` 152 (r12) and
+  `rcc` 29 (r11) are excluded per the section 2.2 negative results; no
+  out-of-rule rewrites and no extra pool word additions or deletions.
+
+### 5.3 Tests and pins
+
+- `tests/run_tidy_tests.py`: `ON_PIN=(4847, 11920, 199346)`;
+  `OFF_PIN=(4923, 12192, 200519)` unchanged; `saved == 272`;
+  `GOAL = 11920`; `CHANGED` refreshes only the ON tuple and sha256 of the
+  5 units (`dma_ex`, `flash`, `flash_ex`, `rcc`, `ll_utils`; the other 10
+  rows keep their values; still 15 text-changed / 14 code-changed units);
+  `SHAPE` appends 36 R29 shape counts for those 5 units (`dma_ex` 9,
+  `flash` 4, `flash_ex` 6, `rcc` 12, `ll_utils` 5; existing entries are
+  unchanged, including the 0->1 position assertion that moves `rcc`'s
+  `.Llit_ps_7:` / `.word 0x40007000` before `.Llit_lp_0:`);
+  `NEG_EXTRA_FIXTURES` adds 23 R29 negative fixtures (all byte-identical
+  in text and code across the two arms; after installing unicorn the
+  gate was re-run and every fixture also agrees in return value, 512 B
+  SRAM snapshot and sp):
+
+| Fixture | Rule / rejection path covered | Two-arm text / code (B) |
+| --- | --- | ---: |
+| `neg_r29a_gap` | R29a site and base not adjacent | 1,588 / 110 |
+| `neg_r29a_imm128` | R29a base offset 128 out of range | 1,589 / 110 |
+| `neg_r29a_imm6` | R29a base offset not a multiple of 4 | 1,575 / 110 |
+| `neg_r29a_highdst` | R29a destination register not low | 1,593 / 110 |
+| `neg_r29b_extra` | R29b has another rH reference besides the copy | 1,402 / 86 |
+| `neg_r29b_copybefore` | R29b copy before the site | 1,509 / 98 |
+| `neg_r29b_call` | R29b clobbering CALL between site and copy | 1,691 / 1,294 |
+| `neg_r29c_gap` | R29c non-adjacent copy | 1,390 / 86 |
+| `neg_r29c_net0` | net-0 candidate rejected (`dma_ex` 156-like R29c single candidate) | 1,551 / 1,290 |
+| `neg_r29d_noscratch` | R29d no free scratch | 1,668 / 114 |
+| `neg_r29d_label` | R29d label between blocks splits the block, second block has no scratch | 1,684 / 118 |
+| `neg_r29d_blkuse` | R29d block uses the candidate scratch | 1,646 / 114 |
+| `neg_r29d_imm128` | R29d base offset 128 out of range | 1,466 / 94 |
+| `neg_r29d_imm2` | R29d base offset not a multiple of 4 | 1,452 / 94 |
+| `neg_r29f_marked` | R29f source pool word carries `.arkdata*` markers | 1,974 / 1,310 |
+| `neg_r29f_multi` | R29f source pool label multiply referenced (`nother > 0`) | 1,806 / 1,306 |
+| `neg_r29f_noslot` | R29f no eligible dead slot | 1,634 / 1,298 |
+| `neg_r29e_intrh` | R29e region reads rH | 1,628 / 1,298 |
+| `neg_r29e_rl` | R29e region reads rL (section 6.1 item 4, stacked with the `d` rejection reason) | 1,595 / 1,298 |
+| `neg_r29e_pred` | R29e predecessor outside the region enters mid-region | 1,683 / 1,306 |
+| `neg_r29e_out` | R29e region exit target still lives in rH/rL (section 6.1 item 6, rejected after BFS pulls in the NOP block) | 1,677 / 1,306 |
+| `neg_r29e_regcall` | R29e region node CALL clobbers rH/rL | 1,767 / 1,302 |
+| `neg_r29e_nod` | R29e no `d` (later item writing rL) | 1,563 / 1,294 |
+
+  The docstring adds the R29 rule description and the negative fixture
+  list; assertion logic is unchanged.
+- `tests/run_o2preset_tests.py`: refreshes `OFF_PIN=(4954, 12160, 204909)`,
+  `ON_PIN=(4847, 11920, 199346)`, `O2NOFOLD_PIN=(5601, 14192, 225343)`,
+  `NOINLINE1_PIN=(4890, 12016, 203092)`, `NODEADLOAD_PIN=(4874, 11984, 200441)`,
+  `NORELOAD_PIN=(4884, 12000, 200096)` (`O2NOALL_PIN` unchanged); `CHANGED`
+  refreshes both arms of the 5 units (the tidy-carrying OFF arm moves too:
+  `dma_ex` code 1,184->1,176 / text 26,598->26,612, `flash` 820->816 /
+  12,870->12,885, `flash_ex` 936->932 / 14,180->14,189, `rcc` 1,804->1,796
+  / 25,984->25,964, `ll_utils` unchanged at 720 / 12,296) plus the ON
+  tuple/sha256; the detail string becomes
+  `'insns -107, code -240 B, text -5,563'`.
+- `tests/run_opreset_tests.py`: refreshes `O2/O3=(4847, 11920, 199346)`,
+  `O2nofold=(5601, 14192, 225343)`, `O1all=(5031, 12400, 208268)`;
+  `O0`/`O1`/`O2noall` unchanged.
+- `tests/run_chainpred_tests.py`: `CROP_PIN=(4988, 12232, 214030)`
+  (cropped build still has tidy on); `OFF_PIN`/`ON_PIN` (tidy off)
+  unchanged.
+
+### 5.4 Local regressions
+
+| Script | Result |
+| --- | --- |
+| `tests/run_tidy_tests.py` | all checks passed (0 skipped, 122 ok; includes unicorn runtime consistency for the 23 R29 negative fixtures) |
+| `tests/run_o2preset_tests.py` | all checks passed (0 skipped) |
+| `tests/run_opreset_tests.py` | all checks passed (0 skipped) |
+| `tests/run_chainpred_tests.py` | all checks passed (0 skipped) |
+| `tests/run_reload_tests.py` | all checks passed (2 skipped: Rule N positive / label-between-pair negative, same as S228) |
+| `tests/run_install_tests.py --arkcc ./arkcc.exe` | all checks passed (includes unicorn running the install-tree program returning 181) |
+| `tests/run_linkage_tests.py` | exit 0 (1 skip: no arm-none-eabi binutils) |
+| `tests/run_partiallink_tests.py` | all checks passed (0 skipped) |
+| `tests/run_reloc_text_tests.py` | all --reloc-text checks passed |
+
+The full `make test` was not run (requires a separate request).
 
 ---
 
 ## 6. Criteria revisions and deviations
 
-(To be filled in after implementation and local validation.)
+### 6.1 Implementation boundaries against the frozen text of section 2.3 (no rule semantics relaxed)
+
+1. **R29d scratch liveness set**: section 2.3 says `fn->li[first]`; the
+   implementation uses `fn->li2[first]` (the `tlf_R2` view: CALL argument
+   registers count as reads, more conservative); it can only reject more,
+   never accept more; `dma_ex`/`flash_ex` results across the 95 TUs are
+   unchanged.
+2. **R29e region exit target check unreachable**: the rejection branch
+   `!inreg[t] && (fn->li[t] & (lbit | hbit)) != 0` required by section
+   2.3 stays in the implementation as a defensive check, but the BFS
+   inclusion condition is the same expression, so any target with live
+   rL/rH is already included in the region; the branch is therefore
+   unreachable; region exit semantics are guaranteed by the BFS closure.
+3. **R29e in-interval CALL clobber branch unreachable**: the interval
+   loop checks `(R | W) & hbit` and `W & lbit` first; BL's `W` includes
+   r0-r3/r12/lr, so a CALL clobbering rL or rH is already rejected by the
+   former, and the separate `tlf_call_clobbers_src` branch stays as a
+   defensive check; the CALL clobber check inside region nodes is
+   reachable and covered by `neg_r29e_regcall`.
+4. **"R29e region reads rL" negative fixture**: section 3.4 requires
+   this item, but section 2.3 and the implementation only forbid *writes*
+   to rL inside the region (reads of rL inside the region are legal, the
+   value is unchanged); `neg_r29e_rl` reads rL in the region and stacks
+   the rejection reason that `d`'s `R` contains rL, recorded as a
+   boundary note.
+5. **"R29d label inside a block" negative fixture**: section 3.4 says
+   label inside a block; the implementation splits the block at labels
+   (it does not reject the whole candidate), covered by
+   `neg_r29d_label` (the label splits the two base accesses into blocks
+   and the second block has no free scratch).
+6. **"rH still live at region exit target" negative fixture**: as in
+   item 2 the rejection branch is unreachable; covered by `neg_r29e_out`
+   (the region branch target is `NOP` (kind 6); because rH/rL are live
+   it is pulled into the region by BFS and then triggers `e reg-kind`).
+
+### 6.2 Criteria check (no deviation from section 3.2)
+
+- ON 4,847 / 11,920 / 199,346, the 5 changed units' ON tuples and
+  sha256, OFF 4,923 / 12,192 / 200,519 and the other 90 TUs being
+  byte-identical all match section 3.2; no section 3.6 deviation item
+  triggered; the hard goal of 11,920 B is met exactly.
+- Among the 9 wide sites, 7 are covered by the rules; `dma_ex` 152 and
+  `rcc` 29 are excluded per the section 2.2 negative results; no
+  out-of-rule rewrites, register renumbering or language/constant
+  changes occurred.
+- The 23 R29 negative fixtures cover every section 3.4 requirement
+  (items 4/5/6 are covered by combined rejection reasons or post-split
+  rejection per the section 6.1 implementation boundaries).
+
+### 6.3 Pin refreshes of tidy-carrying arms (permitted by section 3.4)
+
+- All changes come from R29; pins were refreshed only from measurements,
+  assertion logic unchanged: o2preset OFF / ON / O2nofold / noinline1 /
+  nodeadload / noreload and both arms of the 5 `CHANGED` units, opreset
+  O2/O3/O2nofold/O1all, chainpred `CROP_PIN`. In addition the o2preset
+  OFF arm (79 explicit flags, including `-fopt-tidy`) is affected by R29
+  too: 4,955 -> 4,954 insns (-1), 12,184 -> 12,160 B (-24 B), 204,891 ->
+  204,909 B (+18), as expected; the tidy gate's OFF arm (82 explicit
+  flags + `-fno-opt-tidy`) does not carry R29 and stays at 4,923 / 12,192
+  / 200,519.
+- No other script failed from the same transformation.
+
+### 6.4 Build warning conventions
+
+- Host build: 0 errors; pre-existing source warnings 103 (`backend_arm.c`
+  101, `preproc.c` 1, `backend_c.c` 1, all in unchanged existing code);
+  the new S229 range (lines 62557-63593) has 0 warnings. Same convention
+  as S228 section 6.3.
+
+### 6.5 Test environment note
+
+- The test Python environment did not have `unicorn` installed, so the
+  runtime semantics section skipped by design; after installing
+  `unicorn 2.1.4` this round, `run_tidy_tests.py` and
+  `run_install_tests.py` were re-run and the runtime semantics section
+  (negative fixture return value / snapshot / sp, install-tree program
+  returning 181) actually executed and passed. The earlier `(1 skipped)`
+  results of the pin scripts were all due to the missing unicorn and were
+  re-confirmed after installation (see section 5.4).
 
 ---
 
 ## 7. Not done and limitations
 
-(To be filled in after implementation and local validation.)
+- Not included (rule exclusions or deferred to later batches):
+  1. the two high-register wide sites `rcc` 29 / `r11` and `dma_ex` 152 /
+     `r12` (section 2.2 negative results 2 and 3).
+  2. R29f moving source pool words with `.arkdata*` markers (the
+     non-moving rules R29a-R29e allow markers; R29f requires none).
+  3. R29c had 0 hits this batch (`dma_ex` 156 is handled earlier by R29d
+     in the fixed order); net-0 candidates are rejected by generic
+     validation.
+  4. Conservative/unreachable branches have no dedicated fixtures: R29e
+     region exit rH/rL live, in-interval CALL clobber (section 6.1 items
+     2, 3); R29d label-inside-block is handled by block splitting
+     (section 6.1 item 5).
+  5. S228 leftovers (marked pool words, `nother > 0 && nsites < 3`
+     grouping, net-0 candidates, empty `.Llit_lp_*` cleanup, etc.) stay
+     unchanged.
+- Limitations:
+  - Conclusions hold only for the 95 TU / this flag set / the current
+    codegen.
+  - R29 works only inside `-fopt-tidy`, within function ranges, on
+    high-register `r8..r12` `.Llit_ps_*` wide sites; at most one edit per
+    round, 16-round fixpoint; a candidate must have strictly smaller
+    total code and `rec == 2` on every new/narrowed literal `LDR` and
+    narrowed base-access line, otherwise it is rejected and text is
+    unchanged.
+  - The full `make test` was not run (requires a separate request).
+  - `run_linkage_tests.py` skips 1 item for the assembly link section
+    (no arm-none-eabi binutils); `run_reload_tests.py` skips the same 2
+    pre-existing fixtures as S228.

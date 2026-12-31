@@ -534,16 +534,235 @@ R29c / R29d 候选因池距超出窄 `LDR` 范围被拒）。
 
 ## 5. 实现记录与实测读数
 
-(待实现与局部验证后回填)
+### 5.1 源码改动
+
+- 只改 `src/backend/arm/backend_arm.c`（净 +1,040 行），未改
+  config/main/预设/`Makefile` 旗标表，未新增旗标/开关：
+  - 前向声明 `static void ark_hireglit_text(AsmBuffer *b);` 与
+    `ark_locpool_text` / `ark_tidy_text` 同处（行 36679）；在
+    `codegen_arm` 中 `ark_locpool_text(&buf)` 调用之后以同一
+    `#if ARKCC_FEATURE_OPT_TIDY && ARKCC_FEATURE_OPT_TAILFOLD` 守卫与
+    同一 `enable_opt_tidy && buf.len > 0` 条件调用
+    `ark_hireglit_text(&buf);`（行 41278）。
+  - 定义放在 `ark_locpool_text` 之后、`#endif /* ARKCC_FEATURE_OPT_TIDY */`
+    之前（行 62557–63593）。结构 `HrgIns` / `HrgNeed` / `HrgCand` /
+    `HrgCtx`；候选行副本与验证 `hrg_cand_init/free/set/del/ins/need/try`
+    （经 `df_layout_text` 重布局，要求候选 code 严格小于当前且每个新写/
+    改窄 literal `LDR` 行与改窄基址访问行 `rec == 2`）；行改写
+    `hrg_set_ldr_lit` / `hrg_ins_ldr` / `hrg_replace_reg`；分析辅助
+    `hrg_high_reg` / `hrg_is_pushpop` / `hrg_item_has_reg` /
+    `hrg_kill_pop` / `hrg_copy_low` / `hrg_base_item` /
+    `hrg_call_between` / `hrg_dominated` / `hrg_swap_regs_line` /
+    `hrg_find_dead_slot`；规则 `hrg_r29b`、`hrg_r29a_base` /
+    `hrg_r29a_type1` / `hrg_r29a_type2` / `hrg_r29a`、
+    `hrg_r29e_build` / `hrg_r29e`（含 R29f 死槽池岛）、`hrg_r29d`、
+    `hrg_r29c`；调度 `hrg_try_site`（固定顺序 R29b → R29a 型1/型2 →
+    R29e(+R29f) → R29d → R29c）、`hrg_one_round`（每轮至多接受一个
+    编辑）、`hrg_quick_screen`（高寄存器 `.Llit_ps_*` 宽站文本快筛）
+    与 `ark_hireglit_text`（外层 16 轮不动点，按
+    `.cfi_startproc`..`.cfi_endproc` 函数区间自底向上；写回方式与既有
+    tidy pass 一致）。
+  - 复用 `tlf_parse_fn` / `tlf_analyze` / `tlf_ldr_lab_parse` /
+    `df_layout_text` / `df_lines_*` / `lpl_scan_pool` /
+    `lpl_find_entry` / `lpl_count_other` / `df_is_terminal_p` /
+    `df_contains_word` 等；内存分配失败安全放弃本次 pass，不留半改。
+  - 未硬编码函数名或偏移；未改其它 pass、既有 `.Llit_lp_*` 布局、
+    源池字与 `.arkdata*` 标记；未新增旗标。
+- 宿主构建通过（0 error）；S229 新增区间（行 62557–63593）0 条编译
+  警告，既有源码警告保持（口径见 §6.4）。
+
+### 5.2 实测读数（95 TU，`-O2`，`-target arm -mcpu Cortex-M4 --reloc-data`）
+
+| 臂 | 指令 | 代码字节 | 文本字节 |
+| --- | ---: | ---: | ---: |
+| OFF（`-O2` + 82 显式旗标 + `-fno-opt-tidy`） | 4,923 | 12,192 | 200,519 |
+| ON（`-O2`，S229） | **4,847** | **11,920** | **199,346** |
+| S228 ON（对照） | 4,848 | 11,952 | 199,323 |
+
+- OFF 与 S228 逐字节一致（off-is-off ✓）；ON 较 S228：−1 指令 /
+  −32 B（−0.27%）/ +23 文本字节；命中硬目标 **代码 ≤ 11,920 B** 且
+  与 §2.6 / §3.2 预期逐项一致。
+- 对照：GCC 13.2.1 12,220 B（少 300 B，0.9755×）；armcc 5.06u7
+  13,920 B（0.8563×）。
+- 相对 S228 只有 §3.2 预期的 5 个 TU 变化（其余 90 个 TU 的 `-S`
+  文本与 `-c` 对象逐字节相同），与 §2.6 预期一致：
+
+| TU | S228 ON 指令 / 代码 / 文本 | S229 ON 指令 / 代码 / 文本 | Δ | 命中规则 | ON 文本 sha256 |
+| --- | --- | --- | --- | --- | --- |
+| `stm32f4xx_hal_dma_ex.c` | 473 / 1,104 / 25,418 | 473 / 1,096 / 25,432 | 0 / −8 B / +14 | R29b（69）+ R29d（156） | `d7f666ef02ef925a3bc25b7576e6a6e8e7b29562bc9a1c2ab243c84b2990a79b` |
+| `stm32f4xx_hal_flash.c` | 329 / 812 / 12,782 | 330 / 808 / 12,797 | +1 / −4 B / +15 | R29a 型2（17） | `e79d4512d3b489cf01231c996977513013ce5e27f3b766d31fd7f8e913a1c7ec` |
+| `stm32f4xx_hal_flash_ex.c` | 357 / 884 / 12,715 | 357 / 876 / 12,724 | 0 / −8 B / +9 | R29d（34） | `f6509f6c3663ccf2adec285d82ebe955ecd69246a3e193ece97d5880f1d0d340` |
+| `stm32f4xx_hal_rcc.c` | 714 / 1,800 / 25,964 | 712 / 1,792 / 25,944 | −2 / −8 B / −20 | R29b（739）+ R29e/R29f（293） | `8e3ac0d5ae89fd86aa3041396150c19cba28ca303683e04ab539c1c5485609d6` |
+| `stm32f4xx_ll_utils.c` | 270 / 684 / 11,064 | 270 / 680 / 11,069 | 0 / −4 B / +5 | R29a 型1（360） | `e25a63b2bb1cdfd73dd476bfb7ca7eace2c7fa8aa9e34146c6014c7240e19660` |
+
+- 规则命中（7 条站，5 个 TU）：R29b `dma_ex` 69（拷贝 150）与
+  `rcc` 739（拷贝 748、775）；R29a 型1 `ll_utils` 360；R29a 型2
+  `flash` 17；R29e + R29f `rcc` 293（区域
+  `{301, 303, 304, 305, 306, 307, 308, 309, 312}`，`ps_7` =
+  `0x40007000` 搬到行 424 `.align 4` 之后并删除原池尾两行）；R29d
+  `dma_ex` 156（拷贝 157，块 617/751，scratch r1）与 `flash_ex` 34
+  （scratch r2）；R29c 无命中（`dma_ex` 156 由固定顺序更早的 R29d
+  处理）。`dma_ex` 152（r12）与 `rcc` 29（r11）按 §2.2 负结论不纳入，
+  未发生规则外改写或额外池字增删。
+
+### 5.3 测试与 pin
+
+- `tests/run_tidy_tests.py`：`ON_PIN=(4847, 11920, 199346)`；
+  `OFF_PIN=(4923, 12192, 200519)` 不变；`saved == 272`；
+  `GOAL = 11920`；`CHANGED` 只刷新 5 个单元的 ON 元组与 sha256
+  （`dma_ex`、`flash`、`flash_ex`、`rcc`、`ll_utils`，其余 10 行保持
+  原值；仍为 15 个文本变化 / 14 个代码变化单元）；`SHAPE` 为这 5 个
+  单元追加 R29 形状计数 36 条（`dma_ex` 9、`flash` 4、`flash_ex` 6、
+  `rcc` 12、`ll_utils` 5；既有条目未改，含 `rcc` 的
+  `.Llit_ps_7:` / `.word 0x40007000` 搬到 `.Llit_lp_0:` 前的 0→1
+  位置断言）；`NEG_EXTRA_FIXTURES` 新增 23 个 R29 负夹具（全部两臂
+  文本与代码逐字节相同；安装 unicorn 后重跑门禁，每个夹具返回值与
+  512 B SRAM 快照 / sp 亦一致）：
+
+| 夹具 | 覆盖规则 / 拒因入口 | 两臂 text / code (B) |
+| --- | --- | ---: |
+| `neg_r29a_gap` | R29a 站点与 base 非相邻 | 1,588 / 110 |
+| `neg_r29a_imm128` | R29a base 偏移 128 越界 | 1,589 / 110 |
+| `neg_r29a_imm6` | R29a base 偏移非 4 倍数 | 1,575 / 110 |
+| `neg_r29a_highdst` | R29a 目的寄存器非低寄存器 | 1,593 / 110 |
+| `neg_r29b_extra` | R29b 除拷贝外还有其它 rH 引用 | 1,402 / 86 |
+| `neg_r29b_copybefore` | R29b 拷贝在站点前 | 1,509 / 98 |
+| `neg_r29b_call` | R29b 破坏集 CALL 在站点与拷贝之间 | 1,691 / 1,294 |
+| `neg_r29c_gap` | R29c 非相邻拷贝 | 1,390 / 86 |
+| `neg_r29c_net0` | 净 0 候选被拒（`dma_ex` 156 型 R29c 单候选） | 1,551 / 1,290 |
+| `neg_r29d_noscratch` | R29d 无可用 scratch | 1,668 / 114 |
+| `neg_r29d_label` | R29d 块间标签断块后第二块无 scratch | 1,684 / 118 |
+| `neg_r29d_blkuse` | R29d 块内使用候选 scratch | 1,646 / 114 |
+| `neg_r29d_imm128` | R29d 基址偏移 128 越界 | 1,466 / 94 |
+| `neg_r29d_imm2` | R29d 基址偏移非 4 倍数 | 1,452 / 94 |
+| `neg_r29f_marked` | R29f 源池项带 `.arkdata*` 标记 | 1,974 / 1,310 |
+| `neg_r29f_multi` | R29f 源池标签多引用（`nother > 0`） | 1,806 / 1,306 |
+| `neg_r29f_noslot` | R29f 无合格死槽 | 1,634 / 1,298 |
+| `neg_r29e_intrh` | R29e 区间内读 rH | 1,628 / 1,298 |
+| `neg_r29e_rl` | R29e 区间内读 rL（§6.1 第 4 条，叠加 `d` 拒因） | 1,595 / 1,298 |
+| `neg_r29e_pred` | R29e 区域外前驱进入区域中段 | 1,683 / 1,306 |
+| `neg_r29e_out` | R29e 区域出口目标 rH/rL 仍活（§6.1 第 6 条，BFS 纳入 NOP 块后被拒） | 1,677 / 1,306 |
+| `neg_r29e_regcall` | R29e 区域节点 CALL clobber rH/rL | 1,767 / 1,302 |
+| `neg_r29e_nod` | R29e 无 `d`（写 rL 的后续 item） | 1,563 / 1,294 |
+
+  docstring 增加 R29 规则说明与负夹具清单；断言逻辑未改。
+- `tests/run_o2preset_tests.py`：刷新 `OFF_PIN=(4954, 12160, 204909)`、
+  `ON_PIN=(4847, 11920, 199346)`、`O2NOFOLD_PIN=(5601, 14192, 225343)`、
+  `NOINLINE1_PIN=(4890, 12016, 203092)`、`NODEADLOAD_PIN=(4874, 11984, 200441)`、
+  `NORELOAD_PIN=(4884, 12000, 200096)`（`O2NOALL_PIN` 不变）；`CHANGED`
+  刷新 5 个单元的两臂（OFF 侧含 tidy 也随之变化：`dma_ex` 代码
+  1,184→1,176 / 文本 26,598→26,612，`flash` 820→816 / 12,870→12,885，
+  `flash_ex` 936→932 / 14,180→14,189，`rcc` 1,804→1,796 / 25,984→25,964，
+  `ll_utils` 不变 720 / 12,296）与 ON 元组/sha256；详情串改为
+  `'insns -107, code -240 B, text -5,563'`。
+- `tests/run_opreset_tests.py`：刷新 `O2/O3=(4847, 11920, 199346)`、
+  `O2nofold=(5601, 14192, 225343)`、`O1all=(5031, 12400, 208268)`；
+  `O0/O1/O2noall` 不变。
+- `tests/run_chainpred_tests.py`：`CROP_PIN=(4988, 12232, 214030)`
+  （裁剪构建 tidy 仍开）；`OFF_PIN`/`ON_PIN`（tidy 关）不变。
+
+### 5.4 局部回归
+
+| 脚本 | 结果 |
+| --- | --- |
+| `tests/run_tidy_tests.py` | all checks passed（0 skipped，122 项 ok；含 23 个 R29 负夹具的 unicorn 运行时一致性） |
+| `tests/run_o2preset_tests.py` | all checks passed（0 skipped） |
+| `tests/run_opreset_tests.py` | all checks passed（0 skipped） |
+| `tests/run_chainpred_tests.py` | all checks passed（0 skipped） |
+| `tests/run_reload_tests.py` | all checks passed（2 skipped：Rule N 正例 / label-between-pair 负例，与 S228 同） |
+| `tests/run_install_tests.py --arkcc ./arkcc.exe` | all checks passed（含 unicorn 运行安装树程序返回 181） |
+| `tests/run_linkage_tests.py` | exit 0（1 skip：无 arm-none-eabi binutils） |
+| `tests/run_partiallink_tests.py` | all checks passed（0 skipped） |
+| `tests/run_reloc_text_tests.py` | all --reloc-text checks passed |
+
+未跑全量 `make test`（按约定须另行请示）。
 
 ---
 
 ## 6. 判据修订与偏差说明
 
-(待实现与局部验证后回填)
+### 6.1 实现与 §2.3 冻结文字的实现边界（不放松任何规则语义）
+
+1. **R29d scratch 的活跃性集合**：§2.3 写 `fn->li[first]`，实现用
+   `fn->li2[first]`（`tlf_R2` 口径：调用参数寄存器计为读，更保守）；
+   只可能多拒、不会多收；95 TU 的 `dma_ex`/`flash_ex` 结果不变。
+2. **R29e 区域出口目标检查不可达**：§2.3 要求的
+   `!inreg[t] && (fn->li[t] & (lbit | hbit)) != 0` 拒绝分支在实现中
+   保留为防御性检查，但 BFS 纳入条件同式，凡带 rL/rH 活跃的目标已
+   被纳入区域，故该分支不可达；区域出口语义由 BFS 闭包保证。
+3. **R29e 区间内 CALL clobber 分支不可达**：区间循环先检查
+   `(R | W) & hbit` 与 `W & lbit`；BL 的 `W` 含 r0–r3/r12/lr，破坏
+   rL 或 rH 的 CALL 已被前者拒绝，独立 `tlf_call_clobbers_src` 分支
+   保留为防御性检查；区域节点内的 CALL clobber 检查可达，由
+   `neg_r29e_regcall` 覆盖。
+4. **「R29e 区间内读 rL」负夹具**：§3.4 要求覆盖该项，但 §2.3 与
+   实现只禁止区间内**写** rL（区间内读 rL 合法，值不变）；以
+   `neg_r29e_rl` 在区间内读 rL 并叠加 `d` 的 `R` 含 rL 的拒因覆盖，
+   记为边界说明。
+5. **「R29d 块内含标签」负夹具**：§3.4 写作块内含标签；实现按标签
+   断块（不直接拒绝整个候选），以 `neg_r29d_label`（标签把两个基址
+   访问分块、第二块无可用 scratch）覆盖。
+6. **「区域出口目标处 rH 仍活」负夹具**：同第 2 条该拒绝分支不可达；
+   以 `neg_r29e_out`（区域分支目标为 `NOP`（kind 6），因 rH/rL 活被
+   BFS 纳入区域后触发 `e reg-kind`）覆盖。
+
+### 6.2 判据核对（与 §3.2 期望无偏差）
+
+- ON 4,847 / 11,920 / 199,346、5 个变化单元的 ON 元组与 sha256、
+  OFF 4,923 / 12,192 / 200,519、其余 90 个 TU 逐字节不变均与 §3.2
+  一致；无 §3.6 偏差触发项；硬目标 11,920 B 恰好命中。
+- 9 条宽站中 7 条由规则覆盖，`dma_ex` 152 与 `rcc` 29 按 §2.2 负
+  结论不纳入；未产生规则外改写、寄存器重编号或语言/常量变化。
+- 23 个 R29 负夹具覆盖 §3.4 全部要求项（其中第 4/5/6 项按 §6.1 的
+  实现边界以组合拒因或断块后拒因覆盖）。
+
+### 6.3 含 tidy 臂的 pin 刷新（按 §3.4 允许）
+
+- 本次变化全部来自 R29；只按实测刷新 pin，不改断言逻辑：o2preset 的
+  OFF / ON / O2nofold / noinline1 / nodeadload / noreload 与 `CHANGED`
+  的 5 个单元两臂，opreset 的 O2/O3/O2nofold/O1all，chainpred 的
+  `CROP_PIN`。其中 o2preset OFF 臂（79 显式旗标，含 `-fopt-tidy`）同样
+  受 R29 影响：4,955 → 4,954 指令（−1）、12,184 → 12,160 B（−24 B）、
+  204,891 → 204,909 B（+18），属预期；tidy 门禁的 OFF 臂（82 显式旗标
+  + `-fno-opt-tidy`）不含 R29，4,923 / 12,192 / 200,519 不变。
+- 其他脚本未因同一变换失败。
+
+### 6.4 构建警告口径
+
+- 宿主构建 0 error；本轮既有源码警告 103 条（`backend_arm.c` 101、
+  `preproc.c` 1、`backend_c.c` 1，均为未改动的既有代码）；S229 新增
+  区间（行 62557–63593）0 条警告。与 S228 §6.3 口径一致。
+
+### 6.5 测试环境备注
+
+- 测试用 Python 环境原先未安装 `unicorn`，运行时语义段按设计跳过；
+  本轮安装 `unicorn 2.1.4` 后重跑 `run_tidy_tests.py` 与
+  `run_install_tests.py`，运行时语义段（负夹具返回值/快照/sp、安装树
+  程序返回 181）实际执行通过。此前各 pin 脚本的 `(1 skipped)` 均为
+  unicorn 未装所致，安装后已重跑确认（见 §5.4）。
 
 ---
 
 ## 7. 未做与限制
 
-(待实现与局部验证后回填)
+- 未纳入（规则排除或留作后续批次）：
+  1. `rcc` 29 / `r11` 与 `dma_ex` 152 / `r12` 两条高寄存器宽站
+     （§2.2 负结论 2、3）。
+  2. R29f 对带 `.arkdata*` 标记源池字的搬移（R29a–R29e 非搬移规则
+     允许标记；R29f 要求无标记）。
+  3. R29c 本批 0 命中（`dma_ex` 156 由固定顺序更早的 R29d 处理）；
+     净 0 候选按通用验证拒绝。
+  4. 保守/不可达分支未专门造夹具：R29e 区域出口 rH/rL 活、区间内
+     CALL clobber（§6.1 第 2、3 条）；R29d 块内标签按断块处理
+     （§6.1 第 5 条）。
+  5. S228 遗留项（带标记池字、`nother > 0 && nsites < 3` 分组、净 0
+     候选、空 `.Llit_lp_*` 清理等）保持不变。
+- 限制：
+  - 结论只对 95 TU / 这组旗标 / 当前 codegen 成立。
+  - R29 只在 `-fopt-tidy` 内、函数区间内高寄存器 `r8..r12` 的
+    `.Llit_ps_*` 宽站生效；每轮至多一个编辑、16 轮不动点；候选必须
+    整体 code 严格变小且新写/改窄 literal `LDR` 与改窄基址访问行
+    `rec == 2`，否则拒绝且文本不变。
+  - 全量 `make test` 未跑（须另行请示）。
+  - `run_linkage_tests.py` 的汇编链接段因无 arm-none-eabi binutils
+    跳过 1 项；`run_reload_tests.py` 的 2 个既有夹具跳过与 S228 相同。
