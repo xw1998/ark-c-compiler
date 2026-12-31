@@ -344,16 +344,176 @@ WIP `include/compiler.h` 里的 `opts->preinclude` 字段）。承接 S227
 
 ## 5. 实现记录与实测读数
 
-（待实现与局部验证后回填。）
+### 5.1 源码改动
+
+- 只改 `src/backend/arm/backend_arm.c`（净 +469 行），未改
+  config/main/预设/`Makefile` 旗标表，未新增旗标/开关：
+  - `ark_tidy_text` 前向声明旁新增
+    `static void ark_locpool_text(AsmBuffer *b);`；在 `codegen_arm` 中
+    `ark_tidy_text(&buf)` 之后以同一 `ARKCC_FEATURE_OPT_TIDY &&
+    ARKCC_FEATURE_OPT_TAILFOLD` 守卫和同一
+    `enable_opt_tidy && buf.len > 0` 条件调用 `ark_locpool_text(&buf)`。
+  - 定义放在 `ark_tidy_text` 之后、`#endif /* ARKCC_FEATURE_OPT_TIDY */`
+    之前（约 62085–62555 行）。内部辅助：`LplEntry` / `LplGroup`，
+    `lpl_prefix_ps` / `lpl_parse_label` / `lpl_parse_word` /
+    `lpl_scan_pool`（解析 `.Llit_ps_*` 池项、`.word` 值与
+    `.arkdata*` 标记，并求既有 `.Llit_lp_*` 最大编号）、
+    `lpl_find_entry` / `lpl_group_add` / `lpl_cmp_group`（分组并按
+    源标签字典序排序）、`lpl_count_other`（`nother`）、
+    `lpl_quick_screen`（函数内是否有低寄存器 `.Llit_ps_*` 宽站）、
+    `lpl_try_function`（资格、terminal 锚点、新标签分配、插入与
+    `df_layout_text` 接受条件）、`lpl_replace_label` / `lpl_push_dup`。
+  - 函数区间按 `.cfi_startproc`..`.cfi_endproc` 配对自底向上处理；
+    候选接受后替换行数组并置脏，下一函数重算布局；写回方式与
+    `ark_tidy_text` 一致（`asmbuf_reserve` + `memcpy` + 结尾 0，
+    字节相同则不动）。
+- 宿主构建通过（0 error）；S228 新增区间（62085–62555 行）0 条
+  编译警告，既有源码警告保持（口径见 §6.3）。
+- 未硬编码函数名或偏移；内存分配失败时直接放弃本次 pass，不留
+  半改。
+
+### 5.2 实测读数（95 TU，`-O2`，`-target arm -mcpu Cortex-M4 --reloc-data`）
+
+| 臂 | 指令 | 代码字节 | 文本字节 |
+| --- | ---: | ---: | ---: |
+| OFF（`-O2` + 82 显式旗标 + `-fno-opt-tidy`） | 4,923 | 12,192 | 200,519 |
+| ON（`-O2`，S228） | **4,848** | **11,952** | **199,323** |
+| S227 ON（对照） | 4,848 | 11,964 | 199,192 |
+
+- OFF 与 S227 逐字节一致（off-is-off ✓）；ON 较 S227：0 指令 /
+  −12 B / +131 文本字节。
+- 对照：GCC 13.2.1 12,220 B（少 268 B，0.9781×）；armcc 5.06u7
+  13,920 B（0.8586×）。
+- 相对 S227 只有 `stm32f4xx_hal_rcc.c` 变化（其余 94 个 TU 的 `-S`
+  文本与 `-c` 对象逐字节相同）：
+
+| TU | S227 ON 指令/代码/文本 | S228 ON 指令/代码/文本 | ON 文本 sha256 |
+| --- | --- | --- | --- |
+| `stm32f4xx_hal_rcc.c` | 714 / 1,812 / 25,833 | 714 / 1,800 / 25,964 | `744eb14a7879cca4224e9a2d473ca04c92bc54fb7290f64fb4e778c25001cfef` |
+
+- `rcc` 命中 = §2.3 表的 6 个资格组、10 个站点：`ps_1`→
+  `.Llit_lp_3`（3 站）、`ps_2`→`.Llit_lp_4`（3 站）、`ps_3`→
+  `.Llit_lp_5`、`ps_4`→`.Llit_lp_6`、`ps_6`→`.Llit_lp_7`、
+  `ps_9`→`.Llit_lp_8`；新增 6 个池字（`0x40023808` / `0x40023804`
+  / `0x42470000` / `0x42470e80` / `0x40023840` / `0x42470060`），清空
+  `ps_3`/`ps_4`/`ps_6`/`ps_9` 的源 `.word` 行（保留源标签行）；
+  `ps_1`/`ps_2` 因 `nother > 0` 保留源字；`ps_5`/`ps_8` 因
+  `nother > 0 && nsites < 3` 跳过；3 条高寄存器宽站不动。10 站
+  4→2 B（−20 B）+ 池字 6 新 4 清（净 +2 字 = +8 B）= **−12 B**；
+  未见额外补齐；指令数不变，除宽度 4→2 与目标标签外无指令改写。
+- `dma` 的 `ps_0` 候选净 0 被拒，ON 保持 `(836, 1864, 27792)`、
+  sha256
+  `6d29ffb051e1896b2ac20b8d4bba42d79c4805ed503209227c09107bf12282ee`；
+  其余 93 个 TU 不变。
+
+### 5.3 测试与 pin
+
+- `tests/run_tidy_tests.py`：`ON_PIN=(4848, 11952, 199323)`；
+  `OFF_PIN` 不变；`saved == 240`；`GOAL = 11952`；`CHANGED` 仅刷新
+  `rcc` 的 ON 元组与 sha256（仍 15 个文本变化 / 14 个代码变化
+  单元）；`SHAPE` 追加 `rcc` 的 28 条 R28 形状（新标签
+  `.Llit_lp_3:`..`.Llit_lp_8:` 各 0→1、改指站点与旧站点计数、6 个
+  新池字、4 个清空源字）；`NEG_EXTRA_FIXTURES` 新增 6 个 R28 负夹具
+  （均为两臂逐字节相同且 unicorn 返回值一致）：
+
+| 夹具 | 覆盖规则 | 两臂 text / code (B) |
+| --- | --- | ---: |
+| `neg_r28_high` | 高寄存器宽站不搬 | 1,734 / 1,308 |
+| `neg_r28_other1` | `nother > 0 && nsites < 3`（1 宽站 + 1 其它引用） | 1,725 / 1,278 |
+| `neg_r28_other2` | `nother > 0 && nsites < 3`（2 宽站 + 1 其它引用） | 1,768 / 1,282 |
+| `neg_r28_marked` | `.arkdataw`/`.arkdatasymw` 标记池字不搬 | 1,920 / 1,284 |
+| `neg_r28_nonterm` | 函数末指令非 terminal 跳过 | 1,446 / 72 |
+| `neg_r28_net0` | 净 0 候选被拒 | 1,373 / 1,266 |
+
+  断言逻辑未改；主 `NEG_FIXTURE` 的加性维护见 §6.1。
+- `tests/run_o2preset_tests.py`：按实测刷新
+  `OFF_PIN=(4955,12184,204891)`、`ON_PIN=(4848,11952,199323)`、
+  `O2NOFOLD_PIN=(5600,14208,225314)`、
+  `NOINLINE1_PIN=(4891,12040,203074)`、
+  `NODEADLOAD_PIN=(4875,12016,200418)`、
+  `NORELOAD_PIN=(4885,12032,200073)`（`O2NOALL_PIN` 不变）；`CHANGED`
+  刷新 `rcc` 两臂（OFF `715/1,804/25,984`，ON
+  `714/1,800/25,964`）与 `dma` OFF 臂（`850/1,892/28,095`；ON
+  不变）；变化单元仍 9 个。
+- `tests/run_opreset_tests.py`：刷新 `O2/O3=(4848,11952,199323)`、
+  `O2nofold=(5600,14208,225314)`、`O1all=(5032,12424,208250)`；
+  `O0/O1/O2noall` 不变。
+- `tests/run_chainpred_tests.py`：`CROP_PIN=(4989,12256,214021)`（裁剪
+  构建 tidy 仍开，受 R28 影响）；`OFF_PIN`/`ON_PIN`（tidy 关）不变。
+
+### 5.4 局部回归
+
+| 脚本 | 结果 |
+| --- | --- |
+| `tests/run_tidy_tests.py` | all checks passed |
+| `tests/run_o2preset_tests.py` | all checks passed |
+| `tests/run_opreset_tests.py` | all checks passed |
+| `tests/run_chainpred_tests.py` | all checks passed（刷新 `CROP_PIN` 后重跑） |
+| `tests/run_reload_tests.py` | all checks passed（2 skipped） |
+| `tests/run_install_tests.py --arkcc ./arkcc.exe` | all checks passed |
+| `tests/run_linkage_tests.py` | exit 0（1 skip：无 arm-none-eabi binutils） |
+| `tests/run_partiallink_tests.py` | all checks passed（0 skipped） |
+| `tests/run_reloc_text_tests.py` | all --reloc-text checks passed |
+
+未跑全量 `make test`（按约定须另行请示）。
 
 ---
 
 ## 6. 判据修订与偏差说明
 
-（待实现与局部验证后回填。）
+### 6.1 主负夹具的加性维护（非判据修改）
+
+- `NEG_FIXTURE` 原先让 `helper_big` 的 `LDR r1, .Llit_ps_2`
+  （值 `0x20000300`、低寄存器、unmarked、`nother == 0`、末指令
+  `B .Ltailfold_0` 为 terminal）成为 R28 的合法正例：首跑
+  `run_tidy_tests.py` 报
+  `the declining fixture builds in both arms (fixture code bytes changed 1936 -> 1932)`
+  （ON 臂源字清空并插入 `.Llit_lp_1`）。
+- 按「不改断言逻辑、不改夹具期望值凑数」的约定，未改断言、未改
+  期望值；在 `NEG_FIXTURE` 中加性新增同常量（`0x20000300`）的外部
+  引用函数 `helper_ref2`，使 `helper_big` 的该池字 `nother == 1` 且
+  `nsites == 1`，R28 依资格条件拒绝，夹具恢复两臂逐字节相同
+  （text 22,987 B / code 1,944 B），断言逻辑与期望值未变。
+
+### 6.2 含 tidy 臂的 pin 刷新（按 §3.4 允许）
+
+- 本次实测与 §3.2 硬读数完全一致：ON 4,848 / 11,952 / 199,323、
+  `rcc` ON (714 / 1,800 / 25,964, sha `744e...`)、`dma` 与其余 93 TU
+  不变、OFF 不变。无 §3.2 偏差、无 §3.6 触发项。
+- 含 `-fopt-tidy` 的其它臂随 R28 变化，按 §3.4 只刷新 pin，不改
+  断言逻辑：o2preset 的 OFF / ON / O2nofold / noinline1 / nodeadload
+  / noreload 及 `CHANGED` 的 `rcc` 两臂与 `dma` OFF 臂；opreset 的
+  O2/O3/O2nofold/O1all；chainpred 的 `CROP_PIN`。其中 o2preset OFF
+  臂的 `dma`（1,896/28,069 → 1,892/28,095）与 `rcc`
+  （1,812/25,853 → 1,804/25,984）也因该臂含 tidy 而变化，属预期。
+- 无其它脚本因同一变换失败；无未冻结的规则外改写。
+
+### 6.3 构建警告口径
+
+- §3.7 括号内「既有 2 个警告保持」与本次宿主构建日志不符：本轮
+  `cc -Wall -Wextra ...` 构建成功 0 error，既有源码警告为
+  `backend_arm.c` 101 条、`preproc.c` 1 条、`backend_c.c` 1 条（均为
+  未改动的既有代码）；S228 新增区间（62085–62555 行）0 条新警告。
+  按「不追溯修改冻结判据」保留原文，如实记录实际口径。
 
 ---
 
 ## 7. 未做与限制
 
-（待实现与局部验证后回填。）
+- 未纳入（规则明确排除或留作后续批次）：
+  1. 高寄存器宽 literal `LDR` 9 条（16 位 `LDR (literal)` 只支持
+     `r0..r7`）。
+  2. 带 `.arkdata*` 标记的池字。
+  3. `nother > 0 && nsites < 3` 的分组（`rcc` 的 `ps_5`、`ps_8`）。
+  4. 净收益为 0 的候选（`dma`）；清理既有空 `.Llit_lp_0`/`.Llit_lp_1`
+     标签、跨函数共享新池、把池移出函数末尾以外的位置。
+  5. S227 遗留：R27 非相邻对 / `BL` liveness 复核、
+     `AND rD,rS,#M ; CMP rD,#x`（13 处）、R21 multi `rt == rs` 链、
+     R22/R16 调用顺序重排。
+- 限制：
+  - 结论只对 95 TU / 这组旗标 / 当前 codegen 成立。
+  - R28 只处理 `.Llit_ps_*` 源池、低寄存器、无标记、`nother == 0 ||
+    nsites >= 3` 且锚点函数末指令为 terminal 的站点；候选必须整体
+    严格变小且站点 `rec == 2`，净 0 或 `.align 4` 吸收益的候选被拒；
+    清空源 `.word` 行时保留源标签行（不删行）。
+  - 全量 `make test` 未跑（须另行请示）。

@@ -4,8 +4,9 @@
 `-fopt-tidy` is a per-TU text pass over the finished Thumb assembly of the
 ARM backend, mounted right after the chainpred pass.  It runs the ten local
 peephole rules R1-R10 of the frozen S220 criteria (section 2.2), the
-S221 batch of docs/S221TIDY.md, the S222 batch of docs/S222TIDY.md and the
-S224 batch of docs/S224TIDY.md:
+S221 batch of docs/S221TIDY.md, the S222 batch of docs/S222TIDY.md, the
+S224 batch of docs/S224TIDY.md and the S226/S227/S228 batches of
+docs/S226TIDY.md, docs/S227TIDY.md and docs/S228LITPOOL.md:
 
   R1   CMP rX,#0 + Bcc -> CBZ/CBNZ rX (low register, in-range target)
   R2   dead compare deletion (flags dead-out, not a branch target)
@@ -52,6 +53,12 @@ S224 batch of docs/S224TIDY.md:
        OPb rD,rT,#B whose composition is a single logical immediate op
        -> rewrite the first line, delete the second (rT dead after the
        pair or rD == rT; second line label unreferenced)
+  R28  S228: wide literal LDR (4 B, low register r0..r7, unmarked
+       .Llit_ps_* pool word) -> 2 B narrow LDR of a new function-local
+       pool word (.Llit_lp_*) appended after the terminal instruction of
+       the function, when the group has no other reference or at least
+       three wide sites; source .word cleared when it has no other
+       reference
 
 R13 was withdrawn: its candidate LDR/STR copy shape had no corpus hit.
 S227 R26 (wide ADD/SUB immediate -> 16-bit ADDS/SUBS) was withdrawn after
@@ -66,10 +73,12 @@ What this gate pins:
      pre-S219 `-O2` preset: 81 flags) reproduces the S218 totals 4,923
      instructions / 12,192 code bytes / 200,519 text bytes.
   2. WHAT IT IS WORTH.  `-O2` moves the 95 TU corpus to 4,848 instructions
-     / 11,964 code bytes / 199,192 text bytes (-228 B, -1.87%), 256 B
-     below GCC 13.2.1 (12,220 B); armcc 5.06u7 is 13,920 B.  The S227
-     frozen hard goal of 11,960 B was missed by 4 B (R26 was withdrawn,
-     see docs/S227TIDY.md section 6); GOAL records the measured 11,964 B.  Exactly 15 units change text and 14 change
+     / 11,952 code bytes / 199,323 text bytes (-240 B, -1.97%), 268 B
+     below GCC 13.2.1 (12,220 B); armcc 5.06u7 is 13,920 B.  The S228
+     frozen hard goal of 11,952 B is met exactly; GOAL records the
+     measured 11,952 B (the S227 hard goal of 11,960 B was missed by 4 B
+     after R26 was withdrawn, see docs/S227TIDY.md section 6).  Exactly
+     15 units change text and 14 change
      code bytes, by their pinned (insns, code bytes, text bytes) and ON
      text sha256; no unit grows in code bytes or instructions; the other 80
      are byte-identical in text and code; the function and label sets are
@@ -91,8 +100,10 @@ What this gate pins:
      ll_utils, R23 UBFX redundant-mask drop/MOV in rcc_ex, R24
      CMP #0+branch->CBZ in hal, S226 R25 MOVW/MOVT pair -> LDR pool +
      ADD/SUB immediate in hal, flash, rcc, rcc_ex and system_stm32f4xx,
-     and S227 R27 merged ORR/BIC immediates in flash, pwr, rcc and
-     rcc_ex).
+     S227 R27 merged ORR/BIC immediates in flash, pwr, rcc and rcc_ex,
+     and S228 R28 function-local pool retargets in rcc: 10 wide LDR
+     sites retargeted to .Llit_lp_3..8, 6 new pool words appended and 4
+     unreferenced source .word lines cleared).
   4. IT DECLINES WHEN IT MUST.  Negative fixtures (volatile duplicate load,
      large-immediate MOVW, duplicate mask with live result, mask after a
      clobber, tail chain, plus the R7 imm>255, R8 live result, R9 clobbered
@@ -110,10 +121,14 @@ What this gate pins:
      R24 non-zero immediate / backward branch target; S226 R25 pair
      difference over 4095, no .arkdataw pool word, LDR offset over 1020,
      non-low register and non-contiguous pair -- the last three in their
-     own small fixtures; and S227 R27 rT still live after the pair with
+     own small fixtures; S227 R27 rT still live after the pair with
      rD != rT, composed immediate not encodable, composed result not a
      single logical op, and a referenced label on the second line -- the
-     last four in their own small fixture)
+     last four in their own small fixture; and S228 R28 high-register
+     wide site, other reference with fewer than 3 wide sites (1 and 2
+     wide-site shapes), .arkdata-marked pool word, non-terminal last
+     instruction and net-zero candidate -- the last five in their own
+     small fixtures)
      stay byte-identical in both arms and
      return the same value, snapshot and sp (unicorn part skipped if
      missing).
@@ -156,16 +171,16 @@ OFF_FLAGS = ['-O2'] + list(N.F82) + [NOFLAG]
 # Pre-S219 `-O2` (the S218 pin; 81 flags): instructions / code / text.
 OFF_PIN = (4923, 12192, 200519)
 # With tidy in the `-O2` preset.
-ON_PIN = (4848, 11964, 199192)
+ON_PIN = (4848, 11952, 199323)
 # GCC 13.2.1 -O2 frozen baseline (docs/GCC_BASELINE.md).
 GCC_PIN = 12220
 # armcc 5.06u7 baseline.
 ARMCC_PIN = 13920
-# Recorded goal.  The S227 frozen hard goal was 11,960 B; the measured
-# total is 11,964 B (4 B short) because R26 was withdrawn after
-# measurement (docs/S227TIDY.md section 6).  The frozen value is not
-# edited retroactively; GOAL pins the measured total.
-GOAL = 11964
+# Recorded goal.  The S228 frozen hard goal is 11,952 B (docs/S228LITPOOL.md
+# section 3.2); the measured total is 11,952 B, met exactly.  (The S227
+# frozen goal was 11,960 B; the measured total was 11,964 B, 4 B short,
+# because R26 was withdrawn after measurement, docs/S227TIDY.md section 6.)
+GOAL = 11952
 
 # unit: (off insns, off code, off text, on insns, on code, on text,
 #        on text sha256) -- section 2.2 / section 5 table.
@@ -204,8 +219,8 @@ CHANGED = {
         118, 312, 6690, 117, 312, 6655,
         '3296281030994a15f13c719b01f0935189b2c02487ff835069e4e58a6b5c45e4'),
     'stm32f4xx_hal_rcc.c': (
-        725, 1844, 26091, 714, 1812, 25833,
-        '616a4adcad1f9ef2f62fcefb8bf07e0c08a36aac1471ee47c396f4fcc7801645'),
+        725, 1844, 26091, 714, 1800, 25964,
+        '744eb14a7879cca4224e9a2d473ca04c92bc54fb7290f64fb4e778c25001cfef'),
     'stm32f4xx_hal_rcc_ex.c': (
         346, 932, 12627, 341, 912, 12536,
         '19cf40939259529fca0fee03c32e14f0bbe3c9da52278b5e09c3fc12112b3e82'),
@@ -422,6 +437,34 @@ SHAPE = {
         (r'^\s*BIC r1, r0, #57344$', 2, 1),
         (r'^\s*ORR r0, r1, #57344$', 1, 0),
         (r'^\s*ORR r0, r0, #57344$', 0, 1),
+        (r'^\.Llit_lp_3:$', 0, 1),
+        (r'^\.Llit_lp_4:$', 0, 1),
+        (r'^\.Llit_lp_5:$', 0, 1),
+        (r'^\.Llit_lp_6:$', 0, 1),
+        (r'^\.Llit_lp_7:$', 0, 1),
+        (r'^\.Llit_lp_8:$', 0, 1),
+        (r'^\s*LDR r2, \.Llit_lp_3$', 0, 3),
+        (r'^\s*LDR r2, \.Llit_lp_4$', 0, 3),
+        (r'^\s*LDR r5, \.Llit_lp_5$', 0, 1),
+        (r'^\s*LDR r5, \.Llit_lp_6$', 0, 1),
+        (r'^\s*LDR r5, \.Llit_lp_7$', 0, 1),
+        (r'^\s*LDR r7, \.Llit_lp_8$', 0, 1),
+        (r'^\s*LDR r2, \.Llit_ps_1$', 6, 3),
+        (r'^\s*LDR r2, \.Llit_ps_2$', 5, 2),
+        (r'^\s*LDR r5, \.Llit_ps_3$', 1, 0),
+        (r'^\s*LDR r5, \.Llit_ps_4$', 1, 0),
+        (r'^\s*LDR r5, \.Llit_ps_6$', 1, 0),
+        (r'^\s*LDR r7, \.Llit_ps_9$', 1, 0),
+        (r'^\.Llit_ps_3:\n[ \t]*\.word 0x42470000$', 1, 0),
+        (r'^\.Llit_ps_4:\n[ \t]*\.word 0x42470e80$', 1, 0),
+        (r'^\.Llit_ps_6:\n[ \t]*\.word 0x40023840$', 1, 0),
+        (r'^\.Llit_ps_9:\n[ \t]*\.word 0x42470060$', 1, 0),
+        (r'^\.Llit_lp_3:\n[ \t]*\.word 0x40023808$', 0, 1),
+        (r'^\.Llit_lp_4:\n[ \t]*\.word 0x40023804$', 0, 1),
+        (r'^\.Llit_lp_5:\n[ \t]*\.word 0x42470000$', 0, 1),
+        (r'^\.Llit_lp_6:\n[ \t]*\.word 0x42470e80$', 0, 1),
+        (r'^\.Llit_lp_7:\n[ \t]*\.word 0x40023840$', 0, 1),
+        (r'^\.Llit_lp_8:\n[ \t]*\.word 0x42470060$', 0, 1),
     ],
     'stm32f4xx_hal_rcc_ex.c': [
         (r'^\s*ANDS r1, r0, #8$', 1, 0),
@@ -511,6 +554,11 @@ __attribute__((noinline)) u32 helper_big(u32 x){
   *p = *p + 5u;
   *p = *p + 6u;
   return *p + 1u;
+}
+__attribute__((noinline)) u32 helper_ref2(void){
+  volatile u32 *p = (volatile u32 *)0x20000300u;
+  *p = 2;
+  return *p;
 }
 u32 helper_small(u32 x){ return x + 1u; }
 __attribute__((noinline)) u32 r7_imm300(u32 a, u32 b, u32 c, u32 d){
@@ -947,6 +995,236 @@ __attribute__((naked, noinline)) u32 n27_label(void){
 }
 int main(void){ return 0; }
 """, ('n27_live', 'n27_nonenc', 'n27_nonsingle', 'n27_label')),
+    ('neg_r28_high', r"""
+typedef unsigned int u32;
+volatile u32 p5_sink;
+__attribute__((naked, noinline)) void p_pad(void){
+  __asm__ volatile(
+    "    ADD r0, r0, #1\n"
+    "    ADD r0, r0, #1\n"
+    "    ADD r0, r0, #1\n"
+    "    BX lr\n"
+  );
+}
+__attribute__((naked, noinline)) u32 n_hi(void){
+  __asm__ volatile(
+    "    LDR r8, .Llit_ps_91\n"
+    "    ADD r8, r8, r0\n"
+    "    ADD r8, r8, r1\n"
+    "    ADD r8, r8, r2\n"
+    "    ADD r8, r8, r3\n"
+    "    ADD r8, r8, r4\n"
+    "    ADD r8, r8, r5\n"
+    "    ADD r8, r8, r6\n"
+    "    ADD r8, r8, r7\n"
+    "    MOV r0, r8\n"
+    "    BX lr\n"
+  );
+}
+__attribute__((naked, noinline)) void p_gap(void){
+  __asm__ volatile(
+    "    .space 1200\n"
+    "    BX lr\n"
+  );
+}
+__attribute__((naked, noinline)) void holder(void){
+  __asm__ volatile(
+    "    BX lr\n"
+    ".cfi_endproc\n"
+    ".Llit_ps_91:\n"
+    "    .word 0x10000091\n"
+    ".cfi_startproc\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n_hi', 'holder')),
+    ('neg_r28_other1', r"""
+typedef unsigned int u32;
+volatile u32 p5_sink;
+__attribute__((naked, noinline)) void p_pad(void){
+  __asm__ volatile(
+    "    ADD r0, r0, #1\n"
+    "    ADD r0, r0, #1\n"
+    "    BX lr\n"
+  );
+}
+__attribute__((naked, noinline)) u32 n_o1(void){
+  __asm__ volatile(
+    "    LDR r0, .Llit_ps_92\n"
+    "    BX lr\n"
+  );
+}
+__attribute__((naked, noinline)) void p_gap(void){
+  __asm__ volatile(
+    "    .space 1200\n"
+    "    BX lr\n"
+  );
+}
+__attribute__((naked, noinline)) void p_near(void){
+  __asm__ volatile(
+    "    LDR r1, .Llit_ps_92\n"
+    "    BX r1\n"
+  );
+}
+__attribute__((naked, noinline)) void holder(void){
+  __asm__ volatile(
+    "    BX lr\n"
+    ".cfi_endproc\n"
+    ".align 4\n"
+    ".Llit_ps_92:\n"
+    "    .word 0x10000092\n"
+    ".cfi_startproc\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n_o1', 'p_near', 'holder')),
+    ('neg_r28_other2', r"""
+typedef unsigned int u32;
+volatile u32 p5_sink;
+__attribute__((naked, noinline)) void p_pad(void){
+  __asm__ volatile(
+    "    ADD r0, r0, #1\n"
+    "    ADD r0, r0, #1\n"
+    "    BX lr\n"
+  );
+}
+__attribute__((naked, noinline)) u32 n_o2(void){
+  __asm__ volatile(
+    "    LDR r0, .Llit_ps_92\n"
+    "    LDR r1, .Llit_ps_92\n"
+    "    ADD r0, r0, r1\n"
+    "    BX lr\n"
+  );
+}
+__attribute__((naked, noinline)) void p_gap(void){
+  __asm__ volatile(
+    "    .space 1200\n"
+    "    BX lr\n"
+  );
+}
+__attribute__((naked, noinline)) void p_near(void){
+  __asm__ volatile(
+    "    LDR r1, .Llit_ps_92\n"
+    "    BX r1\n"
+  );
+}
+__attribute__((naked, noinline)) void holder(void){
+  __asm__ volatile(
+    "    BX lr\n"
+    ".cfi_endproc\n"
+    ".align 4\n"
+    ".Llit_ps_92:\n"
+    "    .word 0x10000092\n"
+    ".cfi_startproc\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n_o2', 'p_near', 'holder')),
+    ('neg_r28_marked', r"""
+typedef unsigned int u32;
+volatile u32 p5_sink;
+__attribute__((naked, noinline)) void p_pad(void){
+  __asm__ volatile(
+    "    ADD r0, r0, #1\n"
+    "    ADD r0, r0, #1\n"
+    "    BX lr\n"
+  );
+}
+__attribute__((naked, noinline)) u32 n_mk1(void){
+  __asm__ volatile(
+    "    LDR r0, .Llit_ps_93\n"
+    "    BX lr\n"
+  );
+}
+__attribute__((naked, noinline)) void p_pad2(void){
+  __asm__ volatile(
+    "    BX lr\n"
+  );
+}
+__attribute__((naked, noinline)) u32 n_mk2(void){
+  __asm__ volatile(
+    "    LDR r0, .Llit_ps_94\n"
+    "    BX lr\n"
+  );
+}
+__attribute__((naked, noinline)) void p_gap(void){
+  __asm__ volatile(
+    "    .space 1200\n"
+    "    BX lr\n"
+  );
+}
+__attribute__((naked, noinline)) void holder(void){
+  __asm__ volatile(
+    "    BX lr\n"
+    ".cfi_endproc\n"
+    ".arkdataw\n"
+    ".Llit_ps_93:\n"
+    "    .word 0x10000093\n"
+    ".arkdatasymw main\n"
+    ".Llit_ps_94:\n"
+    "    .word 0x10000094\n"
+    ".cfi_startproc\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n_mk1', 'n_mk2', 'holder')),
+    ('neg_r28_nonterm', r"""
+typedef unsigned int u32;
+volatile u32 p5_sink;
+__attribute__((naked, noinline)) void p_pad(void){
+  __asm__ volatile(
+    "    ADD r0, r0, #1\n"
+    "    ADD r0, r0, #1\n"
+    "    ADD r0, r0, #1\n"
+    "    BX lr\n"
+  );
+}
+__attribute__((naked, noinline)) u32 n_nt(void){
+  __asm__ volatile(
+    "    LDR r0, .Llit_ps_95\n"
+    "    ADD r0, r0, #1\n"
+    ".cfi_endproc\n"
+    "    BX r0\n"
+    ".cfi_startproc\n"
+  );
+}
+__attribute__((naked, noinline)) void holder(void){
+  __asm__ volatile(
+    "    BX lr\n"
+    ".cfi_endproc\n"
+    ".Llit_ps_95:\n"
+    "    .word 0x10000095\n"
+    ".cfi_startproc\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n_nt', 'holder')),
+    ('neg_r28_net0', r"""
+typedef unsigned int u32;
+volatile u32 p5_sink;
+__attribute__((naked, noinline)) u32 n_n0(void){
+  __asm__ volatile(
+    "    LDR r0, .Llit_ps_96\n"
+    "    BX lr\n"
+  );
+}
+__attribute__((naked, noinline)) void p_gap(void){
+  __asm__ volatile(
+    "    .space 1200\n"
+    "    BX lr\n"
+  );
+}
+__attribute__((naked, noinline)) void holder(void){
+  __asm__ volatile(
+    "    BX lr\n"
+    ".cfi_endproc\n"
+    ".Llit_ps_96:\n"
+    "    .word 0x10000096\n"
+    ".cfi_startproc\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n_n0', 'holder')),
 ]
 
 # --- helpers ---------------------------------------------------------------
@@ -1085,10 +1363,10 @@ def main():
         check(on_tot == ON_PIN, 'the -O2 arm is the pinned total',
               '%d instructions / %d code bytes / %d text bytes' % on_tot)
         saved = OFF_PIN[1] - on_tot[1]
-        check(saved == 228, 'the switch saves the pinned 228 code bytes',
+        check(saved == 240, 'the switch saves the pinned 240 code bytes',
               '-%d B (%.2f%%)' % (saved, 100.0 * saved / OFF_PIN[1]))
         check(on_tot[1] <= GOAL,
-              'the -O2 code total clears the recorded goal (<= 11,964 B)',
+              'the -O2 code total clears the recorded goal (<= 11,952 B)',
               '%d B vs %d B (margin %d B)' %
               (on_tot[1], GOAL, GOAL - on_tot[1]))
         check(on_tot[1] < GCC_PIN,
@@ -1140,7 +1418,7 @@ def main():
         check(not bad, 'the 15 changed units move by their pinned amounts '
               'and ON text sha256',
               '; '.join(bad[:2]) if bad else
-              'insns -70, code -208 B, text -1209 B')
+              'insns -75, code -240 B, text -1196 B')
 
         # --- 3. text shape -------------------------------------------------
         sbad = []
@@ -1154,7 +1432,7 @@ def main():
         check(not sbad,
               'the changed units match the pinned rule text shapes',
               '; '.join(sbad[:3]) if sbad else
-              'R1-R25 shape counts off/on pinned across 15 units')
+              'R1-R28 shape counts off/on pinned across 15 units')
 
         # --- 4. negative fixtures ------------------------------------------
         if not H.HAVE_UNICORN:

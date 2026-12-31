@@ -36675,6 +36675,7 @@ static void ark_chainpred_text(AsmBuffer *b);
 #endif
 #if ARKCC_FEATURE_OPT_TIDY && ARKCC_FEATURE_OPT_TAILFOLD
 static void ark_tidy_text(AsmBuffer *b);
+static void ark_locpool_text(AsmBuffer *b);
 #endif
 
 /* S207: write the quoted template of an extended-asm IR_ASM name (the '@'
@@ -41272,6 +41273,7 @@ arm_skip_frame_opts:
 #endif
 #if ARKCC_FEATURE_OPT_TIDY && ARKCC_FEATURE_OPT_TAILFOLD
     if (g_config.enable_opt_tidy && buf.len > 0) ark_tidy_text(&buf);
+    if (g_config.enable_opt_tidy && buf.len > 0) ark_locpool_text(&buf);
 #endif
     return buf.buf;
 }
@@ -62080,6 +62082,473 @@ cleanup:
     free(c.inslab);
     free(rec);
     free(pos);
+    df_lines_free(&L);
+}
+
+/* ============ S228 R28: function-local literal pool ============
+ *
+ * A wide literal load (4 B) that reads a TU-tail pool word
+ * `.Llit_ps_N` is redirected to a pool word placed right after the
+ * function's last instruction, which turns it into a 2 B narrow LDR.
+ * The copied word keeps the exact same value; a source word whose only
+ * remaining mentions were the redirected loads is blanked (its label
+ * line is kept).  A group of loads of the same constant is eligible
+ * when no other line of the TU mentions its label, or when at least
+ * three loads are redirected (so the copied word pays for itself).
+ * The candidate is accepted only when relayouting the whole text makes
+ * its code strictly smaller and every redirected site really is 2 B.
+ * On any doubt the text is left untouched.
+ */
+typedef struct {
+    char lab[64];
+    int lab_line;
+    int word_line;
+    unsigned int val;
+    int has_val;
+    int marked;
+} LplEntry;
+
+typedef struct {
+    char lab[64];
+    char newlab[48];
+    int eidx;
+    int *lines;
+    int ns, cap;
+    int nother;
+} LplGroup;
+
+static int lpl_prefix_ps(const char *lab) {
+    return strncmp(lab, ".Llit_ps_", 9) == 0;
+}
+
+static int lpl_is_blank(const char *line) {
+    const char *p = line;
+    while (df_is_ws(*p)) p++;
+    return *p == 0;
+}
+
+static int lpl_parse_label(const char *line, char *out, size_t cap) {
+    char s[128];
+    size_t sl, q;
+    df_trim_copy(line, s, sizeof s);
+    sl = strlen(s);
+    if (sl < 7 || sl > cap || s[0] != '.' ||
+        strncmp(s, ".Llit", 5) != 0 || s[sl - 1] != ':')
+        return 0;
+    for (q = 5; q + 1 < sl; q++)
+        if (!df_wordch(s[q])) return 0;
+    memcpy(out, s, sl - 1);
+    out[sl - 1] = 0;
+    return 1;
+}
+
+static int lpl_parse_word(const char *line, unsigned int *out) {
+    char s[128], tok[64];
+    const char *p, *b;
+    size_t n;
+    long long v = 0;
+    df_trim_copy(line, s, sizeof s);
+    if (strncmp(s, ".word", 5) != 0) return 0;
+    p = s + 5;
+    if (*p && !df_is_ws(*p)) return 0;
+    while (df_is_ws(*p)) p++;
+    b = p;
+    while (*p && !df_is_ws(*p)) p++;
+    n = (size_t)(p - b);
+    if (n == 0 || n >= sizeof tok) return 0;
+    memcpy(tok, b, n);
+    tok[n] = 0;
+    while (df_is_ws(*p)) p++;
+    if (*p) return 0;
+    if (!df_py_int0(tok, &v)) return 0;
+    *out = (unsigned int)((unsigned long long)v & 0xffffffffULL);
+    return 1;
+}
+
+/* TU pool table: every `.Llit_ps_*` word plus the largest `.Llit_lp_*`
+ * number already used.  A `.arkdata*` line right before the label (or
+ * between label and `.word`) marks the word as relocation-carrying. */
+static void lpl_scan_pool(const DfLines *cur, LplEntry **out_e,
+                          int *out_ne, int *out_maxlp) {
+    LplEntry *e = 0;
+    int ne = 0, ecap = 0, maxlp = -1;
+    char prev[128];
+    int i;
+    prev[0] = 0;
+    for (i = 0; i < cur->n; i++) {
+        char lab[64];
+        if (lpl_is_blank(cur->v[i])) continue;
+        if (!lpl_parse_label(cur->v[i], lab, sizeof lab)) {
+            df_trim_copy(cur->v[i], prev, sizeof prev);
+            continue;
+        }
+        if (strncmp(lab, ".Llit_lp_", 9) == 0) {
+            const char *q = lab + 9;
+            int has = 0, val = 0;
+            while (*q >= '0' && *q <= '9') {
+                if (val < 100000000) val = val * 10 + (*q - '0');
+                q++;
+                has = 1;
+            }
+            if (has && *q == 0 && val > maxlp) maxlp = val;
+        }
+        if (lpl_prefix_ps(lab)) {
+            LplEntry x;
+            int j;
+            memset(&x, 0, sizeof x);
+            df_copy_n(x.lab, sizeof x.lab, lab);
+            x.lab_line = i;
+            x.word_line = -1;
+            if (strncmp(prev, ".arkdata", 8) == 0) x.marked = 1;
+            j = i + 1;
+            while (j < cur->n) {
+                char sj[128];
+                if (lpl_is_blank(cur->v[j])) { j++; continue; }
+                df_trim_copy(cur->v[j], sj, sizeof sj);
+                if (strncmp(sj, ".arkdata", 8) == 0) {
+                    x.marked = 1;
+                    j++;
+                    continue;
+                }
+                break;
+            }
+            if (j < cur->n && lpl_parse_word(cur->v[j], &x.val)) {
+                x.has_val = 1;
+                x.word_line = j;
+            }
+            if (ne >= ecap) {
+                int nc = ecap ? ecap * 2 : 16;
+                LplEntry *np = (LplEntry *)realloc(e,
+                                         (size_t)nc * sizeof(LplEntry));
+                if (!np) {
+                    free(e);
+                    *out_e = 0;
+                    *out_ne = 0;
+                    *out_maxlp = -1;
+                    return;
+                }
+                e = np;
+                ecap = nc;
+            }
+            e[ne++] = x;
+        }
+        df_trim_copy(cur->v[i], prev, sizeof prev);
+    }
+    *out_e = e;
+    *out_ne = ne;
+    *out_maxlp = maxlp;
+}
+
+static int lpl_find_entry(const LplEntry *e, int ne, const char *lab) {
+    int i;
+    for (i = 0; i < ne; i++)
+        if (strcmp(e[i].lab, lab) == 0) return i;
+    return -1;
+}
+
+static int lpl_group_add(LplGroup **gp, int *ngp, int *gcap, int eidx,
+                         const char *lab, int line) {
+    LplGroup *g = *gp;
+    int i;
+    for (i = 0; i < *ngp; i++)
+        if (strcmp(g[i].lab, lab) == 0) break;
+    if (i == *ngp) {
+        if (*ngp >= *gcap) {
+            int nc = *gcap ? *gcap * 2 : 8;
+            LplGroup *np = (LplGroup *)realloc(g,
+                                      (size_t)nc * sizeof(LplGroup));
+            if (!np) return 0;
+            g = np;
+            *gp = g;
+            *gcap = nc;
+        }
+        memset(&g[i], 0, sizeof(LplGroup));
+        df_copy_n(g[i].lab, sizeof g[i].lab, lab);
+        g[i].eidx = eidx;
+        (*ngp)++;
+    }
+    if (g[i].ns >= g[i].cap) {
+        int nc = g[i].cap ? g[i].cap * 2 : 4;
+        int *nl = (int *)realloc(g[i].lines, (size_t)nc * sizeof(int));
+        if (!nl) return 0;
+        g[i].lines = nl;
+        g[i].cap = nc;
+    }
+    g[i].lines[g[i].ns++] = line;
+    return 1;
+}
+
+static int lpl_cmp_group(const void *a, const void *b) {
+    return strcmp(((const LplGroup *)a)->lab, ((const LplGroup *)b)->lab);
+}
+
+static int lpl_count_other(const DfLines *cur, const LplEntry *e,
+                           const int *lines, int ns) {
+    int i, k, cnt = 0;
+    for (i = 0; i < cur->n; i++) {
+        int is_site = 0;
+        if (i == e->lab_line || i == e->word_line) continue;
+        for (k = 0; k < ns; k++)
+            if (lines[k] == i) { is_site = 1; break; }
+        if (is_site) continue;
+        if (df_contains_word(cur->v[i], e->lab)) cnt++;
+    }
+    return cnt;
+}
+
+static char *lpl_replace_label(const char *line, const char *oldlab,
+                               const char *newlab) {
+    const char *at = strstr(line, oldlab);
+    size_t ol = strlen(oldlab), nl = strlen(newlab), pre, suf;
+    char *p;
+    if (!at) return 0;
+    pre = (size_t)(at - line);
+    suf = strlen(at + ol);
+    p = (char *)malloc(pre + nl + suf + 1);
+    if (!p) return 0;
+    memcpy(p, line, pre);
+    memcpy(p + pre, newlab, nl);
+    memcpy(p + pre + nl, at + ol, suf);
+    p[pre + nl + suf] = 0;
+    return p;
+}
+
+static int lpl_push_dup(DfLines *d, const char *s) {
+    char *cp = df_strdup(s);
+    if (!cp) return 0;
+    if (!df_lines_push(d, cp)) { free(cp); return 0; }
+    return 1;
+}
+
+static int lpl_quick_screen(const DfLines *cur, int fs, int fe) {
+    int ln;
+    for (ln = fs + 1; ln < fe; ln++) {
+        char rd[16], lab[64];
+        if (!tlf_ldr_lab_parse(cur->v[ln], rd, sizeof rd, lab, sizeof lab))
+            continue;
+        if (!df_is_low(rd)) continue;
+        if (!lpl_prefix_ps(lab)) continue;
+        return 1;
+    }
+    return 0;
+}
+
+/* Build the candidate for function [fs, fe) against the current text and
+ * layout.  Returns 1 with *out filled only when the candidate shrinks the
+ * code and every redirected load really lays out as 2 B. */
+static int lpl_try_function(const DfLines *cur, const int *rec,
+                            int cur_size, int fs, int fe, DfLines *out) {
+    LplEntry *e = 0;
+    LplGroup *gr = 0;
+    int ne = 0, ng = 0, gcap = 0, maxlp = -1, elig = 0;
+    int *sitelab = 0, *crec = 0;
+    unsigned char *clr = 0;
+    char *joined = 0;
+    int ln, k, g, q, last_ins = -1, ins_at, olen = 0, csize, ok = 0;
+    DfLines cand;
+    memset(out, 0, sizeof *out);
+    memset(&cand, 0, sizeof cand);
+
+    lpl_scan_pool(cur, &e, &ne, &maxlp);
+    if (!e || ne <= 0) goto cleanup;
+    for (ln = fs + 1; ln < fe; ln++) {
+        char rd[16], lab[64];
+        int ei;
+        if (!rec || rec[ln] != 4) continue;
+        if (!tlf_ldr_lab_parse(cur->v[ln], rd, sizeof rd, lab,
+                               sizeof lab))
+            continue;
+        if (!df_is_low(rd)) continue;
+        if (!lpl_prefix_ps(lab)) continue;
+        ei = lpl_find_entry(e, ne, lab);
+        if (ei < 0 || !e[ei].has_val || e[ei].marked) continue;
+        if (!lpl_group_add(&gr, &ng, &gcap, ei, lab, ln)) goto cleanup;
+    }
+    if (ng <= 0) goto cleanup;
+    for (g = 0; g < ng; g++) {
+        gr[g].nother = lpl_count_other(cur, &e[gr[g].eidx],
+                                       gr[g].lines, gr[g].ns);
+        if (gr[g].nother == 0 || gr[g].ns >= 3) elig++;
+    }
+    if (elig == 0) goto cleanup;
+
+    for (ln = fe - 1; ln > fs; ln--) {
+        char mn[32], ops[256];
+        if (df_ins_match(cur->v[ln], mn, sizeof mn, ops, sizeof ops)) {
+            last_ins = ln;
+            break;
+        }
+    }
+    if (last_ins < 0) goto cleanup;
+    {
+        char mn[32], ops[256];
+        df_ins_match(cur->v[last_ins], mn, sizeof mn, ops, sizeof ops);
+        if (!df_is_terminal_p(mn, ops)) goto cleanup;
+    }
+    ins_at = last_ins + 1;
+
+    qsort(gr, (size_t)ng, sizeof(LplGroup), lpl_cmp_group);
+    {
+        int w = 0;
+        for (g = 0; g < ng; g++) {
+            if (gr[g].nother == 0 || gr[g].ns >= 3) {
+                if (w != g) gr[w] = gr[g];
+                w++;
+            } else {
+                free(gr[g].lines);
+                gr[g].lines = 0;
+            }
+        }
+        ng = w;
+    }
+    if (ng <= 0) goto cleanup;
+    for (g = 0; g < ng; g++)
+        snprintf(gr[g].newlab, sizeof gr[g].newlab, ".Llit_lp_%d",
+                 maxlp + 1 + g);
+
+    sitelab = (int *)malloc((size_t)cur->n * sizeof(int));
+    clr = (unsigned char *)calloc((size_t)cur->n, 1);
+    if (!sitelab || !clr) goto cleanup;
+    for (k = 0; k < cur->n; k++) sitelab[k] = -1;
+    for (g = 0; g < ng; g++) {
+        for (q = 0; q < gr[g].ns; q++) sitelab[gr[g].lines[q]] = g;
+        if (gr[g].nother == 0 && e[gr[g].eidx].word_line >= 0)
+            clr[e[gr[g].eidx].word_line] = 1;
+    }
+
+    for (k = 0; k <= cur->n; k++) {
+        if (k == ins_at) {
+            if (!lpl_push_dup(&cand, "    .align 4")) goto cleanup;
+            for (g = 0; g < ng; g++) {
+                char lb[64], wl[64];
+                snprintf(lb, sizeof lb, "%s:", gr[g].newlab);
+                if (!lpl_push_dup(&cand, lb)) goto cleanup;
+                snprintf(wl, sizeof wl, "    .word 0x%08x",
+                         e[gr[g].eidx].val);
+                if (!lpl_push_dup(&cand, wl)) goto cleanup;
+            }
+        }
+        if (k == cur->n) break;
+        if (sitelab[k] >= 0) {
+            int gi = sitelab[k];
+            char *rep = lpl_replace_label(cur->v[k], gr[gi].lab,
+                                          gr[gi].newlab);
+            if (!rep) goto cleanup;
+            if (!df_lines_push(&cand, rep)) { free(rep); goto cleanup; }
+        } else if (clr[k]) {
+            if (!lpl_push_dup(&cand, "")) goto cleanup;
+        } else {
+            if (!lpl_push_dup(&cand, cur->v[k])) goto cleanup;
+        }
+    }
+
+    joined = df_lines_join(&cand, &olen);
+    if (!joined) goto cleanup;
+    crec = (int *)calloc((size_t)cand.n, sizeof(int));
+    if (!crec) goto cleanup;
+    csize = df_layout_text(joined, crec, cand.n);
+    if (csize <= 0 || csize >= cur_size) goto cleanup;
+    for (k = 0; k < cur->n; k++) {
+        if (sitelab[k] >= 0 && (k >= cand.n || crec[k] != 2)) goto cleanup;
+    }
+    *out = cand;
+    memset(&cand, 0, sizeof cand);
+    ok = 1;
+cleanup:
+    free(joined);
+    free(crec);
+    free(sitelab);
+    free(clr);
+    for (g = 0; g < ng; g++) free(gr[g].lines);
+    free(gr);
+    free(e);
+    df_lines_free(&cand);
+    return ok;
+}
+
+static void ark_locpool_text(AsmBuffer *b) {
+    DfLines L, cur;
+    int *fn_s = 0, *fn_e = 0;
+    int nfn = 0, fncap = 0;
+    int *rec = 0, recn = 0;
+    int cur_size = 0, dirty = 1, changed = 0;
+    int nlines, i, k, start;
+    memset(&L, 0, sizeof L);
+    memset(&cur, 0, sizeof cur);
+    if (!b || !b->buf || b->len <= 0) return;
+    if (!df_lines_split(b->buf, b->len, &L)) return;
+    if (!df_lines_clone(&cur, &L)) goto done;
+    nlines = L.n;
+    start = -1;
+    for (i = 0; i < nlines; i++) {
+        if (strstr(L.v[i], ".cfi_startproc")) {
+            start = i;
+        } else if (strstr(L.v[i], ".cfi_endproc")) {
+            if (start >= 0) {
+                if (nfn >= fncap) {
+                    int nc = fncap ? fncap * 2 : 32;
+                    int *ns = (int *)realloc(fn_s,
+                                             (size_t)nc * sizeof(int));
+                    int *ne2;
+                    if (!ns) goto done;
+                    fn_s = ns;
+                    ne2 = (int *)realloc(fn_e, (size_t)nc * sizeof(int));
+                    if (!ne2) goto done;
+                    fn_e = ne2;
+                    fncap = nc;
+                }
+                fn_s[nfn] = start;
+                fn_e[nfn] = i;
+                nfn++;
+            }
+            start = -1;
+        }
+    }
+    for (k = nfn - 1; k >= 0; k--) {
+        DfLines out;
+        int fs = fn_s[k], fe = fn_e[k];
+        int olen = 0, n;
+        char *joined;
+        if (!lpl_quick_screen(&cur, fs, fe)) continue;
+        if (dirty) {
+            n = cur.n;
+            joined = df_lines_join(&cur, &olen);
+            if (!joined) break;
+            if (n > recn) {
+                int *nr = (int *)realloc(rec, (size_t)n * sizeof(int));
+                if (!nr) { free(joined); break; }
+                rec = nr;
+                recn = n;
+            }
+            cur_size = df_layout_text(joined, rec, n);
+            free(joined);
+            dirty = 0;
+        }
+        if (lpl_try_function(&cur, rec, cur_size, fs, fe, &out)) {
+            df_lines_free(&cur);
+            cur = out;
+            dirty = 1;
+            changed = 1;
+        }
+    }
+    if (changed) {
+        int olen = 0;
+        char *out = df_lines_join(&cur, &olen);
+        if (out) {
+            if (olen != b->len || memcmp(out, b->buf, (size_t)olen) != 0) {
+                asmbuf_reserve(b, olen);
+                memcpy(b->buf, out, (size_t)olen);
+                b->len = olen;
+                b->buf[olen] = 0;
+            }
+            free(out);
+        }
+    }
+done:
+    free(fn_s);
+    free(fn_e);
+    free(rec);
+    df_lines_free(&cur);
     df_lines_free(&L);
 }
 

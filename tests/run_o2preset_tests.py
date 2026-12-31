@@ -130,13 +130,15 @@ NOINLINE1_VEC = vec82(PASSES79 + ['deadload', 'reload'])
 # S227 refresh: tidy R27 (adjacent logical immediate pair fold; R26 was
 # withdrawn) moves the same tidy-carrying arms; O2noall stays.  S227 ON
 # pin is 11,964 B.
-OFF_PIN = (4955, 12196, 204734)
-ON_PIN = (4848, 11964, 199192)
+# S228 refresh: tidy R28 (function-local literal pool narrowing) moves
+# the same tidy-carrying arms; O2noall stays.  S228 ON pin is 11,952 B.
+OFF_PIN = (4955, 12184, 204891)
+ON_PIN = (4848, 11952, 199323)
 O2NOALL_PIN = (47386, 106620, 894165)
-O2NOFOLD_PIN = (5600, 14220, 225183)
-NOINLINE1_PIN = (4891, 12052, 202943)
-NODEADLOAD_PIN = (4875, 12032, 200259)
-NORELOAD_PIN = (4885, 12044, 199916)
+O2NOFOLD_PIN = (5600, 14208, 225314)
+NOINLINE1_PIN = (4891, 12040, 203074)
+NODEADLOAD_PIN = (4875, 12016, 200418)
+NORELOAD_PIN = (4885, 12032, 200073)
 
 # unit: (off insns, on insns, off code, on code, off text, on text,
 #        on text sha256) -- section 2.6 table.
@@ -145,7 +147,7 @@ CHANGED = {
         319, 313, 804, 792, 13920, 12762,
         '664ef94c543f40d16cc64581603e13b41dd6badb92ec72131caa812628ef211d'),
     'stm32f4xx_hal_dma.c': (
-        850, 836, 1896, 1864, 28069, 27792,
+        850, 836, 1892, 1864, 28095, 27792,
         '6d29ffb051e1896b2ac20b8d4bba42d79c4805ed503209227c09107bf12282ee'),
     'stm32f4xx_hal_dma_ex.c': (
         506, 473, 1184, 1104, 26598, 25418,
@@ -163,8 +165,8 @@ CHANGED = {
         351, 347, 864, 856, 10260, 10178,
         '1a87d3a5cfba1a2b62ae2204905cdf6ac0ce62780c68663b458d8e2cc46baae6'),
     'stm32f4xx_hal_rcc.c': (
-        715, 714, 1812, 1812, 25853, 25833,
-        '616a4adcad1f9ef2f62fcefb8bf07e0c08a36aac1471ee47c396f4fcc7801645'),
+        715, 714, 1804, 1800, 25984, 25964,
+        '744eb14a7879cca4224e9a2d473ca04c92bc54fb7290f64fb4e778c25001cfef'),
     'stm32f4xx_ll_utils.c': (
         286, 270, 720, 684, 12296, 11064,
         'e111c52a913d66ec381b33cee2822dedb51ff172026020af1b21812d9a99c9d6'),
@@ -496,7 +498,7 @@ def main():
                 bad.append('%s %s want %s' % (k, got, pin[:6]))
         check(not bad, 'the 9 changed units move by their pinned amounts',
               '; '.join(bad[:2]) if bad else
-              'insns -107, code -232 B, text -5,542')
+              'insns -107, code -232 B, text -5,568')
         grew = [k for k in on_c if on_c[k] > off_c[k]]
         check(not grew, 'no unit grows in code bytes',
               ', '.join(grew) if grew else '95 units')

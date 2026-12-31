@@ -417,16 +417,206 @@ applies, but total code must stay strictly below 11,964 B.
 
 ## 5. Implementation record and measurements
 
-(To be filled in after implementation and local validation.)
+### 5.1 Source changes
+
+- Only `src/backend/arm/backend_arm.c` is modified (net +469 lines); no
+  change to config/main/presets/the `Makefile` flag table, no new
+  flag/switch:
+  - Next to the `ark_tidy_text` forward declaration, add
+    `static void ark_locpool_text(AsmBuffer *b);`; in `codegen_arm`,
+    call `ark_locpool_text(&buf);` after `ark_tidy_text(&buf)` under the
+    same `ARKCC_FEATURE_OPT_TIDY && ARKCC_FEATURE_OPT_TAILFOLD` guard and
+    the same `enable_opt_tidy && buf.len > 0` condition.
+  - The definition sits after `ark_tidy_text` and before
+    `#endif /* ARKCC_FEATURE_OPT_TIDY */` (around lines 62085-62555).
+    Internal helpers: `LplEntry` / `LplGroup`, `lpl_prefix_ps` /
+    `lpl_parse_label` / `lpl_parse_word` / `lpl_scan_pool` (parse
+    `.Llit_ps_*` pool entries, `.word` values and `.arkdata*` markers,
+    and find the maximum index among existing `.Llit_lp_*` labels),
+    `lpl_find_entry` / `lpl_group_add` / `lpl_cmp_group` (grouping and
+    sorting by source-label lexicographic order), `lpl_count_other`
+    (`nother`), `lpl_quick_screen` (whether the function has a
+    low-register `.Llit_ps_*` wide site), `lpl_try_function` (eligibility,
+    terminal anchor, new label allocation, insertion and the
+    `df_layout_text` acceptance condition), `lpl_replace_label` /
+    `lpl_push_dup`.
+  - Function ranges are paired by `.cfi_startproc`..`.cfi_endproc` and
+    processed bottom-up; an accepted candidate replaces the line array
+    and marks it dirty so the next function recomputes the layout; the
+    write-back matches `ark_tidy_text` (`asmbuf_reserve` + `memcpy` +
+    trailing 0, no-op if the bytes are identical).
+- Host build succeeds (0 errors); the new S228 range (lines 62085-62555)
+  has 0 compiler warnings; existing source warnings remain (convention
+  in section 6.3).
+- No hardcoded function names or offsets; on allocation failure the
+  pass is abandoned with no partial change.
+
+### 5.2 Measured readings (95 TUs, `-O2`, `-target arm -mcpu Cortex-M4 --reloc-data`)
+
+| Arm | Instructions | Code bytes | Text bytes |
+| --- | ---: | ---: | ---: |
+| OFF (`-O2` + 82 explicit flags + `-fno-opt-tidy`) | 4,923 | 12,192 | 200,519 |
+| ON (`-O2`, S228) | **4,848** | **11,952** | **199,323** |
+| S227 ON (reference) | 4,848 | 11,964 | 199,192 |
+
+- OFF is byte-identical to S227 (off-is-off); ON vs S227: 0
+  instructions / -12 B / +131 text bytes.
+- Baselines: GCC 13.2.1 12,220 B (268 B fewer, 0.9781x); armcc 5.06u7
+  13,920 B (0.8586x).
+- Relative to S227 only `stm32f4xx_hal_rcc.c` changes (the `-S` text and
+  `-c` objects of the other 94 TUs are byte-identical):
+
+| TU | S227 ON insns/code/text | S228 ON insns/code/text | ON text sha256 |
+| --- | --- | --- | --- |
+| `stm32f4xx_hal_rcc.c` | 714 / 1,812 / 25,833 | 714 / 1,800 / 25,964 | `744eb14a7879cca4224e9a2d473ca04c92bc54fb7290f64fb4e778c25001cfef` |
+
+- `rcc` hits = the 6 eligible groups and 10 sites of the section 2.3
+  table: `ps_1` -> `.Llit_lp_3` (3 sites), `ps_2` -> `.Llit_lp_4`
+  (3 sites), `ps_3` -> `.Llit_lp_5`, `ps_4` -> `.Llit_lp_6`, `ps_6` ->
+  `.Llit_lp_7`, `ps_9` -> `.Llit_lp_8`; 6 new pool words (`0x40023808` /
+  `0x40023804` / `0x42470000` / `0x42470e80` / `0x40023840` /
+  `0x42470060`) and the source `.word` lines of `ps_3`/`ps_4`/`ps_6`/
+  `ps_9` are blanked (source label lines are kept); `ps_1`/`ps_2` keep
+  their source words because `nother > 0`; `ps_5`/`ps_8` are skipped
+  because `nother > 0 && nsites < 3`; the 3 high-register wide sites
+  stay unchanged. 10 sites 4 -> 2 B (-20 B) + pool words 6 new / 4
+  cleared (net +2 words = +8 B) = **-12 B**; no extra padding appears;
+  the instruction count is unchanged, and no instruction is rewritten
+  apart from the width 4 -> 2 and the target label.
+- `dma`'s `ps_0` candidate is net 0 and rejected; ON stays
+  `(836, 1864, 27792)`, sha256
+  `6d29ffb051e1896b2ac20b8d4bba42d79c4805ed503209227c09107bf12282ee`;
+  the other 93 TUs are unchanged.
+
+### 5.3 Tests and pins
+
+- `tests/run_tidy_tests.py`: `ON_PIN=(4848, 11952, 199323)`; `OFF_PIN`
+  unchanged; `saved == 240`; `GOAL = 11952`; `CHANGED` refreshes only
+  the `rcc` ON tuple and sha256 (still 15 text-changing / 14
+  code-changing units); `SHAPE` appends the 28 R28 rows for `rcc` (new
+  labels `.Llit_lp_3:`..`.Llit_lp_8:` each 0 -> 1, retargeted sites and
+  old site counts, 6 new pool words, 4 cleared source words);
+  `NEG_EXTRA_FIXTURES` adds 6 R28 negative fixtures (all byte-identical
+  in both arms with identical unicorn return values):
+
+| Fixture | Rule covered | Both-arm text / code (B) |
+| --- | --- | ---: |
+| `neg_r28_high` | high-register wide site is not moved | 1,734 / 1,308 |
+| `neg_r28_other1` | `nother > 0 && nsites < 3` (1 wide site + 1 other reference) | 1,725 / 1,278 |
+| `neg_r28_other2` | `nother > 0 && nsites < 3` (2 wide sites + 1 other reference) | 1,768 / 1,282 |
+| `neg_r28_marked` | pool word with an `.arkdataw`/`.arkdatasymw` marker is not moved | 1,920 / 1,284 |
+| `neg_r28_nonterm` | function whose last instruction is not terminal is skipped | 1,446 / 72 |
+| `neg_r28_net0` | net-zero candidate is rejected | 1,373 / 1,266 |
+
+  Assertion logic is unchanged; the additive maintenance of the main
+  `NEG_FIXTURE` is recorded in section 6.1.
+- `tests/run_o2preset_tests.py`: refreshed from measurement:
+  `OFF_PIN=(4955,12184,204891)`, `ON_PIN=(4848,11952,199323)`,
+  `O2NOFOLD_PIN=(5600,14208,225314)`,
+  `NOINLINE1_PIN=(4891,12040,203074)`,
+  `NODEADLOAD_PIN=(4875,12016,200418)`,
+  `NORELOAD_PIN=(4885,12032,200073)` (`O2NOALL_PIN` unchanged);
+  `CHANGED` refreshes both `rcc` arms (OFF `715/1,804/25,984`, ON
+  `714/1,800/25,964`) and the `dma` OFF arm (`850/1,892/28,095`; ON
+  unchanged); still 9 changed units.
+- `tests/run_opreset_tests.py`: refresh `O2/O3=(4848,11952,199323)`,
+  `O2nofold=(5600,14208,225314)`, `O1all=(5032,12424,208250)`;
+  `O0/O1/O2noall` unchanged.
+- `tests/run_chainpred_tests.py`: `CROP_PIN=(4989,12256,214021)` (the
+  cropped build keeps tidy on, so it is affected by R28);
+  `OFF_PIN`/`ON_PIN` (tidy off) unchanged.
+
+### 5.4 Local regressions
+
+| Script | Result |
+| --- | --- |
+| `tests/run_tidy_tests.py` | all checks passed |
+| `tests/run_o2preset_tests.py` | all checks passed |
+| `tests/run_opreset_tests.py` | all checks passed |
+| `tests/run_chainpred_tests.py` | all checks passed (rerun after refreshing `CROP_PIN`) |
+| `tests/run_reload_tests.py` | all checks passed (2 skipped) |
+| `tests/run_install_tests.py --arkcc ./arkcc.exe` | all checks passed |
+| `tests/run_linkage_tests.py` | exit 0 (1 skip: no arm-none-eabi binutils) |
+| `tests/run_partiallink_tests.py` | all checks passed (0 skipped) |
+| `tests/run_reloc_text_tests.py` | all --reloc-text checks passed |
+
+Full `make test` was not run (separate approval required under the
+convention).
 
 ---
 
 ## 6. Criteria revisions and deviations
 
-(To be filled in after implementation and local validation.)
+### 6.1 Additive maintenance of the main negative fixture (not a criteria change)
+
+- `NEG_FIXTURE` originally let `helper_big`'s `LDR r1, .Llit_ps_2`
+  (value `0x20000300`, low register, unmarked, `nother == 0`, last
+  instruction `B .Ltailfold_0` terminal) become a legal R28 positive:
+  the first run of `run_tidy_tests.py` reported
+  `the declining fixture builds in both arms (fixture code bytes changed 1936 -> 1932)`
+  (the ON arm blanks the source word and inserts `.Llit_lp_1`).
+- Per the convention "do not change assertion logic, do not edit
+  fixture expectations to pass", neither the assertion nor the expected
+  values were changed; an external-reference function `helper_ref2`
+  with the same constant (`0x20000300`) was added additively to
+  `NEG_FIXTURE`, making `helper_big`'s pool word `nother == 1` with
+  `nsites == 1`; R28 rejects it under the eligibility rule and the
+  fixture returns to byte-identical both arms (text 22,987 B / code
+  1,944 B), with assertion logic and expected values unchanged.
+
+### 6.2 Pin refreshes for tidy-carrying arms (allowed by section 3.4)
+
+- This measurement matches the section 3.2 hard numbers exactly: ON
+  4,848 / 11,952 / 199,323, `rcc` ON (714 / 1,800 / 25,964, sha
+  `744e...`), `dma` and the other 93 TUs unchanged, OFF unchanged. No
+  section 3.2 deviation, no section 3.6 trigger.
+- Other arms carrying `-fopt-tidy` change with R28, so per section 3.4
+  only pins are refreshed without changing assertion logic: o2preset's
+  OFF / ON / O2nofold / noinline1 / nodeadload / noreload and the
+  `CHANGED` `rcc` both arms and `dma` OFF arm; opreset's
+  O2/O3/O2nofold/O1all; chainpred's `CROP_PIN`. In particular the
+  o2preset OFF arm's `dma` (1,896/28,069 -> 1,892/28,095) and `rcc`
+  (1,812/25,853 -> 1,804/25,984) also change because that arm carries
+  tidy, which is expected.
+- No other script failed due to the same transform; no unfrozen
+  out-of-rule rewrite.
+
+### 6.3 Build warning convention
+
+- The bracketed "the 2 existing warnings remain" in section 3.7 does
+  not match this round's host build log: this round's
+  `cc -Wall -Wextra ...` build succeeds with 0 errors; existing source
+  warnings are `backend_arm.c` 101, `preproc.c` 1, `backend_c.c` 1 (all
+  in unchanged existing code); the new S228 range (lines 62085-62555)
+  has 0 new warnings. Per "do not retroactively modify the frozen
+  criteria", the original text is kept and the actual convention is
+  recorded as-is.
 
 ---
 
 ## 7. Not done and limitations
 
-(To be filled in after implementation and local validation.)
+- Not included (explicitly excluded by the rules or left for later
+  batches):
+  1. The 9 high-register wide literal `LDR`s (the 16-bit `LDR (literal)`
+     supports only `r0..r7`).
+  2. Pool words carrying `.arkdata*` markers.
+  3. Groups with `nother > 0 && nsites < 3` (`rcc` `ps_5`, `ps_8`).
+  4. Zero-net-gain candidates (`dma`); cleaning the existing empty
+     `.Llit_lp_0`/`.Llit_lp_1` labels, sharing new pools across
+     functions, placing the pool anywhere other than the end of the
+     function.
+  5. S227 leftovers: R27 non-adjacent pairs / `BL` liveness re-check,
+     `AND rD,rS,#M ; CMP rD,#x` (13 places), R21 multi `rt == rs` chains,
+     R22/R16 call-order reordering.
+- Limitations:
+  - The conclusions hold only for the 95 TUs / this flag set / the
+    current codegen.
+  - R28 only handles `.Llit_ps_*` source pools, low registers, unmarked
+    entries, `nother == 0 || nsites >= 3`, and a terminal last
+    instruction in the anchor function; the candidate must be strictly
+    smaller overall with sites `rec == 2`; net-zero candidates or ones
+    whose gain is absorbed by `.align 4` are rejected; when blanking
+    source `.word` lines the source label line is kept (no line is
+    deleted).
+  - Full `make test` was not run (needs separate approval).
