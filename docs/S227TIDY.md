@@ -305,16 +305,181 @@ WIP `include/compiler.h` 里的 `opts->preinclude` 字段）。承接 S226
 
 ## 5. 实现记录与实测读数
 
-（实现后回填。）
+### 5.1 源码改动
+
+- 只改 `src/backend/arm/backend_arm.c`（净 +68 行）：
+  - 新增 `tdy_r27_pair`：把 `AND/BIC/ORR #u` 映射为 `(mask, set)`
+    （`AND` → `(u, 0)`，`BIC` → `(~u, 0)`，`ORR` → `(0xFFFFFFFF, u)`）。
+  - 新增 `tdy_rule_r27`：遍历 `fn->it` 相邻对 `i, i+1`，要求两条
+    `kind == 0`、`ops.n == 3`、`a->ops.v[0] == b->ops.v[1]`、立即数为
+    非负 32 位、两条 `mn` 都在 `AND/BIC/ORR`；合成
+    `A' = ma & mb`、`S' = (sa & mb) | sb`、`M = A' | S'`；仅
+    `S' == 0` 且 `A'` 可编码（`AND`）或 `~A'` 可编码（`BIC`），或
+    `M == 0xFFFFFFFF` 且 `S'` 可编码（`ORR`）时接受；`rD != rT` 时用
+    `tdy_live_after2(c, fn, i + 1, rt)` 检查 `rT` 在第二条之后 dead；
+    `tdy_lab_unref(c, fn, i + 1)`、两条 `tf_line_ok`；用 `tf_fmt` 改写
+    第一条为 `OP rD,rS,#imm`，清空第二条行并置 `del[i+1] = 1`。
+  - 在 `ark_tidy_text` 的逐函数规则链里紧跟
+    `tdy_rule_r12(&c, fn, del);` 之后调用
+    `tdy_rule_r27(&c, fn, del);`；规则注释表新增 R27 一行。
+- R26 曾按 §4.1 实现（`tdy_rule_r26`，紧跟 `tdy_rule_r5` 调用），实测
+  后已整体删除（见 §6.1）；源码中只保留 R27。
+- 未新增旗标/开关，未改 config/main/预设/`Makefile`；未硬编码函数名
+  或偏移。
+- 与 §4.2 的实现差异：§4 写的 `tf_log_kind`/`tf_imm_enc` 是 TRIMFOLD
+  pass 的私有函数；R27 改用 tidy 内已有的 `thumb_imm12_a` 做 modimm
+  可编码判定，其余辅助（`rl_regnum`/`tlf_iv`/`tdy_live_after2`/
+  `tdy_lab_unref`/`tf_line_ok`/`tf_fmt`）与 R12 相同。
+
+### 5.2 实测读数（95 TU，`-O2`，`-target arm -mcpu Cortex-M4 --reloc-data`）
+
+| 臂 | 指令 | 代码字节 | 文本字节 |
+| --- | ---: | ---: | ---: |
+| OFF（`-O2` + 82 显式旗标 + `-fno-opt-tidy`） | 4,923 | 12,192 | 200,519 |
+| ON（`-O2`，S227） | **4,848** | **11,964** | **199,192** |
+| S226 ON（对照） | 4,853 | 11,984 | 199,310 |
+
+- OFF 与 S226 逐字节一致（off-is-off ✓）。ON 较 S226：−5 指令 /
+  −20 B / −118 文本字节。
+- 对照：GCC 13.2.1 12,220 B（少 256 B，0.9791×）；armcc 5.06u7
+  13,920 B（0.8595×）。
+- 相对 S226 只有 4 个 TU 变化（其余 91 个 TU 的 `-S` 文本与 `-c`
+  对象逐字节相同）：
+
+| TU | S226 ON 指令/代码/文本 | S227 ON 指令/代码/文本 | ON 文本 sha256 |
+| --- | --- | --- | --- |
+| `stm32f4xx_hal_flash.c` | 330 / 816 / 12,807 | 329 / 812 / 12,782 | `def359f3a805058421e42d26a5056e9c5b7c874774d7ebede1f283e1ea7feeb5` |
+| `stm32f4xx_hal_pwr.c` | 150 / 388 / 7,187 | 149 / 384 / 7,161 | `0c4100866e673b39bab8332592677255c0bd9665ae4531f38bed11023049560f` |
+| `stm32f4xx_hal_rcc.c` | 716 / 1,820 / 25,876 | 714 / 1,812 / 25,833 | `616a4adcad1f9ef2f62fcefb8bf07e0c08a36aac1471ee47c396f4fcc7801645` |
+| `stm32f4xx_hal_rcc_ex.c` | 342 / 916 / 12,560 | 341 / 912 / 12,536 | `19cf40939259529fca0fee03c32e14f0bbe3c9da52278b5e09c3fc12112b3e82` |
+
+- 5 处命中（4 个 TU，行号为 S226 `-S` 文本行）：
+
+| TU（行） | 原序列 | 合成 | 改写 |
+| --- | --- | --- | --- |
+| rcc 573–574 | `BIC r1,r0,#7168` ; `ORR r0,r1,#7168` | `A'=~0x1C00`, `S'=0x1C00`, `M=全 1` | `ORR r0,r0,#7168` |
+| rcc 582–583 | `BIC r1,r0,#57344` ; `ORR r0,r1,#57344` | `A'=~0xE000`, `S'=0xE000`, `M=全 1` | `ORR r0,r0,#57344` |
+| rcc_ex 470–471 | `ORR r1,r1,#10420224` ; `ORR r2,r1,#2097152` | `A'=全 1`, `S'=0xBF0000`（modimm） | `ORR r2,r1,#12517376` |
+| flash 212–213 | `BIC r1,r1,#16777216` ; `BIC r2,r1,#33554432` | `A'=~0x03000000`, `S'=0`, `M=~0x03000000` | `BIC r2,r1,#50331648` |
+| pwr 13–14 | `ORR r1,r1,#268435456` ; `BIC r2,r1,#268435456` | `A'=~0x10000000`, `S'=0`（`A'` 不可编码，`~A'=0x10000000` 可编码） | `BIC r2,r1,#268435456` |
+
+- 对象反汇编核对（capstone，4 个 TU 的 S226 对象 vs S227 对象）：差异
+  只有 R27 合并（少 1 条指令）以及其后 pc 相对加载、分支目标、literal
+  池偏移整体 −4 B；没有其它指令改写。pwr 的 `HAL_PWR_DeInit` 由
+  `ORR r1,r1,#0x10000000 ; BIC r2,r1,#0x10000000` 变为单条
+  `BIC r2,r1,#0x10000000`，与合成一致。
+- 余量核查：对 ON 文本暴力扫描所有剩余相邻逻辑立即数对，仅剩 8 对，
+  全部在冻结条件内不可合并（非单条可表示或立即数不可编码）；
+  `05_stm32f4xx_hal.c:14` 的 `ORR r1,r1,#1536 ; ORR r2,r1,#256` 合成
+  `ORR r2,r1,#1792` 可编码，但 `rD != rT` 且 `tdy_live_after2` 认为
+  `r1` 在随后的 `BL` 处仍 live（`tlf_R2` 对 `BL` 用
+  `tlf_callee_mask`，保守读 r0–r3），按冻结条件保守跳过（未改
+  liveness 模型）。
+
+### 5.3 测试与 pin
+
+- `tests/run_tidy_tests.py`：`ON_PIN=(4848, 11964, 199192)`；`OFF_PIN`
+  不变；`saved == 228`；`GOAL = 11964`（冻结硬目标 11,960 B 差 4 B，
+  见 §6.2 与测试注释）；`CHANGED` 刷新 flash/pwr/rcc/rcc_ex 4 行的 ON
+  元组与 sha256（仍 15 个文本变化 / 14 个代码变化单元）；`SHAPE` 共
+  追加 12 条 R27 形状（flash 3 条、pwr 2 条、rcc 6 条、rcc_ex 3 条，
+  含被替换的旧形状 1→0）；`NEG_EXTRA_FIXTURES` 新增 `neg_r27_shape`
+  （4 个 naked asm 边界函数：`n27_live`＝`rT` 之后 live 且
+  `rD != rT`、`n27_nonenc`＝合成立即数 `0xFFFF` 非 modimm、
+  `n27_nonsingle`＝`BIC;ORR` 合成 `set != 0` 且 `mask|set != 全 1`、
+  `n27_label`＝第二条行标签被 `B` 引用）。断言逻辑未改。
+- `tests/run_o2preset_tests.py`：按实测刷新
+  `OFF_PIN=(4955,12196,204734)`、`ON_PIN=(4848,11964,199192)`、
+  `O2NOFOLD_PIN=(5600,14220,225183)`、
+  `NOINLINE1_PIN=(4891,12052,202943)`、
+  `NODEADLOAD_PIN=(4875,12032,200259)`、
+  `NORELOAD_PIN=(4885,12044,199916)`（`O2NOALL_PIN` 不变）；`CHANGED`
+  表刷新 flash、rcc 两行（OFF 臂也含 tidy，R27 在两臂同时生效）。
+- `tests/run_opreset_tests.py`：刷新 `O2/O3=(4848,11964,199192)`、
+  `O2nofold=(5600,14220,225183)`、`O1all=(5032,12436,208093)`；
+  `O0/O1/O2noall` 不变。
+- `tests/run_chainpred_tests.py`：`CROP_PIN=(4989,12268,213890)`（裁剪
+  构建 tidy 仍开，受 R27 影响）；`OFF_PIN`/`ON_PIN`（tidy 关）不变。
+
+### 5.4 局部回归
+
+| 脚本 | 结果 |
+| --- | --- |
+| `tests/run_tidy_tests.py` | all checks passed |
+| `tests/run_o2preset_tests.py` | all checks passed |
+| `tests/run_opreset_tests.py` | all checks passed |
+| `tests/run_chainpred_tests.py` | all checks passed（刷新 `CROP_PIN` 后重跑） |
+| `tests/run_reload_tests.py` | all checks passed（2 skipped） |
+| `tests/run_install_tests.py --arkcc ./arkcc.exe` | all checks passed |
+| `tests/run_linkage_tests.py` | exit 0（1 skip：无 arm-none-eabi binutils） |
+| `tests/run_partiallink_tests.py` | all checks passed |
+| `tests/run_reloc_text_tests.py` | all --reloc-text checks passed |
+
+未跑全量 `make test`（按约定须另行请示）。
 
 ---
 
 ## 6. 判据修订与偏差说明
 
-（实现后回填。）
+### 6.1 R26 前提被实测推翻，已撤回
+
+- §2.3 假设 `-c` 中的 `ADD/SUB rD,rS,#imm` 是 4 B `ADDW/SUBW`、在标志
+  dead 时可窄化为 16 位 `ADDS/SUBS`。
+- 按 §4.1 实现后实测：把 `ADD r1,r0,#16` 改写成 `ADDS r1,r0,#16` 仍
+  汇编为 4 B `adds.w`。核对 `backend_arm.c` 汇编器 pass1/pass2
+  （约 42869–42900 行）与 `gf_addsub_sform`（约 52070 行）确认：arkcc
+  对 `ADD/SUB/ADDS/SUBS rd,rn,#imm` 已经在有 16 位编码时就选 2 B——
+  `imm ≤ 7` 且低寄存器是 T1 三操作数形式；`rd == rn && rd ≤ 7 &&
+  imm ≤ 255` 是 T2 二操作数形式；其余一律 4 B。文本层把 16 位标志
+  形式打印成不带 S 的 `ADD/SUB`。
+- §2.3 的 7 个真宽例（flash_ex:293 `ADD r1,r0,#16`、318 `#20`；
+  gpio:79/94/343 `ADD r*,r0,#32`；rcc:1048 `ADD r1,r0,#24`；
+  dma:1083 `SUB r2,r3,#16`）全部是 `rD != rS` 且 `imm > 7`，ARMv7-M
+  没有对应 16 位编码；改写只会把 S 位改掉（4 B→4 B，零体积收益），
+  并把约 35 条原本已是 2 B 的 `ADD/SUB` 文本改成 `ADDS/SUBS`（纯文本
+  噪声）。
+- 因此删除 R26 全部代码与调用，源码仅保留 R27。§2.3 / §4.1 保留为
+  冻结记录，不追溯修改。
+
+### 6.2 相对 §2.6 / §3.2 的偏差
+
+- 硬目标：冻结 ≤ 11,960 B（预期 4,850 指令 / 11,960 B / 较 GCC 少
+  260 B）；实测 **4,848 指令 / 11,964 B / 较 GCC 少 256 B**，**差
+  4 B 未达**；总代码仍严格低于 S226 的 11,984 B（少 20 B），满足
+  §3.6 的「总代码严格低于 11,984 B」。指令数比预期少 2（R27 实际
+  5 处命中 vs 调研表 3 处；R26 的 7 条改写本来就不减少指令）。
+- 变化 TU：冻结表预期 flash_ex / gpio / dma（R26）、rcc / rcc_ex
+  （R27）5 个 TU；实测 flash / pwr / rcc / rcc_ex 4 个 TU。原因全部
+  归于：R26 撤回（flash_ex / gpio / dma 无变化），以及 §2.4 冻结规则
+  定义下额外命中 flash:212–213 与 pwr:13–14 两处（调研表 §2.6 漏列，
+  均满足冻结条件且语义等价）。rcc / rcc_ex 的实测值与 §3.2 的差异
+  仅来自 R26 未实施（rcc 不是预期 714 / 1,808，而是 714 / 1,812；
+  rcc_ex 与预期 341 / 912 一致）。
+- `hal.c:14` 保守跳过（见 §5.2），属 §3.6 允许的保守检查跳过。
+- §4.2 辅助函数名偏差：实现用 `thumb_imm12_a` 替代
+  `tf_log_kind`/`tf_imm_enc`（见 §5.1）。
+- `tests/run_tidy_tests.py` 的 `GOAL` 记为实测 11,964 B，测试注释
+  写明冻结硬目标 11,960 B 差 4 B；§1/§3.2 的冻结 11,960 不改。
+- 结论：§3.6 偏差条件中「仅 §3.2 表内 5 个 TU 变化」未能满足（原因
+  见上，属于冻结规则的调研前提错误而非规则外改写）；未新增未冻结
+  规则、未改断言逻辑、未改 §3.2 期望值。
 
 ---
 
 ## 7. 未做与限制
 
-（实现后回填。）
+- 未纳入（留作后续批次）：
+  1. 函数局部字面量池：14 条 rcc + 1 条 dma 宽 literal `LDR` 可窄化为
+     2 B（潜力约 30 B），属池布局改造（§2.2.13）。
+  2. S224 §7 遗留：R21 multi 放行 `rt == rs` 链、R22/R16 调用顺序重排
+     （§2.2.14）。
+  3. 放宽 R27：非相邻对（中间隔一条可重排指令）与对 `BL` 保守
+     liveness 的复核（`hal.c:14` 一类）——需要新的冻结判据，本批不做。
+  4. `AND rD,rS,#M ; CMP rD,#x`（13 处，§2.2.12）。
+- 限制：
+  - 结论只对 95 TU / 这组旗标 / 当前 codegen 成立。
+  - R27 只合并两条紧邻、结果可表示为单条 `AND/BIC/ORR` 立即数且立即数
+    modimm 可编码的对；不新建池字、不改标志、不改 `rT` 之外寄存器；
+    对 `BL` 的 liveness 保守。
+  - 冻结硬目标 11,960 B 未达（11,964 B，差 4 B）。
+  - 全量 `make test` 未跑（须另行请示）。

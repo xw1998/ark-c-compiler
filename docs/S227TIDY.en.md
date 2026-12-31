@@ -364,16 +364,217 @@ The other 90 TUs are expected to be byte-identical in `-c` object and
 
 ## 5. Implementation log and measured readings
 
-(To be filled in after implementation.)
+### 5.1 Source changes
+
+- Only `src/backend/arm/backend_arm.c` changed (net +68 lines):
+  - New `tdy_r27_pair`: maps `AND/BIC/ORR #u` to `(mask, set)`
+    (`AND` -> `(u, 0)`, `BIC` -> `(~u, 0)`, `ORR` -> `(0xFFFFFFFF, u)`).
+  - New `tdy_rule_r27`: walks adjacent pairs `i, i+1` of `fn->it`,
+    requiring both to have `kind == 0`, `ops.n == 3`,
+    `a->ops.v[0] == b->ops.v[1]`, non-negative 32-bit immediates, and
+    both `mn` in `AND/BIC/ORR`; composes `A' = ma & mb`,
+    `S' = (sa & mb) | sb`, `M = A' | S'`; accepts only when `S' == 0`
+    and `A'` is encodable (`AND`) or `~A'` is encodable (`BIC`), or
+    `M == 0xFFFFFFFF` and `S'` is encodable (`ORR`); when `rD != rT`
+    checks that `rT` is dead after the second instruction with
+    `tdy_live_after2(c, fn, i + 1, rt)`; requires
+    `tdy_lab_unref(c, fn, i + 1)` and `tf_line_ok` for both lines;
+    rewrites the first line with `tf_fmt` as `OP rD,rS,#imm`, empties
+    the second line and sets `del[i+1] = 1`.
+  - In the per-function rule chain of `ark_tidy_text`, calls
+    `tdy_rule_r27(&c, fn, del);` right after
+    `tdy_rule_r12(&c, fn, del);`; adds one R27 row to the rule comment
+    table.
+- R26 was implemented per section 4.1 at first (`tdy_rule_r26`, called
+  right after `tdy_rule_r5`) and removed entirely after measuring (see
+  6.1); only R27 remains in the source.
+- No new flags/switches; no config/main/preset/`Makefile` changes; no
+  hardcoded function names or offsets.
+- Implementation differences from section 4.2: the `tf_log_kind` /
+  `tf_imm_enc` named in section 4 are private to the TRIMFOLD pass; R27
+  uses the existing `thumb_imm12_a` in tidy for the modimm encodability
+  check, and the other helpers (`rl_regnum` / `tlf_iv` /
+  `tdy_live_after2` / `tdy_lab_unref` / `tf_line_ok` / `tf_fmt`) are the
+  same as R12.
+
+### 5.2 Measured readings (95 TU, `-O2`, `-target arm -mcpu Cortex-M4 --reloc-data`)
+
+| Arm | Insns | Code bytes | Text bytes |
+| --- | ---: | ---: | ---: |
+| OFF (`-O2` + 82 explicit flags + `-fno-opt-tidy`) | 4,923 | 12,192 | 200,519 |
+| ON (`-O2`, S227) | **4,848** | **11,964** | **199,192** |
+| S226 ON (reference) | 4,853 | 11,984 | 199,310 |
+
+- OFF is byte-identical to S226 (off-is-off ✓). ON vs S226: -5
+  instructions / -20 B / -118 text bytes.
+- Reference: GCC 13.2.1 12,220 B (256 B fewer, 0.9791x); armcc 5.06u7
+  13,920 B (0.8595x).
+- Relative to S226 only 4 TUs change (the other 91 TUs are
+  byte-identical in `-S` text and `-c` object):
+
+| TU | S226 ON insns/code/text | S227 ON insns/code/text | ON text sha256 |
+| --- | --- | --- | --- |
+| `stm32f4xx_hal_flash.c` | 330 / 816 / 12,807 | 329 / 812 / 12,782 | `def359f3a805058421e42d26a5056e9c5b7c874774d7ebede1f283e1ea7feeb5` |
+| `stm32f4xx_hal_pwr.c` | 150 / 388 / 7,187 | 149 / 384 / 7,161 | `0c4100866e673b39bab8332592677255c0bd9665ae4531f38bed11023049560f` |
+| `stm32f4xx_hal_rcc.c` | 716 / 1,820 / 25,876 | 714 / 1,812 / 25,833 | `616a4adcad1f9ef2f62fcefb8bf07e0c08a36aac1471ee47c396f4fcc7801645` |
+| `stm32f4xx_hal_rcc_ex.c` | 342 / 916 / 12,560 | 341 / 912 / 12,536 | `19cf40939259529fca0fee03c32e14f0bbe3c9da52278b5e09c3fc12112b3e82` |
+
+- 5 hit sites (4 TUs; line numbers are S226 `-S` text lines):
+
+| TU (lines) | Original sequence | Composition | Rewrite |
+| --- | --- | --- | --- |
+| rcc 573-574 | `BIC r1,r0,#7168` ; `ORR r0,r1,#7168` | `A'=~0x1C00`, `S'=0x1C00`, `M=all ones` | `ORR r0,r0,#7168` |
+| rcc 582-583 | `BIC r1,r0,#57344` ; `ORR r0,r1,#57344` | `A'=~0xE000`, `S'=0xE000`, `M=all ones` | `ORR r0,r0,#57344` |
+| rcc_ex 470-471 | `ORR r1,r1,#10420224` ; `ORR r2,r1,#2097152` | `A'=all ones`, `S'=0xBF0000` (modimm) | `ORR r2,r1,#12517376` |
+| flash 212-213 | `BIC r1,r1,#16777216` ; `BIC r2,r1,#33554432` | `A'=~0x03000000`, `S'=0`, `M=~0x03000000` | `BIC r2,r1,#50331648` |
+| pwr 13-14 | `ORR r1,r1,#268435456` ; `BIC r2,r1,#268435456` | `A'=~0x10000000`, `S'=0` (`A'` not encodable, `~A'=0x10000000` encodable) | `BIC r2,r1,#268435456` |
+
+- Object disassembly check (capstone, S226 objects vs S227 objects for
+  the 4 TUs): the only differences are the R27 merge (one fewer
+  instruction) and the whole -4 B shift afterwards of pc-relative
+  loads, branch targets and literal pool offsets; no other instruction
+  is rewritten. In pwr, `HAL_PWR_DeInit` goes from
+  `ORR r1,r1,#0x10000000 ; BIC r2,r1,#0x10000000` to the single
+  `BIC r2,r1,#0x10000000`, matching the composition.
+- Remaining headroom: a brute-force scan of all remaining adjacent
+  logical-immediate pairs in the ON text finds only 8 pairs, none
+  foldable under the frozen conditions (not representable as one
+  instruction, or the immediate is not encodable);
+  `05_stm32f4xx_hal.c:14` `ORR r1,r1,#1536 ; ORR r2,r1,#256` composes
+  to the encodable `ORR r2,r1,#1792`, but `rD != rT` and
+  `tdy_live_after2` considers `r1` still live at the following `BL`
+  (`tlf_R2` uses `tlf_callee_mask` for `BL`, conservatively reading
+  r0-r3), so it is conservatively skipped under the frozen conditions
+  (the liveness model is unchanged).
+
+### 5.3 Tests and pins
+
+- `tests/run_tidy_tests.py`: `ON_PIN=(4848, 11964, 199192)`; `OFF_PIN`
+  unchanged; `saved == 228`; `GOAL = 11964` (the frozen hard goal
+  11,960 B is missed by 4 B, see 6.2 and the test comment); `CHANGED`
+  refreshed for the 4 flash/pwr/rcc/rcc_ex rows' ON tuples and sha256
+  (still 15 text-changed / 14 code-changed units); `SHAPE` gains 12
+  R27 shapes (flash 3, pwr 2, rcc 6, rcc_ex 3, including the replaced
+  old shapes going 1 -> 0); `NEG_EXTRA_FIXTURES` adds `neg_r27_shape`
+  (4 naked asm boundary functions: `n27_live` = `rT` live afterwards
+  and `rD != rT`, `n27_nonenc` = composed immediate `0xFFFF` not
+  modimm, `n27_nonsingle` = `BIC;ORR` with composed `set != 0` and
+  `mask|set != all ones`, `n27_label` = label on the second line
+  referenced by `B`). Assertion logic unchanged.
+- `tests/run_o2preset_tests.py`: refreshed from measurement
+  `OFF_PIN=(4955,12196,204734)`, `ON_PIN=(4848,11964,199192)`,
+  `O2NOFOLD_PIN=(5600,14220,225183)`,
+  `NOINLINE1_PIN=(4891,12052,202943)`,
+  `NODEADLOAD_PIN=(4875,12032,200259)`,
+  `NORELOAD_PIN=(4885,12044,199916)` (`O2NOALL_PIN` unchanged); the
+  `CHANGED` table refresh for the flash and rcc rows (the OFF arm also
+  has tidy on, so R27 applies in both arms).
+- `tests/run_opreset_tests.py`: refreshed `O2/O3=(4848,11964,199192)`,
+  `O2nofold=(5600,14220,225183)`, `O1all=(5032,12436,208093)`;
+  `O0/O1/O2noall` unchanged.
+- `tests/run_chainpred_tests.py`: `CROP_PIN=(4989,12268,213890)` (the
+  cropped build keeps tidy on and is affected by R27); `OFF_PIN` /
+  `ON_PIN` (tidy off) unchanged.
+
+### 5.4 Local regression
+
+| Script | Result |
+| --- | --- |
+| `tests/run_tidy_tests.py` | all checks passed |
+| `tests/run_o2preset_tests.py` | all checks passed |
+| `tests/run_opreset_tests.py` | all checks passed |
+| `tests/run_chainpred_tests.py` | all checks passed (rerun after refreshing `CROP_PIN`) |
+| `tests/run_reload_tests.py` | all checks passed (2 skipped) |
+| `tests/run_install_tests.py --arkcc ./arkcc.exe` | all checks passed |
+| `tests/run_linkage_tests.py` | exit 0 (1 skip: no arm-none-eabi binutils) |
+| `tests/run_partiallink_tests.py` | all checks passed |
+| `tests/run_reloc_text_tests.py` | all --reloc-text checks passed |
+
+Full `make test` was not run (needs separate approval per convention).
 
 ---
 
 ## 6. Criteria revisions and deviations
 
-(To be filled in after implementation.)
+### 6.1 R26 premise disproved by measurement, withdrawn
+
+- Section 2.3 assumed `ADD/SUB rD,rS,#imm` in `-c` is a 4 B
+  `ADDW/SUBW` that can narrow to 16-bit `ADDS/SUBS` when the flags are
+  dead.
+- After implementing per section 4.1 and measuring: rewriting
+  `ADD r1,r0,#16` to `ADDS r1,r0,#16` still assembles as 4 B
+  `adds.w`. Checking the assembler pass1/pass2 in `backend_arm.c`
+  (about lines 42869-42900) and `gf_addsub_sform` (about line 52070)
+  confirms: for `ADD/SUB/ADDS/SUBS rd,rn,#imm` arkcc already picks
+  2 B whenever a 16-bit encoding exists -- `imm <= 7` with low
+  registers is the T1 three-operand form; `rd == rn && rd <= 7 &&
+  imm <= 255` is the T2 two-operand form; everything else is 4 B. The
+  text layer prints the 16-bit flag-setting form without S as
+  `ADD/SUB`.
+- The 7 real wide cases of section 2.3 (flash_ex:293 `ADD r1,r0,#16`,
+  318 `#20`; gpio:79/94/343 `ADD r*,r0,#32`; rcc:1048
+  `ADD r1,r0,#24`; dma:1083 `SUB r2,r3,#16`) all have `rD != rS` and
+  `imm > 7`, for which ARMv7-M has no 16-bit encoding; rewriting would
+  only flip the S bit (4 B -> 4 B, zero size gain) and would turn
+  about 35 already-2 B `ADD/SUB` text lines into `ADDS/SUBS` (pure
+  text noise).
+- R26 code and call were removed; only R27 remains in the source.
+  Sections 2.3 / 4.1 are kept as frozen record, not revised
+  retroactively.
+
+### 6.2 Deviations from sections 2.6 / 3.2
+
+- Hard goal: frozen <= 11,960 B (expected 4,850 instructions /
+  11,960 B / 260 B below GCC); measured **4,848 instructions /
+  11,964 B / 256 B below GCC**, **missed by 4 B**; total code is
+  still strictly below S226's 11,984 B (-20 B), satisfying section
+  3.6's "total code strictly below 11,984 B". The instruction count is
+  2 fewer than expected (R27 has 5 real hits vs 3 in the investigation
+  table; R26's 7 rewrites never reduced instructions anyway).
+- Changed TUs: the frozen table expected flash_ex / gpio / dma (R26)
+  and rcc / rcc_ex (R27), 5 TUs; measured flash / pwr / rcc / rcc_ex,
+  4 TUs. All causes: R26 withdrawal (flash_ex / gpio / dma unchanged),
+  plus two extra hits under the frozen section 2.4 rule definition --
+  flash:212-213 and pwr:13-14 (omitted from the investigation table in
+  2.6, both satisfying the frozen conditions and semantically
+  equivalent). The rcc / rcc_ex measured values differ from 3.2 only
+  because R26 was not implemented (rcc is 714 / 1,812, not the
+  expected 714 / 1,808; rcc_ex matches the expected 341 / 912).
+- `hal.c:14` is conservatively skipped (see 5.2), a conservative-check
+  skip allowed by section 3.6.
+- Section 4.2 helper-name deviation: the implementation uses
+  `thumb_imm12_a` instead of `tf_log_kind` / `tf_imm_enc` (see 5.1).
+- `tests/run_tidy_tests.py` records `GOAL` as the measured 11,964 B,
+  with a test comment stating that the frozen hard goal 11,960 B is
+  missed by 4 B; the frozen 11,960 in sections 1 / 3.2 is not changed.
+- Conclusion: the section 3.6 deviation condition "only the 5 TUs of
+  the 3.2 table change" is not met (cause above, a wrong investigation
+  premise of the frozen rules rather than out-of-rule rewrites); no
+  unfrozen rules were added, no assertion logic was changed, no
+  section 3.2 expectation was revised.
 
 ---
 
 ## 7. Not done and limitations
 
-(To be filled in after implementation.)
+- Not included (kept for later batches):
+  1. Function-local literal pools: 14 rcc + 1 dma wide literal `LDR`
+     could narrow to 2 B (about 30 B potential), a pool layout change
+     (section 2.2.13).
+  2. S224 section 7 leftovers: R21 multi allowing the `rt == rs`
+     chain, R22/R16 call-order reordering (section 2.2.14).
+  3. Relaxing R27: non-adjacent pairs (one reorderable instruction in
+     between) and revisiting the conservative liveness across `BL`
+     (`hal.c:14` class) -- needs new frozen criteria, not in this
+     batch.
+  4. `AND rD,rS,#M ; CMP rD,#x` (13 sites, section 2.2.12).
+- Limitations:
+  - The conclusions hold only for the 95 TUs, this flag set and the
+    current codegen.
+  - R27 only folds two strictly adjacent pairs whose result is a
+    single `AND/BIC/ORR` immediate and whose immediate is modimm
+    encodable; it creates no pool words, does not touch flags, and
+    does not modify registers other than `rT`; liveness across `BL`
+    is conservative.
+  - The frozen hard goal 11,960 B is not met (11,964 B, 4 B short).
+  - Full `make test` was not run (needs separate approval).

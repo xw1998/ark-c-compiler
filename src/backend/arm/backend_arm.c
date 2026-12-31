@@ -59541,6 +59541,8 @@ cleanup:
  * line layout and label reference scanner.  Rules, in fixed order:
  *   R11 AND(S) rD,rS,#(1<<k) ; BEQ/BNE|CBZ/CBNZ -> LSLS rD,rS,#(31-k) ; BPL/BMI
  *   R12 ORR/AND/BIC/EOR rD,rS,#a ; same op #b -> single op #(a op b)
+ *   R27 adjacent AND/BIC/ORR immediate pair -> single logical op
+ *       (rT dead after the pair or rD == rT; second line label unreferenced)
  *   R14 UXTB/UXTH rD,rS ; STRB/STRH rD,[mem] -> STRB/STRH rS,[mem]
  *   R15 UXTB/UXTH+ORR chain feeding STRB/STRH -> drop the narrows
  *   R16 OP ... rT ; MOV rX,rT -> OP ... rX (rT dead; commutative 2-op swap)
@@ -60346,6 +60348,71 @@ static void tdy_rule_r12(TlfCtx *c, TlfFn *fn, unsigned char *del) {
         ops = a->ops;
         snprintf(ops.v[2], sizeof ops.v[2], "#%u", uc);
         if (!tf_fmt(out, sizeof out, a->mn, &ops)) continue;
+        tlf_set_line(c->cur, a->line, out);
+        c->edited[a->line] = 1;
+        tlf_set_line(c->cur, b->line, "");
+        c->edited[b->line] = 1;
+        del[i + 1] = 1;
+    }
+}
+
+/* R27: adjacent immediate logical pair OPa rT,rS,#A ; OPb rD,rT,#B
+ * (OPa,OPb in AND/BIC/ORR) whose composition is a single immediate
+ * logical op -> rewrite the first line, delete the second. */
+static int tdy_r27_pair(const char *mn, unsigned u, unsigned *pm,
+                        unsigned *ps) {
+    if (strcmp(mn, "AND") == 0) { *pm = u; *ps = 0; return 1; }
+    if (strcmp(mn, "BIC") == 0) { *pm = ~u; *ps = 0; return 1; }
+    if (strcmp(mn, "ORR") == 0) { *pm = 0xFFFFFFFFu; *ps = u; return 1; }
+    return 0;
+}
+
+static void tdy_rule_r27(TlfCtx *c, TlfFn *fn, unsigned char *del) {
+    int i;
+    for (i = 0; i + 1 < fn->n; i++) {
+        TlfItem *a = &fn->it[i], *b = &fn->it[i + 1];
+        long long va, vb;
+        unsigned ua, ub, ma, sa, mb, sb, ap, sp, m, imm, ea, eb, ec;
+        int rt;
+        const char *nm = 0;
+        S199Ops ops;
+        char out[256];
+        if (del[i] || del[i + 1]) continue;
+        if (a->kind != 0 || b->kind != 0) continue;
+        if (a->ops.n != 3 || b->ops.n != 3) continue;
+        if (strcmp(a->ops.v[0], b->ops.v[1]) != 0) continue;
+        rt = rl_regnum(a->ops.v[0]);
+        if (rt < 0) continue;
+        if (!tlf_iv(a->ops.v[2], &va) || !tlf_iv(b->ops.v[2], &vb)) continue;
+        if (va < 0 || vb < 0 || va > 0xFFFFFFFFLL || vb > 0xFFFFFFFFLL)
+            continue;
+        ua = (unsigned)va;
+        ub = (unsigned)vb;
+        if (!tdy_r27_pair(a->mn, ua, &ma, &sa)) continue;
+        if (!tdy_r27_pair(b->mn, ub, &mb, &sb)) continue;
+        ap = ma & mb;
+        sp = (sa & mb) | sb;
+        m = ap | sp;
+        if (sp == 0) {
+            if (thumb_imm12_a(ap, &ea, &eb, &ec)) {
+                nm = "AND"; imm = ap;
+            } else if (thumb_imm12_a(~ap, &ea, &eb, &ec)) {
+                nm = "BIC"; imm = ~ap;
+            } else continue;
+        } else if (m == 0xFFFFFFFFu) {
+            if (!thumb_imm12_a(sp, &ea, &eb, &ec)) continue;
+            nm = "ORR"; imm = sp;
+        } else continue;
+        if (strcmp(a->ops.v[0], b->ops.v[0]) != 0 &&
+            tdy_live_after2(c, fn, i + 1, rt)) continue;
+        if (!tdy_lab_unref(c, fn, i + 1)) continue;
+        if (!tf_line_ok(c, a) || !tf_line_ok(c, b)) continue;
+        memset(&ops, 0, sizeof ops);
+        ops.n = 3;
+        df_copy_n(ops.v[0], sizeof ops.v[0], b->ops.v[0]);
+        df_copy_n(ops.v[1], sizeof ops.v[1], a->ops.v[1]);
+        snprintf(ops.v[2], sizeof ops.v[2], "#%u", imm);
+        if (!tf_fmt(out, sizeof out, nm, &ops)) continue;
         tlf_set_line(c->cur, a->line, out);
         c->edited[a->line] = 1;
         tlf_set_line(c->cur, b->line, "");
@@ -61947,6 +62014,7 @@ static void ark_tidy_text(AsmBuffer *b) {
         tdy_rule_r14(&c, fn, del);
         tdy_rule_r11(&c, fn, del);
         tdy_rule_r12(&c, fn, del);
+        tdy_rule_r27(&c, fn, del);
         tdy_rule_r16(&c, fn, del);
         tdy_rule_r17(&c, fn, del);
         tdy_rule_r18(&c, fn, del);
