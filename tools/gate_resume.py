@@ -276,7 +276,29 @@ def run_make(target, log_path, env, timeout):
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         else:
             kwargs["start_new_session"] = True
-        proc = subprocess.Popen(["make", "--no-print-directory", target], **kwargs)
+        cmd = ["make", "--no-print-directory"]
+        if os.name == "nt":
+            # MSYS make drops TMP/TEMP/TMPDIR when it starts a native child
+            # (the gate scripts then fall back to C:\Windows\Temp, where
+            # cleanup of a scratch file can be refused).  Command-line
+            # variables are exported to the recipe, so pass them through.
+            # If the runner itself has no usable Windows temp path (an MSYS2
+            # env.exe in front of a native Python drops it), use a scratch
+            # directory under build/.
+            tmp = None
+            for name in ("TMPDIR", "TEMP", "TMP"):
+                val = env.get(name)
+                if val and len(val) >= 3 and val[1] == ":" and val[2] in "\\/":
+                    tmp = val
+                    break
+            if not tmp:
+                d = STATE_DIR / "tmp"
+                d.mkdir(parents=True, exist_ok=True)
+                tmp = str(d)
+            for name in ("TMPDIR", "TEMP", "TMP"):
+                cmd.append("%s=%s" % (name, tmp))
+        cmd.append(target)
+        proc = subprocess.Popen(cmd, **kwargs)
         try:
             rc = proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
