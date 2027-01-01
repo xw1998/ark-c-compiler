@@ -87,7 +87,8 @@ ON_PIN = (4923, 12192, 200519)
 # S227 refresh: tidy R27 moves it to 4,989 / 12,268 / 213,890.
 # S228 refresh: tidy R28 moves it to 4,989 / 12,256 / 214,021.
 # S229 refresh: tidy R29 moves it to 4,988 / 12,232 / 214,030.
-CROP_PIN = (4988, 12232, 214030)
+# S230 refresh: tidy R30a-R38 moves it to 4,869 / 11,984 / 206,907.
+CROP_PIN = (4869, 11984, 206907)
 # GCC 13.2.1 -O2 frozen baseline (docs/GCC_BASELINE.md).
 GCC_PIN = 12220
 # armcc 5.06u7 baseline.

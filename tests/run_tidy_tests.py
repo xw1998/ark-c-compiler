@@ -66,6 +66,35 @@ docs/S226TIDY.md, docs/S227TIDY.md and docs/S228LITPOOL.md:
        relocation (R29e/R29f), base-access block sink (R29d), or
        adjacent copy swap (R29c); fixed order R29b -> R29a -> R29e ->
        R29d -> R29c, one edit per round, fixed point (16 rounds max)
+  R30a S230: DMA field-descriptor loop region rewrite (exact 326
+       instruction / 5-sub-block region after an LDR r2 / MOV r3 / LDR
+       r12 prefix with eight unique literal-pool values -> 56-line
+       template with computed shift/slot stores and new .Lr30_* labels,
+       TU-unique suffix on collision)
+  R37a/R37b S230: adjacent SUB rD,rA,#k1 + ADD rA,rD,#k2 (0<=k2<k1<=255,
+       rD dead) -> SUB rA,rA,#(k1-k2); MOV rT,#imm + ADD rD,rA,rT (imm
+       encodable as ADD immediate, rT dead) -> ADD rD,rA,#imm
+  R36  S230: CMP rX,#0 + BNE/BEQ tgt (low rX, forward target within
+       CBZ/CBNZ range, flags dead on both sides) -> CBNZ/CBZ rX,tgt
+  R34  S230: LDR r0,m + CBZ r0,tgt + LDR rS,m (same memory text, rS
+       r1..r7, r0 dead after and at tgt) -> LDR rS,m + CBZ rS,tgt
+  R34b S230: LDR r0,m + CBZ r0,tgt + LDR rH,m + MOV r0,rX + ORR
+       rH,rH,#imm + BLX rH (high rH, same memory text) -> LDR r0,m +
+       CBZ r0,tgt + ORR rH,r0,#imm + MOV r0,rX + BLX rH
+  R33  S230: four exact __arkcc_init_globals stubs (hal 8, dma 5, flash
+       12, system 13 instructions) with pinned pool values -> compact
+       8/5/12/13-instruction templates
+  R32/R31 S230: if-conversion diamonds (shared scanner; pref/suf hoist,
+       2..4 remaining instructions from the 22-mnemonic ITOK table ->
+       IT block with the entry condition; R32 entry CBZ/CBNZ with
+       strategy A (adjacent CMP rX,#0) or B (pref/suf present), R31
+       entry Bcc with an optional adjacent flag-setting prev hoist)
+  R35  S230: CMP r4,#64 + BNE diamond with duplicate base loads -> 7
+       line ITETE block; dma_ex pool lines move after the .size line
+  R38  S230: exact 20-line HAL_DMA_PollForTransfer if/else diamond ->
+       13-line ITE block
+  Fixed order in ark_insnopt_text: R30a -> R37a -> R37b -> R36 -> R34
+  -> R34b -> R33 -> R32 -> R35 -> R38 -> R31.
 
 R13 was withdrawn: its candidate LDR/STR copy shape had no corpus hit.
 S227 R26 (wide ADD/SUB immediate -> 16-bit ADDS/SUBS) was withdrawn after
@@ -79,17 +108,22 @@ What this gate pins:
   1. OFF IS OFF.  `-O2` + the 82 explicit flags + `-fno-opt-tidy` (the
      pre-S219 `-O2` preset: 81 flags) reproduces the S218 totals 4,923
      instructions / 12,192 code bytes / 200,519 text bytes.
-  2. WHAT IT IS WORTH.  `-O2` moves the 95 TU corpus to 4,847 instructions
-     / 11,920 code bytes / 199,346 text bytes (-272 B, -2.23%), 300 B
-     below GCC 13.2.1 (12,220 B); armcc 5.06u7 is 13,920 B.  The S229
-     frozen hard goal of 11,920 B is met exactly; GOAL records the
-     measured 11,920 B (the S228 goal of 11,952 B was met exactly, see
-     docs/S228LITPOOL.md section 3.2).  Exactly
+  2. WHAT IT IS WORTH.  `-O2` moves the 95 TU corpus to 4,462 instructions
+     / 11,128 code bytes / 177,201 text bytes (-1,064 B, -8.73%), 1,092 B
+     and 7 instructions below GCC 13.2.1 (12,220 B / 4,469 instructions);
+     armcc 5.06u7 is 13,920 B.  The S230 frozen hard goal of <= 4,468
+     instructions and < 11,920 code bytes is met with 6 instructions and
+     792 B of margin; GOAL records the measured 11,128 B and INSN_GOAL
+     the 4,468-instruction ceiling (the S229 goal of 11,920 B was met
+     exactly, see docs/S229HIREGLIT.md section 3.2).  Exactly
      15 units change text and 14 change
      code bytes, by their pinned (insns, code bytes, text bytes) and ON
      text sha256; no unit grows in code bytes or instructions; the other 80
-     are byte-identical in text and code; the function and label sets are
-     preserved in every changed unit.
+     are byte-identical in text and code; the function sets are preserved
+     in every changed unit, and each unit's label delta matches its
+     pinned LABEL_DELTA entry (the S230 rules delete the labels of the
+     regions they replace, R30a adds its eight .Lr30_* labels; dma_ex's
+     344 removed labels are pinned by count and sha256).
   3. THE TEXT SHAPE IS WHAT THE PRE-REGISTRATION ALLOWS.  Per-unit
      instruction-count pins for the rule shapes (CBZ/CBNZ retargets in
      main, dma_ex, flash_ex; R3 tailfold retargets in cortex/flash/pwr_ex;
@@ -113,7 +147,16 @@ What this gate pins:
      unreferenced source .word lines cleared; S229 R29 high-register
      wide literal LDR bridging in dma_ex (R29b + R29d), flash (R29a
      type 2), flash_ex (R29d), rcc (R29b + R29e/R29f) and ll_utils
-     (R29a type 1)).
+     (R29a type 1); S230 instruction-count compression: the R30a 56-line
+     region block, 8 new .Lr30_* labels and 23 .Lr30_ references in
+     dma_ex, IT header counts (ITE/ITEEE/ITTTT/ITETE/ITTE) and
+     conditional mnemonics (MOVEQ/MOVNE/MOVMI/MOVPL/MOVHI/MOVLO/BICNE/
+     BICPL/LDREQ/LDRNE/LDRMI/LDRPL/ORREQ/ORRMI/STREQ/STRNE/STRHI/STRLS/
+     ADDHI/ANDLT/LDRGE/LDRLT/SUBHS/SUBLS/SUBLT) per unit across the
+     changed units, R33 four compact __arkcc_init_globals stubs, R35
+     7-line blocks in dma and dma_ex plus the dma_ex pool relocation
+     after `.size`, R38 13-line block in dma, and the existing ll_utils
+     `MOVNE r3, #1` line).
   4. IT DECLINES WHEN IT MUST.  Negative fixtures (volatile duplicate load,
      large-immediate MOVW, duplicate mask with live result, mask after a
      clobber, tail chain, plus the R7 imm>255, R8 live result, R9 clobbered
@@ -146,10 +189,41 @@ What this gate pins:
      rH access or rL write / external predecessor into the region /
      clobbering call in the interval / missing d, R29f marked source
      word / multiply referenced pool word / no dead slot, and a net-zero
-     candidate -- in small fixtures)
+     candidate -- in small fixtures); and S230 boundaries: R30a
+     fingerprint mismatch (prefix instructions, region first/last
+     instruction, sub-block terminator, PUSH/BL in region), pool value
+     mismatch, non-unique pool label, r11 not MOVW #1024, region label
+     externally referenced; R37a/R37b live r5/r3, live flags and shape
+     mismatch; R36 high rX, missing target and live flags on either side;
+     R34 high rS, rS == r0, mismatched memory text, non-adjacent, missing
+     target and r0/rS live; R34b low rH, rX == r0, rX == rH, non-immediate
+     ORR, BLX not rH, missing target, non-contiguous, mismatched LDR text
+     and wrong mnemonic sequence; R33 missing preceding
+     __arkcc_init_globals, pool value mismatch, external label reference
+     and old text mismatch (including the hal/system blank line);
+     R32/R31 high CBZ/CBNZ, missing target, no B join, non-B item before
+     j, empty t1/t2, branch or flag-reading instruction, cost outside
+     2..4, non-ITOK mnemonic, live flags at join, external label
+     reference, R31 pref_sets without usable prev
+     or with a conflicting prev, R32 pref_sets, R32 pref+suf == 0
+     without strategy A and non-single conditional token (the span
+     overlap rejection is a defensive whole-rule check: valid diamond
+     spans contain no branch-like item, so two accepted spans cannot
+     overlap); R35 shape
+     mismatch, external L0, live r1/r2/flags at join, external pool label
+     and unexpected pool line; R38 shape mismatch, external label, live
+     r0/r1/r2/flags and missing join label -- the R30a new-label
+     collision suffix is checked by its own positive fixture -- in small
+     fixtures).  The four base-fixture functions tail_chain, n11_nonpow2,
+     n18_multi and r24_nonzero carry an extra `neg_word = 1u` store in one
+     arm so that the S230 R31/R32 if-conversion cost exceeds 4 and their
+     old rule boundary instructions remain visible.  All fixtures
      stay byte-identical in both arms and
      return the same value, snapshot and sp (unicorn part skipped if
-     missing).
+     missing).  POS_FIXTURES holds the positive fixtures (R30a with a
+     colliding .Lr30_hi label, R31-R38): both arms must differ, the ON
+     function block must carry the rewritten text and not the old text,
+     the OFF block the reverse, and code bytes must not grow.
   5. CROPPED OUT, REFUSED.  A build with -DARKCC_FEATURE_OPT_TIDY=0
      refuses `-fopt-tidy` by name (C3900U), keeps `-O2` at the 82-flag
      mask (tidy bit 0, the other 81 bits 1), still accepts
@@ -189,16 +263,21 @@ OFF_FLAGS = ['-O2'] + list(N.F82) + [NOFLAG]
 # Pre-S219 `-O2` (the S218 pin; 81 flags): instructions / code / text.
 OFF_PIN = (4923, 12192, 200519)
 # With tidy in the `-O2` preset.
-ON_PIN = (4847, 11920, 199346)
+ON_PIN = (4462, 11128, 177201)
 # GCC 13.2.1 -O2 frozen baseline (docs/GCC_BASELINE.md).
 GCC_PIN = 12220
 # armcc 5.06u7 baseline.
 ARMCC_PIN = 13920
-# Recorded goal.  The S229 frozen hard goal is 11,920 B (docs/S229HIREGLIT.md
-# section 3.2); the measured total is 11,920 B, met exactly.  (The S228
-# frozen goal was 11,952 B; the measured total was 11,952 B, met exactly,
-# docs/S228LITPOOL.md section 3.2.)
-GOAL = 11920
+# Recorded goal.  The S230 frozen hard goal is <= 4,468 instructions and
+# < 11,920 code bytes (docs/S230.md section 3.2); the measured totals are
+# 4,462 instructions and 11,128 code bytes (6 instructions and 792 B of
+# margin).  (The S229 goal of 11,920 B was met exactly,
+# docs/S229HIREGLIT.md section 3.2.)
+GOAL = 11128
+# S230 frozen instruction hard goal (docs/S230.md section 3.2).
+INSN_GOAL = 4468
+# GCC 13.2.1 -O2 instruction count (docs/S230.md section 3.2).
+GCC_INSN_PIN = 4469
 
 # unit: (off insns, off code, off text, on insns, on code, on text,
 #        on text sha256) -- section 2.2 / section 5 table.
@@ -207,29 +286,29 @@ CHANGED = {
         65, 180, 2180, 62, 172, 2138,
         '262268f3ba891bafab036331afcf420d2f84ef41583f3f50c2e8275134e2f87d'),
     'stm32f4xx_hal.c': (
-        189, 508, 9529, 184, 492, 9452,
-        '4e578f631f30567dd0797b6049e7ce3eb02b8f6c13cfce15d17df78c0f65b0c2'),
+        189, 508, 9529, 174, 472, 9236,
+        '12e87b281d50ef8f8f60509126767e597ada161c424464d84c12c5da18b03827'),
     'stm32f4xx_hal_cortex.c': (
-        318, 800, 12849, 313, 792, 12762,
-        '664ef94c543f40d16cc64581603e13b41dd6badb92ec72131caa812628ef211d'),
+        318, 800, 12849, 299, 764, 12028,
+        'c74c7b3bcddbd1997ccf5b28ddb7e9ddc50751b0524db3d45e886bb632ac1d22'),
     'stm32f4xx_hal_dma.c': (
-        838, 1876, 27857, 836, 1864, 27792,
-        '6d29ffb051e1896b2ac20b8d4bba42d79c4805ed503209227c09107bf12282ee'),
+        838, 1876, 27857, 813, 1816, 26992,
+        '6548dabd816a7852481334dd43a2d2c41747c25344fa075a0c50212c446dceca'),
     'stm32f4xx_hal_dma_ex.c': (
-        484, 1132, 25555, 473, 1096, 25432,
-        'd7f666ef02ef925a3bc25b7576e6a6e8e7b29562bc9a1c2ab243c84b2990a79b'),
+        484, 1132, 25555, 190, 512, 7506,
+        '65092aeb4e95c15e8e31fa3cab2e3beec9a9fa034b0b31a732a377db021de228'),
     'stm32f4xx_hal_exti.c': (
-        241, 568, 8532, 236, 552, 8453,
-        'acffd9579d47315c7bfd69abd42902f16ab1068fb4b6dcd9929df7e8a130222d'),
+        241, 568, 8532, 222, 524, 7846,
+        '4a4fcc77fdfe154a55bda6a75cba70437bf3b93f38cd8a076fcc0fe9d332143d'),
     'stm32f4xx_hal_flash.c': (
-        333, 828, 12872, 330, 808, 12797,
-        'e79d4512d3b489cf01231c996977513013ce5e27f3b766d31fd7f8e913a1c7ec'),
+        333, 828, 12872, 327, 804, 12687,
+        '3f09d080860da4c08de522ba3aca8c5e043f339b6e59deef431e4bab6a55d056'),
     'stm32f4xx_hal_flash_ex.c': (
-        370, 912, 12913, 357, 876, 12724,
-        'f6509f6c3663ccf2adec285d82ebe955ecd69246a3e193ece97d5880f1d0d340'),
+        370, 912, 12913, 354, 868, 12553,
+        'e7e746b17cc424d1ab57c874fc9d2fa3dc687de9026657b037ff4169803be6e5'),
     'stm32f4xx_hal_gpio.c': (
-        351, 872, 10241, 347, 856, 10178,
-        '1a87d3a5cfba1a2b62ae2204905cdf6ac0ce62780c68663b458d8e2cc46baae6'),
+        351, 872, 10241, 344, 852, 9982,
+        '853a6107a308837a3b5b5bb184b8f36593a307c5deda4031a0f8ab1e32191f1b'),
     'stm32f4xx_hal_pwr.c': (
         151, 396, 7199, 149, 384, 7161,
         '0c4100866e673b39bab8332592677255c0bd9665ae4531f38bed11023049560f'),
@@ -237,23 +316,228 @@ CHANGED = {
         118, 312, 6690, 117, 312, 6655,
         '3296281030994a15f13c719b01f0935189b2c02487ff835069e4e58a6b5c45e4'),
     'stm32f4xx_hal_rcc.c': (
-        725, 1844, 26091, 712, 1792, 25944,
-        '8e3ac0d5ae89fd86aa3041396150c19cba28ca303683e04ab539c1c5485609d6'),
+        725, 1844, 26091, 695, 1760, 25210,
+        'a0a2d28d217edee4a79002470d52f066a4daa66f8fc3515113d09d02f4db760a'),
     'stm32f4xx_hal_rcc_ex.c': (
-        346, 932, 12627, 341, 912, 12536,
-        '19cf40939259529fca0fee03c32e14f0bbe3c9da52278b5e09c3fc12112b3e82'),
+        346, 932, 12627, 335, 896, 12254,
+        'c23038fcd0b7e19d98580b6cb1c3e77a54d8c4c4e8ef90e70f84492bfea41cda'),
     'stm32f4xx_ll_utils.c': (
-        274, 696, 11126, 270, 680, 11069,
-        'e25a63b2bb1cdfd73dd476bfb7ca7eace2c7fa8aa9e34146c6014c7240e19660'),
+        274, 696, 11126, 267, 672, 10813,
+        'ed04b229ae354dff8c30fde368ca850498fb10da0e97a70092b0c592e0d450f8'),
     'system_stm32f4xx.c': (
-        73, 208, 2656, 73, 204, 2651,
-        '76db49cc0257610df08063af446557a74498217a74cc37877310b1b8208d78ee'),
+        73, 208, 2656, 67, 192, 2538,
+        'beeb63e687d0458c5aa7feeaa3c6e486b5e10b09d63cbc32b3b278909e35ac0e'),
 }
 
 CHANGED_CODE = sorted(k for k, pin in CHANGED.items()
                       if pin[1] != pin[4])
 
+# S230: the frozen R30a/R31/R32/R33/R35/R38 rules delete the labels of the
+# regions they replace (R30a also adds its eight .Lr30_* labels), so the
+# S219 label-set equality no longer holds for the changed units.  Pin each
+# unit's exact label delta instead: (removed, added) where removed is
+# labels_of(off) - labels_of(on) and added is labels_of(on) - labels_of(off),
+# both sorted tuples.  dma_ex removes 344 labels, pinned by count and sha256
+# over the newline-joined sorted names (removed tuple stored as None).
+LABEL_DELTA = {
+    'main.c': ((), ()),
+    'stm32f4xx_hal.c': (('.L_bss_done', '.L_bss_loop'), ()),
+    'stm32f4xx_hal_cortex.c': (
+        ('.L_HAL_SYSTICK_CLKSourceConfig_0', '.L_NVIC_DecodePriority_0',
+         '.L_NVIC_DecodePriority_2', '.L_NVIC_EncodePriority_0',
+         '.L_NVIC_EncodePriority_2', '.L___NVIC_GetActive_2',
+         '.L___NVIC_GetPendingIRQ_2', '.L___NVIC_SetPriority_0'), ()),
+    'stm32f4xx_hal_dma.c': (
+        ('.L_DMA_CalcBaseAndBitshift_0', '.L_DMA_SetConfig_0',
+         '.L_HAL_DMA_PollForTransfer_32', '.L_HAL_DMA_PollForTransfer_34',
+         '.L_HAL_DMA_PollForTransfer_35', '.L_HAL_DMA_PollForTransfer_36',
+         '.L_HAL_DMA_PollForTransfer_7'), ()),
+    'stm32f4xx_hal_dma_ex.c': (
+        None,
+        ('.Lr30_c0', '.Lr30_c2', '.Lr30_hi', '.Lr30_sh0', '.Lr30_sh1',
+         '.Lr30_sh2', '.Lr30_slot', '.Lr30_val')),
+    'stm32f4xx_hal_exti.c': (
+        ('.L_HAL_EXTI_GetConfigLine_3', '.L_HAL_EXTI_SetConfigLine_11',
+         '.L_HAL_EXTI_SetConfigLine_13', '.L_HAL_EXTI_SetConfigLine_5',
+         '.L_HAL_EXTI_SetConfigLine_7'), ()),
+    'stm32f4xx_hal_flash.c': (('.L_HAL_FLASH_IRQHandler_4',), ()),
+    'stm32f4xx_hal_flash_ex.c': (
+        ('.L_FLASH_Erase_Sector_4', '.L_HAL_FLASHEx_OBGetConfig_3'), ()),
+    'stm32f4xx_hal_gpio.c': (
+        ('.L_HAL_GPIO_DeInit_15', '.L_HAL_GPIO_Init_25',
+         '.L_HAL_GPIO_ReadPin_0'), ()),
+    'stm32f4xx_hal_pwr.c': ((), ()),
+    'stm32f4xx_hal_pwr_ex.c': ((), ()),
+    'stm32f4xx_hal_rcc.c': (
+        ('.L_HAL_RCC_GetOscConfig_10', '.L_HAL_RCC_GetOscConfig_12',
+         '.L_HAL_RCC_GetOscConfig_2', '.L_HAL_RCC_GetOscConfig_4',
+         '.L_HAL_RCC_GetOscConfig_8', '.L_HAL_RCC_OscConfig_137',
+         '.L_HAL_RCC_OscConfig_22'), ()),
+    'stm32f4xx_hal_rcc_ex.c': (
+        ('.L_HAL_RCCEx_GetPeriphCLKConfig_0',
+         '.L_HAL_RCCEx_GetPeriphCLKFreq_7'), ()),
+    'stm32f4xx_ll_utils.c': (
+        ('.L_LL_PLL_ConfigSystemClock_HSE_10',
+         '.L_LL_PLL_ConfigSystemClock_HSE_4',
+         '.L_LL_PLL_ConfigSystemClock_HSE_9',
+         '.L_UTILS_PLL_IsBusy_0'), ()),
+    'system_stm32f4xx.c': ((), ()),
+}
+LABEL_DELTA_REM_HASH = {
+    'stm32f4xx_hal_dma_ex.c':
+        (344, '9b3a576254cc8d2e023a39f74446cc41c23093a7eef9786eed070f9d6c345a17'),
+}
+
 # unit: list of (regex, off count, on count) -- text-shape pins.
+# S230 R30a region template, 56 lines / 48 instructions (dma_ex); the
+# literal-pool labels are wildcarded, every other line is exact.
+_S230_R30A_BLOCK = (
+    r'    LDR r4, \[r3, #0\]\n'
+    r'    SUBS r7, r4, r2\n'
+    r'    CMP r4, r12\n'
+    r'    BHI \.Lr30_hi\n'
+    r'    LDR r0, \.Llit_ps_\d+\n'
+    r'    CMP r4, r0\n'
+    r'    BHI \.Lr30_c2\n'
+    r'    LDR r0, \.Llit_ps_\d+\n'
+    r'    CMP r4, r0\n'
+    r'    BLS \.Lr30_c0\n'
+    r'    LDR r5, \.Llit_ps_\d+\n'
+    r'    B \.Lr30_slot\n'
+    r'\.Lr30_c0:\n'
+    r'    LDR r5, \.Llit_ps_\d+\n'
+    r'    B \.Lr30_slot\n'
+    r'\.Lr30_c2:\n'
+    r'    SUBS r7, r7, r11\n'
+    r'    LDR r5, \.Llit_ps_\d+\n'
+    r'    B \.Lr30_slot\n'
+    r'\.Lr30_hi:\n'
+    r'    SUBS r7, r7, r11\n'
+    r'    LDR r5, \.Llit_ps_\d+\n'
+    r'\.Lr30_slot:\n'
+    r'    CBZ r7, \.Lr30_sh0\n'
+    r'    CMP r7, #96\n'
+    r'    BEQ \.Lr30_sh0\n'
+    r'    CMP r7, #24\n'
+    r'    BEQ \.Lr30_sh1\n'
+    r'    CMP r7, #120\n'
+    r'    BEQ \.Lr30_sh1\n'
+    r'    CMP r7, #48\n'
+    r'    BEQ \.Lr30_sh2\n'
+    r'    CMP r7, #144\n'
+    r'    BEQ \.Lr30_sh2\n'
+    r'    MOV r1, #22\n'
+    r'    B \.Lr30_val\n'
+    r'\.Lr30_sh0:\n'
+    r'    MOV r1, #0\n'
+    r'    B \.Lr30_val\n'
+    r'\.Lr30_sh1:\n'
+    r'    MOV r1, #6\n'
+    r'    B \.Lr30_val\n'
+    r'\.Lr30_sh2:\n'
+    r'    MOV r1, #16\n'
+    r'\.Lr30_val:\n'
+    r'    MOV r0, #32\n'
+    r'    LSL r0, r0, r1\n'
+    r'    STR r0, \[r5, #0\]\n'
+    r'    LSRS r0, r0, #1\n'
+    r'    STR r0, \[r5, #0\]\n'
+    r'    LSRS r0, r0, #1\n'
+    r'    STR r0, \[r5, #0\]\n'
+    r'    LSRS r0, r0, #1\n'
+    r'    STR r0, \[r5, #0\]\n'
+    r'    LSRS r0, r0, #2\n'
+    r'    STR r0, \[r5, #0\]$'
+)
+# S230 R33 compact __arkcc_init_globals stubs (hal 8, dma 5, flash 12,
+# system 13 instructions).
+_S230_R33_HAL = (
+    r'__arkcc_init_globals:\n'
+    r'    LDR r1, \.Llit_ps_11\n'
+    r'    MOV r0, #16\n'
+    r'    STR r0, \[r1\]\n'
+    r'    MOV r0, #1\n'
+    r'    STR r0, \[r1, #4\]\n'
+    r'    MOV r0, #0\n'
+    r'    STR r0, \[r1, #8\]\n'
+    r'    BX lr$'
+)
+# S230 R33 dma stub.
+_S230_R33_DMA = (
+    r'__arkcc_init_globals:\n'
+    r'    LDR r1, \.Llit_ps_3\n'
+    r'    LDR r0, \.Llit_s199_0\n'
+    r'    STR r0, \[r1\]\n'
+    r'    STR r0, \[r1, #4\]\n'
+    r'    BX lr$'
+)
+# S230 R33 flash stub.
+_S230_R33_FLASH = (
+    r'__arkcc_init_globals:\n'
+    r'    LDR r1, \.Llit_ps_0\n'
+    r'    MOV r0, #0\n'
+    r'    STR r0, \[r1\]\n'
+    r'    STR r0, \[r1, #4\]\n'
+    r'    STR r0, \[r1, #8\]\n'
+    r'    STR r0, \[r1, #12\]\n'
+    r'    STR r0, \[r1, #20\]\n'
+    r'    STR r0, \[r1, #24\]\n'
+    r'    STR r0, \[r1, #28\]\n'
+    r'    MOV r0, #1\n'
+    r'    STR r0, \[r1, #16\]\n'
+    r'    BX lr$'
+)
+# S230 R33 system stub.
+_S230_R33_SYSTEM = (
+    r'__arkcc_init_globals:\n'
+    r'    LDR r1, \.Llit_ps_4\n'
+    r'    LDR r0, \.Llit_ps_1\n'
+    r'    STR r0, \[r1\]\n'
+    r'    MOV r0, #0\n'
+    r'    STR r0, \[r1, #4\]\n'
+    r'    STR r0, \[r1, #8\]\n'
+    r'    LDR r2, \.Llit_s199_0\n'
+    r'    STR r2, \[r1, #12\]\n'
+    r'    LDR r3, \.Llit_s199_1\n'
+    r'    STR r3, \[r1, #16\]\n'
+    r'    STR r0, \[r1, #20\]\n'
+    r'    STR r2, \[r1, #24\]\n'
+    r'    BX lr$'
+)
+# S230 R35 if-conversion block, 7 lines (dma and dma_ex).
+_S230_R35_BLOCK = (
+    r'    CMP r4, #64\n'
+    r'    LDR r3, \[r0, #0\]\n'
+    r'    ITETE EQ\n'
+    r'    STREQ r2, \[r3, #8\]\n'
+    r'    STRNE r1, \[r3, #8\]\n'
+    r'    STREQ r1, \[r3, #12\]\n'
+    r'    STRNE r2, \[r3, #12\]$'
+)
+# S230 R35 dma_ex pool lines moved after the .size line.
+_S230_R35_POOL = (
+    r'\.size DMA_MultiBufferSetConfig, \.-DMA_MultiBufferSetConfig\n'
+    r'    \.align 4\n'
+    r'\.Llit_lp_20:\n'
+    r'    \.word 0x00400000$'
+)
+# S230 R38 if/else diamond block, 13 lines (dma).
+_S230_R38_BLOCK = (
+    r'    CMP r5, #0\n'
+    r'    MOV r5, r9\n'
+    r'    ITE EQ\n'
+    r'    MOVEQ r0, #48\n'
+    r'    MOVNE r0, #16\n'
+    r'    LDR r2, \[r4, #96\]\n'
+    r'    LSL r1, r0, r2\n'
+    r'    STR r1, \[r5, #8\]\n'
+    r'    ITTTT EQ\n'
+    r'    MOVEQ r1, #1\n'
+    r'    STREQ r1, \[r4, #56\]\n'
+    r'    MOVEQ r1, #0\n'
+    r'    STREQ r1, \[r4, #52\]$'
+)
+
 SHAPE = {
     'main.c': [
         (r'^\s*CBZ r0, \.L_SystemClock_Config_6$', 0, 1),
@@ -281,15 +565,30 @@ SHAPE = {
         (r'^\s*\.arkdata$', 1, 0),
         (r'^\s*MOVW r1, #12$', 1, 0),
         (r'^\s*MOVT r1, #8192$', 1, 0),
-        (r'^\s*LDR r1, \.Llit_ps_12$', 1, 2),
-        (r'^\s*ADD r1, r1, #4$', 0, 1),
+        (r'^\s*LDR r1, \.Llit_ps_12$', 1, 1),
+        (r'^\s*ADD r1, r1, #4$', 0, 0),
+        (_S230_R33_HAL, 0, 1),
     ],
     'stm32f4xx_hal_cortex.c': [
         (r'^\s*B \.Ltailfold_0$', 1, 0),
         (r'^\s*BLT \.Ltailfold_0$', 0, 1),
         (r'^\s*UXTB r1, r0$', 2, 0),
         (r'^\s*UXTB r0, r1$', 2, 0),
-        (r'^\s*STRB r0, \[r3\]$', 2, 2),
+        (r'^\s*STRB r0, \[r3\]$', 2, 1),
+        (r'^\s*ITE\b', 0, 7),
+        (r'^\s*ITEEE\b', 0, 1),
+        (r'^\s*ANDLT\b', 0, 1),
+        (r'^\s*BICNE\b', 0, 1),
+        (r'^\s*LDRGE\b', 0, 1),
+        (r'^\s*LDRLT\b', 0, 1),
+        (r'^\s*MOVEQ\b', 0, 2),
+        (r'^\s*MOVHI\b', 0, 2),
+        (r'^\s*MOVLO\b', 0, 2),
+        (r'^\s*MOVNE\b', 0, 2),
+        (r'^\s*ORREQ\b', 0, 1),
+        (r'^\s*SUBHS\b', 0, 2),
+        (r'^\s*SUBLS\b', 0, 2),
+        (r'^\s*SUBLT\b', 0, 1),
     ],
     'stm32f4xx_hal_dma.c': [
         (r'^\s*ORRS r2, r0$', 1, 0),
@@ -304,6 +603,20 @@ SHAPE = {
         (r'^\s*BEQ \.L_DMA_CheckFifoParam_\d+$', 12, 8),
         (r'^\s*BPL \.L_DMA_CheckFifoParam_\d+$', 0, 3),
         (r'^\s*BEQ \.L_DMA_CheckFifoParam_1$', 2, 0),
+        (r'^\s*ITE\b', 0, 2),
+        (r'^\s*ITTTT\b', 0, 1),
+        (r'^\s*ITETE\b', 0, 1),
+        (r'^\s*ITTE\b', 0, 1),
+        (r'^\s*ADDHI\b', 0, 1),
+        (r'^\s*MOVEQ\b', 0, 4),
+        (r'^\s*MOVNE\b', 0, 2),
+        (r'^\s*STREQ\b', 0, 4),
+        (r'^\s*STRHI\b', 0, 1),
+        (r'^\s*STRLS\b', 0, 1),
+        (r'^\s*STRNE\b', 0, 2),
+        (_S230_R33_DMA, 0, 1),
+        (_S230_R35_BLOCK, 0, 1),
+        (_S230_R38_BLOCK, 0, 1),
     ],
     'stm32f4xx_hal_dma_ex.c': [
         (r'^\s*ADD r1, r8, #52$', 1, 0),
@@ -315,21 +628,32 @@ SHAPE = {
         (r'^\s*STR r0, \[r7, #20\]$', 0, 1),
         (r'^\s*PUSH \{r0\}$', 4, 0),
         (r'^\s*POP \{r1\}$', 4, 0),
-        (r'^\s*LDR r1, \.Llit_ps_5$', 3, 5),
+        (r'^\s*LDR r1, \.Llit_ps_5$', 3, 0),
         (r'^\s*MOVW r0, #256$', 2, 0),
-        (r'^\s*LDR r0, \.Llit_lp_16$', 4, 6),
+        (r'^\s*LDR r0, \.Llit_lp_16$', 4, 2),
         (r'^\s*LDR r9, \.Llit_ps_0$', 1, 0),
         (r'^\s*MOV r2, r9$', 1, 0),
         (r'^\s*LDR r2, \.Llit_ps_0$', 0, 1),
         (r'^\s*LDR r10, \.Llit_ps_3$', 1, 0),
         (r'^\s*MOV r5, r10$', 1, 0),
         (r'^\s*LDR r5, \.Llit_ps_3$', 0, 1),
-        (r'^\s*LDR r1, \.Llit_ps_3$', 0, 2),
+        (r'^\s*LDR r1, \.Llit_ps_3$', 0, 0),
         (r'^\s*STR r0, \[r10, #0\]$', 2, 0),
-        (r'^\s*STR r0, \[r1, #0\]$', 19, 19),
+        (r'^\s*STR r0, \[r1, #0\]$', 19, 2),
+        (r'^\s*ITE\b', 0, 1),
+        (r'^\s*ITETE\b', 0, 1),
+        (r'^\s*STREQ\b', 0, 3),
+        (r'^\s*STRNE\b', 0, 3),
+        (_S230_R30A_BLOCK, 0, 1),
+        (r'^\.Lr30_\w+:$', 0, 8),
+        (r'\.Lr30_', 0, 23),
+        (r'^\s*CBZ r7, \.Lr30_sh0$', 0, 1),
+        (r'^\s*STR r0, \[r5, #0\]$', 5, 6),
+        (_S230_R35_BLOCK, 0, 1),
+        (_S230_R35_POOL, 0, 1),
     ],
     'stm32f4xx_hal_exti.c': [
-        (r'^\s*MOV r4, #1$', 5, 3),
+        (r'^\s*MOV r4, #1$', 5, 2),
         (r'^\s*MOV r3, #1$', 0, 2),
         (r'^\s*MOV r2, #1$', 1, 2),
         (r'^\s*MOV r1, #1$', 3, 2),
@@ -337,10 +661,15 @@ SHAPE = {
         (r'^\s*LSLS r3, r0$', 0, 2),
         (r'^\s*LSL r2, r1, r0$', 1, 0),
         (r'^\s*LSLS r2, r0$', 0, 1),
-        (r'^\s*BIC r5, r3$', 0, 2),
+        (r'^\s*BIC r5, r3$', 0, 0),
         (r'^\s*MVN r6, r3$', 2, 0),
         (r'^\s*BIC r3, r1$', 0, 1),
         (r'^\s*MVN r1, r1$', 1, 0),
+        (r'^\s*ITE\b', 0, 5),
+        (r'^\s*BICPL\b', 0, 4),
+        (r'^\s*MOVEQ\b', 0, 1),
+        (r'^\s*MOVNE\b', 0, 1),
+        (r'^\s*ORRMI\b', 0, 4),
     ],
     'stm32f4xx_hal_flash.c': [
         (r'^\s*CMP r0, #0$', 0, 1),
@@ -372,9 +701,13 @@ SHAPE = {
         (r'^\s*LDR r0, \.Llit_ps_0$', 3, 4),
         (r'^\s*MOV r8, r0$', 0, 1),
         (r'^\s*LDR r0, \[r0, #24\]$', 0, 1),
+        (r'^\s*ITE\b', 0, 1),
+        (r'^\s*LDREQ\b', 0, 1),
+        (r'^\s*LDRNE\b', 0, 1),
+        (_S230_R33_FLASH, 0, 1),
     ],
     'stm32f4xx_hal_flash_ex.c': [
-        (r'^\s*CMP r0, #0$', 0, 1),
+        (r'^\s*CMP r0, #0$', 0, 0),
         (r'^\s*CMP r10, #0$', 1, 0),
         (r'^\s*CBNZ r0, \.L_FLASH_OB_UserConfig_0$', 0, 1),
         (r'^\s*CBNZ r7, \.L_FLASH_OB_UserConfig_0$', 1, 0),
@@ -413,6 +746,9 @@ SHAPE = {
         (r'^\s*LDR r2, \.Llit_ps_1$', 1, 2),
         (r'^\s*LDR r0, \[r2, #0\]$', 1, 2),
         (r'^\s*STR r1, \[r2\]$', 2, 3),
+        (r'^\s*ITE\b', 0, 2),
+        (r'^\s*MOVEQ\b', 0, 2),
+        (r'^\s*MOVNE\b', 0, 2),
     ],
     'stm32f4xx_hal_gpio.c': [
         (r'^\s*MOV r3, #1$', 2, 0),
@@ -426,6 +762,9 @@ SHAPE = {
         (r'^\s*BIC r5, r7$', 0, 3),
         (r'^\s*MVN r6, r7$', 3, 0),
         (r'^\s*MVN r7, r3$', 2, 1),
+        (r'^\s*ITE\b', 0, 3),
+        (r'^\s*MOVEQ\b', 0, 3),
+        (r'^\s*MOVNE\b', 0, 3),
     ],
     'stm32f4xx_hal_pwr.c': [
         (r'^\s*ANDS r2, r1, #1$', 1, 0),
@@ -446,7 +785,7 @@ SHAPE = {
         (r'^\s*BPL \.Ltailfold_1$', 0, 1),
     ],
     'stm32f4xx_hal_rcc.c': [
-        (r'^\s*B \.L_HAL_RCC_OscConfig_\d+$', 14, 9),
+        (r'^\s*B \.L_HAL_RCC_OscConfig_\d+$', 14, 7),
         (r'^\s*BMI \.L_HAL_RCC_OscConfig_186$', 1, 0),
         (r'^\s*BMI \.L_HAL_RCC_OscConfig_170$', 0, 1),
         (r'^\s*BPL \.L_HAL_RCC_OscConfig_170$', 0, 1),
@@ -514,6 +853,11 @@ SHAPE = {
         (r'^\s*LDR r6, \.Llit_ps_1$', 0, 2),
         (r'^\s*MOV r6, r8$', 2, 0),
         (r'^\.Llit_ps_7:\n    \.word 0x40007000\n\.Llit_lp_0:$', 0, 1),
+        (r'^\s*ITE\b', 0, 7),
+        (r'^\s*BICNE\b', 0, 2),
+        (r'^\s*MOVMI\b', 0, 5),
+        (r'^\s*MOVPL\b', 0, 5),
+        (r'^\s*ORREQ\b', 0, 2),
     ],
     'stm32f4xx_hal_rcc_ex.c': [
         (r'^\s*ANDS r1, r0, #8$', 1, 0),
@@ -533,6 +877,11 @@ SHAPE = {
         (r'^\s*ORR r1, r1, #10420224$', 1, 0),
         (r'^\s*ORR r2, r1, #2097152$', 1, 0),
         (r'^\s*ORR r2, r1, #12517376$', 0, 1),
+        (r'^\s*ITE\b', 0, 2),
+        (r'^\s*LDRMI\b', 0, 1),
+        (r'^\s*LDRPL\b', 0, 1),
+        (r'^\s*MOVMI\b', 0, 1),
+        (r'^\s*MOVPL\b', 0, 1),
     ],
     'stm32f4xx_ll_utils.c': [
         (r'^\s*CMP r3, #49152$', 1, 0),
@@ -548,13 +897,21 @@ SHAPE = {
         (r'^\s*LDR r0, \[r0\]$', 0, 1),
         (r'^\s*MOV r4, r10$', 1, 0),
         (r'^\s*LDR r4, \.Llit_ps_5$', 0, 1),
+        (r'^\s*ITE\b', 1, 3),
+        (r'^\s*BICNE\b', 0, 1),
+        (r'^\s*MOVMI\b', 0, 1),
+        (r'^\s*MOVNE\b', 1, 1),
+        (r'^\s*MOVPL\b', 0, 1),
+        (r'^\s*ORREQ\b', 0, 1),
+        (r'^\s*MOVNE r3, #1$', 1, 1),
     ],
     'system_stm32f4xx.c': [
         (r'^\s*\.arkdata$', 1, 0),
         (r'^\s*MOVW r1, #20$', 1, 0),
         (r'^\s*MOVT r1, #8192$', 1, 0),
-        (r'^\s*LDR r1, \.Llit_ps_6$', 2, 3),
-        (r'^\s*ADD r1, r1, #16$', 0, 1),
+        (r'^\s*LDR r1, \.Llit_ps_6$', 2, 1),
+        (r'^\s*ADD r1, r1, #16$', 0, 0),
+        (_S230_R33_SYSTEM, 0, 1),
     ],
 }
 
@@ -592,10 +949,10 @@ __attribute__((noinline)) u32 mask_changes(u32 x){
 }
 __attribute__((noinline)) u32 tail_chain(u32 x){
   u32 r = 0;
-  if (x & 1u) r += 1;
+  if (x & 1u) r += 1; else neg_word = 1u;
   if (x & 2u) r += 2;
   if (x & 4u) r += 4;
-  if (x & 8u) r += 8;
+  if (x & 8u) r += 8; else neg_word = 1u;
   return r + side;
 }
 __attribute__((noinline)) u32 helper_big(u32 x){
@@ -659,7 +1016,7 @@ __attribute__((noinline)) u32 r10_rtlive(u32 x){
   return y + (x / k) + side;
 }
 __attribute__((noinline)) u32 n11_nonpow2(u32 x){
-  if (x & 3u) side += 1u; else side += 2u;
+  if (x & 3u) side += 1u; else { side += 2u; neg_word = 1u; }
   return side;
 }
 __attribute__((noinline)) u32 n11_rdlive(u32 x){
@@ -719,7 +1076,7 @@ __attribute__((noinline)) u32 n17_live_d(u32 x){
 }
 __attribute__((noinline)) u32 n18_multi(u32 x){
   u32 t = x & 3u;
-  if (t == 3u) side += 1u; else side += 2u;
+  if (t == 3u) side += 1u; else { side += 2u; neg_word = 1u; }
   return t + side;
 }
 __attribute__((noinline)) u32 n19_lit(u32 x){
@@ -842,7 +1199,7 @@ __attribute__((noinline)) u32 r23_hit_high(u32 x){
   return (u16)(r + a + b + c + d + e + f + g + h);
 }
 __attribute__((noinline)) u32 r24_nonzero(u32 x){
-  if (x <= 3u) side += 1u; else side += 2u;
+  if (x <= 3u) side += 1u; else { side += 2u; neg_word = 1u; }
   return side;
 }
 __attribute__((noinline)) u32 r24_b2(u32 n, volatile u32 *p){
@@ -975,6 +1332,179 @@ NEG_FUNCS = ('vol_dup', 'big_imm', 'big_movw', 'same_mask_twice',
 # S226 R25 boundaries that need their own pools or layout: the no-pool-word
 # case, the pool word beyond the 1020-byte narrow LDR offset, the high
 # register pair and a non-contiguous pair.
+# --- S230 R30a fixtures ----------------------------------------------------
+# The R30a rule matches an exact 326-instruction loop region (five sub-blocks
+# around 63 instructions each), so those fixtures are expanded from a small
+# builder instead of being spelled out: the expansion is byte-identical to
+# the probe sources (PUSH / MOVW / three-prefix entry, STR r0, [r1, #0]
+# fill, the eight-word holder pool).
+_R30_POOL = (0x40026010, 0x40026458, 0x4002640c, 0x400260b8,
+             0x40026408, 0x40026058, 0x4002600c, 0x40026008)
+_R30_FILL = 'STR r0, [r1, #0]'
+_R30_EXTRA = {0: ['SUBS r7, r4, r2', 'STR r7, [r1, #0]'],
+              1: ['STR r0, [r3, #0]'],
+              2: ['STR r4, [r1, #0]'],
+              3: ['STR r5, [r1, #0]']}
+_R30_SUBS = ((64, 'LDR r4, [r3, #0]'), (62, 'CMP r4, r12'),
+             (73, 'LDR r4, [r3, #0]'), (64, 'LDR r5, [r3, #0]'),
+             (63, 'CMP r5, r12'))
+
+def _r30_asm(lines):
+    out = []
+    for ln in lines:
+        if ln[:1] not in (' ', '\t') and not ln.startswith('.') \
+                and not ln.startswith('@') and not ln.endswith(':'):
+            ln = '    ' + ln
+        out.append('    "%s\\n"' % ln)
+    return '\n'.join(out)
+
+def _r30_region(start_loc, klabel, sub_n=None, sub_first=None,
+                sub_last=None, sub_extra=None, skip_fill=None):
+    sub_n = sub_n or [s[0] for s in _R30_SUBS]
+    sub_first = sub_first or [s[1] for s in _R30_SUBS]
+    sub_last = sub_last or [_R30_FILL] * 5
+    if sub_extra is None:
+        sub_extra = _R30_EXTRA
+    lines = []
+    for i in range(5):
+        lines.append('    .loc 1 %d' % (start_loc + i))
+        n = sub_n[i]
+        lines.append('    ' + sub_first[i])
+        post = []
+        label = None
+        if i in (1, 4) and sub_first[i].startswith('CMP '):
+            label = '%s_%d' % (klabel, i)
+            post.append('BLS %s' % label)
+        if sub_extra and i in sub_extra:
+            post.extend(sub_extra[i])
+        nfill = n - 2 - sum(1 for x in post if not x.endswith(':'))
+        if skip_fill and i in skip_fill:
+            nfill = skip_fill[i]
+        for x in post:
+            if x.endswith(':'):
+                lines.append(x)
+            else:
+                lines.append('    ' + x)
+        if label and nfill >= 2:
+            half = nfill // 2
+            for _ in range(half):
+                lines.append('    ' + _R30_FILL)
+            lines.append(label + ':')
+            for _ in range(nfill - half):
+                lines.append('    ' + _R30_FILL)
+        else:
+            for _ in range(nfill):
+                lines.append('    ' + _R30_FILL)
+        lines.append('    ' + sub_last[i])
+    lines.append('    .loc 1 %d' % (start_loc + 5))
+    return lines
+
+def _r30_fn(name, start_loc, klabel, prefix=None, entry='MOVW r11, #1024',
+            tail=None, sub_n=None, sub_first=None, sub_last=None,
+            sub_extra=None, skip_fill=None):
+    if prefix is None:
+        prefix = ['LDR r2, .Llit_ps_163', 'MOV r3, r8',
+                  'LDR r12, .Llit_ps_164']
+    lines = ['    PUSH {r11, r12, lr}']
+    if entry is not None:
+        lines.append('    ' + entry)
+    lines.extend('    ' + p for p in prefix)
+    lines.extend(_r30_region(start_loc, klabel, sub_n, sub_first,
+                             sub_last, sub_extra, skip_fill))
+    if tail is None:
+        tail = ['STR r11, [r1, #0]', 'POP {r11, r12, pc}']
+    lines.extend('    ' + t for t in tail)
+    body = 'typedef unsigned int u32;\n'
+    body += '__attribute__((naked, noinline)) void %s(void){\n' % name
+    body += '  __asm__ volatile(\n'
+    body += _r30_asm(lines) + '\n'
+    body += '  );\n}\n'
+    return body
+
+def _r30_holder(values=None, extra=None):
+    values = values or _R30_POOL
+    lines = ['    BX lr', '.cfi_endproc', '    .align 4']
+    for i in range(8):
+        lines.append('.Llit_ps_%d:' % (163 + i))
+        lines.append('    .word 0x%08x' % values[i])
+    for lab, val in extra or ():
+        lines.append('%s:' % lab)
+        lines.append('    .word 0x%08x' % val)
+    lines.append('.cfi_startproc')
+    body = '__attribute__((naked, noinline)) void holder(void){\n'
+    body += '  __asm__ volatile(\n'
+    body += _r30_asm(lines) + '\n'
+    body += '  );\n}\n'
+    return body
+
+def _r30_src(name, start_loc, klabel, **kw):
+    return _r30_fn(name, start_loc, klabel, **kw) + \
+        _r30_holder() + 'int main(void){ return 0; }\n'
+
+def _r30a_src(group):
+    if group == 'a':
+        fns = [
+            _r30_fn('n30_lit0', 900, '.Lk30a', prefix=[
+                'LDR r2, .Llit_ps_164', 'MOV r3, r8',
+                'LDR r12, .Llit_ps_164']),
+            _r30_fn('n30_mov', 920, '.Lk30b', prefix=[
+                'LDR r2, .Llit_ps_163', 'MOV r3, r7',
+                'LDR r12, .Llit_ps_164']),
+            _r30_fn('n30_lit2', 940, '.Lk30c', prefix=[
+                'LDR r2, .Llit_ps_163', 'MOV r3, r8',
+                'LDR r12, .Llit_ps_163']),
+            _r30_fn('n30_first', 960, '.Lk30d', sub_first=[
+                'LDR r4, [r3, #4]', 'CMP r4, r12', 'LDR r4, [r3, #0]',
+                'LDR r5, [r3, #0]', 'CMP r5, r12'])]
+    elif group == 'b':
+        fns = [
+            _r30_fn('n30_last', 900, '.Lk30e', sub_last=[
+                _R30_FILL, _R30_FILL, _R30_FILL, _R30_FILL,
+                'STR r0, [r1, #4]']),
+            _r30_fn('n30_sublast', 920, '.Lk30f', sub_last=[
+                _R30_FILL, _R30_FILL, 'STR r0, [r1, #4]',
+                _R30_FILL, _R30_FILL]),
+            _r30_fn('n30_subfirst', 940, '.Lk30g', sub_first=[
+                'LDR r4, [r3, #0]', 'CMP r4, r11', 'LDR r4, [r3, #0]',
+                'LDR r5, [r3, #0]', 'CMP r5, r12']),
+            _r30_fn('n30_subn', 960, '.Lk30h', sub_n=[65, 61, 73, 64, 63])]
+    elif group == 'c':
+        push = dict(_R30_EXTRA)
+        push[2] = ['STR r4, [r1, #0]', 'PUSH {r0}', 'POP {r0}']
+        bl = dict(_R30_EXTRA)
+        bl[2] = ['STR r4, [r1, #0]', 'BL holder']
+        fns = [
+            _r30_fn('n30_total', 900, '.Lk30i', sub_n=[63, 62, 73, 64, 63]),
+            _r30_fn('n30_push', 920, '.Lk30j', sub_extra=push),
+            _r30_fn('n30_bl', 940, '.Lk30k', sub_extra=bl),
+            _r30_fn('n30_entry_imm', 960, '.Lk30l', entry='MOVW r11, #1023')]
+    else:
+        ext = dict(_R30_EXTRA)
+        ext[0] = ['.Lr30n_ref:']
+        fns = [
+            _r30_fn('n30_entry_none', 900, '.Lk30m', entry=None),
+            _r30_fn('n30_extref', 920, '.Lk30n', sub_extra=ext,
+                    skip_fill={0: 62},
+                    tail=['STR r11, [r1, #0]', 'POP {r11, r12, pc}',
+                          '@ B .Lr30n_ref'])]
+    return ''.join(fns) + _r30_holder() + 'volatile u32 s230_sink;\nint main(void){ return 0; }\n'
+
+def _r30_poolval_src():
+    vals = list(_R30_POOL)
+    vals[3] = 0x40026409
+    return (_r30_fn('n30_poolval', 900, '.Lk30p') +
+            _r30_holder(vals) + 'volatile u32 s230_sink;\nint main(void){ return 0; }\n')
+
+def _r30_dup_src():
+    return (_r30_fn('n30_dup', 900, '.Lk30q') +
+            _r30_holder(extra=[('.Ldup_171', _R30_POOL[0])]) +
+            'volatile u32 s230_sink;\nint main(void){ return 0; }\n')
+
+def _r30_clash_src():
+    return (_r30_fn('n30_clash', 900, '.Lk30r') +
+            _r30_holder(extra=[('.Lr30_hi', 0x12345678)]) +
+            'int main(void){ return 0; }\n')
+
 NEG_EXTRA_FIXTURES = [
     ('neg_r25_nopool', r"""
 typedef unsigned int u32;
@@ -2216,6 +2746,1800 @@ __attribute__((naked, noinline)) void holder(void){
 }
 int main(void){ return 0; }
 """, ('c_net0', 'p_gap', 'holder')),
+    ('neg_s230_r31_extref', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n31_extref(void){
+  __asm__ volatile(
+    "    CMP r0, #1\n"
+    "    BNE .L31n20_else\n"
+    "    ADD r1, r1, #1\n"
+    "    B .L31n20_join\n"
+    ".L31n20_else:\n"
+    "    SUB r1, r1, #1\n"
+    ".L31n20_join:\n"
+    "    STR r1, [r2, #0]\n"
+    "    BX lr\n"
+    "@ B .L31n20_else\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n31_extref')),
+    ('neg_s230_r31_joinflags', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n31_joinflags(void){
+  __asm__ volatile(
+    "    CMP r0, #1\n"
+    "    BNE .L31n19_else\n"
+    "    ADD r1, r1, #1\n"
+    "    B .L31n19_join\n"
+    ".L31n19_else:\n"
+    "    SUB r1, r1, #1\n"
+    ".L31n19_join:\n"
+    "    BEQ .L31n19_join\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n31_joinflags')),
+    ('neg_s230_r31_multitok', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n31_multitok(void){
+  __asm__ volatile(
+    "    CMP r0, #1\n"
+    "    BNE .L31n13_else @ note\n"
+    "    ADD r1, r1, #1\n"
+    "    B .L31n13_join\n"
+    ".L31n13_else:\n"
+    "    SUB r1, r1, #1\n"
+    ".L31n13_join:\n"
+    "    STR r1, [r2, #0]\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n31_multitok')),
+    ('neg_s230_r31_prefsets_conflict', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n31_prefsets_conflict(void){
+  __asm__ volatile(
+    "    ADDS r0, r3, #1\n"
+    "    BNE .L31n15_else\n"
+    "    ADDS r3, r3, #1\n"
+    "    ADD r1, r1, #1\n"
+    "    B .L31n15_join\n"
+    ".L31n15_else:\n"
+    "    ADDS r3, r3, #1\n"
+    "    SUB r1, r1, #1\n"
+    ".L31n15_join:\n"
+    "    STR r1, [r2, #0]\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n31_prefsets_conflict')),
+    ('neg_s230_r31_prefsets_noprev', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n31_prefsets_noprev(void){
+  __asm__ volatile(
+    "    CMP r0, #1\n"
+    "    NOP\n"
+    "    BNE .L31n14_else\n"
+    "    MOV r3, #1\n"
+    "    ADD r1, r1, #1\n"
+    "    B .L31n14_join\n"
+    ".L31n14_else:\n"
+    "    MOV r3, #1\n"
+    "    SUB r1, r1, #1\n"
+    ".L31n14_join:\n"
+    "    STR r1, [r2, #0]\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n31_prefsets_noprev')),
+    ('neg_s230_r31_t1branch', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n31_t1branch(void){
+  __asm__ volatile(
+    "    CMP r0, #1\n"
+    "    BNE .L31n17_else\n"
+    "    BL helper\n"
+    "    B .L31n17_join\n"
+    ".L31n17_else:\n"
+    "    SUB r1, r1, #1\n"
+    ".L31n17_join:\n"
+    "    STR r1, [r2, #0]\n"
+    "    BX lr\n"
+  );
+}
+__attribute__((naked, noinline)) void helper(void){
+  __asm__ volatile(
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n31_t1branch')),
+    ('neg_s230_r31_t2empty', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n31_t2empty(void){
+  __asm__ volatile(
+    "    CMP r0, #1\n"
+    "    BNE .L31n18_else\n"
+    "    ADD r1, r1, #1\n"
+    "    B .L31n18_join\n"
+    ".L31n18_else:\n"
+    ".L31n18_join:\n"
+    "    STR r1, [r2, #0]\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n31_t2empty')),
+    ('neg_s230_r32_cost', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n32_cost(void){
+  __asm__ volatile(
+    "    SUBS r0, r0, #1\n"
+    "    CBZ r0, .L32n8_else\n"
+    "    ADD r1, r1, #1\n"
+    "    ADD r2, r2, #1\n"
+    "    ADD r3, r3, #1\n"
+    "    B .L32n8_join\n"
+    ".L32n8_else:\n"
+    "    SUB r1, r1, #1\n"
+    "    SUB r2, r2, #1\n"
+    "    SUB r3, r3, #1\n"
+    ".L32n8_join:\n"
+    "    STR r1, [r2, #0]\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n32_cost')),
+    ('neg_s230_r32_extref', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n32_extref(void){
+  __asm__ volatile(
+    "    SUBS r0, r0, #1\n"
+    "    CBZ r0, .L32n10_else\n"
+    "    ADD r1, r1, #1\n"
+    "    B .L32n10_join\n"
+    ".L32n10_else:\n"
+    "    SUB r1, r1, #1\n"
+    ".L32n10_join:\n"
+    "    STR r1, [r2, #0]\n"
+    "    BX lr\n"
+    "@ B .L32n10_else\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n32_extref')),
+    ('neg_s230_r32_joinflags', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n32_joinflags(void){
+  __asm__ volatile(
+    "    SUBS r0, r0, #1\n"
+    "    CBZ r0, .L32n9_else\n"
+    "    ADD r1, r1, #1\n"
+    "    B .L32n9_join\n"
+    ".L32n9_else:\n"
+    "    SUB r1, r1, #1\n"
+    ".L32n9_join:\n"
+    "    BEQ .L32n9_join\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n32_joinflags')),
+    ('neg_s230_r32_missing', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n32_missing(void){
+  __asm__ volatile(
+    "    SUBS r0, r0, #1\n"
+    "    CBZ r0, .L32n12_else\n"
+    "    ADD r1, r1, #1\n"
+    "    B .L32n12_join\n"
+    ".L32n12_else: NOP\n"
+    ".L32n12_join:\n"
+    "    STR r1, [r2, #0]\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n32_missing')),
+    ('neg_s230_r32_noprev', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n32_noprev(void){
+  __asm__ volatile(
+    "    NOP\n"
+    "    CBZ r0, .L32n1_else\n"
+    "    ADD r1, r1, #1\n"
+    "    B .L32n1_join\n"
+    ".L32n1_else:\n"
+    "    SUB r1, r1, #1\n"
+    ".L32n1_join:\n"
+    "    STR r1, [r2, #0]\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n32_noprev')),
+    ('neg_s230_r32_notitok', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n32_notitok(void){
+  __asm__ volatile(
+    "    SUBS r0, r0, #1\n"
+    "    CBZ r0, .L32n7_else\n"
+    "    NOP\n"
+    "    B .L32n7_join\n"
+    ".L32n7_else:\n"
+    "    SUB r1, r1, #1\n"
+    ".L32n7_join:\n"
+    "    STR r1, [r2, #0]\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n32_notitok')),
+    ('neg_s230_r32_prefsets', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n32_prefsets(void){
+  __asm__ volatile(
+    "    NOP\n"
+    "    CBZ r0, .L32n2_else\n"
+    "    MOV r3, #1\n"
+    "    ADD r1, r1, #1\n"
+    "    B .L32n2_join\n"
+    ".L32n2_else:\n"
+    "    MOV r3, #1\n"
+    "    SUB r1, r1, #1\n"
+    ".L32n2_join:\n"
+    "    STR r1, [r2, #0]\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n32_prefsets')),
+    ('neg_s230_r32_prevreg', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n32_prevreg(void){
+  __asm__ volatile(
+    "    MOVS r0, #1\n"
+    "    CBZ r1, .L32n16_else\n"
+    "    ADD r2, r2, #1\n"
+    "    B .L32n16_join\n"
+    ".L32n16_else:\n"
+    "    SUB r2, r2, #1\n"
+    ".L32n16_join:\n"
+    "    STR r2, [r3, #0]\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n32_prevreg')),
+    ('neg_s230_r32_readflags', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n32_readflags(void){
+  __asm__ volatile(
+    "    SUBS r0, r0, #1\n"
+    "    CBZ r0, .L32n6_else\n"
+    "    IT EQ\n"
+    "    ADDEQ r1, r1, #1\n"
+    "    ADD r2, r2, #1\n"
+    "    B .L32n6_join\n"
+    ".L32n6_else:\n"
+    "    IT EQ\n"
+    "    ADDEQ r1, r1, #1\n"
+    "    SUB r2, r2, #1\n"
+    ".L32n6_join:\n"
+    "    STR r1, [r2, #0]\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n32_readflags')),
+    ('neg_s230_r32_t1branch', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n32_t1branch(void){
+  __asm__ volatile(
+    "    SUBS r0, r0, #1\n"
+    "    CBZ r0, .L32n5_else\n"
+    "    BL helper\n"
+    "    B .L32n5_join\n"
+    ".L32n5_else:\n"
+    "    SUB r1, r1, #1\n"
+    ".L32n5_join:\n"
+    "    STR r1, [r2, #0]\n"
+    "    BX lr\n"
+  );
+}
+__attribute__((naked, noinline)) void helper(void){
+  __asm__ volatile(
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n32_t1branch')),
+    ('neg_s230_r32_t1empty', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n32_t1empty(void){
+  __asm__ volatile(
+    "    SUBS r0, r0, #1\n"
+    "    CBZ r0, .L32n3_else\n"
+    "    B .L32n3_join\n"
+    ".L32n3_else:\n"
+    "    SUB r1, r1, #1\n"
+    ".L32n3_join:\n"
+    "    STR r1, [r2, #0]\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n32_t1empty')),
+    ('neg_s230_r32_t2empty', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n32_t2empty(void){
+  __asm__ volatile(
+    "    SUBS r0, r0, #1\n"
+    "    CBZ r0, .L32n4_else\n"
+    "    ADD r1, r1, #1\n"
+    "    B .L32n4_join\n"
+    ".L32n4_else:\n"
+    ".L32n4_join:\n"
+    "    STR r1, [r2, #0]\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n32_t2empty')),
+    ('neg_s230_r33_hal_blank', r"""typedef unsigned int u32;
+__attribute__((naked, noinline)) void n33_hal_blank(void){
+  __asm__ volatile(
+    "__arkcc_init_globals:\n"
+    "    PUSH {lr}\n"
+    "    MOV r0, #16\n"
+    "    LDR r1, .Llit_ps_11\n"
+    "    STR r0, [r1]\n"
+    "    MOV r0, #1\n"
+    "    LDR r1, .Llit_ps_10\n"
+    "    STR r0, [r1]\n"
+    "    LDR r0, .Llit_ps_12\n"
+    "    LDR r1, .Llit_ps_12\n"
+    "    ADD r1, r1, #4\n"
+    "    CMP r0, r1\n"
+    "    BEQ .L_bss_done\n"
+    "    MOV r2, #0\n"
+    ".L_bss_loop:\n"
+    "    STR r2, [r0]\n"
+    "    ADD r0, r0, #4\n"
+    "    CMP r0, r1\n"
+    "    BNE .L_bss_loop\n"
+    ".L_bss_done:\n"
+    "    POP {pc}\n"
+  );
+}
+__attribute__((naked, noinline)) void holder(void){
+  __asm__ volatile(
+    "    BX lr\n"
+    ".cfi_endproc\n"
+    ".align 4\n"
+    ".Llit_ps_11:\n"
+    ".word 0x20000000\n"
+    ".Llit_ps_10:\n"
+    ".word 0x20000004\n"
+    ".Llit_ps_12:\n"
+    ".word 0x20000008\n"
+    ".cfi_startproc\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n33_hal_blank', 'holder')),
+    ('neg_s230_r33_hal_extref', r"""typedef unsigned int u32;
+__attribute__((naked, noinline)) void n33_hal_extref(void){
+  __asm__ volatile(
+    "__arkcc_init_globals:\n"
+    "    PUSH {lr}\n"
+    "    MOV r0, #16\n"
+    "    LDR r1, .Llit_ps_11\n"
+    "    STR r0, [r1]\n"
+    "    MOV r0, #1\n"
+    "    LDR r1, .Llit_ps_10\n"
+    "    STR r0, [r1]\n"
+    "    LDR r0, .Llit_ps_12\n"
+    "\n"
+    "    LDR r1, .Llit_ps_12\n"
+    "    ADD r1, r1, #4\n"
+    "    CMP r0, r1\n"
+    "    BEQ .L_bss_done\n"
+    "    MOV r2, #0\n"
+    ".L_bss_loop:\n"
+    "    STR r2, [r0]\n"
+    "    ADD r0, r0, #4\n"
+    "    CMP r0, r1\n"
+    "    BNE .L_bss_loop\n"
+    ".L_bss_done:\n"
+    "    POP {pc}\n"
+    "    BX lr\n"
+    "@ B .L_bss_loop\n"
+  );
+}
+__attribute__((naked, noinline)) void holder(void){
+  __asm__ volatile(
+    "    BX lr\n"
+    ".cfi_endproc\n"
+    ".align 4\n"
+    ".Llit_ps_11:\n"
+    ".word 0x20000000\n"
+    ".Llit_ps_10:\n"
+    ".word 0x20000004\n"
+    ".Llit_ps_12:\n"
+    ".word 0x20000008\n"
+    ".cfi_startproc\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n33_hal_extref', 'holder')),
+    ('neg_s230_r33_poolval', r"""typedef unsigned int u32;
+__attribute__((naked, noinline)) void n33_poolval(void){
+  __asm__ volatile(
+    "__arkcc_init_globals:\n"
+    "    PUSH {lr}\n"
+    "    LDR r1, .Llit_ps_3\n"
+    "    LDR r0, .Llit_s199_0\n"
+    "    STR r0, [r1]\n"
+    "    STR r0, [r1, #4]\n"
+    "    POP {pc}\n"
+  );
+}
+__attribute__((naked, noinline)) void holder(void){
+  __asm__ volatile(
+    "    BX lr\n"
+    ".cfi_endproc\n"
+    ".align 4\n"
+    ".Llit_ps_3:\n"
+    ".word 0x20000004\n"
+    ".Llit_s199_0:\n"
+    ".word 0x16100600\n"
+    ".cfi_startproc\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n33_poolval', 'holder')),
+    ('neg_s230_r33_prefix', r"""typedef unsigned int u32;
+__attribute__((naked, noinline)) void n33_prefix(void){
+  __asm__ volatile(
+    "__arkcc_init_globals:\n"
+    "    BX lr\n"
+    "other:\n"
+    "    PUSH {lr}\n"
+    "    LDR r1, .Llit_ps_3\n"
+    "    LDR r0, .Llit_s199_0\n"
+    "    STR r0, [r1]\n"
+    "    STR r0, [r1, #4]\n"
+    "    POP {pc}\n"
+  );
+}
+__attribute__((naked, noinline)) void holder(void){
+  __asm__ volatile(
+    "    BX lr\n"
+    ".cfi_endproc\n"
+    ".align 4\n"
+    ".Llit_ps_3:\n"
+    ".word 0x20000000\n"
+    ".Llit_s199_0:\n"
+    ".word 0x16100600\n"
+    ".cfi_startproc\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n33_prefix', 'holder')),
+    ('neg_s230_r33_sys_blank', r"""typedef unsigned int u32;
+__attribute__((naked, noinline)) void n33_sys_blank(void){
+  __asm__ volatile(
+    "    IT EQ\n"
+    "    MOVEQ r0, r1\n"
+    "__arkcc_init_globals:\n"
+    "    PUSH {lr}\n"
+    "    LDR r0, .Llit_ps_1\n"
+    "    LDR r1, .Llit_ps_4\n"
+    "    STR r0, [r1]\n"
+    "    LDR r1, .Llit_ps_6\n"
+    "    MOV r0, #0\n"
+    "    STR r0, [r1]\n"
+    "    STR r0, [r1, #4]\n"
+    "    LDR r0, .Llit_s199_0\n"
+    "    STR r0, [r1, #8]\n"
+    "    LDR r0, .Llit_s199_1\n"
+    "    STR r0, [r1, #12]\n"
+    "    LDR r1, .Llit_ps_6\n"
+    "    ADD r1, r1, #16\n"
+    "    MOV r0, #0\n"
+    "    STR r0, [r1]\n"
+    "    LDR r0, .Llit_s199_0\n"
+    "    STR r0, [r1, #4]\n"
+    "    POP {pc}\n"
+  );
+}
+__attribute__((naked, noinline)) void holder(void){
+  __asm__ volatile(
+    "    BX lr\n"
+    ".cfi_endproc\n"
+    ".align 4\n"
+    ".Llit_ps_1:\n"
+    ".word 0x00f42400\n"
+    ".Llit_ps_4:\n"
+    ".word 0x20000000\n"
+    ".Llit_ps_6:\n"
+    ".word 0x20000004\n"
+    ".Llit_s199_0:\n"
+    ".word 0x04030201\n"
+    ".Llit_s199_1:\n"
+    ".word 0x09080706\n"
+    ".cfi_startproc\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n33_sys_blank', 'holder')),
+    ('neg_s230_r34_gap', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n34_gap(void){
+  __asm__ volatile(
+    "    LDR r0, [r1, #4]\n"
+    "    NOP\n"
+    "    CBZ r0, .L34n4_x\n"
+    "    LDR r5, [r1, #4]\n"
+    "    BX lr\n"
+    ".L34n4_x:\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n34_gap')),
+    ('neg_s230_r34_hi', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n34_hi(void){
+  __asm__ volatile(
+    "    PUSH {r8, lr}\n"
+    "    LDR r0, [r1, #4]\n"
+    "    CBZ r0, .L34n1_x\n"
+    "    LDR r8, [r1, #4]\n"
+    "    STR r8, [r2, #0]\n"
+    "    BLX r8\n"
+    "    POP {r8, pc}\n"
+    ".L34n1_x:\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n34_hi')),
+    ('neg_s230_r34_mem', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n34_mem(void){
+  __asm__ volatile(
+    "    LDR r0, [r1, #4]\n"
+    "    CBZ r0, .L34n3_x\n"
+    "    LDR r5, [r1, #8]\n"
+    "    BX lr\n"
+    ".L34n3_x:\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n34_mem')),
+    ('neg_s230_r34_missing', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n34_missing(void){
+  __asm__ volatile(
+    "    LDR r0, [r1, #4]\n"
+    "    CBZ r0, .L34n5_x\n"
+    "    LDR r5, [r1, #4]\n"
+    "    BX lr\n"
+    ".L34n5_x: NOP\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n34_missing')),
+    ('neg_s230_r34_r0after', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n34_r0after(void){
+  __asm__ volatile(
+    "    LDR r0, [r1, #4]\n"
+    "    CBZ r0, .L34n6_x\n"
+    "    LDR r5, [r1, #4]\n"
+    "    STR r0, [r2, #0]\n"
+    "    BX lr\n"
+    ".L34n6_x:\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n34_r0after')),
+    ('neg_s230_r34_r0tgt', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n34_r0tgt(void){
+  __asm__ volatile(
+    "    LDR r0, [r1, #4]\n"
+    "    CBZ r0, .L34n7_x\n"
+    "    LDR r5, [r1, #4]\n"
+    "    BX lr\n"
+    ".L34n7_x:\n"
+    "    STR r0, [r2, #0]\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n34_r0tgt')),
+    ('neg_s230_r34_rStgt', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n34_rStgt(void){
+  __asm__ volatile(
+    "    LDR r0, [r1, #4]\n"
+    "    CBZ r0, .L34n8_x\n"
+    "    LDR r5, [r1, #4]\n"
+    "    BX lr\n"
+    ".L34n8_x:\n"
+    "    STR r5, [r2, #0]\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n34_rStgt')),
+    ('neg_s230_r34_s0', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n34_s0(void){
+  __asm__ volatile(
+    "    LDR r0, [r1, #4]\n"
+    "    CBZ r0, .L34n2_x\n"
+    "    LDR r0, [r1, #4]\n"
+    "    BX lr\n"
+    ".L34n2_x:\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n34_s0')),
+    ('neg_s230_r34b_blxother', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n34b_blxother(void){
+  __asm__ volatile(
+    "    PUSH {r8, lr}\n"
+    "    LDR r0, [r1, #4]\n"
+    "    CBZ r0, .L34bn5_x\n"
+    "    LDR r8, [r1, #4]\n"
+    "    MOV r0, r2\n"
+    "    ORR r8, r8, #1\n"
+    "    BLX r2\n"
+    "    POP {r8, pc}\n"
+    ".L34bn5_x:\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n34b_blxother')),
+    ('neg_s230_r34b_gap', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n34b_gap(void){
+  __asm__ volatile(
+    "    PUSH {r8, lr}\n"
+    "    LDR r0, [r1, #4]\n"
+    "    CBZ r0, .L34bn7_x\n"
+    "    LDR r8, [r1, #4]\n"
+    "    MOV r0, r2\n"
+    "    NOP\n"
+    "    ORR r8, r8, #1\n"
+    "    BLX r8\n"
+    "    POP {r8, pc}\n"
+    ".L34bn7_x:\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n34b_gap')),
+    ('neg_s230_r34b_ldrne', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n34b_ldrne(void){
+  __asm__ volatile(
+    "    PUSH {r8, lr}\n"
+    "    LDR r0, [r1, #4]\n"
+    "    CBZ r0, .L34bn8_x\n"
+    "    LDR r8, [r1, #8]\n"
+    "    MOV r0, r2\n"
+    "    ORR r8, r8, #1\n"
+    "    BLX r8\n"
+    "    POP {r8, pc}\n"
+    ".L34bn8_x:\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n34b_ldrne')),
+    ('neg_s230_r34b_lowh', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n34b_lowh(void){
+  __asm__ volatile(
+    "    LDR r0, [r1, #4]\n"
+    "    CBZ r0, .L34bn1_x\n"
+    "    LDR r3, [r1, #4]\n"
+    "    MOV r0, r2\n"
+    "    ORR r3, r3, #1\n"
+    "    BLX r3\n"
+    "    BX lr\n"
+    ".L34bn1_x:\n"
+    "    STR r3, [r2, #0]\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n34b_lowh')),
+    ('neg_s230_r34b_missing', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n34b_missing(void){
+  __asm__ volatile(
+    "    PUSH {r8, lr}\n"
+    "    LDR r0, [r1, #4]\n"
+    "    CBZ r0, .L34bn6_x\n"
+    "    LDR r8, [r1, #4]\n"
+    "    MOV r0, r2\n"
+    "    ORR r8, r8, #1\n"
+    "    BLX r8\n"
+    "    POP {r8, pc}\n"
+    ".L34bn6_x: NOP\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n34b_missing')),
+    ('neg_s230_r34b_movs', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n34b_movs(void){
+  __asm__ volatile(
+    "    PUSH {r8, lr}\n"
+    "    LDR r0, [r1, #4]\n"
+    "    CBZ r0, .L34bn9_x\n"
+    "    LDR r8, [r1, #4]\n"
+    "    MOVS r0, r2\n"
+    "    ORR r8, r8, #1\n"
+    "    BLX r8\n"
+    "    POP {r8, pc}\n"
+    ".L34bn9_x:\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n34b_movs')),
+    ('neg_s230_r34b_orrreg', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n34b_orrreg(void){
+  __asm__ volatile(
+    "    PUSH {r8, lr}\n"
+    "    LDR r0, [r1, #4]\n"
+    "    CBZ r0, .L34bn4_x\n"
+    "    LDR r8, [r1, #4]\n"
+    "    MOV r0, r2\n"
+    "    ORR r8, r8, r2\n"
+    "    BLX r8\n"
+    "    POP {r8, pc}\n"
+    ".L34bn4_x:\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n34b_orrreg')),
+    ('neg_s230_r34b_x0', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n34b_x0(void){
+  __asm__ volatile(
+    "    PUSH {r8, lr}\n"
+    "    LDR r0, [r1, #4]\n"
+    "    CBZ r0, .L34bn2_x\n"
+    "    LDR r8, [r1, #4]\n"
+    "    MOV r0, r0\n"
+    "    ORR r8, r8, #1\n"
+    "    BLX r8\n"
+    "    POP {r8, pc}\n"
+    ".L34bn2_x:\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n34b_x0')),
+    ('neg_s230_r34b_xh', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n34b_xh(void){
+  __asm__ volatile(
+    "    PUSH {r8, lr}\n"
+    "    LDR r0, [r1, #4]\n"
+    "    CBZ r0, .L34bn3_x\n"
+    "    LDR r8, [r1, #4]\n"
+    "    MOV r0, r8\n"
+    "    ORR r8, r8, #1\n"
+    "    BLX r8\n"
+    "    POP {r8, pc}\n"
+    ".L34bn3_x:\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n34b_xh')),
+    ('neg_s230_r34b_ximm', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n34b_ximm(void){
+  __asm__ volatile(
+    "    PUSH {r8, lr}\n"
+    "    LDR r0, [r1, #4]\n"
+    "    CBZ r0, .L34bn10_x\n"
+    "    LDR r8, [r1, #4]\n"
+    "    MOV r0, #5\n"
+    "    ORR r8, r8, #1\n"
+    "    BLX r8\n"
+    "    POP {r8, pc}\n"
+    ".L34bn10_x:\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n34b_ximm')),
+    ('neg_s230_r35_joinflags', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n35_joinflags(void){
+  __asm__ volatile(
+    "    CMP r4, #64\n"
+    "    BNE .L35joinflags_l0\n"
+    "    LDR r3, [r0, #0]\n"
+    "    STR r2, [r3, #8]\n"
+    "    LDR r2, [r0, #0]\n"
+    "    STR r1, [r2, #12]\n"
+    "    B .L35joinflags_join\n"
+    ".L35joinflags_lit:\n"
+    ".word 0x12345678\n"
+    ".L35joinflags_l0:\n"
+    "    LDR r3, [r0, #0]\n"
+    "    STR r1, [r3, #8]\n"
+    "    LDR r1, [r0, #0]\n"
+    "    STR r2, [r1, #12]\n"
+    ".L35joinflags_join:\n"
+    "    BEQ .L35joinflags_join\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n35_joinflags')),
+    ('neg_s230_r35_joinlive', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n35_joinlive(void){
+  __asm__ volatile(
+    "    CMP r4, #64\n"
+    "    BNE .L35joinlive_l0\n"
+    "    LDR r3, [r0, #0]\n"
+    "    STR r2, [r3, #8]\n"
+    "    LDR r2, [r0, #0]\n"
+    "    STR r1, [r2, #12]\n"
+    "    B .L35joinlive_join\n"
+    ".L35joinlive_lit:\n"
+    ".word 0x12345678\n"
+    ".L35joinlive_l0:\n"
+    "    LDR r3, [r0, #0]\n"
+    "    STR r1, [r3, #8]\n"
+    "    LDR r1, [r0, #0]\n"
+    "    STR r2, [r1, #12]\n"
+    ".L35joinlive_join:\n"
+    "    STR r1, [r2, #0]\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n35_joinlive')),
+    ('neg_s230_r35_lbl0ext', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n35_lbl0ext(void){
+  __asm__ volatile(
+    "    CMP r4, #64\n"
+    "    BNE .L35lbl0ext_l0\n"
+    "    LDR r3, [r0, #0]\n"
+    "    STR r2, [r3, #8]\n"
+    "    LDR r2, [r0, #0]\n"
+    "    STR r1, [r2, #12]\n"
+    "    B .L35lbl0ext_join\n"
+    ".L35lbl0ext_lit:\n"
+    ".word 0x12345678\n"
+    ".L35lbl0ext_l0:\n"
+    "    LDR r3, [r0, #0]\n"
+    "    STR r1, [r3, #8]\n"
+    "    LDR r1, [r0, #0]\n"
+    "    STR r2, [r1, #12]\n"
+    ".L35lbl0ext_join:\n"
+    "    BX lr\n"
+    "@ B .L35lbl0ext_l0\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n35_lbl0ext')),
+    ('neg_s230_r35_nojoin', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n35_nojoin(void){
+  __asm__ volatile(
+    "    CMP r4, #64\n"
+    "    BNE .L35nojoin_l0\n"
+    "    LDR r3, [r0, #0]\n"
+    "    STR r2, [r3, #8]\n"
+    "    LDR r2, [r0, #0]\n"
+    "    STR r1, [r2, #12]\n"
+    "    B .L35nojoin_other\n"
+    ".L35nojoin_lit:\n"
+    ".word 0x12345678\n"
+    ".L35nojoin_l0:\n"
+    "    LDR r3, [r0, #0]\n"
+    "    STR r1, [r3, #8]\n"
+    "    LDR r1, [r0, #0]\n"
+    "    STR r2, [r1, #12]\n"
+    ".L35nojoin_join:\n"
+    ".L35nojoin_other:\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n35_nojoin')),
+    ('neg_s230_r35_poolbad', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n35_poolbad(void){
+  __asm__ volatile(
+    "    CMP r4, #64\n"
+    "    BNE .L35poolbad_l0\n"
+    "    LDR r3, [r0, #0]\n"
+    "    STR r2, [r3, #8]\n"
+    "    LDR r2, [r0, #0]\n"
+    "    STR r1, [r2, #12]\n"
+    "    B .L35poolbad_join\n"
+    ".L35poolbad_lit:\n"
+    ".word 0x12345678\n"
+    "\n"
+    ".L35poolbad_l0:\n"
+    "    LDR r3, [r0, #0]\n"
+    "    STR r1, [r3, #8]\n"
+    "    LDR r1, [r0, #0]\n"
+    "    STR r2, [r1, #12]\n"
+    ".L35poolbad_join:\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n35_poolbad')),
+    ('neg_s230_r35_poolnolabel', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n35_poolnolabel(void){
+  __asm__ volatile(
+    "    CMP r4, #64\n"
+    "    BNE .L35poolnolabel_l0\n"
+    "    LDR r3, [r0, #0]\n"
+    "    STR r2, [r3, #8]\n"
+    "    LDR r2, [r0, #0]\n"
+    "    STR r1, [r2, #12]\n"
+    "    B .L35poolnolabel_join\n"
+    ".word 0x12345678\n"
+    "@ note\n"
+    ".L35poolnolabel_l0:\n"
+    "    LDR r3, [r0, #0]\n"
+    "    STR r1, [r3, #8]\n"
+    "    LDR r1, [r0, #0]\n"
+    "    STR r2, [r1, #12]\n"
+    ".L35poolnolabel_join:\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n35_poolnolabel')),
+    ('neg_s230_r35_poolref', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n35_poolref(void){
+  __asm__ volatile(
+    "    CMP r4, #64\n"
+    "    BNE .L35poolref_l0\n"
+    "    LDR r3, [r0, #0]\n"
+    "    STR r2, [r3, #8]\n"
+    "    LDR r2, [r0, #0]\n"
+    "    STR r1, [r2, #12]\n"
+    "    B .L35poolref_join\n"
+    ".L35poolref_lit:\n"
+    ".word 0x12345678\n"
+    ".L35poolref_l0:\n"
+    "    LDR r3, [r0, #0]\n"
+    "    STR r1, [r3, #8]\n"
+    "    LDR r1, [r0, #0]\n"
+    "    STR r2, [r1, #12]\n"
+    ".L35poolref_join:\n"
+    "    BX lr\n"
+    "@ B .L35poolref_lit\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n35_poolref')),
+    ('neg_s230_r35_shape', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n35_shape(void){
+  __asm__ volatile(
+    "    CMP r4, #64\n"
+    "    BNE .L35shape_l0\n"
+    "    LDR r3, [r0, #0]\n"
+    "    STR r2, [r3, #4]\n"
+    "    LDR r2, [r0, #0]\n"
+    "    STR r1, [r2, #12]\n"
+    "    B .L35shape_join\n"
+    ".L35shape_lit:\n"
+    ".word 0x12345678\n"
+    ".L35shape_l0:\n"
+    "    LDR r3, [r0, #0]\n"
+    "    STR r1, [r3, #8]\n"
+    "    LDR r1, [r0, #0]\n"
+    "    STR r2, [r1, #12]\n"
+    ".L35shape_join:\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n35_shape')),
+    ('neg_s230_r36_hi', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n36_hi(void){
+  __asm__ volatile(
+    "    PUSH {r8, lr}\n"
+    "    CMP r8, #0\n"
+    "    BNE .L36n1_x\n"
+    "    NOP\n"
+    ".L36n1_x:\n"
+    "    POP {r8, pc}\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n36_hi')),
+    ('neg_s230_r36_imm', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n36_imm(void){
+  __asm__ volatile(
+    "    CMP r0, #1\n"
+    "    BNE .L36n6_x\n"
+    "    NOP\n"
+    ".L36n6_x:\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n36_imm')),
+    ('neg_s230_r36_missing', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n36_missing(void){
+  __asm__ volatile(
+    "    CMP r0, #0\n"
+    "    BNE .L36n2_x\n"
+    "    NOP\n"
+    ".L36n2_x: NOP\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n36_missing')),
+    ('neg_s230_r36_multitok', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n36_multitok(void){
+  __asm__ volatile(
+    "    CMP r0, #0\n"
+    "    BNE .L36n5_x @ note\n"
+    "    NOP\n"
+    ".L36n5_x:\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n36_multitok')),
+    ('neg_s230_r36_norange', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n36_norange(void){
+  __asm__ volatile(
+    "    CMP r0, #0\n"
+    "    BNE .L36n7_x\n"
+    ".L36n7_x:\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n36_norange')),
+    ('neg_s230_r36_rangebig', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n36_rangebig(void){
+  __asm__ volatile(
+    "    CMP r0, #0\n"
+    "    BNE .L36n8_x\n"
+    "    NOP\n"
+    "    NOP\n"
+    "    NOP\n"
+    "    NOP\n"
+    "    NOP\n"
+    "    NOP\n"
+    "    NOP\n"
+    "    NOP\n"
+    "    NOP\n"
+    "    NOP\n"
+    "    NOP\n"
+    "    NOP\n"
+    "    NOP\n"
+    "    NOP\n"
+    "    NOP\n"
+    "    NOP\n"
+    "    NOP\n"
+    ".L36n8_x:\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n36_rangebig')),
+    ('neg_s230_r36_seqflags', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n36_seqflags(void){
+  __asm__ volatile(
+    "    CMP r0, #0\n"
+    "    BNE .L36n3_x\n"
+    "    IT EQ\n"
+    "    MOVEQ r0, r1\n"
+    ".L36n3_x:\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n36_seqflags')),
+    ('neg_s230_r36_tgtflags', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n36_tgtflags(void){
+  __asm__ volatile(
+    "    CMP r0, #0\n"
+    "    BNE .L36n4_x\n"
+    "    BX lr\n"
+    ".L36n4_x:\n"
+    "    IT EQ\n"
+    "    MOVEQ r0, r1\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n36_tgtflags')),
+    ('neg_s230_r37a_flags', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n37a_flags(void){
+  __asm__ volatile(
+    "    SUB r5, r0, #10\n"
+    "    ADD r0, r5, #4\n"
+    "    IT EQ\n"
+    "    MOVEQ r0, r1\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n37a_flags')),
+    ('neg_s230_r37a_gap', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n37a_gap(void){
+  __asm__ volatile(
+    "    SUB r5, r0, #10\n"
+    "    NOP\n"
+    "    ADD r0, r5, #4\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n37a_gap')),
+    ('neg_s230_r37a_hi', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n37a_hi(void){
+  __asm__ volatile(
+    "    PUSH {r8, lr}\n"
+    "    SUB r5, r8, #10\n"
+    "    ADD r8, r5, #4\n"
+    "    POP {r8, pc}\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n37a_hi')),
+    ('neg_s230_r37a_k', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n37a_k(void){
+  __asm__ volatile(
+    "    SUB r5, r0, #4\n"
+    "    ADD r0, r5, #4\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n37a_k')),
+    ('neg_s230_r37a_kbig', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n37a_kbig(void){
+  __asm__ volatile(
+    "    SUB r5, r0, #300\n"
+    "    ADD r0, r5, #4\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n37a_kbig')),
+    ('neg_s230_r37a_live', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n37a_live(void){
+  __asm__ volatile(
+    "    SUB r5, r0, #10\n"
+    "    ADD r0, r5, #4\n"
+    "    STR r5, [r1, #0]\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n37a_live')),
+    ('neg_s230_r37a_rdra', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n37a_rdra(void){
+  __asm__ volatile(
+    "    SUB r0, r0, #10\n"
+    "    ADD r0, r0, #4\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n37a_rdra')),
+    ('neg_s230_r37b_bigimm', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n37b_bigimm(void){
+  __asm__ volatile(
+    "    MOV r5, #5000\n"
+    "    ADD r0, r1, r5\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n37b_bigimm')),
+    ('neg_s230_r37b_flags', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n37b_flags(void){
+  __asm__ volatile(
+    "    MOV r5, #4\n"
+    "    ADD r0, r1, r5\n"
+    "    IT EQ\n"
+    "    MOVEQ r0, r1\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n37b_flags')),
+    ('neg_s230_r37b_gap', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n37b_gap(void){
+  __asm__ volatile(
+    "    MOV r5, #4\n"
+    "    NOP\n"
+    "    ADD r0, r1, r5\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n37b_gap')),
+    ('neg_s230_r37b_live', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n37b_live(void){
+  __asm__ volatile(
+    "    MOV r5, #4\n"
+    "    ADD r0, r1, r5\n"
+    "    STR r5, [r1, #0]\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n37b_live')),
+    ('neg_s230_r37b_movreg', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n37b_movreg(void){
+  __asm__ volatile(
+    "    MOV r5, r1\n"
+    "    ADD r0, r1, r5\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n37b_movreg')),
+    ('neg_s230_r37b_movw', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n37b_movw(void){
+  __asm__ volatile(
+    "    MOVW r5, #300\n"
+    "    ADD r0, r1, r5\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n37b_movw')),
+    ('neg_s230_r37b_rtra', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n37b_rtra(void){
+  __asm__ volatile(
+    "    MOV r1, #4\n"
+    "    ADD r0, r1, r1\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n37b_rtra')),
+    ('neg_s230_r38_inref', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n38_inref(void){
+  __asm__ volatile(
+    "    CMP r5, #0\n"
+    "    MOV r5, r9\n"
+    "    BNE .L_HAL_DMA_PollForTransfer_32\n"
+    "    MOV r1, #48\n"
+    "    LDR r2, [r4, #96]\n"
+    "    LSL r1, r2\n"
+    "    STR r1, [r5, #8]\n"
+    "    MOV r1, #1\n"
+    "    STR r1, [r4, #56]\n"
+    ".L_HAL_DMA_PollForTransfer_34:\n"
+    "    MOV r1, #0\n"
+    "    STR r1, [r4, #52]\n"
+    ".L_HAL_DMA_PollForTransfer_36:\n"
+    ".L_HAL_DMA_PollForTransfer_35:\n"
+    "    B .L_HAL_DMA_PollForTransfer_33\n"
+    ".L_HAL_DMA_PollForTransfer_32:\n"
+    "    MOV r0, #16\n"
+    "    LDR r2, [r4, #96]\n"
+    "    LSL r0, r2\n"
+    "    STR r0, [r5, #8]\n"
+    ".L_HAL_DMA_PollForTransfer_33:\n"
+    "    BX lr\n"
+    "@ B .L_HAL_DMA_PollForTransfer_32\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n38_inref')),
+    ('neg_s230_r38_joinflags', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n38_joinflags(void){
+  __asm__ volatile(
+    "    CMP r5, #0\n"
+    "    MOV r5, r9\n"
+    "    BNE .L_HAL_DMA_PollForTransfer_32\n"
+    "    MOV r1, #48\n"
+    "    LDR r2, [r4, #96]\n"
+    "    LSL r1, r2\n"
+    "    STR r1, [r5, #8]\n"
+    "    MOV r1, #1\n"
+    "    STR r1, [r4, #56]\n"
+    ".L_HAL_DMA_PollForTransfer_34:\n"
+    "    MOV r1, #0\n"
+    "    STR r1, [r4, #52]\n"
+    ".L_HAL_DMA_PollForTransfer_36:\n"
+    ".L_HAL_DMA_PollForTransfer_35:\n"
+    "    B .L_HAL_DMA_PollForTransfer_33\n"
+    ".L_HAL_DMA_PollForTransfer_32:\n"
+    "    MOV r0, #16\n"
+    "    LDR r2, [r4, #96]\n"
+    "    LSL r0, r2\n"
+    "    STR r0, [r5, #8]\n"
+    ".L_HAL_DMA_PollForTransfer_33:\n"
+    "    BEQ .L_HAL_DMA_PollForTransfer_33\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n38_joinflags')),
+    ('neg_s230_r38_joinmissing', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n38_joinmissing(void){
+  __asm__ volatile(
+    "    CMP r5, #0\n"
+    "    MOV r5, r9\n"
+    "    BNE .L_HAL_DMA_PollForTransfer_32\n"
+    "    MOV r1, #48\n"
+    "    LDR r2, [r4, #96]\n"
+    "    LSL r1, r2\n"
+    "    STR r1, [r5, #8]\n"
+    "    MOV r1, #1\n"
+    "    STR r1, [r4, #56]\n"
+    ".L_HAL_DMA_PollForTransfer_34:\n"
+    "    MOV r1, #0\n"
+    "    STR r1, [r4, #52]\n"
+    ".L_HAL_DMA_PollForTransfer_36:\n"
+    ".L_HAL_DMA_PollForTransfer_35:\n"
+    "    B .L_HAL_DMA_PollForTransfer_33\n"
+    ".L_HAL_DMA_PollForTransfer_32:\n"
+    "    MOV r0, #16\n"
+    "    LDR r2, [r4, #96]\n"
+    "    LSL r0, r2\n"
+    "    STR r0, [r5, #8]\n"
+    "    NOP\n"
+    "    NOP\n"
+    ".L_HAL_DMA_PollForTransfer_33:\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n38_joinmissing')),
+    ('neg_s230_r38_joinr0', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n38_joinr0(void){
+  __asm__ volatile(
+    "    CMP r5, #0\n"
+    "    MOV r5, r9\n"
+    "    BNE .L_HAL_DMA_PollForTransfer_32\n"
+    "    MOV r1, #48\n"
+    "    LDR r2, [r4, #96]\n"
+    "    LSL r1, r2\n"
+    "    STR r1, [r5, #8]\n"
+    "    MOV r1, #1\n"
+    "    STR r1, [r4, #56]\n"
+    ".L_HAL_DMA_PollForTransfer_34:\n"
+    "    MOV r1, #0\n"
+    "    STR r1, [r4, #52]\n"
+    ".L_HAL_DMA_PollForTransfer_36:\n"
+    ".L_HAL_DMA_PollForTransfer_35:\n"
+    "    B .L_HAL_DMA_PollForTransfer_33\n"
+    ".L_HAL_DMA_PollForTransfer_32:\n"
+    "    MOV r0, #16\n"
+    "    LDR r2, [r4, #96]\n"
+    "    LSL r0, r2\n"
+    "    STR r0, [r5, #8]\n"
+    ".L_HAL_DMA_PollForTransfer_33:\n"
+    "    STR r0, [r4, #0]\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n38_joinr0')),
+    ('neg_s230_r38_joinr1', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n38_joinr1(void){
+  __asm__ volatile(
+    "    CMP r5, #0\n"
+    "    MOV r5, r9\n"
+    "    BNE .L_HAL_DMA_PollForTransfer_32\n"
+    "    MOV r1, #48\n"
+    "    LDR r2, [r4, #96]\n"
+    "    LSL r1, r2\n"
+    "    STR r1, [r5, #8]\n"
+    "    MOV r1, #1\n"
+    "    STR r1, [r4, #56]\n"
+    ".L_HAL_DMA_PollForTransfer_34:\n"
+    "    MOV r1, #0\n"
+    "    STR r1, [r4, #52]\n"
+    ".L_HAL_DMA_PollForTransfer_36:\n"
+    ".L_HAL_DMA_PollForTransfer_35:\n"
+    "    B .L_HAL_DMA_PollForTransfer_33\n"
+    ".L_HAL_DMA_PollForTransfer_32:\n"
+    "    MOV r0, #16\n"
+    "    LDR r2, [r4, #96]\n"
+    "    LSL r0, r2\n"
+    "    STR r0, [r5, #8]\n"
+    ".L_HAL_DMA_PollForTransfer_33:\n"
+    "    STR r1, [r4, #0]\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n38_joinr1')),
+    ('neg_s230_r38_joinr2', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n38_joinr2(void){
+  __asm__ volatile(
+    "    CMP r5, #0\n"
+    "    MOV r5, r9\n"
+    "    BNE .L_HAL_DMA_PollForTransfer_32\n"
+    "    MOV r1, #48\n"
+    "    LDR r2, [r4, #96]\n"
+    "    LSL r1, r2\n"
+    "    STR r1, [r5, #8]\n"
+    "    MOV r1, #1\n"
+    "    STR r1, [r4, #56]\n"
+    ".L_HAL_DMA_PollForTransfer_34:\n"
+    "    MOV r1, #0\n"
+    "    STR r1, [r4, #52]\n"
+    ".L_HAL_DMA_PollForTransfer_36:\n"
+    ".L_HAL_DMA_PollForTransfer_35:\n"
+    "    B .L_HAL_DMA_PollForTransfer_33\n"
+    ".L_HAL_DMA_PollForTransfer_32:\n"
+    "    MOV r0, #16\n"
+    "    LDR r2, [r4, #96]\n"
+    "    LSL r0, r2\n"
+    "    STR r0, [r5, #8]\n"
+    ".L_HAL_DMA_PollForTransfer_33:\n"
+    "    STR r2, [r4, #0]\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n38_joinr2')),
+    ('neg_s230_r38_shape', r"""typedef unsigned int u32;
+volatile u32 s230_sink;
+__attribute__((naked, noinline)) void n38_shape(void){
+  __asm__ volatile(
+    "    CMP r5, #0\n"
+    "    MOV r5, r9\n"
+    "    BNE .L_HAL_DMA_PollForTransfer_32\n"
+    "    MOV r1, #44\n"
+    "    LDR r2, [r4, #96]\n"
+    "    LSL r1, r2\n"
+    "    STR r1, [r5, #8]\n"
+    "    MOV r1, #1\n"
+    "    STR r1, [r4, #56]\n"
+    ".L_HAL_DMA_PollForTransfer_34:\n"
+    "    MOV r1, #0\n"
+    "    STR r1, [r4, #52]\n"
+    ".L_HAL_DMA_PollForTransfer_36:\n"
+    ".L_HAL_DMA_PollForTransfer_35:\n"
+    "    B .L_HAL_DMA_PollForTransfer_33\n"
+    ".L_HAL_DMA_PollForTransfer_32:\n"
+    "    MOV r0, #16\n"
+    "    LDR r2, [r4, #96]\n"
+    "    LSL r0, r2\n"
+    "    STR r0, [r5, #8]\n"
+    ".L_HAL_DMA_PollForTransfer_33:\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", ('n38_shape')),
+    ('neg_s230_r30a_a', _r30a_src('a'),
+     ('n30_lit0', 'n30_mov', 'n30_lit2', 'n30_first')),
+    ('neg_s230_r30a_b', _r30a_src('b'),
+     ('n30_last', 'n30_sublast', 'n30_subfirst', 'n30_subn')),
+    ('neg_s230_r30a_c', _r30a_src('c'),
+     ('n30_total', 'n30_push', 'n30_bl', 'n30_entry_imm')),
+    ('neg_s230_r30a_d', _r30a_src('d'), ('n30_entry_none', 'n30_extref')),
+    ('neg_s230_r30_poolval', _r30_poolval_src(),
+     ('n30_poolval', 'holder')),
+    ('neg_s230_r30_dup', _r30_dup_src(), ('n30_dup', 'holder')),
+]
+
+# S230 positive fixtures: each rule must fire on its intended shape.
+# (name, body, function, ON snippets, OFF snippets): both arms must
+# differ, the ON function block carries every ON snippet and none of
+# the OFF snippets, the OFF block carries every OFF snippet and none
+# of the ON snippets, and code bytes must not grow.
+POS_FIXTURES = [
+    ('pos_s230_r31', r"""typedef unsigned int u32;
+__attribute__((naked, noinline)) void p31(void){
+  __asm__ volatile(
+    "    CMP r0, #1\n"
+    "    BNE .L31p_else\n"
+    "    ADD r1, r1, #1\n"
+    "    B .L31p_join\n"
+    ".L31p_else:\n"
+    "    SUB r1, r1, #1\n"
+    ".L31p_join:\n"
+    "    STR r1, [r2, #0]\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", 'p31',
+     (('    ITE EQ\n'
+      '    ADDEQ r1, r1, #1\n'
+      '    SUBNE r1, r1, #1'),),
+     ('    BNE .L31p_else',)),
+    ('pos_s230_r32', r"""typedef unsigned int u32;
+__attribute__((naked, noinline)) void p32(void){
+  __asm__ volatile(
+    "    SUBS r0, r0, #1\n"
+    "    CBZ r0, .L32p_else\n"
+    "    ADD r1, r1, #1\n"
+    "    B .L32p_join\n"
+    ".L32p_else:\n"
+    "    SUB r1, r1, #1\n"
+    ".L32p_join:\n"
+    "    STR r1, [r2, #0]\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", 'p32',
+     (('    ITE NE\n'
+      '    ADDNE r1, r1, #1\n'
+      '    SUBEQ r1, r1, #1'),),
+     ('    CBZ r0, .L32p_else',)),
+    ('pos_s230_r33_dma', r"""typedef unsigned int u32;
+__attribute__((naked, noinline)) void p33(void){
+  __asm__ volatile(
+    "    IT EQ\n"
+    "    MOVEQ r0, r1\n"
+    "__arkcc_init_globals:\n"
+    "    PUSH {lr}\n"
+    "    LDR r1, .Llit_ps_3\n"
+    "    LDR r0, .Llit_s199_0\n"
+    "    STR r0, [r1]\n"
+    "    STR r0, [r1, #4]\n"
+    "    POP {pc}\n"
+  );
+}
+__attribute__((naked, noinline)) void holder(void){
+  __asm__ volatile(
+    "    BX lr\n"
+    ".cfi_endproc\n"
+    ".align 4\n"
+    ".Llit_ps_3:\n"
+    ".word 0x20000000\n"
+    ".Llit_s199_0:\n"
+    ".word 0x16100600\n"
+    ".cfi_startproc\n"
+  );
+}
+int main(void){ return 0; }
+""", 'p33',
+     (('__arkcc_init_globals:\n'
+      '    LDR r1, .Llit_ps_3\n'
+      '    LDR r0, .Llit_s199_0\n'
+      '    STR r0, [r1]\n'
+      '    STR r0, [r1, #4]\n'
+      '    BX lr'),),
+     (('__arkcc_init_globals:\n'
+      '    PUSH {lr}\n'
+      '    LDR r1, .Llit_ps_3'),)),
+    ('pos_s230_r34', r"""typedef unsigned int u32;
+__attribute__((naked, noinline)) void p34(void){
+  __asm__ volatile(
+    "    LDR r0, [r1, #4]\n"
+    "    CBZ r0, .L34p_x\n"
+    "    LDR r5, [r1, #4]\n"
+    "    STR r5, [r2, #0]\n"
+    "    BX lr\n"
+    ".L34p_x:\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", 'p34',
+     (('    LDR r5, [r1, #4]\n' '    CBZ r5, .L34p_x'),),
+     (('    LDR r0, [r1, #4]\n' '    CBZ r0, .L34p_x'),)),
+    ('pos_s230_r34b', r"""typedef unsigned int u32;
+__attribute__((naked, noinline)) void p34b(void){
+  __asm__ volatile(
+    "    PUSH {r8, lr}\n"
+    "    LDR r0, [r1, #4]\n"
+    "    CBZ r0, .L34bp_x\n"
+    "    LDR r8, [r1, #4]\n"
+    "    MOV r0, r2\n"
+    "    ORR r8, r8, #1\n"
+    "    BLX r8\n"
+    "    POP {r8, pc}\n"
+    ".L34bp_x:\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", 'p34b',
+     (('    ORR r8, r0, #1\n'
+      '    MOV r0, r2\n'
+      '    BLX r8'),),
+     (('    LDR r8, [r1, #4]\n'
+      '    MOV r0, r2\n'
+      '    ORR r8, r8, #1\n'
+      '    BLX r8'),)),
+    ('pos_s230_r35', r"""typedef unsigned int u32;
+__attribute__((naked, noinline)) void p35(void){
+  __asm__ volatile(
+    "    CMP r4, #64\n"
+    "    BNE .L35p_l0\n"
+    "    LDR r3, [r0, #0]\n"
+    "    STR r2, [r3, #8]\n"
+    "    LDR r2, [r0, #0]\n"
+    "    STR r1, [r2, #12]\n"
+    "    B .L35p_join\n"
+    ".L35p_lit:\n"
+    ".word 0x12345678\n"
+    ".L35p_l0:\n"
+    "    LDR r3, [r0, #0]\n"
+    "    STR r1, [r3, #8]\n"
+    "    LDR r1, [r0, #0]\n"
+    "    STR r2, [r1, #12]\n"
+    ".L35p_join:\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", 'p35',
+     (('    CMP r4, #64\n'
+      '    LDR r3, [r0, #0]\n'
+      '    ITETE EQ\n'
+      '    STREQ r2, [r3, #8]\n'
+      '    STRNE r1, [r3, #8]\n'
+      '    STREQ r1, [r3, #12]\n'
+      '    STRNE r2, [r3, #12]'),),
+     (('.L35p_lit:\n' '.word 0x12345678'),)),
+    ('pos_s230_r36', r"""typedef unsigned int u32;
+__attribute__((naked, noinline)) void p36(void){
+  __asm__ volatile(
+    "L36p_pre:\n"
+    "    CMP r0, #0\n"
+    "    BNE L36p_x\n"
+    "    NOP\n"
+    "L36p_x:\n"
+    "    BX lr\n"
+  );
+}
+__attribute__((naked, noinline)) void holder(void){
+  __asm__ volatile(
+    "    BX lr\n"
+    ".cfi_endproc\n"
+    ".align 4\n"
+    ".word L36p_pre\n"
+    ".cfi_startproc\n"
+  );
+}
+int main(void){ return 0; }
+""", 'p36',
+     ('    CBNZ r0, L36p_x',),
+     (('    CMP r0, #0\n' '    BNE L36p_x'),)),
+    ('pos_s230_r37a', r"""typedef unsigned int u32;
+__attribute__((naked, noinline)) void p37a(void){
+  __asm__ volatile(
+    "    PUSH {r4, lr}\n"
+    "    SUB r5, r0, #10\n"
+    "    ADD r0, r5, #4\n"
+    "    POP {r4, pc}\n"
+  );
+}
+int main(void){ return 0; }
+""", 'p37a',
+     ('    SUB r0, r0, #6',),
+     (('    SUB r5, r0, #10\n' '    ADD r0, r5, #4'),)),
+    ('pos_s230_r37b', r"""typedef unsigned int u32;
+__attribute__((naked, noinline)) void p37b(void){
+  __asm__ volatile(
+    "    MOV r5, #4\n"
+    "    ADD r0, r1, r5\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", 'p37b',
+     ('    ADD r0, r1, #4',),
+     (('    MOV r5, #4\n' '    ADD r0, r1, r5'),)),
+    ('pos_s230_r38', r"""typedef unsigned int u32;
+__attribute__((naked, noinline)) void p38(void){
+  __asm__ volatile(
+    "    CMP r5, #0\n"
+    "    MOV r5, r9\n"
+    "    BNE .L_HAL_DMA_PollForTransfer_32\n"
+    "    MOV r1, #48\n"
+    "    LDR r2, [r4, #96]\n"
+    "    LSL r1, r2\n"
+    "    STR r1, [r5, #8]\n"
+    "    MOV r1, #1\n"
+    "    STR r1, [r4, #56]\n"
+    ".L_HAL_DMA_PollForTransfer_34:\n"
+    "    MOV r1, #0\n"
+    "    STR r1, [r4, #52]\n"
+    ".L_HAL_DMA_PollForTransfer_36:\n"
+    ".L_HAL_DMA_PollForTransfer_35:\n"
+    "    B .L_HAL_DMA_PollForTransfer_33\n"
+    ".L_HAL_DMA_PollForTransfer_32:\n"
+    "    MOV r0, #16\n"
+    "    LDR r2, [r4, #96]\n"
+    "    LSL r0, r2\n"
+    "    STR r0, [r5, #8]\n"
+    ".L_HAL_DMA_PollForTransfer_33:\n"
+    "    BX lr\n"
+  );
+}
+int main(void){ return 0; }
+""", 'p38',
+     (('    ITE EQ\n'
+      '    MOVEQ r0, #48\n'
+      '    MOVNE r0, #16'),),
+     ('    BNE .L_HAL_DMA_PollForTransfer_32',)),
+    ('pos_s230_r30_clash', _r30_clash_src(), 'n30_clash',
+     ('.Lr30_hi_1:',
+      '.Lr30_c2_1:',
+      '.Lr30_c0_1:',
+      '.Lr30_slot_1:',
+      '.Lr30_sh0_1:',
+      '.Lr30_sh1_1:',
+      '.Lr30_sh2_1:',
+      '.Lr30_val_1:',
+      '    BHI .Lr30_hi_1'),
+     ('    BLS .Lk30r_1',
+      '.Lk30r_4:',
+      '.Lk30r_1:')),
 ]
 
 # --- helpers ---------------------------------------------------------------
@@ -2354,12 +4678,25 @@ def main():
         check(on_tot == ON_PIN, 'the -O2 arm is the pinned total',
               '%d instructions / %d code bytes / %d text bytes' % on_tot)
         saved = OFF_PIN[1] - on_tot[1]
-        check(saved == 272, 'the switch saves the pinned 272 code bytes',
+        check(saved == 1064, 'the switch saves the pinned 1064 code bytes',
               '-%d B (%.2f%%)' % (saved, 100.0 * saved / OFF_PIN[1]))
+        check(on_tot[0] <= INSN_GOAL,
+              'the -O2 instruction total clears the recorded goal '
+              '(<= 4,468)',
+              '%d vs %d (margin %d)' %
+              (on_tot[0], INSN_GOAL, INSN_GOAL - on_tot[0]))
+        check(on_tot[0] < GCC_INSN_PIN,
+              'the -O2 instruction total beats GCC 13.2.1 4,469',
+              '%d / %d = %.4fx' % (on_tot[0], GCC_INSN_PIN,
+                                   on_tot[0] / float(GCC_INSN_PIN)))
         check(on_tot[1] <= GOAL,
-              'the -O2 code total clears the recorded goal (<= 11,920 B)',
+              'the -O2 code total clears the recorded goal (<= 11,128 B)',
               '%d B vs %d B (margin %d B)' %
               (on_tot[1], GOAL, GOAL - on_tot[1]))
+        check(on_tot[1] < 11920,
+              'the -O2 code total stays strictly below the S230 frozen '
+              'hard goal 11,920 B',
+              '%d B vs 11,920 B' % on_tot[1])
         check(on_tot[1] < GCC_PIN,
               'the -O2 code total beats GCC 13.2.1 12,220 B',
               '%d / %d = %.4fx' % (on_tot[1], GCC_PIN,
@@ -2392,10 +4729,29 @@ def main():
                    if MF.function_names(offt[k]) != MF.function_names(ont[k])]
         check(not fn_lost, 'every changed unit keeps its function set',
               ', '.join(fn_lost) if fn_lost else '15 units')
-        lab_lost = [k for k in CHANGED
-                    if MF.labels_of(offt[k]) != MF.labels_of(ont[k])]
-        check(not lab_lost, 'every changed unit keeps its label set',
-              ', '.join(lab_lost) if lab_lost else '15 units')
+        check(sorted(LABEL_DELTA) == sorted(CHANGED),
+              'the pinned label delta table covers the 15 changed units',
+              '%d units' % len(LABEL_DELTA))
+        lab_bad = []
+        for k in CHANGED:
+            lo, ln = MF.labels_of(offt[k]), MF.labels_of(ont[k])
+            rem = tuple(sorted(lo - ln))
+            add = tuple(sorted(ln - lo))
+            wrem, wadd = LABEL_DELTA[k]
+            if k in LABEL_DELTA_REM_HASH:
+                cnt, want = LABEL_DELTA_REM_HASH[k]
+                rem_ok = (len(rem) == cnt and
+                          hashlib.sha256(
+                              '\n'.join(rem).encode('utf-8')).hexdigest() ==
+                          want)
+            else:
+                rem_ok = rem == wrem
+            if not rem_ok or add != wadd:
+                lab_bad.append(k)
+        check(not lab_bad,
+              'every changed unit matches its pinned label delta',
+              ', '.join(lab_bad) if lab_bad else
+              '15 units: 385 removed / 8 added labels pinned')
         bad = []
         for k, pin in CHANGED.items():
             got = (H.insn_count(offt.get(k, '')),
@@ -2409,7 +4765,7 @@ def main():
         check(not bad, 'the 15 changed units move by their pinned amounts '
               'and ON text sha256',
               '; '.join(bad[:2]) if bad else
-              'insns -76, code -272 B, text -1173 B')
+              'insns -461, code -1064 B, text -23318 B')
 
         # --- 3. text shape -------------------------------------------------
         sbad = []
@@ -2423,7 +4779,7 @@ def main():
         check(not sbad,
               'the changed units match the pinned rule text shapes',
               '; '.join(sbad[:3]) if sbad else
-              'R1-R29 shape counts off/on pinned across 15 units')
+              'R1-R29 + S230 shape counts off/on pinned across 15 units')
 
         # --- 4. negative fixtures ------------------------------------------
         if not H.HAVE_UNICORN:
@@ -2481,6 +4837,43 @@ def main():
                       'the extra decline fixture %s returns the same '
                       'answer' % name,
                       'value %d' % got['on']['val'])
+
+        # --- 4b. positive fixtures: the rules fire on their shape ----------
+        for name, body, fn, want_on, want_off in POS_FIXTURES:
+            srcf = os.path.join(work, name + '.c')
+            with open(srcf, 'w', newline='\n', encoding='utf-8') as fh:
+                fh.write(H.STARTUP + body)
+            res = {}
+            bad = None
+            for tag, flags in (('off', OFF_FLAGS), ('on', ON_FLAGS)):
+                txt, err = build_text(arkcc, work, srcf, flags,
+                                      name + '_' + tag)
+                if err:
+                    bad = 'fixture %s asm: %s' % (tag, err)
+                    break
+                cb, err = build_object(arkcc, work, srcf, flags,
+                                       name + '_' + tag)
+                if err:
+                    bad = 'fixture %s obj: %s' % (tag, err)
+                    break
+                res[tag] = {'text': txt, 'cb': cb}
+            if bad:
+                check(False, 'the positive fixture %s builds in both arms'
+                      % name, bad)
+                continue
+            b0 = '\n'.join(function_block(res['off']['text'], fn))
+            b1 = '\n'.join(function_block(res['on']['text'], fn))
+            hit = all(s in b1 for s in want_on) and \
+                all(s not in b0 for s in want_on) and \
+                all(s in b0 for s in want_off) and \
+                all(s not in b1 for s in want_off)
+            check(res['off']['text'] != res['on']['text'] and hit,
+                  'the positive fixture %s takes the S230 rewrite' % name,
+                  'on %d B / off %d B' % (len(res['on']['text']),
+                                          len(res['off']['text'])))
+            check(res['on']['cb'] <= res['off']['cb'],
+                  'the positive fixture %s does not grow code bytes' % name,
+                  '%d -> %d' % (res['off']['cb'], res['on']['cb']))
 
         # --- 5. cropped out, refused ---------------------------------------
         cropped, err = H.build_arkcc(

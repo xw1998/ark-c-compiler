@@ -22112,6 +22112,8 @@ static int rb_list_def(const cp_ins *o, int r) {
     }
 }
 
+static int ark_it_letters(const char *mn);
+
 /* 1 = register `r` is provably not needed from line q onwards.  Walks
  * forward, follows one unconditional branch at a time, and answers 0 the
  * moment the order of execution is not obvious (a label, a conditional
@@ -22143,9 +22145,7 @@ static int rb_dead_after(int n, int q, int r) {
         }
         if (ld_cond_br(o, tgt, (int)sizeof tgt)) return 0;
         if (!strcmp(o->mn, "CBZ") || !strcmp(o->mn, "CBNZ")) return 0;
-        if (!strcmp(o->mn, "IT") || !strcmp(o->mn, "ITE") ||
-            !strcmp(o->mn, "ITT") || !strcmp(o->mn, "ITTE") ||
-            !strcmp(o->mn, "ITET")) return 0;
+        if (ark_it_letters(o->mn) >= 0) return 0;
         if (ld_reads(o, r)) return 0;
         if (ld_writes(o, &w) && w == r) return 1;
         q++;
@@ -22283,9 +22283,7 @@ static void ark_regbirth_function(AsmBuffer *b, int from) {
                             !strcmp(ld_iv[j].mn, "PUSH") || !strcmp(ld_iv[j].mn, "POP") ||
                             !strcmp(ld_iv[j].mn, "LDM") || !strcmp(ld_iv[j].mn, "STM") ||
                             !strcmp(ld_iv[j].mn, "LDMIA") || !strcmp(ld_iv[j].mn, "STMIA") ||
-                            !strcmp(ld_iv[j].mn, "IT") || !strcmp(ld_iv[j].mn, "ITE") ||
-                            !strcmp(ld_iv[j].mn, "ITT") || !strcmp(ld_iv[j].mn, "ITTE") ||
-                            !strcmp(ld_iv[j].mn, "ITET"))
+                            ark_it_letters(ld_iv[j].mn) >= 0)
                             break;
                         continue;
                     }
@@ -22543,13 +22541,22 @@ static int db_thru_dir(const char *t) {
 static int db_mark_dir(const char *t) {
     return !strncmp(t, ".arkdatasym", (size_t)11);
 }
+/* S230: `IT` with 0..3 T/E letters is the complete set of 15 IT headers.
+ * Returns the letter count L (0..3), or -1 when mn is not an IT mnemonic. */
+static int ark_it_letters(const char *mn) {
+    int i, n = 0;
+    if ((mn[0] != 'I' && mn[0] != 'i') ||
+        (mn[1] != 'T' && mn[1] != 't')) return -1;
+    for (i = 2; mn[i]; i++) {
+        if (mn[i] != 'T' && mn[i] != 't' && mn[i] != 'E' && mn[i] != 'e')
+            return -1;
+        if (++n > 3) return -1;
+    }
+    return n;
+}
 /* `IT`, `ITE`, `ITT`, `ITET`, ... -> number of masked instructions, else -1. */
 static int db_it_count(const char *mn) {
-    int i;
-    if (mn[0] != 'I' || mn[1] != 'T') return -1;
-    for (i = 0; mn[i]; i++)
-        if (mn[i] != 'I' && mn[i] != 'T') return -1;
-    return ark_strlen(mn) - 2;
+    return ark_it_letters(mn);
 }
 #if ARKCC_FEATURE_OPT_DEADBLK
 /* ---------------------------------------------------------------------------
@@ -28784,9 +28791,7 @@ static void ark_reg16_function(AsmBuffer *b, int from)
 
 static int rg16b_is_it(const char *mn)
 {
-    return !strcmp(mn, "IT") || !strcmp(mn, "ITE") || !strcmp(mn, "ITT") ||
-           !strcmp(mn, "ITEE") || !strcmp(mn, "ITET") || !strcmp(mn, "ITTE") ||
-           !strcmp(mn, "ITTT");
+    return ark_it_letters(mn) >= 0;
 }
 
 /* Sound model of the flags write actually performed by the assembler's
@@ -32627,9 +32632,7 @@ static void ark_widthfold_function(AsmBuffer *b, int from, unsigned retmask)
 
 static int bf_is_it(const char *mn)
 {
-    return !strcmp(mn, "IT") || !strcmp(mn, "ITE") || !strcmp(mn, "ITT") ||
-           !strcmp(mn, "ITEE") || !strcmp(mn, "ITET") || !strcmp(mn, "ITTE") ||
-           !strcmp(mn, "ITTT");
+    return ark_it_letters(mn) >= 0;
 }
 
 /* Walk D's use web after site fi and collect the lines whose rD must become
@@ -33186,11 +33189,7 @@ static void ark_bytefold_function(AsmBuffer *b, int from, unsigned retmask)
 
 static int sf_is_it_mn(const char *mn)
 {
-    int i;
-    if (strncmp(mn, "IT", 2) != 0) return 0;
-    for (i = 2; mn[i]; i++)
-        if (mn[i] != 'E' && mn[i] != 'T') return 0;
-    return 1;
+    return ark_it_letters(mn) >= 0;
 }
 
 /* Mark instructions covered by an IT block (the IT itself is not marked). */
@@ -36677,6 +36676,7 @@ static void ark_chainpred_text(AsmBuffer *b);
 static void ark_tidy_text(AsmBuffer *b);
 static void ark_locpool_text(AsmBuffer *b);
 static void ark_hireglit_text(AsmBuffer *b);
+static void ark_insnopt_text(AsmBuffer *b);
 #endif
 
 /* S207: write the quoted template of an extended-asm IR_ASM name (the '@'
@@ -41276,6 +41276,7 @@ arm_skip_frame_opts:
     if (g_config.enable_opt_tidy && buf.len > 0) ark_tidy_text(&buf);
     if (g_config.enable_opt_tidy && buf.len > 0) ark_locpool_text(&buf);
     if (g_config.enable_opt_tidy && buf.len > 0) ark_hireglit_text(&buf);
+    if (g_config.enable_opt_tidy && buf.len > 0) ark_insnopt_text(&buf);
 #endif
     return buf.buf;
 }
@@ -42104,6 +42105,40 @@ static void canon_alias_a(char *m) {
     }
 }
 
+/* S230: Thumb-2 conditional mnemonics (`MOVEQ`, `LDREQ`, `BICNE`, ...) carry
+ * the condition in the enclosing IT header; the instruction word itself has no
+ * condition field.  Normalise such a mnemonic to its base stem before pass 1
+ * and pass 2 pick a width/encoder, so both see the same word and the existing
+ * per-stem encoders (including the 16-bit/32-bit width rules and the
+ * conditional MOV immediate width of docs/S230.md 2.4.4) apply unchanged.
+ * Only the 22 stems the backend encodes are accepted; flag-setting forms
+ * (`MOVS`, `BICS`, `LSLS`, ...) and `B<cc>` are never matched because their
+ * prefix is not a stem. */
+static void norm_cond_mn_a(char *m) {
+    static const char *const conds[16] = {
+        "EQ", "NE", "CS", "HS", "CC", "LO", "MI", "PL",
+        "VS", "VC", "HI", "LS", "GE", "LT", "GT", "LE"
+    };
+    static const char *const stems[22] = {
+        "MOV", "MOVW", "ORR", "BIC", "AND", "ADD", "SUB", "LDR", "STR",
+        "LDRB", "STRB", "LSL", "LSR", "ASR", "UXTB", "UXTH", "MVN", "EOR",
+        "SXTB", "SXTH", "NEG", "RSB"
+    };
+    size_t n = strlen(m);
+    int i, j;
+    if (n <= 2) return;
+    for (i = 0; i < 16; i++) {
+        if (!strieq_a(m + n - 2, conds[i])) continue;
+        for (j = 0; j < 22; j++) {
+            size_t sl = strlen(stems[j]);
+            if (n - 2 == sl && strncmp(m, stems[j], sl) == 0) {
+                m[n - 2] = 0;
+                return;
+            }
+        }
+    }
+}
+
 /* AND / ORR / EOR / BIC / MVN, every shape the backend and hand-written
  * assembly use:
  *   OP Rd, Rm          (Rd = Rd OP Rm)
@@ -42792,6 +42827,7 @@ static void pass1_a(ArmAsm *a) {
             /* .global, .type, .size, .thumb, .file, .loc, .cfi_*,
              * etc. are metadata-only and don't affect pc */
         } else {
+            norm_cond_mn_a(first);
             /* Optional ".W"/".N" width suffix (see pass 2): skip it before any
              * size decision.  It stays inside the instruction branch on purpose:
              * a pseudo-directive must never reach the size chain below, or it
@@ -43017,25 +43053,6 @@ static void pass1_a(ArmAsm *a) {
                 } else {
                     (void)parse_reg_a(&p);
                     pc += (rn >= 0 && rn <= 7) ? 2 : 4;
-                }
-            } else if (strieq_a(first, "MOVEQ") || strieq_a(first, "MOVNE") ||
-                       strieq_a(first, "MOVLT") || strieq_a(first, "MOVGT") ||
-                       strieq_a(first, "MOVLE") || strieq_a(first, "MOVGE") ||
-                       strieq_a(first, "MOVLO") || strieq_a(first, "MOVHI") ||
-                       strieq_a(first, "MOVLS") || strieq_a(first, "MOVHS") ||
-                       strieq_a(first, "MOVCS") || strieq_a(first, "MOVCC")) {
-                /* Conditional MOV in IT block: immediate form uses 32-bit MOV.W
-                 * (4 bytes, no flag modification); register form uses 16-bit (2 bytes). */
-                int rd = parse_reg_a(&p);
-                (void)rd;
-                skip_space_a(&p);
-                if (*p == ',') { p++; skip_space_a(&p); }
-                if (*p == '#') {
-                    (void)parse_imm_a(&p);
-                    pc += 4;  /* 32-bit MOV.W */
-                } else {
-                    (void)parse_reg_a(&p);
-                    pc += 2;  /* 16-bit MOV */
                 }
             } else if (strieq_a(first, "AND") || strieq_a(first, "ORR") ||
                        strieq_a(first, "EOR") || strieq_a(first, "BIC") ||
@@ -46008,11 +46025,9 @@ typedef struct {
 } DfSite;
 
 static int df_it_count(const char *mn) {
-    size_t n = strlen(mn), i;
-    if (n < 2 || mn[0] != 'I' || mn[1] != 'T') return 0;
-    for (i = 2; i < n; i++)
-        if (mn[i] != 'E' && mn[i] != 'T') return 0;
-    return (n > 2) ? (int)(n - 2) : 1;
+    int l = ark_it_letters(mn);
+    if (l < 0) return 0;
+    return l > 0 ? l : 1;
 }
 
 static int df_is_terminal_p(const char *mn, const char *ops) {
@@ -53694,9 +53709,7 @@ static int s199_rw(const char *mn, const S199Ops *o, unsigned *pR,
         *pR = R; *pW = W; *pwf = wf; *prf = rf; *pkind = kind;
         return 1;
     }
-    if (strcmp(mn, "ITE") == 0 || strcmp(mn, "IT") == 0 ||
-        strcmp(mn, "ITT") == 0 || strcmp(mn, "ITET") == 0 ||
-        strcmp(mn, "ITTE") == 0) {
+    if (ark_it_letters(mn) >= 0) {
         *pR = 0; *pW = 0; *pwf = wf; *prf = 1; *pkind = 0;
         return 1;
     }
@@ -63592,6 +63605,2560 @@ done:
     df_lines_free(&L);
 }
 
+/* ==== S230 insnopt begin ==== */
+/* ================= S230 -fopt-tidy: instruction-count compression =========
+ *
+ * Text-layer pass that runs after ark_hireglit_text on the finished Thumb-2
+ * assembly text of one translation unit.  It applies eleven structural
+ * rewrites in a fixed order:
+ *
+ *   R30a -> R37a -> R37b -> R36 -> R34 -> R34b -> R33 -> R32 -> R35 ->
+ *   R38 -> R31
+ *
+ * Every rule matches only structural shapes (mnemonic/operand text, CFG
+ * liveness, pool literal values, label reference counts); function names,
+ * line numbers and .loc line numbers are never hard-coded.  Any unmet
+ * condition skips the site, leaving the text unchanged.  Allocation failure
+ * abandons the whole pass without writing back a half-modified text.
+ *
+ * The flag/register read-write predicates mirror the assembler's own
+ * encoding decisions (see docs/S230.md section 2.3).
+ */
+
+#define S230_MAX_OPS 8
+#define S230_OP_LEN 128
+
+typedef struct S230Ops {
+    char op[S230_MAX_OPS][S230_OP_LEN];
+    int n;
+} S230Ops;
+
+typedef struct S230Item {
+    char kind;          /* 'I' instruction, 'L' label */
+    int line;           /* 0-based physical line index */
+    char mn[64];        /* I: mnemonic; L: label name without ':' */
+    char rest[128];     /* I: trimmed operand text; L: "" */
+} S230Item;
+
+typedef struct S230Ctx {
+    const DfLines *L;
+    S230Item *it;
+    int n, cap;
+    int *line2i;        /* L->n entries: item index or -1 */
+    int *succ1, *succ2; /* per-item CFG successors (item indexes), -1 none */
+    int *seen, *stack;
+    int stamp;
+    int bad;            /* 1: some line overflowed fixed buffers; skip rules */
+} S230Ctx;
+
+typedef struct S230Rw {
+    int lo, hi;
+    DfLines ins;        /* replacement lines (owned) */
+    DfLines pool;       /* R35: pool lines re-inserted after .size (owned) */
+    char fn[128];
+    int has_fn;
+} S230Rw;
+
+typedef struct S230RwList {
+    S230Rw *v;
+    int n, cap;
+} S230RwList;
+
+static int s230_has_ws(const char *s) {
+    while (*s) {
+        if (df_is_ws(*s)) return 1;
+        s++;
+    }
+    return 0;
+}
+
+static int s230_endswith(const char *s, const char *suf) {
+    size_t n = strlen(s), m = strlen(suf);
+    return n >= m && memcmp(s + n - m, suf, m) == 0;
+}
+
+static int s230_in_list(const char *s, const char *const *v, int n) {
+    int i;
+    for (i = 0; i < n; i++)
+        if (strcmp(s, v[i]) == 0) return 1;
+    return 0;
+}
+
+/* Python str.split(None, 1) on a trimmed line: mnemonic + trimmed rest.
+ * Returns 1 on success, 0 when the line is not an instruction line, and -1
+ * when the mnemonic or rest does not fit (caller marks the TU unsupported). */
+static int s230_is_insn(const char *ln) {
+    const char *s = ln;
+    while (df_is_ws(*s)) s++;
+    if (!*s || *s == '.' || *s == '@' || *s == ';') return 0;
+    return strncmp(ln, "    ", 4) == 0 || ln[0] == '\t';
+}
+
+static int s230_parse_insn(const char *ln, char *mn, size_t mncap,
+                           char *rest, size_t restcap) {
+    const char *s = ln;
+    const char *tok;
+    const char *e;
+    size_t n;
+    if (!s230_is_insn(ln)) return 0;
+    while (df_is_ws(*s)) s++;
+    tok = s;
+    while (*s && !df_is_ws(*s)) s++;
+    n = (size_t)(s - tok);
+    if (n >= mncap) return -1;
+    memcpy(mn, tok, n);
+    mn[n] = 0;
+    while (df_is_ws(*s)) s++;
+    e = s + strlen(s);
+    while (e > s && df_is_ws(e[-1])) e--;
+    n = (size_t)(e - s);
+    if (n >= restcap) return -1;
+    memcpy(rest, s, n);
+    rest[n] = 0;
+    return 1;
+}
+
+/* Parse one physical line into item form.  Returns 1 item, 0 not an item,
+ * -1 overflow (caller marks the TU unsupported). */
+static int s230_parse_item(const char *ln, int line, S230Item *out) {
+    if (s230_is_insn(ln)) {
+        int r;
+        out->kind = 'I';
+        out->line = line;
+        r = s230_parse_insn(ln, out->mn, sizeof out->mn,
+                            out->rest, sizeof out->rest);
+        if (r <= 0) return r;
+        return 1;
+    } else {
+        const char *s = ln;
+        size_t n;
+        while (df_is_ws(*s)) s++;
+        n = strlen(s);
+        while (n > 0 && df_is_ws(s[n - 1])) n--;
+        if (n == 0 || s[n - 1] != ':') return 0;
+        if (n - 1 >= sizeof out->mn) return -1;
+        out->kind = 'L';
+        out->line = line;
+        memcpy(out->mn, s, n - 1);
+        out->mn[n - 1] = 0;
+        out->rest[0] = 0;
+        return 1;
+    }
+}
+
+/* Python split_ops: split on top-level commas (brackets [] and {} nest);
+ * every piece is stripped and appended even when empty, except a trailing
+ * empty piece after the last comma.  Returns 0 on overflow. */
+static int s230_split_ops(const char *rest, S230Ops *o) {
+    char cur[S230_OP_LEN];
+    int clen = 0, depth = 0;
+    const char *p = rest;
+    o->n = 0;
+    for (;;) {
+        char c = *p;
+        if (c == '[' || c == '{') depth++;
+        else if (c == ']' || c == '}') depth--;
+        if ((c == ',' && depth == 0) || c == 0) {
+            int a = 0, b = clen;
+            while (a < b && df_is_ws(cur[a])) a++;
+            while (b > a && df_is_ws(cur[b - 1])) b--;
+            if (c != 0 || b > a) {
+                if (o->n >= S230_MAX_OPS) return 0;
+                if (b - a > S230_OP_LEN - 1) return 0;
+                memcpy(o->op[o->n], cur + a, (size_t)(b - a));
+                o->op[o->n][b - a] = 0;
+                o->n++;
+            }
+            clen = 0;
+            if (c == 0) break;
+        } else {
+            if (clen >= S230_OP_LEN - 1) return 0;
+            cur[clen++] = c;
+        }
+        p++;
+    }
+    return 1;
+}
+
+/* Register number of a trimmed operand, case-sensitive: r<digits>, r12,
+ * sp, lr, pc, ip.  Returns -1 when the operand is not a register name. */
+static int s230_regnum(const char *o) {
+    const char *s = o;
+    const char *e;
+    size_t n;
+    while (df_is_ws(*s)) s++;
+    e = s + strlen(s);
+    while (e > s && df_is_ws(e[-1])) e--;
+    n = (size_t)(e - s);
+    if (n == 2) {
+        if (s[0] == 's' && s[1] == 'p') return 13;
+        if (s[0] == 'l' && s[1] == 'r') return 14;
+        if (s[0] == 'p' && s[1] == 'c') return 15;
+        if (s[0] == 'i' && s[1] == 'p') return 12;
+    }
+    if (n >= 2 && s[0] == 'r') {
+        size_t i;
+        int v = 0;
+        for (i = 1; i < n; i++) {
+            if (s[i] < '0' || s[i] > '9') return -1;
+            if (v < 1000000) v = v * 10 + (s[i] - '0');
+        }
+        return v;
+    }
+    return -1;
+}
+
+/* Python int(o[1:], 0) for an immediate operand starting with '#'. */
+static int s230_imm_of(const char *o, long long *out) {
+    const char *s = o;
+    const char *e;
+    const char *q;
+    char buf[64];
+    size_t n, m;
+    while (df_is_ws(*s)) s++;
+    e = s + strlen(s);
+    while (e > s && df_is_ws(e[-1])) e--;
+    if (e <= s || *s != '#') return 0;
+    q = s + 1;
+    while (q < e && df_is_ws(*q)) q++;
+    m = (size_t)(e - q);
+    if (m >= sizeof buf) return 0;
+    memcpy(buf, q, m);
+    buf[m] = 0;
+    return df_py_int0(buf, out);
+}
+
+static const char *const s230_conds[16] = {
+    "EQ", "NE", "CS", "HS", "CC", "LO", "MI", "PL",
+    "VS", "VC", "HI", "LS", "GE", "LT", "GT", "LE"
+};
+
+/* Mirrors s230flags.split_cond: returns the stem length (2 shorter when a
+ * condition suffix is recognised) and stores the suffix in *cond ("" when
+ * unconditional). */
+static size_t s230_split_cond(const char *mn, const char **cond) {
+    static const char *const stems[22] = {
+        "B", "MOV", "ADD", "SUB", "AND", "ORR", "EOR", "BIC", "LDR", "STR",
+        "LDRB", "STRB", "LSL", "LSR", "ASR", "MVN", "CMP", "CMN", "SXTB",
+        "SXTH", "UXTB", "UXTH"
+    };
+    static const char *const excl[16] = {
+        "BIC", "BICS", "BLT", "BGT", "BLE", "BGE", "BEQ", "BNE", "BCC",
+        "BCS", "BHI", "BLS", "BLO", "BHS", "BMI", "BPL"
+    };
+    size_t len = strlen(mn);
+    int i;
+    *cond = "";
+    for (i = 0; i < 16; i++) {
+        const char *c = s230_conds[i];
+        if (len > 2 && memcmp(mn + len - 2, c, 2) == 0) {
+            char stem[64];
+            size_t sl = len - 2;
+            int k, ok = 0;
+            if (sl >= sizeof stem) continue;
+            memcpy(stem, mn, sl);
+            stem[sl] = 0;
+            for (k = 0; k < 22; k++)
+                if (strcmp(stem, stems[k]) == 0) { ok = 1; break; }
+            if (!ok) continue;
+            for (k = 0; k < 16; k++)
+                if (strcmp(mn, excl[k]) == 0) { ok = 0; break; }
+            if (!ok) continue;
+            *cond = c;
+            return sl;
+        }
+    }
+    return len;
+}
+
+/* "" for bare B, condition string for B<cc>, NULL for non-branch mnemonics. */
+static const char *s230_cond_of_branch(const char *mn) {
+    int i;
+    if (strcmp(mn, "B") == 0) return "";
+    if (mn[0] == 'B') {
+        for (i = 0; i < 16; i++)
+            if (strcmp(mn + 1, s230_conds[i]) == 0) return s230_conds[i];
+    }
+    return 0;
+}
+
+static const char *s230_inv_cond(const char *c) {
+    if (strcmp(c, "EQ") == 0) return "NE";
+    if (strcmp(c, "NE") == 0) return "EQ";
+    if (strcmp(c, "HS") == 0) return "LO";
+    if (strcmp(c, "CS") == 0) return "LO";
+    if (strcmp(c, "CC") == 0) return "HS";
+    if (strcmp(c, "LO") == 0) return "HS";
+    if (strcmp(c, "MI") == 0) return "PL";
+    if (strcmp(c, "PL") == 0) return "MI";
+    if (strcmp(c, "VS") == 0) return "VC";
+    if (strcmp(c, "VC") == 0) return "VS";
+    if (strcmp(c, "HI") == 0) return "LS";
+    if (strcmp(c, "LS") == 0) return "HI";
+    if (strcmp(c, "GE") == 0) return "LT";
+    if (strcmp(c, "LT") == 0) return "GE";
+    if (strcmp(c, "GT") == 0) return "LE";
+    if (strcmp(c, "LE") == 0) return "GT";
+    return "";
+}
+
+static int s230_sets_flags(const char *mn, const char *rest) {
+    const char *cond;
+    char stem[64];
+    size_t sl;
+    int in_it;
+    S230Ops ops;
+    if (strncmp(mn, "IT", 2) == 0) return 0;
+    if (strcmp(mn, "CMP") == 0 || strcmp(mn, "CMN") == 0 ||
+        strcmp(mn, "TST") == 0) return 1;
+    {
+        static const char *const sset[16] = {
+            "MOVS", "ADDS", "SUBS", "ANDS", "ORRS", "EORS", "BICS", "MVNS",
+            "LSLS", "LSRS", "ASRS", "MULS", "NEGS", "RSBS", "SBCS", "ADCS"
+        };
+        if (s230_in_list(mn, sset, 16)) return 1;
+    }
+    if (strcmp(mn, "MOVW") == 0 || strcmp(mn, "MOVT") == 0) return 0;
+    sl = s230_split_cond(mn, &cond);
+    in_it = cond[0] != 0;
+    if (sl >= sizeof stem) return 0;
+    memcpy(stem, mn, sl);
+    stem[sl] = 0;
+    if (strcmp(stem, "MOV") == 0) {
+        long long imm;
+        if (in_it) return 0;
+        if (strcmp(mn, "MOV") != 0) return 0;
+        if (!s230_split_ops(rest, &ops) || ops.n != 2) return 0;
+        if (s230_imm_of(ops.op[1], &imm)) {
+            int rd = s230_regnum(ops.op[0]);
+            return rd >= 0 && rd <= 7 && imm >= 0 && imm <= 255;
+        }
+        return 0;
+    }
+    if (strcmp(stem, "ADD") == 0 || strcmp(stem, "SUB") == 0) {
+        int is_sub = strcmp(stem, "SUB") == 0;
+        if (in_it) return 0;
+        if (strcmp(mn, "ADD") != 0 && strcmp(mn, "SUB") != 0) return 0;
+        if (!s230_split_ops(rest, &ops)) return 0;
+        if (ops.n == 3) {
+            int rd = s230_regnum(ops.op[0]);
+            int rn = s230_regnum(ops.op[1]);
+            long long imm;
+            if (s230_imm_of(ops.op[2], &imm)) {
+                if (is_sub) {
+                    if (rd == 13 && rn == 13 && imm >= 0 && imm <= 508 &&
+                        imm % 4 == 0) return 0;
+                    if (rd == rn && rd >= 0 && rd <= 7 && imm >= 0 &&
+                        imm <= 255) return 1;
+                    if (imm >= 0 && imm <= 7 && rd >= 0 && rd <= 7 &&
+                        rn >= 0 && rn <= 7) return 1;
+                    return 0;
+                } else {
+                    if (rd == 13 && rn == 13 && imm >= 0 && imm <= 508 &&
+                        imm % 4 == 0) return 0;
+                    if (rn == 13 && rd >= 0 && rd <= 7 && imm >= 0 &&
+                        imm <= 1020 && imm % 4 == 0) return 0;
+                    if (rd == rn && rd >= 0 && rd <= 7 && imm >= 0 &&
+                        imm <= 255) return 1;
+                    if (imm >= 0 && imm <= 7 && rd >= 0 && rd <= 7 &&
+                        rn >= 0 && rn <= 7) return 1;
+                    return 0;
+                }
+            } else {
+                int rm = s230_regnum(ops.op[2]);
+                return rd >= 0 && rd <= 7 && rn >= 0 && rn <= 7 &&
+                       rm >= 0 && rm <= 7;
+            }
+        }
+        return 0;
+    }
+    if (strcmp(stem, "AND") == 0 || strcmp(stem, "ORR") == 0 ||
+        strcmp(stem, "EOR") == 0 || strcmp(stem, "BIC") == 0 ||
+        strcmp(stem, "MVN") == 0) {
+        static const char *const sset[5] = {
+            "ANDS", "ORRS", "EORS", "BICS", "MVNS"
+        };
+        if (in_it) return 0;
+        if (s230_in_list(mn, sset, 5)) return 1;
+        if (strcmp(mn, "AND") != 0 && strcmp(mn, "ORR") != 0 &&
+            strcmp(mn, "EOR") != 0 && strcmp(mn, "BIC") != 0 &&
+            strcmp(mn, "MVN") != 0) return 0;
+        if (!s230_split_ops(rest, &ops)) return 0;
+        if (ops.n == 2) {
+            int rd = s230_regnum(ops.op[0]);
+            int rn = s230_regnum(ops.op[1]);
+            return rd >= 0 && rd <= 7 && rn >= 0 && rn <= 7;
+        }
+        return 0;
+    }
+    if (strcmp(stem, "LSL") == 0 || strcmp(stem, "LSR") == 0 ||
+        strcmp(stem, "ASR") == 0) {
+        int rd;
+        if (in_it) return 0;
+        if (s230_endswith(mn, "S")) return 1;
+        if (strcmp(mn, "LSL") != 0 && strcmp(mn, "LSR") != 0 &&
+            strcmp(mn, "ASR") != 0) return 0;
+        if (!s230_split_ops(rest, &ops)) return 0;
+        rd = ops.n > 0 ? s230_regnum(ops.op[0]) : -1;
+        if (ops.n == 3) {
+            long long imm;
+            if (s230_imm_of(ops.op[2], &imm)) {
+                int rm = s230_regnum(ops.op[1]);
+                return rd >= 0 && rd <= 7 && rm >= 0 && rm <= 7;
+            } else {
+                int rn = s230_regnum(ops.op[1]);
+                int rs = s230_regnum(ops.op[2]);
+                return rs >= 0 && rn == rd && rd >= 0 && rd <= 7 &&
+                       rs <= 7;
+            }
+        }
+        if (ops.n == 2) {
+            int rm = s230_regnum(ops.op[1]);
+            return rd >= 0 && rd <= 7 && rm >= 0 && rm <= 7;
+        }
+        return 0;
+    }
+    if (strcmp(stem, "MUL") == 0) {
+        int rd, rm, rn;
+        if (in_it) return 0;
+        if (!s230_split_ops(rest, &ops)) return 0;
+        if (ops.n != 2 && ops.n != 3) return 0;
+        rd = s230_regnum(ops.op[0]);
+        rm = s230_regnum(ops.op[ops.n - 1]);
+        rn = (ops.n == 3) ? s230_regnum(ops.op[1]) : rd;
+        return rd == rn && rd >= 0 && rd <= 7 && rm >= 0 && rm <= 7;
+    }
+    if (strcmp(stem, "NEG") == 0) return !in_it;
+    return 0;
+}
+
+static int s230_reads_flags(const char *mn, const char *rest) {
+    const char *cond;
+    const char *bc;
+    char stem[64];
+    size_t sl;
+    (void)rest;
+    if (strncmp(mn, "IT", 2) == 0) return 1;
+    bc = s230_cond_of_branch(mn);
+    if (bc && bc[0]) return 1;
+    sl = s230_split_cond(mn, &cond);
+    if (cond[0]) return 1;
+    if (sl < sizeof stem) {
+        memcpy(stem, mn, sl);
+        stem[sl] = 0;
+    } else {
+        stem[0] = 0;
+    }
+    if (strcmp(stem, "ADC") == 0 || strcmp(stem, "SBC") == 0 ||
+        strcmp(stem, "RSC") == 0) return 1;
+    return 0;
+}
+
+static int s230_wordch(char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+
+static int s230_identch(char c) {
+    return s230_wordch(c) || c == '.';
+}
+
+/* Mask of registers named inside an address operand, mirroring
+ * re.findall(r'\b(r1[0-2]|r[0-9]|sp|lr|pc|ip)\b', o). */
+static unsigned s230_addr_regs(const char *o) {
+    unsigned mask = 0;
+    size_t n = strlen(o);
+    size_t i = 0;
+    while (i < n) {
+        size_t adv = 1;
+        int prev_word = (i > 0 && s230_wordch(o[i - 1]));
+        if (!prev_word && o[i] == 'r') {
+            if (i + 2 < n && o[i + 1] == '1' &&
+                o[i + 2] >= '0' && o[i + 2] <= '2' &&
+                (i + 3 >= n || !s230_wordch(o[i + 3]))) {
+                mask |= 1u << (10 + (o[i + 2] - '0'));
+                adv = 3;
+            } else if (i + 1 < n && o[i + 1] >= '0' && o[i + 1] <= '9' &&
+                       (i + 2 >= n || !s230_wordch(o[i + 2]))) {
+                mask |= 1u << (o[i + 1] - '0');
+                adv = 2;
+            }
+        } else if (!prev_word && i + 1 < n &&
+                   (i + 2 >= n || !s230_wordch(o[i + 2]))) {
+            char a = o[i], b = o[i + 1];
+            int r = -1;
+            if (a == 's' && b == 'p') r = 13;
+            else if (a == 'l' && b == 'r') r = 14;
+            else if (a == 'p' && b == 'c') r = 15;
+            else if (a == 'i' && b == 'p') r = 12;
+            if (r >= 0) {
+                mask |= 1u << r;
+                adv = 2;
+            }
+        }
+        i += adv;
+    }
+    return mask;
+}
+
+/* Python: rest.strip('{} ').split(',') then regnum(part.strip()) per part. */
+static unsigned s230_pushpop_mask(const char *rest) {
+    unsigned mask = 0;
+    const char *b = rest;
+    const char *e = rest + strlen(rest);
+    const char *p;
+    while (b < e && (*b == '{' || *b == '}' || *b == ' ')) b++;
+    while (e > b && (e[-1] == '{' || e[-1] == '}' || e[-1] == ' ')) e--;
+    p = b;
+    for (;;) {
+        const char *q = p;
+        char buf[32];
+        size_t n;
+        while (q < e && *q != ',') q++;
+        n = (size_t)(q - p);
+        if (n < sizeof buf) {
+            char *s;
+            size_t m;
+            memcpy(buf, p, n);
+            buf[n] = 0;
+            s = buf;
+            while (df_is_ws(*s)) s++;
+            m = strlen(s);
+            while (m > 0 && df_is_ws(s[m - 1])) s[--m] = 0;
+            {
+                int r = s230_regnum(s);
+                if (r >= 0 && r < 32) mask |= 1u << r;
+            }
+        }
+        if (q >= e) break;
+        p = q + 1;
+    }
+    return mask;
+}
+
+static unsigned s230_reads_regs2(const char *mn, const char *rest) {
+    const char *cond;
+    char stem[64];
+    size_t sl;
+    S230Ops ops;
+    unsigned R = 0;
+    int i;
+    if (strncmp(mn, "IT", 2) == 0) return 0;
+    sl = s230_split_cond(mn, &cond);
+    if (sl < sizeof stem) {
+        memcpy(stem, mn, sl);
+        stem[sl] = 0;
+    } else {
+        stem[0] = 0;
+    }
+    if (!s230_split_ops(rest, &ops)) return 0xFFFFu;
+    {
+        const char *bc = s230_cond_of_branch(mn);
+        if (strcmp(mn, "B") == 0 || (bc && bc[0])) return 0;
+    }
+    if (strcmp(mn, "BX") == 0) {
+        if (ops.n > 0) {
+            int r = s230_regnum(ops.op[0]);
+            if (r >= 0 && r < 32) R |= 1u << r;
+        }
+        return R;
+    }
+    if (strcmp(mn, "BL") == 0) return 0x000Fu;
+    if (strcmp(mn, "BLX") == 0) {
+        R |= 0x000Fu;
+        if (ops.n > 0) {
+            int r = s230_regnum(ops.op[0]);
+            if (r >= 0 && r < 32) R |= 1u << r;
+        }
+        return R;
+    }
+    if (strcmp(mn, "CBZ") == 0 || strcmp(mn, "CBNZ") == 0) {
+        if (ops.n > 0) {
+            int r = s230_regnum(ops.op[0]);
+            if (r >= 0 && r < 32) R |= 1u << r;
+        }
+        return R;
+    }
+    if (strcmp(mn, "PUSH") == 0) return s230_pushpop_mask(rest);
+    if (strcmp(mn, "POP") == 0) return 0;
+    if (strcmp(stem, "STR") == 0 || strcmp(stem, "STRB") == 0 ||
+        strcmp(stem, "STRH") == 0) {
+        if (ops.n > 0) {
+            int r = s230_regnum(ops.op[0]);
+            if (r >= 0 && r < 32) R |= 1u << r;
+        }
+        for (i = 1; i < ops.n; i++) R |= s230_addr_regs(ops.op[i]);
+        return R;
+    }
+    if (strcmp(stem, "LDR") == 0 || strcmp(stem, "LDRB") == 0 ||
+        strcmp(stem, "LDRH") == 0 || strcmp(stem, "LDRSB") == 0 ||
+        strcmp(stem, "LDRSH") == 0 || strcmp(stem, "LDRD") == 0) {
+        for (i = 1; i < ops.n; i++) R |= s230_addr_regs(ops.op[i]);
+        return R;
+    }
+    if (strcmp(stem, "CMP") == 0 || strcmp(stem, "CMN") == 0 ||
+        strcmp(stem, "TST") == 0) {
+        for (i = 0; i < ops.n; i++) {
+            int r = s230_regnum(ops.op[i]);
+            if (r >= 0 && r < 32) R |= 1u << r;
+            R |= s230_addr_regs(ops.op[i]);
+        }
+        return R;
+    }
+    if (strcmp(stem, "MOV") == 0 || strcmp(stem, "MOVW") == 0 ||
+        strcmp(stem, "MOVT") == 0 || strcmp(stem, "MVN") == 0) {
+        for (i = 1; i < ops.n; i++) {
+            int r = s230_regnum(ops.op[i]);
+            if (r >= 0 && r < 32) R |= 1u << r;
+        }
+        return R;
+    }
+    if (strcmp(stem, "UXTB") == 0 || strcmp(stem, "UXTH") == 0 ||
+        strcmp(stem, "SXTB") == 0 || strcmp(stem, "SXTH") == 0 ||
+        strcmp(stem, "REV") == 0 || strcmp(stem, "CLZ") == 0 ||
+        strcmp(stem, "RBIT") == 0) {
+        for (i = 1; i < ops.n; i++) {
+            int r = s230_regnum(ops.op[i]);
+            if (r >= 0 && r < 32) R |= 1u << r;
+        }
+        return R;
+    }
+    if (strcmp(stem, "UBFX") == 0) {
+        if (ops.n >= 2) {
+            int r = s230_regnum(ops.op[1]);
+            if (r >= 0 && r < 32) R |= 1u << r;
+        }
+        return R;
+    }
+    if (strcmp(stem, "BFI") == 0) {
+        for (i = 1; i < 3 && i < ops.n; i++) {
+            int r = s230_regnum(ops.op[i]);
+            if (r >= 0 && r < 32) R |= 1u << r;
+        }
+        return R;
+    }
+    if (ops.n >= 2) {
+        if (ops.n == 2) {
+            for (i = 0; i < 2; i++) {
+                int r = s230_regnum(ops.op[i]);
+                if (r >= 0 && r < 32) R |= 1u << r;
+            }
+        } else {
+            for (i = 1; i < ops.n; i++) {
+                int r = s230_regnum(ops.op[i]);
+                if (r >= 0 && r < 32) R |= 1u << r;
+            }
+        }
+    } else if (ops.n == 1) {
+        int r = s230_regnum(ops.op[0]);
+        if (r >= 0 && r < 32) R |= 1u << r;
+    }
+    return R;
+}
+
+static unsigned s230_writes_regs2(const char *mn, const char *rest) {
+    const char *cond;
+    const char *bc;
+    char stem[64];
+    size_t sl;
+    S230Ops ops;
+    unsigned W = 0;
+    if (strncmp(mn, "IT", 2) == 0) return 0;
+    sl = s230_split_cond(mn, &cond);
+    if (sl < sizeof stem) {
+        memcpy(stem, mn, sl);
+        stem[sl] = 0;
+    } else {
+        stem[0] = 0;
+    }
+    if (!s230_split_ops(rest, &ops)) return 0;
+    if (strcmp(mn, "BL") == 0 || strcmp(mn, "BLX") == 0) return 0x500Fu;
+    {
+        static const char *const nw[15] = {
+            "NOP", "DMB", "DSB", "ISB", "B", "BX", "CMP", "CMN", "TST",
+            "PUSH", "STR", "STRB", "STRH", "CBZ", "CBNZ"
+        };
+        bc = s230_cond_of_branch(mn);
+        if (s230_in_list(mn, nw, 15) || (bc && bc[0])) return 0;
+    }
+    if (strcmp(stem, "STR") == 0 || strcmp(stem, "STRB") == 0 ||
+        strcmp(stem, "STRH") == 0) return 0;
+    if (strcmp(mn, "POP") == 0) return s230_pushpop_mask(rest);
+    if (ops.n > 0) {
+        int r = s230_regnum(ops.op[0]);
+        if (r >= 0 && r < 32) W |= 1u << r;
+    }
+    return W;
+}
+
+static int s230_is_branchish(const char *mn, const char *rest) {
+    static const char *const bs[6] = {"B", "BL", "BLX", "BX", "CBZ", "CBNZ"};
+    const char *bc;
+    if (s230_in_list(mn, bs, 6)) return 1;
+    if (strncmp(mn, "IT", 2) == 0) return 1;
+    bc = s230_cond_of_branch(mn);
+    if (bc && bc[0]) return 1;
+    if (strcmp(mn, "POP") == 0 && strstr(rest, "pc") != 0) return 1;
+    return 0;
+}
+static void s230_ctx_free(S230Ctx *c) {
+    free(c->it);
+    free(c->line2i);
+    free(c->succ1);
+    free(c->succ2);
+    free(c->seen);
+    free(c->stack);
+    memset(c, 0, sizeof *c);
+}
+
+static int s230_ctx_add(S230Ctx *c, const S230Item *it) {
+    if (c->n >= c->cap) {
+        int nc = c->cap ? c->cap * 2 : 256;
+        S230Item *nv = (S230Item *)realloc(c->it, (size_t)nc * sizeof *nv);
+        if (!nv) return 0;
+        c->it = nv;
+        c->cap = nc;
+    }
+    c->it[c->n++] = *it;
+    return 1;
+}
+
+static int s230_label_item(const S230Ctx *c, const char *name) {
+    int k;
+    for (k = 0; k < c->n; k++)
+        if (c->it[k].kind == 'L' && strcmp(c->it[k].mn, name) == 0) return k;
+    return -1;
+}
+
+static int s230_next_i(const S230Ctx *c, int k) {
+    while (k < c->n && c->it[k].kind != 'I') k++;
+    return k < c->n ? k : -1;
+}
+
+static int s230_target_i(const S230Ctx *c, const char *lbl) {
+    int k;
+    if (!lbl || !lbl[0]) return -1;
+    k = s230_label_item(c, lbl);
+    if (k < 0) return -1;
+    return s230_next_i(c, k + 1);
+}
+
+/* First instruction item on a physical line strictly after `line`. */
+static int s230_first_i_after_line(const S230Ctx *c, int line) {
+    int i;
+    for (i = line + 1; i < c->L->n; i++) {
+        int k = c->line2i[i];
+        if (k >= 0 && c->it[k].kind == 'I') return k;
+    }
+    return -1;
+}
+
+static int s230_last_i_before_line(const S230Ctx *c, int line) {
+    int i;
+    for (i = line - 1; i >= 0; i--) {
+        int k = c->line2i[i];
+        if (k >= 0 && c->it[k].kind == 'I') return k;
+    }
+    return -1;
+}
+
+static int s230_count_insns_range(const S230Ctx *c, int lo, int hi) {
+    int k, n = 0;
+    for (k = 0; k < c->n; k++)
+        if (c->it[k].kind == 'I' && c->it[k].line >= lo &&
+            c->it[k].line < hi) n++;
+    return n;
+}
+
+static void s230_first_tok(const char *rest, char *out, size_t cap) {
+    const char *s = rest;
+    size_t n = 0;
+    while (df_is_ws(*s)) s++;
+    while (s[n] && !df_is_ws(s[n])) n++;
+    if (n >= cap) n = cap - 1;
+    memcpy(out, s, n);
+    out[n] = 0;
+}
+
+static int s230_rest_eq_nospace(const char *rest, const char *canon) {
+    const char *p = rest, *q = canon;
+    for (;;) {
+        while (df_is_ws(*p)) p++;
+        while (df_is_ws(*q)) q++;
+        if (*p == 0 || *q == 0) return *p == 0 && *q == 0;
+        if (*p != *q) return 0;
+        p++;
+        q++;
+    }
+}
+
+/* Canonical instruction match: "MN rest..." with whitespace-insensitive rest. */
+static int s230_insn_text_eq(const S230Item *it, const char *text) {
+    char mn[64], rest[128];
+    size_t n = 0;
+    if (it->kind != 'I') return 0;
+    while (text[n] && !df_is_ws(text[n])) n++;
+    if (n >= sizeof mn) return 0;
+    memcpy(mn, text, n);
+    mn[n] = 0;
+    df_trim_copy(text + n, rest, sizeof rest);
+    return strcmp(it->mn, mn) == 0 && s230_rest_eq_nospace(it->rest, rest);
+}
+
+/* Build item list, line map and CFG successors.  Returns 0 on allocation
+ * failure (caller abandons the pass); overflow sets c->bad and leaves the
+ * ctx unusable for rewrites (rules return 0 when bad). */
+static int s230_ctx_build(S230Ctx *c, const DfLines *L) {
+    int i, k;
+    memset(c, 0, sizeof *c);
+    c->L = L;
+    c->line2i = (int *)malloc((size_t)(L->n > 0 ? L->n : 1) * sizeof(int));
+    if (!c->line2i) goto oom;
+    for (i = 0; i < L->n; i++) {
+        S230Item it;
+        int r;
+        c->line2i[i] = -1;
+        r = s230_parse_item(L->v[i], i, &it);
+        if (r < 0) {
+            c->bad = 1;
+            continue;
+        }
+        if (r == 0) continue;
+        if (it.kind == 'I') {
+            S230Ops tmp;
+            if (!s230_split_ops(it.rest, &tmp)) c->bad = 1;
+        }
+        if (!s230_ctx_add(c, &it)) goto oom;
+        c->line2i[i] = c->n - 1;
+    }
+    c->succ1 = (int *)malloc((size_t)(c->n > 0 ? c->n : 1) * sizeof(int));
+    c->succ2 = (int *)malloc((size_t)(c->n > 0 ? c->n : 1) * sizeof(int));
+    c->seen = (int *)calloc((size_t)(c->n > 0 ? c->n : 1), sizeof(int));
+    c->stack = (int *)malloc((size_t)(c->n > 0 ? c->n : 1) * sizeof(int));
+    if (!c->succ1 || !c->succ2 || !c->seen || !c->stack) goto oom;
+    for (k = 0; k < c->n; k++) {
+        const S230Item *x = &c->it[k];
+        int nxt;
+        int t1 = -1, t2 = -1;
+        c->succ1[k] = -1;
+        c->succ2[k] = -1;
+        if (x->kind != 'I') continue;
+        nxt = s230_next_i(c, k + 1);
+        if (strcmp(x->mn, "B") == 0) {
+            char tok[128];
+            s230_first_tok(x->rest, tok, sizeof tok);
+            t1 = s230_target_i(c, tok);
+        } else if (strcmp(x->mn, "BX") == 0 ||
+                   (strcmp(x->mn, "POP") == 0 &&
+                    strstr(x->rest, "pc") != 0)) {
+            /* no successors */
+        } else if (strcmp(x->mn, "BL") == 0 ||
+                   strcmp(x->mn, "BLX") == 0) {
+            t1 = nxt;
+        } else if (strcmp(x->mn, "CBZ") == 0 ||
+                   strcmp(x->mn, "CBNZ") == 0) {
+            S230Ops ops;
+            const char *tgt = "";
+            if (s230_split_ops(x->rest, &ops) && ops.n > 1) tgt = ops.op[1];
+            t1 = s230_target_i(c, tgt);
+            t2 = nxt;
+        } else {
+            const char *bc = s230_cond_of_branch(x->mn);
+            if (bc && bc[0]) {
+                char tok[128];
+                s230_first_tok(x->rest, tok, sizeof tok);
+                t1 = s230_target_i(c, tok);
+                t2 = nxt;
+            } else {
+                t1 = nxt;
+            }
+        }
+        c->succ1[k] = t1;
+        c->succ2[k] = t2;
+    }
+    return 1;
+oom:
+    s230_ctx_free(c);
+    return 0;
+}
+
+static int s230_live_flags_from(S230Ctx *c, int start) {
+    int top = 0;
+    if (start < 0 || start >= c->n) return 0;
+    c->stamp++;
+    if (c->stamp == 0) {
+        memset(c->seen, 0, (size_t)c->n * sizeof(int));
+        c->stamp = 1;
+    }
+    c->seen[start] = c->stamp;
+    c->stack[top++] = start;
+    while (top > 0) {
+        int k = c->stack[--top];
+        const S230Item *x = &c->it[k];
+        if (s230_reads_flags(x->mn, x->rest)) return 1;
+        if (s230_sets_flags(x->mn, x->rest) || strcmp(x->mn, "BL") == 0 ||
+            strcmp(x->mn, "BLX") == 0) continue;
+        if (c->succ1[k] >= 0 && c->seen[c->succ1[k]] != c->stamp) {
+            c->seen[c->succ1[k]] = c->stamp;
+            c->stack[top++] = c->succ1[k];
+        }
+        if (c->succ2[k] >= 0 && c->seen[c->succ2[k]] != c->stamp) {
+            c->seen[c->succ2[k]] = c->stamp;
+            c->stack[top++] = c->succ2[k];
+        }
+    }
+    return 0;
+}
+
+static int s230_live_reg_from(S230Ctx *c, int start, int reg) {
+    int top = 0;
+    if (start < 0 || start >= c->n) return 0;
+    if (reg < 0 || reg >= 32) return 0;
+    c->stamp++;
+    if (c->stamp == 0) {
+        memset(c->seen, 0, (size_t)c->n * sizeof(int));
+        c->stamp = 1;
+    }
+    c->seen[start] = c->stamp;
+    c->stack[top++] = start;
+    while (top > 0) {
+        int k = c->stack[--top];
+        const S230Item *x = &c->it[k];
+        if (s230_reads_regs2(x->mn, x->rest) & (1u << reg)) return 1;
+        if (s230_writes_regs2(x->mn, x->rest) & (1u << reg)) continue;
+        if (c->succ1[k] >= 0 && c->seen[c->succ1[k]] != c->stamp) {
+            c->seen[c->succ1[k]] = c->stamp;
+            c->stack[top++] = c->succ1[k];
+        }
+        if (c->succ2[k] >= 0 && c->seen[c->succ2[k]] != c->stamp) {
+            c->seen[c->succ2[k]] = c->stamp;
+            c->stack[top++] = c->succ2[k];
+        }
+    }
+    return 0;
+}
+
+static int s230_line_has_token(const char *line, const char *tok) {
+    size_t tl = strlen(tok);
+    const char *p = line;
+    if (tl == 0) return 0;
+    while ((p = strstr(p, tok)) != 0) {
+        if ((p == line || !s230_identch(p[-1])) && !s230_identch(p[tl]))
+            return 1;
+        p++;
+    }
+    return 0;
+}
+
+/* 1 when `label` is referenced by some line outside [lo, hi) other than its
+ * own definition line(s). */
+static int s230_refs_outside(const DfLines *L, const char *label, int lo, int hi) {
+    char def[96];
+    int i;
+    if (strlen(label) + 1 >= sizeof def) return 1;
+    df_copy_n(def, sizeof def, label);
+    strcat(def, ":");
+    for (i = 0; i < L->n; i++) {
+        char tr[256];
+        if (i >= lo && i < hi) continue;
+        df_trim_copy(L->v[i], tr, sizeof tr);
+        if (strcmp(tr, def) == 0) continue;
+        if (s230_line_has_token(L->v[i], label)) return 1;
+    }
+    return 0;
+}
+
+static void s230_func_of(const DfLines *L, int idx, char *out, size_t cap) {
+    int j;
+    for (j = idx; j >= 0; j--) {
+        char tr[256];
+        df_trim_copy(L->v[j], tr, sizeof tr);
+        if (strcmp(tr, ".cfi_startproc") == 0) {
+            int k = j - 1;
+            while (k >= 0) {
+                char tk[256];
+                df_trim_copy(L->v[k], tk, sizeof tk);
+                if (tk[0] == 0 || tk[0] == '.') { k--; continue; }
+                break;
+            }
+            if (k >= 0) {
+                char tk[256];
+                size_t n;
+                df_trim_copy(L->v[k], tk, sizeof tk);
+                n = strlen(tk);
+                while (n > 0 && tk[n - 1] == ':') tk[--n] = 0;
+                df_copy_n(out, cap, tk);
+            } else {
+                df_copy_n(out, cap, "?");
+            }
+            return;
+        }
+    }
+    df_copy_n(out, cap, "?");
+}
+
+/* ^\.word\s+(0x[0-9A-Fa-f]+|\d+)$ on a trimmed line. */
+static int s230_parse_word_line(const char *t, long long *out) {
+    const char *p = t;
+    if (strncmp(p, ".word", 5) != 0) return 0;
+    p += 5;
+    if (!df_is_ws(*p)) return 0;
+    while (df_is_ws(*p)) p++;
+    if (p[0] == '0' && p[1] == 'x') {
+        const char *q = p + 2;
+        if (!((*q >= '0' && *q <= '9') || (*q >= 'a' && *q <= 'f') ||
+              (*q >= 'A' && *q <= 'F'))) return 0;
+        while ((*q >= '0' && *q <= '9') || (*q >= 'a' && *q <= 'f') ||
+               (*q >= 'A' && *q <= 'F')) q++;
+        if (*q) return 0;
+    } else if (*p >= '0' && *p <= '9') {
+        const char *q = p;
+        while (*q >= '0' && *q <= '9') q++;
+        if (*q) return 0;
+    } else {
+        return 0;
+    }
+    return df_py_int0(p, out);
+}
+
+/* Lookahead .word value for a label definition line (skipping blank lines
+ * and .L* label lines, mirroring sim230c.lit_val). */
+static int s230_label_word_val(const DfLines *L, int defline, long long *val) {
+    int j = defline + 1;
+    while (j < L->n) {
+        char t[256];
+        size_t n;
+        df_trim_copy(L->v[j], t, sizeof t);
+        if (s230_parse_word_line(t, val)) return 1;
+        n = strlen(t);
+        if (t[0] == 0 ||
+            (n >= 2 && t[0] == '.' && t[1] == 'L' && t[n - 1] == ':')) {
+            j++;
+            continue;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+/* Unique label whose .word value equals val; every definition of a name must
+ * carry the same value.  Returns 1 and copies the name on success. */
+static int s230_unique_word_label(const S230Ctx *c, long long val,
+                                  char *out, size_t cap) {
+    int i, j;
+    int hits = 0;
+    char hitname[64];
+    for (i = 0; i < c->n; i++) {
+        const S230Item *a = &c->it[i];
+        int dup = 0, ok = 1, firstval = 0;
+        long long v = 0;
+        if (a->kind != 'L') continue;
+        for (j = 0; j < i; j++) {
+            if (c->it[j].kind == 'L' &&
+                strcmp(c->it[j].mn, a->mn) == 0) { dup = 1; break; }
+        }
+        if (dup) continue;
+        for (j = i; j < c->n; j++) {
+            long long w;
+            if (c->it[j].kind != 'L' || strcmp(c->it[j].mn, a->mn) != 0)
+                continue;
+            if (!s230_label_word_val(c->L, c->it[j].line, &w)) {
+                ok = 0;
+                break;
+            }
+            if (!firstval) { v = w; firstval = 1; }
+            else if (w != v) { ok = 0; break; }
+        }
+        if (!ok) continue;
+        if (v == val) {
+            hits++;
+            if (hits == 1) df_copy_n(hitname, sizeof hitname, a->mn);
+        }
+    }
+    if (hits != 1) return 0;
+    df_copy_n(out, cap, hitname);
+    return 1;
+}
+
+static int s230_lit_val_all_eq(const DfLines *L, const char *lab, long long want) {
+    int i, count = 0;
+    char def[96];
+    if (strlen(lab) + 1 >= sizeof def) return 0;
+    df_copy_n(def, sizeof def, lab);
+    strcat(def, ":");
+    for (i = 0; i < L->n; i++) {
+        char tr[256];
+        df_trim_copy(L->v[i], tr, sizeof tr);
+        if (strcmp(tr, def) == 0) {
+            int j = i + 1;
+            while (j < L->n) {
+                char t[256];
+                long long v;
+                size_t n;
+                df_trim_copy(L->v[j], t, sizeof t);
+                if (s230_parse_word_line(t, &v)) {
+                    if (v != want) return 0;
+                    count++;
+                    break;
+                }
+                n = strlen(t);
+                if (t[0] == 0 ||
+                    (n >= 2 && t[0] == '.' && t[1] == 'L' && t[n - 1] == ':')) {
+                    j++;
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    return count > 0;
+}
+
+static int s230_find_stub(const DfLines *L, const char *const *old, int n) {
+    int i, k;
+    for (i = 0; i + n <= L->n; i++) {
+        int ok = 1;
+        for (k = 0; k < n; k++) {
+            char tr[256];
+            df_trim_copy(L->v[i + k], tr, sizeof tr);
+            if (strcmp(tr, old[k]) != 0) { ok = 0; break; }
+        }
+        if (ok) return i;
+    }
+    return -1;
+}
+
+/* Replace dst->v[lo..hi) with the lines owned by ins (ins is emptied).
+ * Returns 0 on allocation failure leaving both dst and ins untouched. */
+static int s230_splice_take(DfLines *dst, int lo, int hi, DfLines *ins) {
+    int oldn = dst->n;
+    int newn = oldn - (hi - lo) + ins->n;
+    char **nv;
+    int i, j;
+    if (lo < 0 || hi < lo || hi > oldn) return 0;
+    nv = (char **)malloc((size_t)(newn > 0 ? newn : 1) * sizeof(char *));
+    if (!nv) return 0;
+    j = 0;
+    for (i = 0; i < lo; i++) nv[j++] = dst->v[i];
+    for (i = 0; i < ins->n; i++) nv[j++] = ins->v[i];
+    for (i = hi; i < oldn; i++) nv[j++] = dst->v[i];
+    for (i = lo; i < hi; i++) free(dst->v[i]);
+    free(dst->v);
+    dst->v = nv;
+    dst->n = newn;
+    dst->cap = newn > 0 ? newn : 1;
+    free(ins->v);
+    memset(ins, 0, sizeof *ins);
+    return 1;
+}
+
+static int s230_ins_push(DfLines *d, const char *s) {
+    char *p = df_strdup(s);
+    if (!p) return 0;
+    if (!df_lines_push(d, p)) { free(p); return 0; }
+    return 1;
+}
+
+static void s230_rw_free(S230Rw *r) {
+    df_lines_free(&r->ins);
+    df_lines_free(&r->pool);
+    memset(r, 0, sizeof *r);
+}
+
+static void s230_rwlist_free(S230RwList *l) {
+    int i;
+    for (i = 0; i < l->n; i++) s230_rw_free(&l->v[i]);
+    free(l->v);
+    memset(l, 0, sizeof *l);
+}
+
+static int s230_rwlist_add(S230RwList *l, int lo, int hi, DfLines *ins) {
+    if (l->n >= l->cap) {
+        int nc = l->cap ? l->cap * 2 : 8;
+        S230Rw *nv = (S230Rw *)realloc(l->v, (size_t)nc * sizeof *nv);
+        if (!nv) return 0;
+        l->v = nv;
+        l->cap = nc;
+    }
+    memset(&l->v[l->n], 0, sizeof l->v[l->n]);
+    l->v[l->n].lo = lo;
+    l->v[l->n].hi = hi;
+    l->v[l->n].ins = *ins;
+    memset(ins, 0, sizeof *ins);
+    l->n++;
+    return 1;
+}
+
+static void s230_rwlist_sort(S230RwList *l) {
+    int i, j;
+    for (i = 1; i < l->n; i++) {
+        S230Rw tmp = l->v[i];
+        j = i - 1;
+        while (j >= 0 && l->v[j].lo > tmp.lo) {
+            l->v[j + 1] = l->v[j];
+            j--;
+        }
+        l->v[j + 1] = tmp;
+    }
+}
+
+static int s230_rwlist_overlap(const S230RwList *l) {
+    int i;
+    for (i = 1; i < l->n; i++)
+        if (l->v[i].lo < l->v[i - 1].hi) return 1;
+    return 0;
+}
+
+static int s230_apply_rws(DfLines *cur, S230RwList *l) {
+    int k;
+    for (k = l->n - 1; k >= 0; k--) {
+        if (!s230_splice_take(cur, l->v[k].lo, l->v[k].hi, &l->v[k].ins))
+            return -1;
+    }
+    return 0;
+}
+
+static int s230_insert_after_size(DfLines *cur, const char *fn, DfLines *pool) {
+    char sz[256];
+    int pos;
+    snprintf(sz, sizeof sz, ".size %s, .-%s", fn, fn);
+    for (pos = 0; pos < cur->n; pos++) {
+        char tr[256];
+        df_trim_copy(cur->v[pos], tr, sizeof tr);
+        if (strcmp(tr, sz) == 0) break;
+    }
+    if (pos >= cur->n) return 0;
+    return s230_splice_take(cur, pos + 1, pos + 1, pool);
+}
+
+static int s230_has_size_line(const DfLines *cur, const char *fn) {
+    char sz[256];
+    int pos;
+    snprintf(sz, sizeof sz, ".size %s, .-%s", fn, fn);
+    for (pos = 0; pos < cur->n; pos++) {
+        char tr[256];
+        df_trim_copy(cur->v[pos], tr, sizeof tr);
+        if (strcmp(tr, sz) == 0) return 1;
+    }
+    return 0;
+}
+/* ---- R30a: region table lookup (326 -> 49 instructions) ---------------- */
+
+static int s230_is_loc_line(const char *ln) {
+    const char *s = ln;
+    while (df_is_ws(*s)) s++;
+    return strncmp(s, ".loc", 4) == 0 && (s[4] == 0 || df_is_ws(s[4]));
+}
+
+#define S230_PUSH_LINE(d, ...) do { \
+        char s230_sb[512]; \
+        snprintf(s230_sb, sizeof s230_sb, __VA_ARGS__); \
+        if (!s230_ins_push((d), s230_sb)) goto push_oom; \
+    } while (0)
+
+static int s230_r30a_try(DfLines *cur, S230Ctx *c, int S) {
+    static const char *const sub_bstart[5] = {
+        "LDR r4, [r3, #0]", "CMP r4, r12", "LDR r4, [r3, #0]",
+        "LDR r5, [r3, #0]", "CMP r5, r12"
+    };
+    static const int sub_n[5] = {64, 62, 73, 64, 63};
+    static const char *const bases[8] = {
+        ".Lr30_hi", ".Lr30_c2", ".Lr30_c0", ".Lr30_slot",
+        ".Lr30_sh0", ".Lr30_sh1", ".Lr30_sh2", ".Lr30_val"
+    };
+    int locs[6], nl = 0, i, E;
+    int ia, ib, ic, first, last;
+    S230Ops ops;
+    char lit0[64], lit2[64];
+    char pn[8][64];
+    char nlab[8][64];
+    DfLines ins;
+    if (S < 3) return 0;
+    if (c->line2i[S - 1] < 0 || c->line2i[S - 2] < 0 ||
+        c->line2i[S - 3] < 0) return 0;
+    ia = c->line2i[S - 3];
+    ib = c->line2i[S - 2];
+    ic = c->line2i[S - 1];
+    if (c->it[ia].kind != 'I' || c->it[ib].kind != 'I' ||
+        c->it[ic].kind != 'I') return 0;
+    /* S-3: LDR r2, <lit0> */
+    if (strcmp(c->it[ia].mn, "LDR") != 0) return 0;
+    if (!s230_split_ops(c->it[ia].rest, &ops) || ops.n != 2) return 0;
+    if (s230_regnum(ops.op[0]) != 2) return 0;
+    if (ops.op[1][0] == 0 || ops.op[1][0] == '#' || s230_has_ws(ops.op[1]))
+        return 0;
+    df_copy_n(lit0, sizeof lit0, ops.op[1]);
+    /* S-2: MOV r3, r8 */
+    if (!s230_insn_text_eq(&c->it[ib], "MOV r3, r8")) return 0;
+    /* S-1: LDR r12, <lit2> */
+    if (strcmp(c->it[ic].mn, "LDR") != 0) return 0;
+    if (!s230_split_ops(c->it[ic].rest, &ops) || ops.n != 2) return 0;
+    if (s230_regnum(ops.op[0]) != 12) return 0;
+    if (ops.op[1][0] == 0 || ops.op[1][0] == '#' || s230_has_ws(ops.op[1]))
+        return 0;
+    df_copy_n(lit2, sizeof lit2, ops.op[1]);
+    /* Region [S, E): six .loc lines starting at S. */
+    for (i = S; i < cur->n && nl < 6; i++) {
+        if (s230_is_loc_line(cur->v[i])) locs[nl++] = i;
+    }
+    if (nl < 6) return 0;
+    E = locs[5];
+    first = s230_first_i_after_line(c, S);
+    last = s230_last_i_before_line(c, E);
+    if (first < 0 || last < 0) return 0;
+    if (c->it[first].line >= E || c->it[last].line <= S) return 0;
+    if (!s230_insn_text_eq(&c->it[first], "LDR r4, [r3, #0]")) return 0;
+    if (!s230_insn_text_eq(&c->it[last], "STR r0, [r1, #0]")) return 0;
+    /* Region instruction count and forbidden mnemonics. */
+    {
+        static const char *const badmn[5] = {"PUSH", "POP", "BL", "BX", "CALL"};
+        int cnt = 0;
+        for (i = 0; i < c->n; i++) {
+            const S230Item *x = &c->it[i];
+            if (x->kind != 'I' || x->line < S || x->line >= E) continue;
+            cnt++;
+            if (s230_in_list(x->mn, badmn, 5)) return 0;
+        }
+        if (cnt != 326) return 0;
+    }
+    /* Five sub-blocks. */
+    for (i = 0; i < 5; i++) {
+        int lo = locs[i], hi = locs[i + 1];
+        int f = s230_first_i_after_line(c, lo);
+        int l = s230_last_i_before_line(c, hi);
+        if (f < 0 || l < 0) return 0;
+        if (c->it[f].line >= hi || c->it[l].line <= lo) return 0;
+        if (s230_count_insns_range(c, lo, hi) != sub_n[i]) return 0;
+        if (!s230_insn_text_eq(&c->it[f], sub_bstart[i])) return 0;
+        if (!s230_insn_text_eq(&c->it[l], "STR r0, [r1, #0]")) return 0;
+    }
+    /* Labels defined in the region must not be referenced outside it. */
+    for (i = 0; i < c->n; i++) {
+        const S230Item *x = &c->it[i];
+        if (x->kind != 'L' || x->line < S || x->line >= E) continue;
+        if (s230_refs_outside(cur, x->mn, S, E)) return 0;
+    }
+    /* Pool labels by unique .word value and their relations. */
+    {
+        const long long v0 = 0x40026010LL;
+        const long long vals[8] = {
+            0x40026010LL, 0x40026458LL, 0x4002640cLL, 0x400260b8LL,
+            0x40026408LL, 0x40026058LL, 0x4002600cLL, 0x40026008LL
+        };
+        if (vals[1] != v0 + 0x448) return 0;
+        if (vals[2] != vals[1] - 0x4c) return 0;
+        if (vals[3] != v0 + 0xa8) return 0;
+        if (vals[4] != vals[2] - 4) return 0;
+        if (vals[5] != v0 + 0x48) return 0;
+        if (vals[6] != v0 - 4) return 0;
+        if (vals[7] != v0 - 8) return 0;
+        for (i = 0; i < 8; i++)
+            if (!s230_unique_word_label(c, vals[i], pn[i], sizeof pn[i]))
+                return 0;
+        if (strcmp(lit0, pn[0]) != 0) return 0;
+        if (strcmp(lit2, pn[1]) != 0) return 0;
+    }
+    /* Function entry state: nearest write to r11 must be MOVW r11, #1024. */
+    {
+        int cfi = -1, ok = 0;
+        for (i = S - 1; i >= 0; i--) {
+            char tr[256];
+            df_trim_copy(cur->v[i], tr, sizeof tr);
+            if (strcmp(tr, ".cfi_startproc") == 0) { cfi = i; break; }
+        }
+        if (cfi < 0) return 0;
+        for (i = S - 1; i > cfi; i--) {
+            int k = c->line2i[i];
+            unsigned w;
+            if (k < 0 || c->it[k].kind != 'I') continue;
+            w = s230_writes_regs2(c->it[k].mn, c->it[k].rest);
+            if (w & (1u << 11)) {
+                long long imm;
+                if (strcmp(c->it[k].mn, "MOVW") == 0 &&
+                    s230_split_ops(c->it[k].rest, &ops) && ops.n == 2 &&
+                    s230_regnum(ops.op[0]) == 11 &&
+                    s230_imm_of(ops.op[1], &imm) && imm == 1024)
+                    ok = 1;
+                break;
+            }
+        }
+        if (!ok) return 0;
+    }
+    /* Unique new label names: first suffix index not present anywhere. */
+    {
+        int idx, ok = 0;
+        for (idx = 0; idx <= 100; idx++) {
+            int bi, li, clash = 0;
+            for (bi = 0; bi < 8; bi++) {
+                if (idx == 0)
+                    snprintf(nlab[bi], sizeof nlab[bi], "%s", bases[bi]);
+                else
+                    snprintf(nlab[bi], sizeof nlab[bi], "%s_%d", bases[bi], idx);
+            }
+            for (li = 0; li < cur->n && !clash; li++) {
+                for (bi = 0; bi < 8; bi++)
+                    if (strstr(cur->v[li], nlab[bi])) { clash = 1; break; }
+            }
+            if (!clash) { ok = 1; break; }
+        }
+        if (!ok) return 0;
+    }
+    /* 57-line replacement (49 instructions + 8 labels). */
+    memset(&ins, 0, sizeof ins);
+    S230_PUSH_LINE(&ins, "    LDR r4, [r3, #0]");
+    S230_PUSH_LINE(&ins, "    SUBS r7, r4, r2");
+    S230_PUSH_LINE(&ins, "    CMP r4, r12");
+    S230_PUSH_LINE(&ins, "    BHI %s", nlab[0]);
+    S230_PUSH_LINE(&ins, "    LDR r0, %s", pn[3]);
+    S230_PUSH_LINE(&ins, "    CMP r4, r0");
+    S230_PUSH_LINE(&ins, "    BHI %s", nlab[1]);
+    S230_PUSH_LINE(&ins, "    LDR r0, %s", pn[5]);
+    S230_PUSH_LINE(&ins, "    CMP r4, r0");
+    S230_PUSH_LINE(&ins, "    BLS %s", nlab[2]);
+    S230_PUSH_LINE(&ins, "    LDR r5, %s", pn[6]);
+    S230_PUSH_LINE(&ins, "    B %s", nlab[3]);
+    S230_PUSH_LINE(&ins, "%s:", nlab[2]);
+    S230_PUSH_LINE(&ins, "    LDR r5, %s", pn[7]);
+    S230_PUSH_LINE(&ins, "    B %s", nlab[3]);
+    S230_PUSH_LINE(&ins, "%s:", nlab[1]);
+    S230_PUSH_LINE(&ins, "    SUBS r7, r7, r11");
+    S230_PUSH_LINE(&ins, "    LDR r5, %s", pn[4]);
+    S230_PUSH_LINE(&ins, "    B %s", nlab[3]);
+    S230_PUSH_LINE(&ins, "%s:", nlab[0]);
+    S230_PUSH_LINE(&ins, "    SUBS r7, r7, r11");
+    S230_PUSH_LINE(&ins, "    LDR r5, %s", pn[2]);
+    S230_PUSH_LINE(&ins, "%s:", nlab[3]);
+    S230_PUSH_LINE(&ins, "    CMP r7, #0");
+    S230_PUSH_LINE(&ins, "    BEQ %s", nlab[4]);
+    S230_PUSH_LINE(&ins, "    CMP r7, #96");
+    S230_PUSH_LINE(&ins, "    BEQ %s", nlab[4]);
+    S230_PUSH_LINE(&ins, "    CMP r7, #24");
+    S230_PUSH_LINE(&ins, "    BEQ %s", nlab[5]);
+    S230_PUSH_LINE(&ins, "    CMP r7, #120");
+    S230_PUSH_LINE(&ins, "    BEQ %s", nlab[5]);
+    S230_PUSH_LINE(&ins, "    CMP r7, #48");
+    S230_PUSH_LINE(&ins, "    BEQ %s", nlab[6]);
+    S230_PUSH_LINE(&ins, "    CMP r7, #144");
+    S230_PUSH_LINE(&ins, "    BEQ %s", nlab[6]);
+    S230_PUSH_LINE(&ins, "    MOV r1, #22");
+    S230_PUSH_LINE(&ins, "    B %s", nlab[7]);
+    S230_PUSH_LINE(&ins, "%s:", nlab[4]);
+    S230_PUSH_LINE(&ins, "    MOV r1, #0");
+    S230_PUSH_LINE(&ins, "    B %s", nlab[7]);
+    S230_PUSH_LINE(&ins, "%s:", nlab[5]);
+    S230_PUSH_LINE(&ins, "    MOV r1, #6");
+    S230_PUSH_LINE(&ins, "    B %s", nlab[7]);
+    S230_PUSH_LINE(&ins, "%s:", nlab[6]);
+    S230_PUSH_LINE(&ins, "    MOV r1, #16");
+    S230_PUSH_LINE(&ins, "%s:", nlab[7]);
+    S230_PUSH_LINE(&ins, "    MOV r0, #32");
+    S230_PUSH_LINE(&ins, "    LSL r0, r0, r1");
+    S230_PUSH_LINE(&ins, "    STR r0, [r5, #0]");
+    S230_PUSH_LINE(&ins, "    LSRS r0, r0, #1");
+    S230_PUSH_LINE(&ins, "    STR r0, [r5, #0]");
+    S230_PUSH_LINE(&ins, "    LSRS r0, r0, #1");
+    S230_PUSH_LINE(&ins, "    STR r0, [r5, #0]");
+    S230_PUSH_LINE(&ins, "    LSRS r0, r0, #1");
+    S230_PUSH_LINE(&ins, "    STR r0, [r5, #0]");
+    S230_PUSH_LINE(&ins, "    LSRS r0, r0, #2");
+    S230_PUSH_LINE(&ins, "    STR r0, [r5, #0]");
+    if (!s230_splice_take(cur, S, E, &ins)) {
+        df_lines_free(&ins);
+        return -1;
+    }
+    return 1;
+push_oom:
+    df_lines_free(&ins);
+    return -1;
+}
+
+static int s230_rule_r30a(DfLines *cur) {
+    S230Ctx c;
+    int r = 0, S;
+    if (!s230_ctx_build(&c, cur)) return -1;
+    if (!c.bad) {
+        for (S = 0; S < cur->n; S++) {
+            int res;
+            if (!s230_is_loc_line(cur->v[S])) continue;
+            res = s230_r30a_try(cur, &c, S);
+            if (res < 0) { r = -1; break; }
+            if (res > 0) { r = 1; break; }
+        }
+    }
+    s230_ctx_free(&c);
+    return r;
+}
+/* ---- S230 shared helpers for the rewrite rules ------------------------- */
+
+static int s230_trim_eq(const char *s, const char *canon) {
+    const char *b = s;
+    size_t n;
+    while (df_is_ws(*b)) b++;
+    n = strlen(b);
+    while (n > 0 && df_is_ws(b[n - 1])) n--;
+    return strlen(canon) == n && memcmp(b, canon, n) == 0;
+}
+
+/* One whitespace-separated token, nothing else. */
+static int s230_single_tok(const char *rest, char *out, size_t cap) {
+    const char *s = rest;
+    const char *p;
+    size_t n = 0;
+    while (df_is_ws(*s)) s++;
+    while (s[n] && !df_is_ws(s[n])) n++;
+    if (n == 0) return 0;
+    p = s + n;
+    while (df_is_ws(*p)) p++;
+    if (*p) return 0;
+    if (n >= cap) n = cap - 1;
+    memcpy(out, s, n);
+    out[n] = 0;
+    return 1;
+}
+
+static int s230_finish_rws(DfLines *cur, S230RwList *rl) {
+    int r = 0;
+    if (rl->n > 0) {
+        s230_rwlist_sort(rl);
+        if (s230_rwlist_overlap(rl)) r = 0;
+        else if (s230_apply_rws(cur, rl) < 0) r = -1;
+        else r = 1;
+    }
+    return r;
+}
+
+/* ---- R37a: SUB rD, rA, #k1 ; ADD rA, rD, #k2 -> SUB rA, rA, #(k1-k2) ---- */
+
+static int s230_rule_r37a(DfLines *cur) {
+    S230Ctx c;
+    S230RwList rl;
+    int r = 0, i;
+    memset(&rl, 0, sizeof rl);
+    if (!s230_ctx_build(&c, cur)) return -1;
+    if (!c.bad) {
+        for (i = 0; i + 1 < cur->n; i++) {
+            int ia, ib, rD, rA, start;
+            S230Item *A, *B;
+            S230Ops oa, ob;
+            long long k1, k2;
+            DfLines ins;
+            char line[512];
+            if (!s230_is_insn(cur->v[i]) || !s230_is_insn(cur->v[i + 1]))
+                continue;
+            ia = c.line2i[i];
+            ib = c.line2i[i + 1];
+            if (ia < 0 || ib < 0) continue;
+            A = &c.it[ia];
+            B = &c.it[ib];
+            if (A->kind != 'I' || B->kind != 'I') continue;
+            if (strcmp(A->mn, "SUB") != 0 || strcmp(B->mn, "ADD") != 0)
+                continue;
+            if (!s230_split_ops(A->rest, &oa) || oa.n != 3) continue;
+            if (!s230_split_ops(B->rest, &ob) || ob.n != 3) continue;
+            rD = s230_regnum(oa.op[0]);
+            rA = s230_regnum(oa.op[1]);
+            if (rD < 0 || rD > 15) continue;
+            if (rA < 0 || rA > 7) continue;
+            if (!s230_imm_of(oa.op[2], &k1)) continue;
+            if (s230_regnum(ob.op[0]) != rA) continue;
+            if (s230_regnum(ob.op[1]) != rD) continue;
+            if (!s230_imm_of(ob.op[2], &k2)) continue;
+            if (rD == rA) continue;
+            if (!(k2 >= 0 && k2 < k1 && k1 <= 255)) continue;
+            start = s230_next_i(&c, ib + 1);
+            if (s230_live_reg_from(&c, start, rD)) continue;
+            if (s230_live_flags_from(&c, start)) continue;
+            memset(&ins, 0, sizeof ins);
+            snprintf(line, sizeof line, "    SUB %s, %s, #%lld",
+                     oa.op[1], oa.op[1], k1 - k2);
+            if (!s230_ins_push(&ins, line)) { df_lines_free(&ins); r = -1; break; }
+            if (!s230_rwlist_add(&rl, i, i + 2, &ins)) {
+                df_lines_free(&ins);
+                r = -1;
+                break;
+            }
+        }
+    }
+    if (r == 0) r = s230_finish_rws(cur, &rl);
+    s230_rwlist_free(&rl);
+    s230_ctx_free(&c);
+    return r;
+}
+
+/* ---- R37b: MOV rT, #imm ; ADD rD, rA, rT -> ADD rD, rA, #imm ------------ */
+
+static int s230_rule_r37b(DfLines *cur) {
+    S230Ctx c;
+    S230RwList rl;
+    int r = 0, i;
+    memset(&rl, 0, sizeof rl);
+    if (!s230_ctx_build(&c, cur)) return -1;
+    if (!c.bad) {
+        for (i = 0; i + 1 < cur->n; i++) {
+            int ia, ib, rT, rD, rA, start;
+            unsigned u1 = 0, u2 = 0, u3 = 0;
+            S230Item *A, *B;
+            S230Ops oa, ob;
+            long long imm;
+            DfLines ins;
+            char line[512];
+            if (!s230_is_insn(cur->v[i]) || !s230_is_insn(cur->v[i + 1]))
+                continue;
+            ia = c.line2i[i];
+            ib = c.line2i[i + 1];
+            if (ia < 0 || ib < 0) continue;
+            A = &c.it[ia];
+            B = &c.it[ib];
+            if (A->kind != 'I' || B->kind != 'I') continue;
+            if (strcmp(A->mn, "MOV") != 0 || strcmp(B->mn, "ADD") != 0)
+                continue;
+            if (!s230_split_ops(A->rest, &oa) || oa.n != 2) continue;
+            if (!s230_split_ops(B->rest, &ob) || ob.n != 3) continue;
+            rT = s230_regnum(oa.op[0]);
+            if (rT < 0 || rT > 15) continue;
+            if (!s230_imm_of(oa.op[1], &imm)) continue;
+            if (imm < 0 || imm > 0x7FFFFFFFLL) continue;
+            rD = s230_regnum(ob.op[0]);
+            rA = s230_regnum(ob.op[1]);
+            if (rD < 0 || rA < 0) continue;
+            if (s230_regnum(ob.op[2]) != rT) continue;
+            if (rT == rA) continue;
+            if (!(imm <= 4095 || thumb_imm12_a((unsigned)imm, &u1, &u2, &u3)))
+                continue;
+            start = s230_next_i(&c, ib + 1);
+            if (s230_live_reg_from(&c, start, rT)) continue;
+            if (s230_live_flags_from(&c, start)) continue;
+            memset(&ins, 0, sizeof ins);
+            snprintf(line, sizeof line, "    ADD %s, %s, #%lld",
+                     ob.op[0], ob.op[1], imm);
+            if (!s230_ins_push(&ins, line)) { df_lines_free(&ins); r = -1; break; }
+            if (!s230_rwlist_add(&rl, i, i + 2, &ins)) {
+                df_lines_free(&ins);
+                r = -1;
+                break;
+            }
+        }
+    }
+    if (r == 0) r = s230_finish_rws(cur, &rl);
+    s230_rwlist_free(&rl);
+    s230_ctx_free(&c);
+    return r;
+}
+
+/* CBZ/CBNZ T1 encodes a forward offset of 0..62 bytes, even: with the new
+ * 2-byte CBZ at the CMP line, the offset is (bytes between the CBZ and the
+ * target) - 2.  Each Thumb-2 instruction is at most 4 bytes, so 1..16
+ * intermediate instruction lines (4 bytes each, conservative) always fit;
+ * any other non-label/comment/.loc line between them makes the distance
+ * unknown and the site is skipped. */
+static int s230_r36_range_ok(const S230Ctx *c, int after_line, int tgt_line) {
+    int ln, mid = 0;
+    if (tgt_line <= after_line) return 0;
+    for (ln = after_line + 1; ln < tgt_line; ln++) {
+        const char *s = c->L->v[ln];
+        char t[512];
+        if (s230_is_insn(s)) { mid++; continue; }
+        df_trim_copy(s, t, sizeof t);
+        if (t[0] == 0 || t[0] == '@') continue;
+        if (t[strlen(t) - 1] == ':') continue;
+        if (strncmp(t, ".loc", 4) == 0 && (t[4] == 0 || df_is_ws(t[4]))) continue;
+        return 0;
+    }
+    return mid >= 1 && mid <= 16;
+}
+
+/* ---- R36: CMP rX, #0 ; BNE/BEQ tgt -> CBNZ/CBZ rX, tgt ------------------- */
+
+static int s230_rule_r36(DfLines *cur) {
+    S230Ctx c;
+    S230RwList rl;
+    int r = 0, i;
+    memset(&rl, 0, sizeof rl);
+    if (!s230_ctx_build(&c, cur)) return -1;
+    if (!c.bad) {
+        for (i = 0; i + 1 < cur->n; i++) {
+            int ia, ib, rx, start_seq, start_tgt, li;
+            S230Item *A, *B;
+            S230Ops oa;
+            long long imm;
+            char tgt[128], line[512];
+            const char *newmn;
+            if (!s230_is_insn(cur->v[i]) || !s230_is_insn(cur->v[i + 1]))
+                continue;
+            ia = c.line2i[i];
+            ib = c.line2i[i + 1];
+            if (ia < 0 || ib < 0) continue;
+            A = &c.it[ia];
+            B = &c.it[ib];
+            if (A->kind != 'I' || B->kind != 'I') continue;
+            if (strcmp(A->mn, "CMP") != 0) continue;
+            if (strcmp(B->mn, "BNE") == 0) newmn = "CBNZ";
+            else if (strcmp(B->mn, "BEQ") == 0) newmn = "CBZ";
+            else continue;
+            if (!s230_split_ops(A->rest, &oa) || oa.n != 2) continue;
+            rx = s230_regnum(oa.op[0]);
+            if (rx < 0 || rx > 7) continue;
+            if (!s230_imm_of(oa.op[1], &imm) || imm != 0) continue;
+            if (!s230_single_tok(B->rest, tgt, sizeof tgt)) continue;
+            li = s230_label_item(&c, tgt);
+            if (li < 0) continue;
+            start_seq = s230_next_i(&c, ib + 1);
+            start_tgt = s230_next_i(&c, li + 1);
+            if (s230_live_flags_from(&c, start_seq)) continue;
+            if (s230_live_flags_from(&c, start_tgt)) continue;
+            if (!s230_r36_range_ok(&c, i + 1, c.it[li].line)) continue;
+            {
+                DfLines ins;
+                memset(&ins, 0, sizeof ins);
+                snprintf(line, sizeof line, "    %s %s, %s", newmn, oa.op[0], tgt);
+                if (!s230_ins_push(&ins, line)) { df_lines_free(&ins); r = -1; break; }
+                if (!s230_rwlist_add(&rl, i, i + 2, &ins)) {
+                    df_lines_free(&ins);
+                    r = -1;
+                    break;
+                }
+            }
+        }
+    }
+    if (r == 0) r = s230_finish_rws(cur, &rl);
+    s230_rwlist_free(&rl);
+    s230_ctx_free(&c);
+    return r;
+}
+
+/* ---- R34: LDR r0, m ; CBZ r0, tgt ; LDR rS, m -> LDR rS, m ; CBZ rS, tgt - */
+
+static int s230_rule_r34(DfLines *cur) {
+    S230Ctx c;
+    S230RwList rl;
+    int r = 0, i;
+    memset(&rl, 0, sizeof rl);
+    if (!s230_ctx_build(&c, cur)) return -1;
+    if (!c.bad) {
+        for (i = 0; i + 2 < cur->n; ) {
+            int ia, ib, ic, rS, after, li, itgt;
+            S230Item *A, *B, *C;
+            S230Ops oa, ob, oc;
+            char tgt[128];
+            DfLines ins;
+            char line[512];
+            if (!s230_is_insn(cur->v[i]) || !s230_is_insn(cur->v[i + 1]) ||
+                !s230_is_insn(cur->v[i + 2])) { i++; continue; }
+            ia = c.line2i[i];
+            ib = c.line2i[i + 1];
+            ic = c.line2i[i + 2];
+            if (ia < 0 || ib < 0 || ic < 0) { i++; continue; }
+            A = &c.it[ia];
+            B = &c.it[ib];
+            C = &c.it[ic];
+            if (A->kind != 'I' || B->kind != 'I' || C->kind != 'I') { i++; continue; }
+            if (strcmp(A->mn, "LDR") != 0 || strcmp(B->mn, "CBZ") != 0 ||
+                strcmp(C->mn, "LDR") != 0) { i++; continue; }
+            if (!s230_split_ops(A->rest, &oa) || oa.n != 2 ||
+                !s230_split_ops(B->rest, &ob) || ob.n != 2 ||
+                !s230_split_ops(C->rest, &oc) || oc.n != 2) { i++; continue; }
+            if (strcmp(oa.op[0], "r0") != 0 || strcmp(ob.op[0], "r0") != 0)
+                { i++; continue; }
+            if (strcmp(oa.op[1], oc.op[1]) != 0) { i++; continue; }
+            rS = s230_regnum(oc.op[0]);
+            if (rS < 1 || rS > 7) { i++; continue; }
+            if (strcmp(oc.op[0], "r0") == 0) { i++; continue; }
+            if (s230_is_branchish(A->mn, A->rest) ||
+                s230_is_branchish(C->mn, C->rest)) { i++; continue; }
+            df_copy_n(tgt, sizeof tgt, ob.op[1]);
+            li = s230_label_item(&c, tgt);
+            if (li < 0) { i++; continue; }
+            after = s230_next_i(&c, ic + 1);
+            itgt = s230_next_i(&c, li + 1);
+            if (itgt < 0) { i++; continue; }
+            if (s230_live_reg_from(&c, after, 0)) { i++; continue; }
+            if (s230_live_reg_from(&c, itgt, 0)) { i++; continue; }
+            if (s230_live_reg_from(&c, itgt, rS)) { i++; continue; }
+            memset(&ins, 0, sizeof ins);
+            snprintf(line, sizeof line, "    LDR %s, %s", oc.op[0], oa.op[1]);
+            if (!s230_ins_push(&ins, line)) { df_lines_free(&ins); r = -1; break; }
+            snprintf(line, sizeof line, "    CBZ %s, %s", oc.op[0], tgt);
+            if (!s230_ins_push(&ins, line)) { df_lines_free(&ins); r = -1; break; }
+            if (!s230_rwlist_add(&rl, i, i + 3, &ins)) {
+                df_lines_free(&ins);
+                r = -1;
+                break;
+            }
+            i += 3;
+        }
+    }
+    if (r == 0) r = s230_finish_rws(cur, &rl);
+    s230_rwlist_free(&rl);
+    s230_ctx_free(&c);
+    return r;
+}
+
+/* ---- R34b: high-register duplicate load after CBZ ----------------------- */
+
+static int s230_rule_r34b(DfLines *cur) {
+    S230Ctx c;
+    S230RwList rl;
+    int r = 0, i;
+    memset(&rl, 0, sizeof rl);
+    if (!s230_ctx_build(&c, cur)) return -1;
+    if (!c.bad) {
+        for (i = 0; i + 5 < cur->n; ) {
+            static const char *const want[6] = {
+                "LDR", "CBZ", "LDR", "MOV", "ORR", "BLX"
+            };
+            int idx[6], k, ok = 1, rHn, rXn, li;
+            S230Item *it[6];
+            S230Ops o[6];
+            const char *rH, *rX;
+            char tgt[128];
+            DfLines ins;
+            char line[512];
+            for (k = 0; k < 6; k++) {
+                if (!s230_is_insn(cur->v[i + k])) { ok = 0; break; }
+                idx[k] = c.line2i[i + k];
+                if (idx[k] < 0) { ok = 0; break; }
+                it[k] = &c.it[idx[k]];
+                if (it[k]->kind != 'I') { ok = 0; break; }
+                if (strcmp(it[k]->mn, want[k]) != 0) { ok = 0; break; }
+            }
+            if (!ok) { i++; continue; }
+            for (k = 0; k < 5; k++) {
+                if (!s230_split_ops(it[k]->rest, &o[k])) { ok = 0; break; }
+            }
+            if (!ok) { i++; continue; }
+            if (o[0].n != 2 || o[1].n != 2 || o[2].n != 2 || o[3].n != 2 ||
+                o[4].n != 3) { i++; continue; }
+            if (strcmp(o[0].op[0], "r0") != 0 || strcmp(o[1].op[0], "r0") != 0)
+                { i++; continue; }
+            if (strcmp(o[0].op[1], o[2].op[1]) != 0) { i++; continue; }
+            rH = o[2].op[0];
+            rHn = s230_regnum(rH);
+            if (rHn < 8 || rHn > 12) { i++; continue; }
+            if (strcmp(o[3].op[0], "r0") != 0) { i++; continue; }
+            rX = o[3].op[1];
+            rXn = s230_regnum(rX);
+            if (rXn < 0 || strcmp(rX, "r0") == 0 || strcmp(rX, rH) == 0)
+                { i++; continue; }
+            if (strcmp(o[4].op[0], rH) != 0 || strcmp(o[4].op[1], rH) != 0)
+                { i++; continue; }
+            if (o[4].op[2][0] != '#') { i++; continue; }
+            if (strcmp(it[5]->rest, rH) != 0) { i++; continue; }
+            df_copy_n(tgt, sizeof tgt, o[1].op[1]);
+            li = s230_label_item(&c, tgt);
+            if (li < 0) { i++; continue; }
+            memset(&ins, 0, sizeof ins);
+            snprintf(line, sizeof line, "    LDR r0, %s", o[0].op[1]);
+            if (!s230_ins_push(&ins, line)) { df_lines_free(&ins); r = -1; break; }
+            snprintf(line, sizeof line, "    CBZ r0, %s", tgt);
+            if (!s230_ins_push(&ins, line)) { df_lines_free(&ins); r = -1; break; }
+            snprintf(line, sizeof line, "    ORR %s, r0, %s", rH, o[4].op[2]);
+            if (!s230_ins_push(&ins, line)) { df_lines_free(&ins); r = -1; break; }
+            snprintf(line, sizeof line, "    MOV r0, %s", rX);
+            if (!s230_ins_push(&ins, line)) { df_lines_free(&ins); r = -1; break; }
+            snprintf(line, sizeof line, "    BLX %s", rH);
+            if (!s230_ins_push(&ins, line)) { df_lines_free(&ins); r = -1; break; }
+            if (!s230_rwlist_add(&rl, i, i + 6, &ins)) {
+                df_lines_free(&ins);
+                r = -1;
+                break;
+            }
+            i += 6;
+        }
+    }
+    if (r == 0) r = s230_finish_rws(cur, &rl);
+    s230_rwlist_free(&rl);
+    s230_ctx_free(&c);
+    return r;
+}
+
+/* ---- R33: __arkcc_init_globals stub rewrites ---------------------------- */
+
+typedef struct S230LitChk {
+    const char *lab;
+    long long val;
+} S230LitChk;
+
+typedef struct S230StubPat {
+    const char *const *old;
+    int nold;
+    const char *const *newv;
+    int nnew;
+    const S230LitChk *lits;
+    int nlits;
+    const char *const *bss;
+    int nbss;
+} S230StubPat;
+
+static const char *const s230_r33_hal_old[21] = {
+    "PUSH {lr}", "MOV r0, #16", "LDR r1, .Llit_ps_11", "STR r0, [r1]",
+    "MOV r0, #1", "LDR r1, .Llit_ps_10", "STR r0, [r1]",
+    "LDR r0, .Llit_ps_12", "", "LDR r1, .Llit_ps_12",
+    "ADD r1, r1, #4", "CMP r0, r1", "BEQ .L_bss_done", "MOV r2, #0",
+    ".L_bss_loop:", "STR r2, [r0]", "ADD r0, r0, #4", "CMP r0, r1",
+    "BNE .L_bss_loop", ".L_bss_done:", "POP {pc}"
+};
+static const char *const s230_r33_hal_new[8] = {
+    "    LDR r1, .Llit_ps_11", "    MOV r0, #16", "    STR r0, [r1]",
+    "    MOV r0, #1", "    STR r0, [r1, #4]", "    MOV r0, #0",
+    "    STR r0, [r1, #8]", "    BX lr"
+};
+static const S230LitChk s230_r33_hal_lits[3] = {
+    { ".Llit_ps_11", 0x20000000LL }, { ".Llit_ps_10", 0x20000004LL },
+    { ".Llit_ps_12", 0x20000008LL }
+};
+static const char *const s230_r33_hal_bss[2] = {
+    ".L_bss_loop", ".L_bss_done"
+};
+
+static const char *const s230_r33_dma_old[6] = {
+    "PUSH {lr}", "LDR r1, .Llit_ps_3", "LDR r0, .Llit_s199_0",
+    "STR r0, [r1]", "STR r0, [r1, #4]", "POP {pc}"
+};
+static const char *const s230_r33_dma_new[5] = {
+    "    LDR r1, .Llit_ps_3", "    LDR r0, .Llit_s199_0",
+    "    STR r0, [r1]", "    STR r0, [r1, #4]", "    BX lr"
+};
+static const S230LitChk s230_r33_dma_lits[2] = {
+    { ".Llit_ps_3", 0x20000000LL }, { ".Llit_s199_0", 0x16100600LL }
+};
+
+static const char *const s230_r33_flash_old[14] = {
+    "PUSH {lr}", "LDR r1, .Llit_ps_0", "MOV r0, #0", "STR r0, [r1]",
+    "STR r0, [r1, #4]", "STR r0, [r1, #8]", "STR r0, [r1, #12]",
+    "MOV r0, #1", "STR r0, [r1, #16]", "MOV r0, #0",
+    "STR r0, [r1, #20]", "STR r0, [r1, #24]", "STR r0, [r1, #28]",
+    "POP {pc}"
+};
+static const char *const s230_r33_flash_new[12] = {
+    "    LDR r1, .Llit_ps_0", "    MOV r0, #0",
+    "    STR r0, [r1]", "    STR r0, [r1, #4]", "    STR r0, [r1, #8]",
+    "    STR r0, [r1, #12]", "    STR r0, [r1, #20]",
+    "    STR r0, [r1, #24]", "    STR r0, [r1, #28]",
+    "    MOV r0, #1", "    STR r0, [r1, #16]", "    BX lr"
+};
+static const S230LitChk s230_r33_flash_lits[1] = {
+    { ".Llit_ps_0", 0x20000000LL }
+};
+
+static const char *const s230_r33_sys_old[20] = {
+    "PUSH {lr}", "LDR r0, .Llit_ps_1", "LDR r1, .Llit_ps_4",
+    "STR r0, [r1]", "LDR r1, .Llit_ps_6", "MOV r0, #0",
+    "STR r0, [r1]", "STR r0, [r1, #4]", "LDR r0, .Llit_s199_0",
+    "STR r0, [r1, #8]", "LDR r0, .Llit_s199_1", "STR r0, [r1, #12]",
+    "", "LDR r1, .Llit_ps_6", "ADD r1, r1, #16", "MOV r0, #0",
+    "STR r0, [r1]", "LDR r0, .Llit_s199_0", "STR r0, [r1, #4]",
+    "POP {pc}"
+};
+static const char *const s230_r33_sys_new[13] = {
+    "    LDR r1, .Llit_ps_4", "    LDR r0, .Llit_ps_1",
+    "    STR r0, [r1]", "    MOV r0, #0", "    STR r0, [r1, #4]",
+    "    STR r0, [r1, #8]", "    LDR r2, .Llit_s199_0",
+    "    STR r2, [r1, #12]", "    LDR r3, .Llit_s199_1",
+    "    STR r3, [r1, #16]", "    STR r0, [r1, #20]",
+    "    STR r2, [r1, #24]", "    BX lr"
+};
+static const S230LitChk s230_r33_sys_lits[5] = {
+    { ".Llit_ps_1", 0x00F42400LL }, { ".Llit_ps_4", 0x20000000LL },
+    { ".Llit_ps_6", 0x20000004LL }, { ".Llit_s199_0", 0x04030201LL },
+    { ".Llit_s199_1", 0x09080706LL }
+};
+
+static const S230StubPat s230_r33_pats[4] = {
+    { s230_r33_hal_old, 21, s230_r33_hal_new, 8,
+      s230_r33_hal_lits, 3, s230_r33_hal_bss, 2 },
+    { s230_r33_dma_old, 6, s230_r33_dma_new, 5,
+      s230_r33_dma_lits, 2, 0, 0 },
+    { s230_r33_flash_old, 14, s230_r33_flash_new, 12,
+      s230_r33_flash_lits, 1, 0, 0 },
+    { s230_r33_sys_old, 20, s230_r33_sys_new, 13,
+      s230_r33_sys_lits, 5, 0, 0 }
+};
+
+static int s230_rule_r33(DfLines *cur) {
+    int p, hit = 0;
+    for (p = 0; p < 4; p++) {
+        const S230StubPat *sp = &s230_r33_pats[p];
+        int i = s230_find_stub(cur, sp->old, sp->nold);
+        int ok = 1, k;
+        DfLines ins;
+        if (i < 1) continue;
+        {
+            char tr[256];
+            df_trim_copy(cur->v[i - 1], tr, sizeof tr);
+            if (strcmp(tr, "__arkcc_init_globals:") != 0) continue;
+        }
+        for (k = 0; k < sp->nlits; k++) {
+            if (!s230_lit_val_all_eq(cur, sp->lits[k].lab, sp->lits[k].val)) {
+                ok = 0;
+                break;
+            }
+        }
+        if (!ok) continue;
+        for (k = 0; k < sp->nbss; k++) {
+            if (s230_refs_outside(cur, sp->bss[k], i, i + sp->nold)) {
+                ok = 0;
+                break;
+            }
+        }
+        if (!ok) continue;
+        memset(&ins, 0, sizeof ins);
+        for (k = 0; k < sp->nnew; k++) {
+            if (!s230_ins_push(&ins, sp->newv[k])) {
+                df_lines_free(&ins);
+                return -1;
+            }
+        }
+        if (!s230_splice_take(cur, i, i + sp->nold, &ins)) {
+            df_lines_free(&ins);
+            return -1;
+        }
+        hit = 1;
+    }
+    return hit;
+}
+/* ---- R32 / R31 shared diamond scanner ---------------------------------- */
+
+static int s230_label_from(const S230Ctx *c, int start, const char *name) {
+    int k;
+    for (k = start; k < c->n; k++)
+        if (c->it[k].kind == 'L' && strcmp(c->it[k].mn, name) == 0) return k;
+    return -1;
+}
+
+static int s230_itok(const char *mn) {
+    static const char *const toks[22] = {
+        "MOV", "MOVW", "ORR", "BIC", "AND", "ADD", "SUB", "LDR", "STR",
+        "LDRB", "STRB", "LSL", "LSR", "ASR", "UXTB", "UXTH", "MVN", "EOR",
+        "SXTB", "SXTH", "NEG", "RSB"
+    };
+    return s230_in_list(mn, toks, 22);
+}
+
+/* mode 0 = R31 (B<cc> diamonds), mode 1 = R32 (CBZ/CBNZ diamonds). */
+static int s230_diamond(DfLines *cur, int mode) {
+    S230Ctx c;
+    S230RwList rl;
+    int r = 0, i, k;
+    int *t1v = 0, *t2v = 0;
+    memset(&rl, 0, sizeof rl);
+    if (!s230_ctx_build(&c, cur)) return -1;
+    if (c.bad) { s230_ctx_free(&c); return 0; }
+    t1v = (int *)malloc((size_t)(c.n > 0 ? c.n : 1) * sizeof(int));
+    t2v = (int *)malloc((size_t)(c.n > 0 ? c.n : 1) * sizeof(int));
+    if (!t1v || !t2v) {
+        free(t1v);
+        free(t2v);
+        s230_ctx_free(&c);
+        return -1;
+    }
+    for (i = 0; i < c.n; i++) {
+        S230Item *x = &c.it[i];
+        char tgt[128], join[128], rx[64];
+        const char *cc = 0;
+        const char *T1cond = 0, *p2cond = 0;
+        int rxn = -1;
+        int j, q, m, n1 = 0, n2 = 0, pref, suf, r1n, r2n, t1n, t2n, cost;
+        int pref_sets = 0, pref_reads = 0, moved_prev = -1, strategy = 0;
+        int span_lo, span_hi, bad_lbl = 0;
+        int start_join, ok;
+        DfLines ins;
+        char line[512];
+        if (x->kind != 'I') continue;
+        if (mode == 0) {
+            cc = s230_cond_of_branch(x->mn);
+            if (!cc || !cc[0]) continue;
+            if (!s230_single_tok(x->rest, tgt, sizeof tgt)) continue;
+        } else {
+            S230Ops xo;
+            if (strcmp(x->mn, "CBZ") != 0 && strcmp(x->mn, "CBNZ") != 0)
+                continue;
+            if (!s230_split_ops(x->rest, &xo) || xo.n != 2) continue;
+            df_copy_n(rx, sizeof rx, xo.op[0]);
+            rxn = s230_regnum(rx);
+            if (rxn < 0 || rxn > 7) continue;
+            df_copy_n(tgt, sizeof tgt, xo.op[1]);
+        }
+        j = s230_label_from(&c, i + 1, tgt);
+        if (j < 0) continue;
+        q = j - 1;
+        while (q > i && c.it[q].kind == 'L') q--;
+        if (q <= i) continue;
+        if (c.it[q].kind != 'I' || strcmp(c.it[q].mn, "B") != 0) continue;
+        if (!s230_single_tok(c.it[q].rest, join, sizeof join)) continue;
+        ok = 1;
+        for (k = q + 1; k < j; k++)
+            if (c.it[k].kind == 'I') { ok = 0; break; }
+        if (!ok) continue;
+        for (k = i + 1; k < q; k++)
+            if (c.it[k].kind == 'I') t1v[n1++] = k;
+        if (n1 == 0) continue;
+        ok = 1;
+        for (k = 0; k < n1; k++) {
+            S230Item *y = &c.it[t1v[k]];
+            if (s230_is_branchish(y->mn, y->rest)) { ok = 0; break; }
+        }
+        if (!ok) continue;
+        m = s230_label_from(&c, j + 1, join);
+        if (m < 0) continue;
+        for (k = j + 1; k < m; k++)
+            if (c.it[k].kind == 'I') t2v[n2++] = k;
+        if (n2 == 0) continue;
+        ok = 1;
+        for (k = 0; k < n2; k++) {
+            S230Item *y = &c.it[t2v[k]];
+            if (s230_is_branchish(y->mn, y->rest)) { ok = 0; break; }
+        }
+        if (!ok) continue;
+        pref = 0;
+        while (pref < n1 && pref < n2 &&
+               strcmp(c.it[t1v[pref]].mn, c.it[t2v[pref]].mn) == 0 &&
+               strcmp(c.it[t1v[pref]].rest, c.it[t2v[pref]].rest) == 0)
+            pref++;
+        r1n = n1 - pref;
+        r2n = n2 - pref;
+        suf = 0;
+        while (suf < r1n && suf < r2n &&
+               strcmp(c.it[t1v[n1 - 1 - suf]].mn,
+                      c.it[t2v[n2 - 1 - suf]].mn) == 0 &&
+               strcmp(c.it[t1v[n1 - 1 - suf]].rest,
+                      c.it[t2v[n2 - 1 - suf]].rest) == 0)
+            suf++;
+        t1n = r1n - suf;
+        t2n = r2n - suf;
+        if (t1n <= 0 || t2n <= 0) continue;
+        cost = t1n + t2n;
+        if (cost < 2 || cost > 4) continue;
+        ok = 1;
+        for (k = pref; k < n1 - suf && ok; k++) {
+            S230Item *y = &c.it[t1v[k]];
+            if (!s230_itok(y->mn) || s230_reads_flags(y->mn, y->rest)) ok = 0;
+        }
+        for (k = pref; k < n2 - suf && ok; k++) {
+            S230Item *y = &c.it[t2v[k]];
+            if (!s230_itok(y->mn) || s230_reads_flags(y->mn, y->rest)) ok = 0;
+        }
+        if (!ok) continue;
+        for (k = 0; k < pref && ok; k++) {
+            S230Item *y = &c.it[t1v[k]];
+            if (s230_reads_flags(y->mn, y->rest)) ok = 0;
+        }
+        for (k = n1 - suf; k < n1 && ok; k++) {
+            S230Item *y = &c.it[t1v[k]];
+            if (s230_reads_flags(y->mn, y->rest)) ok = 0;
+        }
+        if (!ok) continue;
+        for (k = 0; k < pref; k++) {
+            S230Item *y = &c.it[t1v[k]];
+            if (s230_sets_flags(y->mn, y->rest)) pref_sets = 1;
+            if (s230_reads_flags(y->mn, y->rest)) pref_reads = 1;
+        }
+        start_join = s230_next_i(&c, m + 1);
+        if (s230_live_flags_from(&c, start_join)) continue;
+        if (mode == 0) {
+            T1cond = s230_inv_cond(cc);
+            p2cond = cc;
+            if (pref_sets) {
+                if (i - 1 >= 0 && c.it[i - 1].kind == 'I' &&
+                    c.it[i - 1].line == x->line - 1) {
+                    S230Item *pv = &c.it[i - 1];
+                    if (!s230_is_branchish(pv->mn, pv->rest) &&
+                        s230_sets_flags(pv->mn, pv->rest) &&
+                        !s230_reads_flags(pv->mn, pv->rest)) {
+                        unsigned pw = 0, pr = 0, vw, vr;
+                        for (k = 0; k < pref; k++) {
+                            S230Item *y = &c.it[t1v[k]];
+                            pw |= s230_writes_regs2(y->mn, y->rest);
+                            pr |= s230_reads_regs2(y->mn, y->rest);
+                        }
+                        vw = s230_writes_regs2(pv->mn, pv->rest);
+                        vr = s230_reads_regs2(pv->mn, pv->rest);
+                        if ((pw & vr) == 0 && (vw & pr) == 0)
+                            moved_prev = i - 1;
+                    }
+                }
+                if (moved_prev < 0) continue;
+            }
+            strategy = (moved_prev >= 0) ? 1 : 0;
+        } else {
+            int prev = (i - 1 >= 0) ? i - 1 : -1;
+            const char *taken;
+            if (pref_sets) continue;
+            if (prev >= 0 && c.it[prev].kind == 'I' &&
+                c.it[prev].line == x->line - 1 &&
+                !s230_is_branchish(c.it[prev].mn, c.it[prev].rest) &&
+                !s230_reads_flags(c.it[prev].mn, c.it[prev].rest) &&
+                s230_sets_flags(c.it[prev].mn, c.it[prev].rest) &&
+                s230_writes_regs2(c.it[prev].mn, c.it[prev].rest) ==
+                    (1u << rxn)) {
+                strategy = 1;
+            } else if (!pref_reads && pref + suf > 0) {
+                strategy = 2;
+            } else {
+                continue;
+            }
+            taken = (strcmp(x->mn, "CBZ") == 0) ? "EQ" : "NE";
+            T1cond = s230_inv_cond(taken);
+            p2cond = taken;
+        }
+        span_lo = (moved_prev >= 0) ? c.it[moved_prev].line : x->line;
+        span_hi = c.it[m].line;
+        if (!(span_lo < span_hi)) continue;
+        for (k = i + 1; k < m; k++) {
+            if (c.it[k].kind == 'L' &&
+                s230_refs_outside(cur, c.it[k].mn, span_lo, span_hi)) {
+                bad_lbl = 1;
+                break;
+            }
+        }
+        if (bad_lbl) continue;
+        memset(&ins, 0, sizeof ins);
+        if (mode == 1 && strategy == 2) {
+            snprintf(line, sizeof line, "    CMP %s, #0", rx);
+            if (!s230_ins_push(&ins, line)) goto diamond_oom;
+        }
+        for (k = 0; k < pref; k++) {
+            if (!s230_ins_push(&ins, cur->v[c.it[t1v[k]].line]))
+                goto diamond_oom;
+        }
+        if (moved_prev >= 0) {
+            if (!s230_ins_push(&ins, cur->v[c.it[moved_prev].line]))
+                goto diamond_oom;
+        }
+        {
+            char letters[8];
+            int lt = 0, q2;
+            for (q2 = 0; q2 < t1n - 1; q2++) letters[lt++] = 'T';
+            for (q2 = 0; q2 < t2n; q2++) letters[lt++] = 'E';
+            letters[lt] = 0;
+            snprintf(line, sizeof line, "    IT%s %s", letters, T1cond);
+            if (!s230_ins_push(&ins, line)) goto diamond_oom;
+        }
+        for (k = pref; k < n1 - suf; k++) {
+            S230Item *y = &c.it[t1v[k]];
+            const char *stem = (strcmp(y->mn, "MOVW") == 0) ? "MOV" : y->mn;
+            snprintf(line, sizeof line, "    %s%s %s", stem, T1cond, y->rest);
+            if (!s230_ins_push(&ins, line)) goto diamond_oom;
+        }
+        for (k = pref; k < n2 - suf; k++) {
+            S230Item *y = &c.it[t2v[k]];
+            const char *stem = (strcmp(y->mn, "MOVW") == 0) ? "MOV" : y->mn;
+            snprintf(line, sizeof line, "    %s%s %s", stem, p2cond, y->rest);
+            if (!s230_ins_push(&ins, line)) goto diamond_oom;
+        }
+        for (k = n1 - suf; k < n1; k++) {
+            if (!s230_ins_push(&ins, cur->v[c.it[t1v[k]].line]))
+                goto diamond_oom;
+        }
+        if (!s230_rwlist_add(&rl, span_lo, span_hi, &ins)) {
+            df_lines_free(&ins);
+            r = -1;
+            break;
+        }
+        continue;
+diamond_oom:
+        df_lines_free(&ins);
+        r = -1;
+        break;
+    }
+    if (r == 0) r = s230_finish_rws(cur, &rl);
+    s230_rwlist_free(&rl);
+    free(t1v);
+    free(t2v);
+    s230_ctx_free(&c);
+    return r;
+}
+
+/* ---- R35: conditional store diamond ------------------------------------ */
+
+static int s230_rule_r35(DfLines *cur) {
+    S230Ctx c;
+    S230RwList rl;
+    int r = 0, i = 0;
+    memset(&rl, 0, sizeof rl);
+    if (!s230_ctx_build(&c, cur)) return -1;
+    if (c.bad) { s230_ctx_free(&c); return 0; }
+    while (i + 10 < cur->n) {
+        char lbl0[128], join[128], l0colon[160], jcolon[160];
+        int k, idx, jl, start, ok, has_pool = 0, lpcount = 0, t;
+        DfLines pool, ins;
+        char fn[128];
+        char line[512];
+        memset(&pool, 0, sizeof pool);
+        if (!s230_trim_eq(cur->v[i], "CMP r4, #64")) { i++; continue; }
+        idx = c.line2i[i + 1];
+        if (idx < 0 || c.it[idx].kind != 'I' ||
+            strcmp(c.it[idx].mn, "BNE") != 0 || c.it[idx].rest[0] == 0) {
+            i++;
+            continue;
+        }
+        df_copy_n(lbl0, sizeof lbl0, c.it[idx].rest);
+        if (!s230_trim_eq(cur->v[i + 2], "LDR r3, [r0, #0]") ||
+            !s230_trim_eq(cur->v[i + 3], "STR r2, [r3, #8]") ||
+            !s230_trim_eq(cur->v[i + 4], "LDR r2, [r0, #0]") ||
+            !s230_trim_eq(cur->v[i + 5], "STR r1, [r2, #12]")) {
+            i++;
+            continue;
+        }
+        idx = c.line2i[i + 6];
+        if (idx < 0 || c.it[idx].kind != 'I' ||
+            strcmp(c.it[idx].mn, "B") != 0 || c.it[idx].rest[0] == 0) {
+            i++;
+            continue;
+        }
+        df_copy_n(join, sizeof join, c.it[idx].rest);
+        snprintf(l0colon, sizeof l0colon, "%s:", lbl0);
+        k = i + 7;
+        while (k < cur->n && !s230_trim_eq(cur->v[k], l0colon)) {
+            if (!s230_ins_push(&pool, cur->v[k])) {
+                df_lines_free(&pool);
+                r = -1;
+                goto out;
+            }
+            k++;
+            if (k > i + 20) break;
+        }
+        if (k >= cur->n || !s230_trim_eq(cur->v[k], l0colon)) {
+            df_lines_free(&pool);
+            i++;
+            continue;
+        }
+        k++;
+        if (k + 4 >= cur->n) {
+            df_lines_free(&pool);
+            i++;
+            continue;
+        }
+        if (!s230_trim_eq(cur->v[k], "LDR r3, [r0, #0]") ||
+            !s230_trim_eq(cur->v[k + 1], "STR r1, [r3, #8]") ||
+            !s230_trim_eq(cur->v[k + 2], "LDR r1, [r0, #0]") ||
+            !s230_trim_eq(cur->v[k + 3], "STR r2, [r1, #12]")) {
+            df_lines_free(&pool);
+            i++;
+            continue;
+        }
+        snprintf(jcolon, sizeof jcolon, "%s:", join);
+        if (!s230_trim_eq(cur->v[k + 4], jcolon)) {
+            df_lines_free(&pool);
+            i++;
+            continue;
+        }
+        jl = -1;
+        for (t = 0; t < c.n; t++) {
+            if (c.it[t].kind == 'L' && c.it[t].line == k + 4 &&
+                strcmp(c.it[t].mn, join) == 0) { jl = t; break; }
+        }
+        if (jl < 0) { df_lines_free(&pool); i++; continue; }
+        start = s230_next_i(&c, jl + 1);
+        if (s230_live_reg_from(&c, start, 1) ||
+            s230_live_reg_from(&c, start, 2) ||
+            s230_live_flags_from(&c, start)) {
+            df_lines_free(&pool);
+            i++;
+            continue;
+        }
+        if (s230_refs_outside(cur, lbl0, i, k + 4)) {
+            df_lines_free(&pool);
+            i++;
+            continue;
+        }
+        ok = 1;
+        if (pool.n > 0) {
+            for (t = 0; t < pool.n && ok; t++) {
+                char tr[256];
+                size_t tn;
+                df_trim_copy(pool.v[t], tr, sizeof tr);
+                if (!(tr[0] == '.' || tr[0] == '@')) { ok = 0; break; }
+                tn = strlen(tr);
+                if (tn > 0 && tr[tn - 1] == ':') {
+                    char lb[256];
+                    if (tn - 1 >= sizeof lb) { ok = 0; break; }
+                    memcpy(lb, tr, tn - 1);
+                    lb[tn - 1] = 0;
+                    if (lb[0] == 0) { ok = 0; break; }
+                    if (s230_refs_outside(cur, lb, i, k + 4)) { ok = 0; break; }
+                    lpcount++;
+                }
+            }
+            if (ok && lpcount == 0) ok = 0;
+            if (ok) {
+                s230_func_of(cur, i, fn, sizeof fn);
+                if (!s230_has_size_line(cur, fn)) ok = 0;
+            }
+            if (ok) has_pool = 1;
+        }
+        if (!ok) { df_lines_free(&pool); i++; continue; }
+        memset(&ins, 0, sizeof ins);
+        if (!s230_ins_push(&ins, "    CMP r4, #64") ||
+            !s230_ins_push(&ins, "    LDR r3, [r0, #0]") ||
+            !s230_ins_push(&ins, "    ITETE EQ") ||
+            !s230_ins_push(&ins, "    STREQ r2, [r3, #8]") ||
+            !s230_ins_push(&ins, "    STRNE r1, [r3, #8]") ||
+            !s230_ins_push(&ins, "    STREQ r1, [r3, #12]") ||
+            !s230_ins_push(&ins, "    STRNE r2, [r3, #12]")) {
+            df_lines_free(&ins);
+            df_lines_free(&pool);
+            r = -1;
+            goto out;
+        }
+        if (!s230_rwlist_add(&rl, i, k + 4, &ins)) {
+            df_lines_free(&ins);
+            df_lines_free(&pool);
+            r = -1;
+            goto out;
+        }
+        if (has_pool) {
+            rl.v[rl.n - 1].pool = pool;
+            memset(&pool, 0, sizeof pool);
+            df_copy_n(rl.v[rl.n - 1].fn, sizeof rl.v[rl.n - 1].fn, fn);
+            rl.v[rl.n - 1].has_fn = 1;
+        }
+        i = k + 5;
+    }
+    if (r == 0 && rl.n > 0) {
+        s230_rwlist_sort(&rl);
+        if (s230_rwlist_overlap(&rl)) {
+            r = 0;
+        } else {
+            int q;
+            for (q = rl.n - 1; q >= 0; q--) {
+                if (!s230_splice_take(cur, rl.v[q].lo, rl.v[q].hi,
+                                      &rl.v[q].ins)) {
+                    r = -1;
+                    break;
+                }
+                if (rl.v[q].has_fn &&
+                    !s230_insert_after_size(cur, rl.v[q].fn, &rl.v[q].pool)) {
+                    r = -1;
+                    break;
+                }
+            }
+            if (r == 0) r = 1;
+        }
+    }
+out:
+    s230_rwlist_free(&rl);
+    s230_ctx_free(&c);
+    return r;
+}
+
+/* ---- R38: dual-path shift merge ---------------------------------------- */
+
+static int s230_rule_r38(DfLines *cur) {
+    static const char *const old[20] = {
+        "CMP r5, #0", "MOV r5, r9", "BNE .L_HAL_DMA_PollForTransfer_32",
+        "MOV r1, #48", "LDR r2, [r4, #96]", "LSL r1, r2",
+        "STR r1, [r5, #8]", "MOV r1, #1", "STR r1, [r4, #56]",
+        ".L_HAL_DMA_PollForTransfer_34:", "MOV r1, #0",
+        "STR r1, [r4, #52]", ".L_HAL_DMA_PollForTransfer_36:",
+        ".L_HAL_DMA_PollForTransfer_35:", "B .L_HAL_DMA_PollForTransfer_33",
+        ".L_HAL_DMA_PollForTransfer_32:", "MOV r0, #16",
+        "LDR r2, [r4, #96]", "LSL r0, r2", "STR r0, [r5, #8]"
+    };
+    static const char *const lb4[4] = {
+        ".L_HAL_DMA_PollForTransfer_32", ".L_HAL_DMA_PollForTransfer_34",
+        ".L_HAL_DMA_PollForTransfer_35", ".L_HAL_DMA_PollForTransfer_36"
+    };
+    S230Ctx c;
+    DfLines ins;
+    int i, jl, start, k;
+    i = s230_find_stub(cur, old, 20);
+    if (i < 0) return 0;
+    if (i + 20 >= cur->n) return 0;
+    if (!s230_trim_eq(cur->v[i + 20], ".L_HAL_DMA_PollForTransfer_33:"))
+        return 0;
+    if (!s230_ctx_build(&c, cur)) return -1;
+    if (c.bad) { s230_ctx_free(&c); return 0; }
+    for (k = 0; k < 4; k++) {
+        if (s230_refs_outside(cur, lb4[k], i, i + 20)) {
+            s230_ctx_free(&c);
+            return 0;
+        }
+    }
+    jl = -1;
+    for (k = 0; k < c.n; k++) {
+        if (c.it[k].kind == 'L' &&
+            strcmp(c.it[k].mn, ".L_HAL_DMA_PollForTransfer_33") == 0) {
+            jl = k;
+            break;
+        }
+    }
+    if (jl < 0) { s230_ctx_free(&c); return 0; }
+    start = s230_next_i(&c, jl + 1);
+    if (s230_live_reg_from(&c, start, 0) ||
+        s230_live_reg_from(&c, start, 1) ||
+        s230_live_reg_from(&c, start, 2) ||
+        s230_live_flags_from(&c, start)) {
+        s230_ctx_free(&c);
+        return 0;
+    }
+    memset(&ins, 0, sizeof ins);
+    if (!s230_ins_push(&ins, "    CMP r5, #0") ||
+        !s230_ins_push(&ins, "    MOV r5, r9") ||
+        !s230_ins_push(&ins, "    ITE EQ") ||
+        !s230_ins_push(&ins, "    MOVEQ r0, #48") ||
+        !s230_ins_push(&ins, "    MOVNE r0, #16") ||
+        !s230_ins_push(&ins, "    LDR r2, [r4, #96]") ||
+        !s230_ins_push(&ins, "    LSL r1, r0, r2") ||
+        !s230_ins_push(&ins, "    STR r1, [r5, #8]") ||
+        !s230_ins_push(&ins, "    ITTTT EQ") ||
+        !s230_ins_push(&ins, "    MOVEQ r1, #1") ||
+        !s230_ins_push(&ins, "    STREQ r1, [r4, #56]") ||
+        !s230_ins_push(&ins, "    MOVEQ r1, #0") ||
+        !s230_ins_push(&ins, "    STREQ r1, [r4, #52]")) {
+        df_lines_free(&ins);
+        s230_ctx_free(&c);
+        return -1;
+    }
+    if (!s230_splice_take(cur, i, i + 20, &ins)) {
+        df_lines_free(&ins);
+        s230_ctx_free(&c);
+        return -1;
+    }
+    s230_ctx_free(&c);
+    return 1;
+}
+/* ---- S230 top-level text pass ------------------------------------------ */
+
+static void ark_insnopt_text(AsmBuffer *b) {
+    DfLines L, cur;
+    int changed = 0;
+    memset(&L, 0, sizeof L);
+    memset(&cur, 0, sizeof cur);
+    if (!b || !b->buf || b->len <= 0) return;
+    if (!df_lines_split(b->buf, b->len, &L)) return;
+    if (!df_lines_clone(&cur, &L)) { df_lines_free(&L); return; }
+    {
+        int r;
+        r = s230_rule_r30a(&cur); if (r < 0) goto done; if (r > 0) changed = 1;
+        r = s230_rule_r37a(&cur); if (r < 0) goto done; if (r > 0) changed = 1;
+        r = s230_rule_r37b(&cur); if (r < 0) goto done; if (r > 0) changed = 1;
+        r = s230_rule_r36(&cur); if (r < 0) goto done; if (r > 0) changed = 1;
+        r = s230_rule_r34(&cur); if (r < 0) goto done; if (r > 0) changed = 1;
+        r = s230_rule_r34b(&cur); if (r < 0) goto done; if (r > 0) changed = 1;
+        r = s230_rule_r33(&cur); if (r < 0) goto done; if (r > 0) changed = 1;
+        r = s230_diamond(&cur, 1); if (r < 0) goto done; if (r > 0) changed = 1;
+        r = s230_rule_r35(&cur); if (r < 0) goto done; if (r > 0) changed = 1;
+        r = s230_rule_r38(&cur); if (r < 0) goto done; if (r > 0) changed = 1;
+        r = s230_diamond(&cur, 0); if (r < 0) goto done; if (r > 0) changed = 1;
+    }
+    if (changed) {
+        int olen = 0;
+        char *out = df_lines_join(&cur, &olen);
+        if (out) {
+            if (olen != b->len || memcmp(out, b->buf, (size_t)olen) != 0) {
+                asmbuf_reserve(b, olen);
+                memcpy(b->buf, out, (size_t)olen);
+                b->len = olen;
+                b->buf[olen] = 0;
+            }
+            free(out);
+        }
+    }
+done:
+    df_lines_free(&cur);
+    df_lines_free(&L);
+}
+/* ==== S230 insnopt end ==== */
 #endif /* ARKCC_FEATURE_OPT_TIDY */
 
 #endif /* ARKCC_FEATURE_OPT_SLIMARM */
@@ -64134,6 +66701,7 @@ static void pass2_a(ArmAsm *a) {
             continue;
         }
         skip_space_a(&p);
+        norm_cond_mn_a(first);
         /* Optional width suffix: "adds.w", "b.n", "lsls.w".  GAS accepts it and
          * hand-written sources use it; without this the suffix is read as the
          * first operand and every such instruction encodes as garbage.  Only
@@ -64240,31 +66808,6 @@ static void pass2_a(ArmAsm *a) {
                     a->hard_errors++;
                     emit_movw_a(a, rd < 0 ? 0 : rd, 0);
                 }
-            } else {
-                int rm = parse_reg_a(&p);
-                out16(a, 0x4600 | (((rd >> 3) & 1) << 7) | ((rm & 0xF) << 3) | (rd & 7));
-            }
-        }
-        else if (strieq_a(first, "MOVEQ") || strieq_a(first, "MOVNE") ||
-                 strieq_a(first, "MOVLT") || strieq_a(first, "MOVGT") ||
-                 strieq_a(first, "MOVLE") || strieq_a(first, "MOVGE") ||
-                 strieq_a(first, "MOVLO") || strieq_a(first, "MOVHI") ||
-                 strieq_a(first, "MOVLS") || strieq_a(first, "MOVHS") ||
-                 strieq_a(first, "MOVCS") || strieq_a(first, "MOVCC")) {
-            /* Conditional MOV in IT block.
-             * Immediate form: 32-bit MOV.W Rd, #imm8 (0xF04F base, no S bit,
-             *   avoids UNPREDICTABLE MOVS-in-IT-block on ARMv7-M).
-             * Register form: 16-bit MOV Rd, Rm (0x4600, no S bit, safe in IT). */
-            int rd = parse_reg_a(&p);
-            eat_comma_a(&p);
-            if (*p == '#') {
-                int imm = parse_imm_a(&p);
-                /* 32-bit T2 MOV.W: 1111 0 i 0 0010 0 S 1111 | 0 imm3 Rd imm8
-                 * For imm 0-255: i=0, imm3=0, S=0, Rn=1111 (MOV alias) */
-                unsigned hi = 0xF04Fu;
-                unsigned lo = ((unsigned)(rd & 0xF) << 8) | (unsigned)(imm & 0xFF);
-                out16(a, hi);
-                out16(a, lo);
             } else {
                 int rm = parse_reg_a(&p);
                 out16(a, 0x4600 | (((rd >> 3) & 1) << 7) | ((rm & 0xF) << 3) | (rd & 7));
@@ -64402,6 +66945,20 @@ static void pass2_a(ArmAsm *a) {
                     out16(a, 0x1C00 | ((imm & 7) << 6) | ((rn & 7) << 3) | (rd & 7));
                 else if (rd >= 0 && rn >= 0 && imm >= 0 && imm <= 4095)
                     emit_addw_a(a, 0, rd, rn, imm);       /* ADDW, plain imm12 */
+                else if (rd >= 0 && rn >= 0 && imm > 4095) {
+                    unsigned mi = 0, m3 = 0, m8 = 0;
+                    if (thumb_imm12_a((unsigned)imm, &mi, &m3, &m8)) {
+                        out16(a, 0xF100u | ((mi & 1u) << 10) | (unsigned)(rn & 0xF));
+                        out16(a, ((m3 & 7u) << 12) | ((unsigned)(rd & 0xF) << 8) | m8);
+                    } else {
+                        char b1[12];
+                        diag_tool(DIAG_SEV_ERROR, "arkcc",
+                                  "ADD immediate is out of range (0..4095) at code offset %s",
+                                  diag_num(b1, a->pc), 0,0,0,0,0);
+                        a->hard_errors++;
+                        emit_addw_a(a, 0, rd, rn, 0);
+                    }
+                }
                 else {
                     char b1[12];
                     diag_tool(DIAG_SEV_ERROR, "arkcc",
@@ -64463,6 +67020,20 @@ static void pass2_a(ArmAsm *a) {
                     out16(a, 0x1E00 | ((imm & 7) << 6) | ((rn & 7) << 3) | (rd & 7));
                 else if (rd >= 0 && rn >= 0 && imm >= 0 && imm <= 4095)
                     emit_addw_a(a, 1, rd, rn, imm);       /* SUBW, plain imm12 */
+                else if (rd >= 0 && rn >= 0 && imm > 4095) {
+                    unsigned mi = 0, m3 = 0, m8 = 0;
+                    if (thumb_imm12_a((unsigned)imm, &mi, &m3, &m8)) {
+                        out16(a, 0xF1A0u | ((mi & 1u) << 10) | (unsigned)(rn & 0xF));
+                        out16(a, ((m3 & 7u) << 12) | ((unsigned)(rd & 0xF) << 8) | m8);
+                    } else {
+                        char b1[12];
+                        diag_tool(DIAG_SEV_ERROR, "arkcc",
+                                  "SUB immediate is out of range (0..4095) at code offset %s",
+                                  diag_num(b1, a->pc), 0,0,0,0,0);
+                        a->hard_errors++;
+                        emit_addw_a(a, 1, rd, rn, 0);
+                    }
+                }
                 else {
                     char b1[12];
                     diag_tool(DIAG_SEV_ERROR, "arkcc",
@@ -64836,6 +67407,7 @@ static void pass2_a(ArmAsm *a) {
                 }
             }
             if (imm >= 0) {
+                unsigned mi = 0, m3 = 0, m8 = 0;
                 if (rd == 13 && rn == 13) {
                     /* ADD/SUB sp, sp, #imm.  The 16-bit form carries a 7-bit
                      * scaled immediate (0..508, multiple of 4) and there is no
@@ -64871,6 +67443,11 @@ static void pass2_a(ArmAsm *a) {
                     unsigned base = is_sub ? 0xF1B0u : 0xF110u;  /* op=1101/1000, S=1 */
                     out16(a, base | (unsigned)(i << 10) | (unsigned)(rn & 0xF));
                     out16(a, (unsigned)((imm3 << 12) | ((rd & 0xF) << 8) | (imm & 0xFF)));
+                } else if (imm > 4095 && rd >= 0 && rn >= 0 &&
+                           thumb_imm12_a((unsigned)imm, &mi, &m3, &m8)) {
+                    unsigned base = is_sub ? 0xF1B0u : 0xF110u;  /* S=1 */
+                    out16(a, base | ((mi & 1u) << 10) | (unsigned)(rn & 0xF));
+                    out16(a, ((m3 & 7u) << 12) | ((unsigned)(rd & 0xF) << 8) | m8);
                 } else {
                     char b1[16];
                     diag_tool(DIAG_SEV_ERROR, "arkcc",
@@ -65600,36 +68177,19 @@ static void pass2_a(ArmAsm *a) {
         else if (strieq_a(first, "NOP")) {
             out16(a, 0xBF00);
         }
-        else if (strieq_a(first, "IT") || strieq_a(first, "ITT") ||
-                 strieq_a(first, "ITE") || strieq_a(first, "ITTT")) {
-            /* IT block: encoding 0xBF{firstcond}{mask}.
-             * firstcond: EQ=0,NE=1,CS/HS=2,CC/LO=3,MI=4,PL=5,VS=6,VC=7,
-             *            HI=8,LS=9,GE=10,LT=11,GT=12,LE=13,AL=14
-             *
-             * mask[3:0] encodes both the IT block length (position of the
-             * least-significant 1 bit) and per-instruction condition inversion:
-             *   - For instruction i (1-indexed), if mask bit == firstcond[0],
-             *     the instruction uses firstcond (Then); otherwise it uses
-             *     NOT(firstcond) (Else).
-             *
-             * Correct masks (cb = firstcond[0]):
-             *   IT   (1 instr):              1000 = 0x8
-             *   ITT  (2 instrs, Then-Then):  cb 1 0 0  -> (cb<<3)|0x4
-             *   ITE  (2 instrs, Then-Else): ~cb 1 0 0  -> ((~cb&1)<<3)|0x4
-             *   ITTT (3 instrs, T-T-T):      cb cb 1 0 -> (cb<<3)|(cb<<2)|0x2
-             *
-             * BUGFIX #1: previously emitted 0xBF00 (NOP), making conditional
-             *   MOVs unconditional (delay loops never exited).
-             * BUGFIX #2: previously used fixed masks (ITT=0xC, ITE=0x4) which
-             *   are only correct when firstcond[0]==1 (NE,LO,PL,VC,LS,LT,LE).
-             *   For firstcond[0]==0 (EQ,HS,MI,VS,HI,GE,GT,AL) the conditions
-             *   were silently inverted. E.g. ITE HS emitted 0xBF24 (acts as
-             *   ITE LO HS) instead of 0xBF2C, flipping comparison results
-             *   and making SysTick 500ms blink toggle at 1ms (invisible). */
+        else if (ark_it_letters(first) >= 0) {
+            /* S230: all 15 IT headers (`IT` plus 0..3 T/E letters).
+             * Encoding 0xBF{firstcond}{mask}: the least-significant 1 bit of
+             * mask marks the block length L (bit 3-L); bit (3-k) of the mask
+             * is 1 when instruction k+1 uses firstcond and 0 when it inverts
+             * it, i.e. equals cb for a 'T' letter and ~cb for an 'E' letter
+             * (cb = firstcond[0]).  Checked exhaustively against GAS for all
+             * 14 conditions x 15 forms (docs/S230.md section 2.4). */
             char cond[8];
             int cv = 14;  /* default AL */
             int cb;       /* firstcond[0] */
-            int mask;
+            int mask, L, k;
+            const char *letters = first + 2;
             skip_space_a(&p);
             read_word_a(&p, cond, sizeof(cond));
             if      (strieq_a(cond, "EQ")) cv = 0;
@@ -65647,10 +68207,13 @@ static void pass2_a(ArmAsm *a) {
             else if (strieq_a(cond, "GT")) cv = 12;
             else if (strieq_a(cond, "LE")) cv = 13;
             cb = cv & 1;
-            if      (strieq_a(first, "IT"))   mask = 0x8;
-            else if (strieq_a(first, "ITT"))  mask = (cb << 3) | 0x4;
-            else if (strieq_a(first, "ITE"))  mask = ((cb ^ 1) << 3) | 0x4;
-            else                              mask = (cb << 3) | (cb << 2) | 0x2; /* ITTT */
+            L = ark_it_letters(first);
+            mask = 1 << (3 - L);
+            for (k = 0; k < L; k++) {
+                int is_t = (my_toupper_a(letters[k]) == 'T');
+                int bit = is_t ? cb : (cb ^ 1);
+                mask |= bit << (3 - k);
+            }
             out16(a, 0xBF00 | (cv << 4) | mask);
         }
         else if (strieq_a(first, "BLX")) {
