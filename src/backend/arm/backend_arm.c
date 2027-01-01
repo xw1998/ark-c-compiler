@@ -42113,7 +42113,10 @@ static void canon_alias_a(char *m) {
  * conditional MOV immediate width of docs/S230.md 2.4.4) apply unchanged.
  * Only the 22 stems the backend encodes are accepted; flag-setting forms
  * (`MOVS`, `BICS`, `LSLS`, ...) and `B<cc>` are never matched because their
- * prefix is not a stem. */
+ * prefix is not a stem.  The stem is matched case-insensitively like the
+ * condition and the rest of the assembler: the test fixtures carry spellings
+ * such as `Moveq`, and the pre-S230 `strieq_a(first, "MOVEQ")` branch took
+ * those. */
 static void norm_cond_mn_a(char *m) {
     static const char *const conds[16] = {
         "EQ", "NE", "CS", "HS", "CC", "LO", "MI", "PL",
@@ -42131,7 +42134,12 @@ static void norm_cond_mn_a(char *m) {
         if (!strieq_a(m + n - 2, conds[i])) continue;
         for (j = 0; j < 22; j++) {
             size_t sl = strlen(stems[j]);
-            if (n - 2 == sl && strncmp(m, stems[j], sl) == 0) {
+            size_t k;
+            if (n - 2 != sl) continue;
+            for (k = 0; k < sl; k++) {
+                if (my_toupper_a(m[k]) != stems[j][k]) break;
+            }
+            if (k == sl) {
                 m[n - 2] = 0;
                 return;
             }
