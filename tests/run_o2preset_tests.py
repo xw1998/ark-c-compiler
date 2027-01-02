@@ -139,44 +139,47 @@ NOINLINE1_VEC = vec82(PASSES79 + ['deadload', 'reload'])
 # recognition for all 15 forms, conditional MOV width narrowing) also move
 # the non-tidy arms O2noall (106,620 -> 103,600 code) and the single-off
 # arms.  S230 ON pin is 11,128 B.
-OFF_PIN = (4850, 11940, 199916)
-ON_PIN = (4462, 11128, 177201)
+# S231 refresh: tidy R39/R40 (header text shrink; docs/S231.md) moves
+# every tidy-carrying arm by -6,387 text bytes; insns and code bytes do
+# not move and O2noall stays.
+OFF_PIN = (4850, 11940, 193529)
+ON_PIN = (4462, 11128, 170814)
 O2NOALL_PIN = (47386, 103600, 894165)
-O2NOFOLD_PIN = (5516, 14016, 221247)
-NOINLINE1_PIN = (4506, 11220, 180981)
-NODEADLOAD_PIN = (4769, 11768, 195414)
-NORELOAD_PIN = (4779, 11784, 195065)
+O2NOFOLD_PIN = (5516, 14016, 214860)
+NOINLINE1_PIN = (4506, 11220, 174594)
+NODEADLOAD_PIN = (4769, 11768, 189027)
+NORELOAD_PIN = (4779, 11784, 188678)
 
 # unit: (off insns, on insns, off code, on code, off text, on text,
 #        on text sha256) -- section 2.6 table.
 CHANGED = {
     'stm32f4xx_hal_cortex.c': (
-        305, 299, 776, 764, 13186, 12028,
-        'c74c7b3bcddbd1997ccf5b28ddb7e9ddc50751b0524db3d45e886bb632ac1d22'),
+        305, 299, 776, 764, 13148, 11990,
+        '7627cc628874d2ad23a31b49e9bd57db59ee750641ae6fa916e32aed73bf5358'),
     'stm32f4xx_hal_dma.c': (
-        827, 813, 1844, 1816, 27295, 26992,
-        '6548dabd816a7852481334dd43a2d2c41747c25344fa075a0c50212c446dceca'),
+        827, 813, 1844, 1816, 27227, 26924,
+        '70d8ee55156939398c494d78b43fbf3a4dd3d08771d4695bea5b01c0595353ab'),
     'stm32f4xx_hal_dma_ex.c': (
-        503, 190, 1168, 512, 25804, 7506,
-        '65092aeb4e95c15e8e31fa3cab2e3beec9a9fa034b0b31a732a377db021de228'),
+        503, 190, 1168, 512, 25766, 7468,
+        '2fdd37ca28e603a545b5cc8b1355573d4f6ef13b4bd4d9415025c44f0a4498df'),
     'stm32f4xx_hal_exti.c': (
-        224, 222, 528, 524, 7886, 7846,
-        '4a4fcc77fdfe154a55bda6a75cba70437bf3b93f38cd8a076fcc0fe9d332143d'),
+        224, 222, 528, 524, 7817, 7777,
+        'f1cf2aa5c9bf522a52944bd18fac7cad2e349d7790279fef169e5d73073f2b4f'),
     'stm32f4xx_hal_flash.c': (
-        331, 327, 812, 804, 12775, 12687,
-        '3f09d080860da4c08de522ba3aca8c5e043f339b6e59deef431e4bab6a55d056'),
+        331, 327, 812, 804, 12737, 12649,
+        'b82a0a282ef3ef5042c48e872e83942435474f9765427db80abb36630c8ca3d4'),
     'stm32f4xx_hal_flash_ex.c': (
-        382, 354, 924, 868, 14052, 12553,
-        'e7e746b17cc424d1ab57c874fc9d2fa3dc687de9026657b037ff4169803be6e5'),
+        382, 354, 924, 868, 13979, 12480,
+        '2a7d6a0d0da650ed9a71b0c96274d0becac44096baabfbe75e166530bcdc53ab'),
     'stm32f4xx_hal_gpio.c': (
-        348, 344, 860, 852, 10064, 9982,
-        '853a6107a308837a3b5b5bb184b8f36593a307c5deda4031a0f8ab1e32191f1b'),
+        348, 344, 860, 852, 9995, 9913,
+        'd9c43f706b72a70a599cf98cc38109b45c125e6726fc84ed60b4768b6b946415'),
     'stm32f4xx_hal_rcc.c': (
-        696, 695, 1764, 1760, 25230, 25210,
-        'a0a2d28d217edee4a79002470d52f066a4daa66f8fc3515113d09d02f4db760a'),
+        696, 695, 1764, 1760, 25192, 25172,
+        'cbcd19bd778b85d8d50975a5ccdc29c1103ddcb7e13f983e534dcaafc799c15d'),
     'stm32f4xx_ll_utils.c': (
-        283, 267, 708, 672, 12040, 10813,
-        'ed04b229ae354dff8c30fde368ca850498fb10da0e97a70092b0c592e0d450f8'),
+        283, 267, 708, 672, 12002, 10775,
+        'aacf0a1235b007d1d96ea1f7f218cc40eaa0e7c7525ef596c422f99eb59a51c0'),
 }
 
 CHANGED_CODE = sorted(k for k, pin in CHANGED.items() if pin[2] != pin[3])

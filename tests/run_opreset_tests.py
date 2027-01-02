@@ -171,17 +171,20 @@ THIN_ONLY = vec(['thinfold'])
 # recognition for all 15 forms, conditional MOV width narrowing) move
 # O0 67,368/144,772/1,196,765, O1 8,655/22,622/342,356 and O2noall
 # 47,386/103,600/894,165 as well.
+# S231 refresh: tidy R39/R40 (header text shrink; docs/S231.md) moves
+# the tidy-carrying arms by -6,387 text bytes: O2/O3 170,814, O2nofold
+# 214,860, O1all 197,144; O0/O1/O2noall unchanged.
 PINS = [
     ('O0', ['-O0'], (67368, 144772, 1196765)),
     ('O1', ['-O1'], (8655, 22622, 342356)),
     # S213: -O2/-O3 carry inline1+deadload+reload; -O2 -fno-opt-fold is
     # 68 chain flags (the 11 folds stay off; S219: the 79 chain minus
     # the 11 folds) + those three.
-    ('O2', ['-O2'], (4462, 11128, 177201)),
-    ('O3', ['-O3'], (4462, 11128, 177201)),
+    ('O2', ['-O2'], (4462, 11128, 170814)),
+    ('O3', ['-O3'], (4462, 11128, 170814)),
     ('O2noall', ['-O2', '-fno-opt-all'], (47386, 103600, 894165)),
-    ('O2nofold', ['-O2', '-fno-opt-fold'], (5516, 14016, 221247)),
-    ('O1all', ['-O1', '-fopt-all'], (4930, 12184, 203531)),
+    ('O2nofold', ['-O2', '-fno-opt-fold'], (5516, 14016, 214860)),
+    ('O1all', ['-O1', '-fopt-all'], (4930, 12184, 197144)),
 ]
 
 KEY_UNITS = {'stm32f4xx_hal_dma.c', 'stm32f4xx_hal_dma_ex.c',

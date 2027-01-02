@@ -66,13 +66,16 @@ S130 补齐的是文本层之外的最后一公里：汇编器把 `.local` 记�
 修复后：
 
 ```asm
-@ Ark C Compiler - generated Thumb-2 assembly
+@ arkcc
 .syntax unified
 .thumb
 .text
 ```
 
-`@` 同时被 GNU as 和 armasm 接受为注释起始符，是两种工具链唯一的交集，因此头部改成 `@`
+`@ arkcc` 是 `-O2`（`-fopt-tidy`）下的横幅（S231）：tidy 文本 pass 把原来的长横幅
+`@ Ark C Compiler - generated Thumb-2 assembly` 缩成这一行，并在整份文本没有 `.loc` 行时
+删掉 `.file 1 "<unit>"` 声明；不开 tidy 的构建仍是长横幅并总是带 `.file`。`@` 同时被
+GNU as 和 armasm 接受为注释起始符，是两种工具链唯一的交集，因此头部改成 `@`
 不需要按目标分叉。
 
 ## 4. 边界（诚实写明，未修）

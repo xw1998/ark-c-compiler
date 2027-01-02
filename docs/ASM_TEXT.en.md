@@ -75,14 +75,18 @@ Neither line is legal:
 After the fix:
 
 ```asm
-@ Ark C Compiler - generated Thumb-2 assembly
+@ arkcc
 .syntax unified
 .thumb
 .text
 ```
 
-`@` is accepted as a comment starter by both GNU as and armasm -- the only character the two
-toolchains agree on -- so the header needs no per-target fork.
+`@ arkcc` is the `-O2` (`-fopt-tidy`) banner since S231: the tidy text pass shrinks the old
+long banner `@ Ark C Compiler - generated Thumb-2 assembly` to this line and, when the text
+carries no `.loc` line, drops the `.file 1 "<unit>"` directive; a build without tidy keeps
+the long banner and always keeps `.file`. `@` is accepted as a comment starter by both GNU as
+and armasm -- the only character the two toolchains agree on -- so the header needs no
+per-target fork.
 
 ## 4. Boundaries (stated honestly, not fixed here)
 

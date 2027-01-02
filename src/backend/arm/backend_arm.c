@@ -36677,6 +36677,7 @@ static void ark_tidy_text(AsmBuffer *b);
 static void ark_locpool_text(AsmBuffer *b);
 static void ark_hireglit_text(AsmBuffer *b);
 static void ark_insnopt_text(AsmBuffer *b);
+static void ark_txtopt_text(AsmBuffer *b);
 #endif
 
 /* S207: write the quoted template of an extended-asm IR_ASM name (the '@'
@@ -41277,6 +41278,7 @@ arm_skip_frame_opts:
     if (g_config.enable_opt_tidy && buf.len > 0) ark_locpool_text(&buf);
     if (g_config.enable_opt_tidy && buf.len > 0) ark_hireglit_text(&buf);
     if (g_config.enable_opt_tidy && buf.len > 0) ark_insnopt_text(&buf);
+    if (g_config.enable_opt_tidy && buf.len > 0) ark_txtopt_text(&buf);
 #endif
     return buf.buf;
 }
@@ -66167,6 +66169,71 @@ done:
     df_lines_free(&L);
 }
 /* ==== S230 insnopt end ==== */
+/* ==== S231 txtopt begin ==== */
+/* S231: shrink the text header without touching any instruction line.
+ *   R39  replace the exact 46-byte banner line with "@ arkcc\n" (8 B);
+ *   R40  when the text has no `.loc` line at all (a `.loc` line is
+ *        leading blanks/tabs + ".loc" + blank/tab or end of line), drop
+ *        every `.file 1 "<name>"` line.
+ * Both rules only shorten lines and never allocate: one forward pass with
+ * a separate write index (o <= i).  Nothing is written back when neither
+ * rule fired.  R39 runs before R40; they cannot overlap (the banner is
+ * neither a `.file` nor a `.loc` line). */
+static void ark_txtopt_text(AsmBuffer *b) {
+    static const char old_banner[] =
+        "@ Ark C Compiler - generated Thumb-2 assembly\n";
+    static const char new_banner[] = "@ arkcc\n";
+    static const char file_head[] = ".file 1 \"";
+    int n, i, o, has_loc = 0, changed = 0, first;
+    int ob = (int)sizeof(old_banner) - 1;  /* 46, including the LF */
+    int nb = (int)sizeof(new_banner) - 1;  /* 8, including the LF */
+    int fh = (int)sizeof(file_head) - 1;   /* 9 */
+    if (!b || !b->buf || b->len <= 0) return;
+    n = b->len;
+    /* R40 precondition: any `.loc` line anywhere in the text. */
+    for (i = 0; i < n; ) {
+        int ls = i, le, p;
+        while (i < n && b->buf[i] != '\n') i++;
+        le = i;
+        if (i < n) i++;
+        p = ls;
+        while (p < le && (b->buf[p] == ' ' || b->buf[p] == '\t')) p++;
+        if (p + 4 <= le && memcmp(b->buf + p, ".loc", 4) == 0 &&
+            (p + 4 == le || b->buf[p + 4] == ' ' || b->buf[p + 4] == '\t'))
+            has_loc = 1;
+    }
+    first = 1;
+    i = 0; o = 0;
+    while (i < n) {
+        int ls = i, le, next;
+        while (i < n && b->buf[i] != '\n') i++;
+        le = i;
+        next = (i < n) ? i + 1 : i;
+        if (first && le < n && le - ls == ob - 1 &&
+            memcmp(b->buf + ls, old_banner, (size_t)(ob - 1)) == 0) {
+            /* R39: banner line -> "@ arkcc\n" */
+            memmove(b->buf + o, new_banner, (size_t)nb);
+            o += nb;
+            changed = 1;
+        } else if (!has_loc && le < n && le - ls >= fh + 1 &&
+                   memcmp(b->buf + ls, file_head, (size_t)fh) == 0 &&
+                   b->buf[le - 1] == '"') {
+            /* R40: orphan `.file 1 "<name>"` line, dropped with its LF */
+            changed = 1;
+        } else {
+            if (o != ls)
+                memmove(b->buf + o, b->buf + ls, (size_t)(next - ls));
+            o += next - ls;
+        }
+        first = 0;
+        i = next;
+    }
+    if (changed) {
+        b->buf[o] = 0;
+        b->len = o;
+    }
+}
+/* ==== S231 txtopt end ==== */
 #endif /* ARKCC_FEATURE_OPT_TIDY */
 
 #endif /* ARKCC_FEATURE_OPT_SLIMARM */

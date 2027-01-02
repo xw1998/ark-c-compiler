@@ -93,8 +93,16 @@ docs/S226TIDY.md, docs/S227TIDY.md and docs/S228LITPOOL.md:
        line ITETE block; dma_ex pool lines move after the .size line
   R38  S230: exact 20-line HAL_DMA_PollForTransfer if/else diamond ->
        13-line ITE block
+  R39  S231: first-line banner `@ Ark C Compiler - generated Thumb-2
+       assembly` (46 B, exact match including the LF) -> `@ arkcc` (8 B)
+  R40  S231: drop the `.file 1 "<unit>"` line (starts with `.file 1 "`
+       and ends with `"` before the LF) when the whole text has no `.loc`
+       line (`^[ \t]*\.loc(?:[ \t]|$)`; `.local` does not match); every
+       other line is copied byte-for-byte
   Fixed order in ark_insnopt_text: R30a -> R37a -> R37b -> R36 -> R34
-  -> R34b -> R33 -> R32 -> R35 -> R38 -> R31.
+  -> R34b -> R33 -> R32 -> R35 -> R38 -> R31.  Then ark_txtopt_text runs
+  R39 -> R40 in the same `-fopt-tidy` gate; it only rewrites the two
+  header lines, so instructions, code bytes and `-c` objects do not move.
 
 R13 was withdrawn: its candidate LDR/STR copy shape had no corpus hit.
 S227 R26 (wide ADD/SUB immediate -> 16-bit ADDS/SUBS) was withdrawn after
@@ -109,21 +117,29 @@ What this gate pins:
      pre-S219 `-O2` preset: 81 flags) reproduces the S218 totals 4,923
      instructions / 12,192 code bytes / 200,519 text bytes.
   2. WHAT IT IS WORTH.  `-O2` moves the 95 TU corpus to 4,462 instructions
-     / 11,128 code bytes / 177,201 text bytes (-1,064 B, -8.73%), 1,092 B
-     and 7 instructions below GCC 13.2.1 (12,220 B / 4,469 instructions);
-     armcc 5.06u7 is 13,920 B.  The S230 frozen hard goal of <= 4,468
-     instructions and < 11,920 code bytes is met with 6 instructions and
-     792 B of margin; GOAL records the measured 11,128 B and INSN_GOAL
-     the 4,468-instruction ceiling (the S229 goal of 11,920 B was met
-     exactly, see docs/S229HIREGLIT.md section 3.2).  Exactly
-     15 units change text and 14 change
-     code bytes, by their pinned (insns, code bytes, text bytes) and ON
-     text sha256; no unit grows in code bytes or instructions; the other 80
-     are byte-identical in text and code; the function sets are preserved
-     in every changed unit, and each unit's label delta matches its
-     pinned LABEL_DELTA entry (the S230 rules delete the labels of the
-     regions they replace, R30a adds its eight .Lr30_* labels; dma_ex's
-     344 removed labels are pinned by count and sha256).
+     / 11,128 code bytes / 170,814 text bytes (-1,064 B, -8.73% code vs
+     OFF): the S230 text pin 177,201 minus the 6,387 bytes of the S231
+     header rewrite (R39 banner, R40 orphan .file).  That is 1,092 code
+     bytes, 3,305 text bytes and 7 instructions below GCC 13.2.1
+     (12,220 B / 174,119 / 4,469 instructions); armcc 5.06u7 is 13,920 B.
+     The S230 frozen hard goal of <= 4,468 instructions and < 11,920 code
+     bytes is met with 6 instructions and 792 B of margin; GOAL records
+     the measured 11,128 B and INSN_GOAL the 4,468-instruction ceiling
+     (the S229 goal of 11,920 B was met exactly, see
+     docs/S229HIREGLIT.md section 3.2).  The S231 frozen text hard goal
+     (<= 174,118 B, strictly below GCC 174,119; TEXT_GOAL / GCC_TEXT_PIN)
+     is met with 3,304 B of margin.  All 95 units change raw text (the
+     banner), and after header normalization (strip the banner and any
+     `.file 1 "..."` line) exactly 15 units change body text and 14
+     change code bytes, by their pinned (insns, code bytes, text bytes)
+     and ON text sha256; every unit's ON text bytes and sha256 match the
+     95-entry ON_TEXT_PINS table (docs/S231.md section 2.5); no unit
+     grows in code bytes or instructions; the other 80 are body-identical
+     in text and code; the function sets are preserved in every changed
+     unit, and each unit's label delta matches its pinned LABEL_DELTA
+     entry (the S230 rules delete the labels of the regions they replace,
+     R30a adds its eight .Lr30_* labels; dma_ex's 344 removed labels are
+     pinned by count and sha256).
   3. THE TEXT SHAPE IS WHAT THE PRE-REGISTRATION ALLOWS.  Per-unit
      instruction-count pins for the rule shapes (CBZ/CBNZ retargets in
      main, dma_ex, flash_ex; R3 tailfold retargets in cortex/flash/pwr_ex;
@@ -218,12 +234,18 @@ What this gate pins:
      n18_multi and r24_nonzero carry an extra `neg_word = 1u` store in one
      arm so that the S230 R31/R32 if-conversion cost exceeds 4 and their
      old rule boundary instructions remain visible.  All fixtures
-     stay byte-identical in both arms and
-     return the same value, snapshot and sp (unicorn part skipped if
-     missing).  POS_FIXTURES holds the positive fixtures (R30a with a
-     colliding .Lr30_hi label, R31-R38): both arms must differ, the ON
-     function block must carry the rewritten text and not the old text,
-     the OFF block the reverse, and code bytes must not grow.
+     stay identical in both arms after the S231 header normalization:
+     body-identical text (the raw text differs only in the banner and,
+     when the unit has no `.loc` line, the dropped `.file 1 "<unit>"`
+     line) and identical code bytes; the ON arm starts with `@ arkcc` and
+     carries a `.file 1 "` line exactly when the fixture has a `.loc`
+     line.  They return the same value, snapshot and sp (unicorn part
+     skipped if missing).  POS_FIXTURES holds the positive fixtures
+     (R30a with a colliding .Lr30_hi label, R31-R38): both arms must
+     differ, the ON function block must carry the rewritten text and not
+     the old text, the OFF block the reverse, and code bytes must not
+     grow.  (The S231 header rewrite makes the raw texts differ in every
+     fixture; the function-block hit check is unchanged.)
   5. CROPPED OUT, REFUSED.  A build with -DARKCC_FEATURE_OPT_TIDY=0
      refuses `-fopt-tidy` by name (C3900U), keeps `-O2` at the 82-flag
      mask (tidy bit 0, the other 81 bits 1), still accepts
@@ -262,8 +284,9 @@ OFF_FLAGS = ['-O2'] + list(N.F82) + [NOFLAG]
 
 # Pre-S219 `-O2` (the S218 pin; 81 flags): instructions / code / text.
 OFF_PIN = (4923, 12192, 200519)
-# With tidy in the `-O2` preset.
-ON_PIN = (4462, 11128, 177201)
+# With tidy in the `-O2` preset.  S231: the header text rewrite
+# (R39 banner, R40 .file; docs/S231.md) moves it to 170,814 text bytes.
+ON_PIN = (4462, 11128, 170814)
 # GCC 13.2.1 -O2 frozen baseline (docs/GCC_BASELINE.md).
 GCC_PIN = 12220
 # armcc 5.06u7 baseline.
@@ -278,55 +301,256 @@ GOAL = 11128
 INSN_GOAL = 4468
 # GCC 13.2.1 -O2 instruction count (docs/S230.md section 3.2).
 GCC_INSN_PIN = 4469
+# S231 frozen text hard goal (docs/S231.md section 3.2): the -O2 asm
+# text is strictly below GCC 13.2.1 -O2 174,119 text bytes.
+GCC_TEXT_PIN = 174119
+TEXT_GOAL = 174118
+
+# S231 per-unit ON text pins (docs/S231.md section 2.5): text bytes and
+# sha256 of the `-O2` asm text after the header rewrite (R39 banner,
+# R40 orphan .file).  95/95 units shrink.
+ON_TEXT_PINS = {
+    'gpio.c': (876,
+        '785a19dfa5242af890a0f3bf6d47425c64b777f0c35c27ec9805c731a8c5dc84'),
+    'main.c': (2083,
+        '751d16bd59cbfc64d218de9abb2c9dd76d9a61cbceb0b2689bf28c07373538aa'),
+    'stm32f4xx_hal.c': (9172,
+        'b00b87188026c7065a74616f676f8a23a0f78ba5c661b0d26a1714edc6bc2d68'),
+    'stm32f4xx_hal_adc.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_adc_ex.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_can.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_cec.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_cortex.c': (11990,
+        '7627cc628874d2ad23a31b49e9bd57db59ee750641ae6fa916e32aed73bf5358'),
+    'stm32f4xx_hal_crc.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_cryp.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_cryp_ex.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_dac.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_dac_ex.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_dcmi.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_dcmi_ex.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_dfsdm.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_dma.c': (26924,
+        '70d8ee55156939398c494d78b43fbf3a4dd3d08771d4695bea5b01c0595353ab'),
+    'stm32f4xx_hal_dma2d.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_dma_ex.c': (7468,
+        '2fdd37ca28e603a545b5cc8b1355573d4f6ef13b4bd4d9415025c44f0a4498df'),
+    'stm32f4xx_hal_dsi.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_eth.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_exti.c': (7777,
+        'f1cf2aa5c9bf522a52944bd18fac7cad2e349d7790279fef169e5d73073f2b4f'),
+    'stm32f4xx_hal_flash.c': (12649,
+        'b82a0a282ef3ef5042c48e872e83942435474f9765427db80abb36630c8ca3d4'),
+    'stm32f4xx_hal_flash_ex.c': (12480,
+        '2a7d6a0d0da650ed9a71b0c96274d0becac44096baabfbe75e166530bcdc53ab'),
+    'stm32f4xx_hal_flash_ramfunc.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_fmpi2c.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_fmpi2c_ex.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_fmpsmbus.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_fmpsmbus_ex.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_gpio.c': (9913,
+        'd9c43f706b72a70a599cf98cc38109b45c125e6726fc84ed60b4768b6b946415'),
+    'stm32f4xx_hal_hash.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_hash_ex.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_hcd.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_i2c.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_i2c_ex.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_i2s.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_i2s_ex.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_irda.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_iwdg.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_lptim.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_ltdc.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_ltdc_ex.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_mmc.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_msp.c': (580,
+        'f0e2e1e961b06eb79123f8719cf51f431fb99c53ae2d9654361436add47a16cd'),
+    'stm32f4xx_hal_nand.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_nor.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_pccard.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_pcd.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_pcd_ex.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_pwr.c': (7093,
+        '00500a3df382963617e5c049f9ebd45c44681be12000e510dc5974f235913236'),
+    'stm32f4xx_hal_pwr_ex.c': (6584,
+        '59a5e763a8b4ec4121fbaa01eb58cdd4045875d63b6475657e99edac28d899f0'),
+    'stm32f4xx_hal_qspi.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_rcc.c': (25172,
+        'cbcd19bd778b85d8d50975a5ccdc29c1103ddcb7e13f983e534dcaafc799c15d'),
+    'stm32f4xx_hal_rcc_ex.c': (12183,
+        'c50d8964b003f58dc3ed43cd5100d660a09a79d4aec926137837ebb8418a69f2'),
+    'stm32f4xx_hal_rng.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_rtc.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_rtc_ex.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_sai.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_sai_ex.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_sd.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_sdram.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_smartcard.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_smbus.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_spdifrx.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_spi.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_sram.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_tim.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_tim_ex.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_uart.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_usart.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_hal_wwdg.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_it.c': (1698,
+        'bf78f1a137183dee790ae75797e19b5643445047b532567331778c7f63ed5fc0'),
+    'stm32f4xx_ll_adc.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_ll_crc.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_ll_dac.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_ll_dma.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_ll_dma2d.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_ll_exti.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_ll_fmc.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_ll_fmpi2c.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_ll_fsmc.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_ll_gpio.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_ll_i2c.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_ll_lptim.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_ll_pwr.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_ll_rcc.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_ll_rng.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_ll_rtc.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_ll_sdmmc.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_ll_spi.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_ll_tim.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_ll_usart.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_ll_usb.c': (38,
+        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
+    'stm32f4xx_ll_utils.c': (10775,
+        'aacf0a1235b007d1d96ea1f7f218cc40eaa0e7c7525ef596c422f99eb59a51c0'),
+    'system_stm32f4xx.c': (2471,
+        '4f1060b69b2114b51382a8d6ebcf03ba6f24641d4d1749cc6b71659e1fcc0c11'),
+}
+
 
 # unit: (off insns, off code, off text, on insns, on code, on text,
 #        on text sha256) -- section 2.2 / section 5 table.
 CHANGED = {
     'main.c': (
-        65, 180, 2180, 62, 172, 2138,
-        '262268f3ba891bafab036331afcf420d2f84ef41583f3f50c2e8275134e2f87d'),
+        65, 180, 2180, 62, 172, 2083,
+        '751d16bd59cbfc64d218de9abb2c9dd76d9a61cbceb0b2689bf28c07373538aa'),
     'stm32f4xx_hal.c': (
-        189, 508, 9529, 174, 472, 9236,
-        '12e87b281d50ef8f8f60509126767e597ada161c424464d84c12c5da18b03827'),
+        189, 508, 9529, 174, 472, 9172,
+        'b00b87188026c7065a74616f676f8a23a0f78ba5c661b0d26a1714edc6bc2d68'),
     'stm32f4xx_hal_cortex.c': (
-        318, 800, 12849, 299, 764, 12028,
-        'c74c7b3bcddbd1997ccf5b28ddb7e9ddc50751b0524db3d45e886bb632ac1d22'),
+        318, 800, 12849, 299, 764, 11990,
+        '7627cc628874d2ad23a31b49e9bd57db59ee750641ae6fa916e32aed73bf5358'),
     'stm32f4xx_hal_dma.c': (
-        838, 1876, 27857, 813, 1816, 26992,
-        '6548dabd816a7852481334dd43a2d2c41747c25344fa075a0c50212c446dceca'),
+        838, 1876, 27857, 813, 1816, 26924,
+        '70d8ee55156939398c494d78b43fbf3a4dd3d08771d4695bea5b01c0595353ab'),
     'stm32f4xx_hal_dma_ex.c': (
-        484, 1132, 25555, 190, 512, 7506,
-        '65092aeb4e95c15e8e31fa3cab2e3beec9a9fa034b0b31a732a377db021de228'),
+        484, 1132, 25555, 190, 512, 7468,
+        '2fdd37ca28e603a545b5cc8b1355573d4f6ef13b4bd4d9415025c44f0a4498df'),
     'stm32f4xx_hal_exti.c': (
-        241, 568, 8532, 222, 524, 7846,
-        '4a4fcc77fdfe154a55bda6a75cba70437bf3b93f38cd8a076fcc0fe9d332143d'),
+        241, 568, 8532, 222, 524, 7777,
+        'f1cf2aa5c9bf522a52944bd18fac7cad2e349d7790279fef169e5d73073f2b4f'),
     'stm32f4xx_hal_flash.c': (
-        333, 828, 12872, 327, 804, 12687,
-        '3f09d080860da4c08de522ba3aca8c5e043f339b6e59deef431e4bab6a55d056'),
+        333, 828, 12872, 327, 804, 12649,
+        'b82a0a282ef3ef5042c48e872e83942435474f9765427db80abb36630c8ca3d4'),
     'stm32f4xx_hal_flash_ex.c': (
-        370, 912, 12913, 354, 868, 12553,
-        'e7e746b17cc424d1ab57c874fc9d2fa3dc687de9026657b037ff4169803be6e5'),
+        370, 912, 12913, 354, 868, 12480,
+        '2a7d6a0d0da650ed9a71b0c96274d0becac44096baabfbe75e166530bcdc53ab'),
     'stm32f4xx_hal_gpio.c': (
-        351, 872, 10241, 344, 852, 9982,
-        '853a6107a308837a3b5b5bb184b8f36593a307c5deda4031a0f8ab1e32191f1b'),
+        351, 872, 10241, 344, 852, 9913,
+        'd9c43f706b72a70a599cf98cc38109b45c125e6726fc84ed60b4768b6b946415'),
     'stm32f4xx_hal_pwr.c': (
-        151, 396, 7199, 149, 384, 7161,
-        '0c4100866e673b39bab8332592677255c0bd9665ae4531f38bed11023049560f'),
+        151, 396, 7199, 149, 384, 7093,
+        '00500a3df382963617e5c049f9ebd45c44681be12000e510dc5974f235913236'),
     'stm32f4xx_hal_pwr_ex.c': (
-        118, 312, 6690, 117, 312, 6655,
-        '3296281030994a15f13c719b01f0935189b2c02487ff835069e4e58a6b5c45e4'),
+        118, 312, 6690, 117, 312, 6584,
+        '59a5e763a8b4ec4121fbaa01eb58cdd4045875d63b6475657e99edac28d899f0'),
     'stm32f4xx_hal_rcc.c': (
-        725, 1844, 26091, 695, 1760, 25210,
-        'a0a2d28d217edee4a79002470d52f066a4daa66f8fc3515113d09d02f4db760a'),
+        725, 1844, 26091, 695, 1760, 25172,
+        'cbcd19bd778b85d8d50975a5ccdc29c1103ddcb7e13f983e534dcaafc799c15d'),
     'stm32f4xx_hal_rcc_ex.c': (
-        346, 932, 12627, 335, 896, 12254,
-        'c23038fcd0b7e19d98580b6cb1c3e77a54d8c4c4e8ef90e70f84492bfea41cda'),
+        346, 932, 12627, 335, 896, 12183,
+        'c50d8964b003f58dc3ed43cd5100d660a09a79d4aec926137837ebb8418a69f2'),
     'stm32f4xx_ll_utils.c': (
-        274, 696, 11126, 267, 672, 10813,
-        'ed04b229ae354dff8c30fde368ca850498fb10da0e97a70092b0c592e0d450f8'),
+        274, 696, 11126, 267, 672, 10775,
+        'aacf0a1235b007d1d96ea1f7f218cc40eaa0e7c7525ef596c422f99eb59a51c0'),
     'system_stm32f4xx.c': (
-        73, 208, 2656, 67, 192, 2538,
-        'beeb63e687d0458c5aa7feeaa3c6e486b5e10b09d63cbc32b3b278909e35ac0e'),
+        73, 208, 2656, 67, 192, 2471,
+        '4f1060b69b2114b51382a8d6ebcf03ba6f24641d4d1749cc6b71659e1fcc0c11'),
 }
 
 CHANGED_CODE = sorted(k for k, pin in CHANGED.items()
@@ -4576,6 +4800,40 @@ def function_block(text, name):
             out.append(ln)
     return out
 
+# --- S231 header helpers (docs/S231.md section 3.4) -------------------------
+BANNER_OLD = '@ Ark C Compiler - generated Thumb-2 assembly\n'
+BANNER_NEW = '@ arkcc\n'
+LOC_RE = re.compile(r'^[ \t]*\.loc(?:[ \t]|$)')
+FILE_HEAD = '.file 1 "'
+
+def has_loc_line(text):
+    return any(LOC_RE.match(ln) for ln in text.splitlines())
+
+def is_file_line(ln):
+    return ln.startswith(FILE_HEAD) and ln.rstrip('\n').endswith('"')
+
+def has_file_line(text):
+    return any(is_file_line(ln) for ln in text.splitlines(True))
+
+def body_text(text):
+    # S231: drop the R39 banner line and any R40 `.file 1 "..."` line so
+    # the pre-S231 body comparisons still apply byte-for-byte.
+    for banner in (BANNER_OLD, BANNER_NEW):
+        if text.startswith(banner):
+            text = text[len(banner):]
+            break
+    return ''.join(ln for ln in text.splitlines(True)
+                   if not is_file_line(ln))
+
+def header_ok(text, on):
+    # S231: ON starts with `@ arkcc` and keeps `.file 1 "..."` iff the
+    # text has a `.loc` line; OFF keeps the old banner and its `.file`.
+    if on:
+        if not text.startswith(BANNER_NEW):
+            return False
+        return has_file_line(text) == has_loc_line(text)
+    return text.startswith(BANNER_OLD) and has_file_line(text)
+
 def build_text(arkcc, work, src, flags, tag):
     out = os.path.join(work, '%s.s' % tag)
     cmd = [arkcc, '-target', 'arm', '-mcpu', 'Cortex-M4'] + \
@@ -4705,19 +4963,42 @@ def main():
               'the -O2 code total beats armcc 5.06u7 13,920 B',
               '%d / %d = %.4fx' % (on_tot[1], ARMCC_PIN,
                                    on_tot[1] / float(ARMCC_PIN)))
+        check(on_tot[2] <= TEXT_GOAL,
+              'the -O2 text total clears the recorded S231 hard goal '
+              '(<= 174,118 B)',
+              '%d B vs %d B (margin %d B)' %
+              (on_tot[2], TEXT_GOAL, TEXT_GOAL - on_tot[2]))
+        check(on_tot[2] < GCC_TEXT_PIN,
+              'the -O2 text total beats GCC 13.2.1 174,119 B',
+              '%d / %d = %.4fx' % (on_tot[2], GCC_TEXT_PIN,
+                                   on_tot[2] / float(GCC_TEXT_PIN)))
 
         changed = sorted(k for k in offb if offb[k] != onb[k])
         check(changed == CHANGED_CODE,
               'exactly the pinned 14 units change code bytes',
               '%d unit(s): %s' % (len(changed), ', '.join(changed)))
-        tchanged = sorted(k for k in offt if offt[k] != ont[k])
+        raw_tchanged = sorted(k for k in offt if offt[k] != ont[k])
+        check(raw_tchanged == sorted(offt),
+              'all 95 units change raw text (the S231 header rewrite)',
+              '%d unit(s)' % len(raw_tchanged))
+        tchanged = sorted(k for k in offt
+                          if body_text(offt[k]) != body_text(ont[k]))
         check(tchanged == sorted(CHANGED),
-              'exactly the pinned 15 units change text',
+              'exactly the pinned 15 units change body text after '
+              'header normalization',
               '%d unit(s)' % len(tchanged))
         other = [k for k in offt if k not in CHANGED]
-        check(all(offt[k] == ont[k] and offb[k] == onb[k] for k in other),
-              'the other 80 units are byte-identical in text and code',
+        check(all(body_text(offt[k]) == body_text(ont[k]) and
+                  offb[k] == onb[k] for k in other),
+              'the other 80 units are body-identical in text and code',
               '80 units')
+        hbad = [k for k in offt
+                if not header_ok(offt[k], False) or
+                not header_ok(ont[k], True)]
+        check(not hbad,
+              'every unit carries the S231 header in both arms (R39 '
+              'banner, R40 .file iff .loc)',
+              ', '.join(hbad[:3]) if hbad else '95 units')
         grew = [k for k in onb if onb[k] > offb[k]]
         check(not grew, 'no unit grows in code bytes',
               ', '.join(grew) if grew else 'none')
@@ -4766,6 +5047,17 @@ def main():
               'and ON text sha256',
               '; '.join(bad[:2]) if bad else
               'insns -461, code -1064 B, text -23318 B')
+        tbad = []
+        for k in sorted(ON_TEXT_PINS):
+            want = ON_TEXT_PINS[k]
+            got = (len(ont.get(k, '')),
+                   hashlib.sha256(
+                       ont.get(k, '').encode('utf-8')).hexdigest())
+            if got != want:
+                tbad.append('%s %s != %s' % (k, got, want))
+        check(not tbad,
+              'the 95 units match the pinned ON text bytes and sha256',
+              '; '.join(tbad[:2]) if tbad else '95 units, text 170,814 B')
 
         # --- 3. text shape -------------------------------------------------
         sbad = []
@@ -4789,11 +5081,18 @@ def main():
         if isinstance(got, str):
             check(False, 'the declining fixture builds in both arms', got)
         else:
-            check(got['off']['text'] == got['on']['text'] and
+            check(body_text(got['off']['text']) ==
+                  body_text(got['on']['text']) and
                   got['off']['cb'] == got['on']['cb'],
-                  'the declining fixture is byte-identical in both arms',
-                  'text %d B, code %d B' % (len(got['on']['text']),
-                                            got['on']['cb']))
+                  'the declining fixture is body-identical in both arms',
+                  'text %d B / %d B, code %d B' %
+                  (len(got['off']['text']), len(got['on']['text']),
+                   got['on']['cb']))
+            check(header_ok(got['off']['text'], False) and
+                  header_ok(got['on']['text'], True),
+                  'the declining fixture carries the S231 header in both '
+                  'arms',
+                  'ON %r' % (got['on']['text'].split('\n')[0],))
             for fn in NEG_FUNCS:
                 b0 = function_block(got['off']['text'], fn)
                 b1 = function_block(got['on']['text'], fn)
@@ -4818,12 +5117,19 @@ def main():
                 check(False, 'the extra decline fixture %s builds in '
                       'both arms' % name, got)
                 continue
-            check(got['off']['text'] == got['on']['text'] and
+            check(body_text(got['off']['text']) ==
+                  body_text(got['on']['text']) and
                   got['off']['cb'] == got['on']['cb'],
-                  'the extra decline fixture %s is byte-identical in '
+                  'the extra decline fixture %s is body-identical in '
                   'both arms' % name,
-                  'text %d B, code %d B' % (len(got['on']['text']),
-                                            got['on']['cb']))
+                  'text %d B / %d B, code %d B' %
+                  (len(got['off']['text']), len(got['on']['text']),
+                   got['on']['cb']))
+            check(header_ok(got['off']['text'], False) and
+                  header_ok(got['on']['text'], True),
+                  'the extra decline fixture %s carries the S231 header '
+                  'in both arms' % name,
+                  'ON %r' % (got['on']['text'].split('\n')[0],))
             badf = [fn for fn in funcs
                     if function_block(got['off']['text'], fn) !=
                     function_block(got['on']['text'], fn)]
