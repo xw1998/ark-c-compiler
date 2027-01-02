@@ -90,7 +90,9 @@ ON_PIN = (4923, 12192, 200519)
 # S230 refresh: tidy R30a-R38 moves it to 4,869 / 11,984 / 206,907.
 # S231 refresh: tidy R39/R40 (header text shrink; docs/S231.md) moves
 # it to 4,869 / 11,984 / 200,520.
-CROP_PIN = (4869, 11984, 200520)
+# S232 refresh: tidy R41/R42 (label/blank rewrite; docs/S232.md) moves
+# it to 4,869 / 11,984 / 169,405.
+CROP_PIN = (4869, 11984, 169405)
 # GCC 13.2.1 -O2 frozen baseline (docs/GCC_BASELINE.md).
 GCC_PIN = 12220
 # armcc 5.06u7 baseline.

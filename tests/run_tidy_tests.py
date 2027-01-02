@@ -99,10 +99,18 @@ docs/S226TIDY.md, docs/S227TIDY.md and docs/S228LITPOOL.md:
        and ends with `"` before the LF) when the whole text has no `.loc`
        line (`^[ \t]*\.loc(?:[ \t]|$)`; `.local` does not match); every
        other line is copied byte-for-byte
+  R41  S232: drop an unreferenced `.L` label line: the whole line before
+       its LF matches `^[A-Za-z_.$][A-Za-z0-9_.$]*:$`, the name starts
+       with `.L`, and the name's word-boundary occurrence count in the
+       whole text (after R39/R40, before any R41/R42 deletion; the byte
+       before and after a match are not in [A-Za-z0-9_.$]) is 1
+  R42  S232: drop every blank line (0 bytes between two LFs); a line
+       containing spaces/tabs is not blank
   Fixed order in ark_insnopt_text: R30a -> R37a -> R37b -> R36 -> R34
   -> R34b -> R33 -> R32 -> R35 -> R38 -> R31.  Then ark_txtopt_text runs
-  R39 -> R40 in the same `-fopt-tidy` gate; it only rewrites the two
-  header lines, so instructions, code bytes and `-c` objects do not move.
+  R39 -> R40 -> R41 -> R42 in the same `-fopt-tidy` gate; R41/R42 only
+  drop unreferenced `.L` label lines and blank lines, so instructions,
+  code bytes and `-c` objects do not move.
 
 R13 was withdrawn: its candidate LDR/STR copy shape had no corpus hit.
 S227 R26 (wide ADD/SUB immediate -> 16-bit ADDS/SUBS) was withdrawn after
@@ -117,29 +125,34 @@ What this gate pins:
      pre-S219 `-O2` preset: 81 flags) reproduces the S218 totals 4,923
      instructions / 12,192 code bytes / 200,519 text bytes.
   2. WHAT IT IS WORTH.  `-O2` moves the 95 TU corpus to 4,462 instructions
-     / 11,128 code bytes / 170,814 text bytes (-1,064 B, -8.73% code vs
+     / 11,128 code bytes / 153,490 text bytes (-1,064 B, -8.73% code vs
      OFF): the S230 text pin 177,201 minus the 6,387 bytes of the S231
-     header rewrite (R39 banner, R40 orphan .file).  That is 1,092 code
-     bytes, 3,305 text bytes and 7 instructions below GCC 13.2.1
-     (12,220 B / 174,119 / 4,469 instructions); armcc 5.06u7 is 13,920 B.
+     header rewrite (R39 banner, R40 orphan .file) minus the 17,324 bytes
+     of the S232 label/blank rewrite (R41 unreferenced .L labels, R42
+     blank lines).  That is 1,092 code bytes, 20,629 text bytes and 7
+     instructions below GCC 13.2.1 (12,220 B / 174,119 / 4,469
+     instructions); armcc 5.06u7 is 13,920 B.
      The S230 frozen hard goal of <= 4,468 instructions and < 11,920 code
      bytes is met with 6 instructions and 792 B of margin; GOAL records
      the measured 11,128 B and INSN_GOAL the 4,468-instruction ceiling
      (the S229 goal of 11,920 B was met exactly, see
      docs/S229HIREGLIT.md section 3.2).  The S231 frozen text hard goal
      (<= 174,118 B, strictly below GCC 174,119; TEXT_GOAL / GCC_TEXT_PIN)
-     is met with 3,304 B of margin.  All 95 units change raw text (the
-     banner), and after header normalization (strip the banner and any
-     `.file 1 "..."` line) exactly 15 units change body text and 14
+     is met with 20,629 B of margin; the S232 frozen text goal
+     (<= 153,490 B; S232_TEXT_GOAL) is met exactly.  All 95 units change
+     raw text (the banner and R41/R42), and after header normalization
+     (strip the banner and any `.file 1 "..."` line) plus R41/R42
+     stripping (core_text) exactly 15 units change body text and 14
      change code bytes, by their pinned (insns, code bytes, text bytes)
      and ON text sha256; every unit's ON text bytes and sha256 match the
-     95-entry ON_TEXT_PINS table (docs/S231.md section 2.5); no unit
-     grows in code bytes or instructions; the other 80 are body-identical
-     in text and code; the function sets are preserved in every changed
-     unit, and each unit's label delta matches its pinned LABEL_DELTA
-     entry (the S230 rules delete the labels of the regions they replace,
-     R30a adds its eight .Lr30_* labels; dma_ex's 344 removed labels are
-     pinned by count and sha256).
+     95-entry ON_TEXT_PINS table (docs/S232.md section 2.5); no unit
+     grows in code bytes or instructions; the other 80 are core-identical
+     (ON == s232_strip(s231_ref(OFF)) byte-for-byte) and code-identical;
+     the function sets are preserved in every changed unit, and each
+     unit's label delta matches its pinned LABEL_DELTA entry (the S230
+     rules delete the labels of the regions they replace, R30a adds its
+     eight .Lr30_* labels, S232 R41 drops unreferenced .L labels;
+     dma_ex's 360 removed labels are pinned by count and sha256).
   3. THE TEXT SHAPE IS WHAT THE PRE-REGISTRATION ALLOWS.  Per-unit
      instruction-count pins for the rule shapes (CBZ/CBNZ retargets in
      main, dma_ex, flash_ex; R3 tailfold retargets in cortex/flash/pwr_ex;
@@ -234,18 +247,21 @@ What this gate pins:
      n18_multi and r24_nonzero carry an extra `neg_word = 1u` store in one
      arm so that the S230 R31/R32 if-conversion cost exceeds 4 and their
      old rule boundary instructions remain visible.  All fixtures
-     stay identical in both arms after the S231 header normalization:
-     body-identical text (the raw text differs only in the banner and,
-     when the unit has no `.loc` line, the dropped `.file 1 "<unit>"`
-     line) and identical code bytes; the ON arm starts with `@ arkcc` and
-     carries a `.file 1 "` line exactly when the fixture has a `.loc`
-     line.  They return the same value, snapshot and sp (unicorn part
-     skipped if missing).  POS_FIXTURES holds the positive fixtures
-     (R30a with a colliding .Lr30_hi label, R31-R38): both arms must
-     differ, the ON function block must carry the rewritten text and not
-     the old text, the OFF block the reverse, and code bytes must not
-     grow.  (The S231 header rewrite makes the raw texts differ in every
-     fixture; the function-block hit check is unchanged.)
+     stay identical in both arms after the S231 header normalization and
+     the S232 R41/R42 stripping (core_text): core-identical text (the raw
+     text differs in the banner, in the dropped `.file 1 "<unit>"` line
+     when the unit has no `.loc` line, and in the dropped unreferenced
+     `.L` labels / blank lines) and identical code bytes; the ON arm
+     starts with `@ arkcc` and carries a `.file 1 "` line exactly when
+     the fixture has a `.loc` line.  They return the same value,
+     snapshot and sp (unicorn part skipped if missing).  POS_FIXTURES
+     holds the positive fixtures (R30a with a colliding .Lr30_hi label,
+     R31-R38): both arms must differ, the ON function block (after
+     core_text stripping) must carry the rewritten text and not the old
+     text, the OFF block the reverse, and code bytes must not grow.
+     (The S231 header rewrite makes the raw texts differ in every
+     fixture; the function-block hit check is normalized with
+     core_text.)
   5. CROPPED OUT, REFUSED.  A build with -DARKCC_FEATURE_OPT_TIDY=0
      refuses `-fopt-tidy` by name (C3900U), keeps `-O2` at the 82-flag
      mask (tidy bit 0, the other 81 bits 1), still accepts
@@ -284,9 +300,10 @@ OFF_FLAGS = ['-O2'] + list(N.F82) + [NOFLAG]
 
 # Pre-S219 `-O2` (the S218 pin; 81 flags): instructions / code / text.
 OFF_PIN = (4923, 12192, 200519)
-# With tidy in the `-O2` preset.  S231: the header text rewrite
-# (R39 banner, R40 .file; docs/S231.md) moves it to 170,814 text bytes.
-ON_PIN = (4462, 11128, 170814)
+# With tidy in the `-O2` preset.  S232: the label/blank text rewrite
+# (R41 unreferenced .L labels, R42 blank lines; docs/S232.md) moves it
+# to 153,490 text bytes.
+ON_PIN = (4462, 11128, 153490)
 # GCC 13.2.1 -O2 frozen baseline (docs/GCC_BASELINE.md).
 GCC_PIN = 12220
 # armcc 5.06u7 baseline.
@@ -305,201 +322,204 @@ GCC_INSN_PIN = 4469
 # text is strictly below GCC 13.2.1 -O2 174,119 text bytes.
 GCC_TEXT_PIN = 174119
 TEXT_GOAL = 174118
+# S232 frozen text goal (docs/S232.md section 3.2): <= 153,490 text bytes.
+S232_TEXT_GOAL = 153490
 
-# S231 per-unit ON text pins (docs/S231.md section 2.5): text bytes and
+# S232 per-unit ON text pins (docs/S232.md section 2.5): text bytes and
 # sha256 of the `-O2` asm text after the header rewrite (R39 banner,
-# R40 orphan .file).  95/95 units shrink.
+# R40 orphan .file) and the label/blank rewrite (R41, R42).  95/95 units
+# shrink.
 ON_TEXT_PINS = {
-    'gpio.c': (876,
-        '785a19dfa5242af890a0f3bf6d47425c64b777f0c35c27ec9805c731a8c5dc84'),
-    'main.c': (2083,
-        '751d16bd59cbfc64d218de9abb2c9dd76d9a61cbceb0b2689bf28c07373538aa'),
-    'stm32f4xx_hal.c': (9172,
-        'b00b87188026c7065a74616f676f8a23a0f78ba5c661b0d26a1714edc6bc2d68'),
-    'stm32f4xx_hal_adc.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_adc_ex.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_can.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_cec.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_cortex.c': (11990,
-        '7627cc628874d2ad23a31b49e9bd57db59ee750641ae6fa916e32aed73bf5358'),
-    'stm32f4xx_hal_crc.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_cryp.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_cryp_ex.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_dac.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_dac_ex.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_dcmi.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_dcmi_ex.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_dfsdm.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_dma.c': (26924,
-        '70d8ee55156939398c494d78b43fbf3a4dd3d08771d4695bea5b01c0595353ab'),
-    'stm32f4xx_hal_dma2d.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_dma_ex.c': (7468,
-        '2fdd37ca28e603a545b5cc8b1355573d4f6ef13b4bd4d9415025c44f0a4498df'),
-    'stm32f4xx_hal_dsi.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_eth.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_exti.c': (7777,
-        'f1cf2aa5c9bf522a52944bd18fac7cad2e349d7790279fef169e5d73073f2b4f'),
-    'stm32f4xx_hal_flash.c': (12649,
-        'b82a0a282ef3ef5042c48e872e83942435474f9765427db80abb36630c8ca3d4'),
-    'stm32f4xx_hal_flash_ex.c': (12480,
-        '2a7d6a0d0da650ed9a71b0c96274d0becac44096baabfbe75e166530bcdc53ab'),
-    'stm32f4xx_hal_flash_ramfunc.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_fmpi2c.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_fmpi2c_ex.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_fmpsmbus.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_fmpsmbus_ex.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_gpio.c': (9913,
-        'd9c43f706b72a70a599cf98cc38109b45c125e6726fc84ed60b4768b6b946415'),
-    'stm32f4xx_hal_hash.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_hash_ex.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_hcd.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_i2c.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_i2c_ex.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_i2s.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_i2s_ex.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_irda.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_iwdg.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_lptim.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_ltdc.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_ltdc_ex.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_mmc.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_msp.c': (580,
-        'f0e2e1e961b06eb79123f8719cf51f431fb99c53ae2d9654361436add47a16cd'),
-    'stm32f4xx_hal_nand.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_nor.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_pccard.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_pcd.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_pcd_ex.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_pwr.c': (7093,
-        '00500a3df382963617e5c049f9ebd45c44681be12000e510dc5974f235913236'),
-    'stm32f4xx_hal_pwr_ex.c': (6584,
-        '59a5e763a8b4ec4121fbaa01eb58cdd4045875d63b6475657e99edac28d899f0'),
-    'stm32f4xx_hal_qspi.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_rcc.c': (25172,
-        'cbcd19bd778b85d8d50975a5ccdc29c1103ddcb7e13f983e534dcaafc799c15d'),
-    'stm32f4xx_hal_rcc_ex.c': (12183,
-        'c50d8964b003f58dc3ed43cd5100d660a09a79d4aec926137837ebb8418a69f2'),
-    'stm32f4xx_hal_rng.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_rtc.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_rtc_ex.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_sai.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_sai_ex.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_sd.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_sdram.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_smartcard.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_smbus.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_spdifrx.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_spi.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_sram.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_tim.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_tim_ex.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_uart.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_usart.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_hal_wwdg.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_it.c': (1698,
-        'bf78f1a137183dee790ae75797e19b5643445047b532567331778c7f63ed5fc0'),
-    'stm32f4xx_ll_adc.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_ll_crc.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_ll_dac.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_ll_dma.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_ll_dma2d.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_ll_exti.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_ll_fmc.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_ll_fmpi2c.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_ll_fsmc.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_ll_gpio.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_ll_i2c.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_ll_lptim.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_ll_pwr.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_ll_rcc.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_ll_rng.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_ll_rtc.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_ll_sdmmc.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_ll_spi.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_ll_tim.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_ll_usart.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_ll_usb.c': (38,
-        '6bb696e20f6d88784055107976e95d9344408edf10ce302548c7b30066a66f33'),
-    'stm32f4xx_ll_utils.c': (10775,
-        'aacf0a1235b007d1d96ea1f7f218cc40eaa0e7c7525ef596c422f99eb59a51c0'),
-    'system_stm32f4xx.c': (2471,
-        '4f1060b69b2114b51382a8d6ebcf03ba6f24641d4d1749cc6b71659e1fcc0c11'),
+    'gpio.c': (761,
+        '210a2c59f1e94a2d2e54db228da5df977c06c9de2398f9e31f1e4118d8eb2d89'),
+    'main.c': (1878,
+        'c4bfeaeb0fe68f5e284426bc3182850803055a6e3028300bd295cbb632f990da'),
+    'stm32f4xx_hal.c': (8975,
+        'feb2f5d6ff2a33fc4bf89a349957cac12126071d62e7719e78da4d8bdc2ebcaf'),
+    'stm32f4xx_hal_adc.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_adc_ex.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_can.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_cec.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_cortex.c': (11341,
+        '04fa7c738f7e62f26de9ded33302f38d88b664a1e874142212fb456a6fc30fa5'),
+    'stm32f4xx_hal_crc.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_cryp.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_cryp_ex.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_dac.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_dac_ex.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_dcmi.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_dcmi_ex.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_dfsdm.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_dma.c': (23242,
+        'facabdb5f97724d11ebf8156814f88dce62f69572e58df3e2ae4a95fe9257716'),
+    'stm32f4xx_hal_dma2d.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_dma_ex.c': (6636,
+        'e788c33c0eb8e5d9297492d82928e6eb33816bd4a4a185beb00bdbb73a01a877'),
+    'stm32f4xx_hal_dsi.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_eth.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_exti.c': (7215,
+        'a877d0f9e38c4ce6b139c19e9984c3fb5aa383935e1bdbdabf80153dc659fd79'),
+    'stm32f4xx_hal_flash.c': (11714,
+        '1d807e4d6e9cd944847bab44210628d601dbb1f075440d26595f88e4e4eb05de'),
+    'stm32f4xx_hal_flash_ex.c': (11168,
+        '9fad6ef54913127e530f5e755ec8b95ab09f988cd111fac02f71479a71c15c45'),
+    'stm32f4xx_hal_flash_ramfunc.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_fmpi2c.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_fmpi2c_ex.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_fmpsmbus.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_fmpsmbus_ex.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_gpio.c': (9478,
+        '5e65519b6cee81ebbd705e83aa5bd3dd11aa2d0d9104bbe05aaf0f70eea65f41'),
+    'stm32f4xx_hal_hash.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_hash_ex.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_hcd.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_i2c.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_i2c_ex.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_i2s.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_i2s_ex.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_irda.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_iwdg.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_lptim.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_ltdc.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_ltdc_ex.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_mmc.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_msp.c': (471,
+        'f230c0b20394c2b887590a75d48ea7d6ed11b2b6a06efc1df6923796e77e23a8'),
+    'stm32f4xx_hal_nand.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_nor.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_pccard.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_pcd.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_pcd_ex.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_pwr.c': (6868,
+        'bcf4c93303bb3dc9918c484b4fc4daeed934ec3cef0686d9c59655863cb5680a'),
+    'stm32f4xx_hal_pwr_ex.c': (5685,
+        '0b86107198f010b11b59820c0efaa36d01e9143814ce151baf2429327992cf1b'),
+    'stm32f4xx_hal_qspi.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_rcc.c': (21140,
+        'be7c3d6aaa4c120f06a4aa4ec2b5e18d532cbb52edd96e9f7f3e4e3f7c315075'),
+    'stm32f4xx_hal_rcc_ex.c': (10482,
+        '32e8071972067b6e7d795b4234db2d4b451e0407c44a276d340c3302100cf33d'),
+    'stm32f4xx_hal_rng.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_rtc.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_rtc_ex.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_sai.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_sai_ex.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_sd.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_sdram.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_smartcard.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_smbus.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_spdifrx.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_spi.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_sram.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_tim.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_tim_ex.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_uart.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_usart.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_hal_wwdg.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_it.c': (1697,
+        'a100a5f72dc959c4e1af3925d2c8a2509ebda94c22e7d66700160525f2ee3128'),
+    'stm32f4xx_ll_adc.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_ll_crc.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_ll_dac.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_ll_dma.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_ll_dma2d.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_ll_exti.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_ll_fmc.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_ll_fmpi2c.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_ll_fsmc.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_ll_gpio.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_ll_i2c.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_ll_lptim.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_ll_pwr.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_ll_rcc.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_ll_rng.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_ll_rtc.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_ll_sdmmc.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_ll_spi.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_ll_tim.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_ll_usart.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_ll_usb.c': (37,
+        '772ead179558d058611b2769fd7b7b40a42f35d533a6df797fe1c6182e9e2e05'),
+    'stm32f4xx_ll_utils.c': (9421,
+        '1525b3ea42f8998f1205886ecd54a6643ca40fee9d6dcb8a8275351f28c8a11f'),
+    'system_stm32f4xx.c': (2469,
+        '6deb427727f793ae17cc34e9825b196a76e4ff75dd02a00dbb6c92320bbf4639'),
 }
 
 
@@ -507,50 +527,50 @@ ON_TEXT_PINS = {
 #        on text sha256) -- section 2.2 / section 5 table.
 CHANGED = {
     'main.c': (
-        65, 180, 2180, 62, 172, 2083,
-        '751d16bd59cbfc64d218de9abb2c9dd76d9a61cbceb0b2689bf28c07373538aa'),
+        65, 180, 2180, 62, 172, 1878,
+        'c4bfeaeb0fe68f5e284426bc3182850803055a6e3028300bd295cbb632f990da'),
     'stm32f4xx_hal.c': (
-        189, 508, 9529, 174, 472, 9172,
-        'b00b87188026c7065a74616f676f8a23a0f78ba5c661b0d26a1714edc6bc2d68'),
+        189, 508, 9529, 174, 472, 8975,
+        'feb2f5d6ff2a33fc4bf89a349957cac12126071d62e7719e78da4d8bdc2ebcaf'),
     'stm32f4xx_hal_cortex.c': (
-        318, 800, 12849, 299, 764, 11990,
-        '7627cc628874d2ad23a31b49e9bd57db59ee750641ae6fa916e32aed73bf5358'),
+        318, 800, 12849, 299, 764, 11341,
+        '04fa7c738f7e62f26de9ded33302f38d88b664a1e874142212fb456a6fc30fa5'),
     'stm32f4xx_hal_dma.c': (
-        838, 1876, 27857, 813, 1816, 26924,
-        '70d8ee55156939398c494d78b43fbf3a4dd3d08771d4695bea5b01c0595353ab'),
+        838, 1876, 27857, 813, 1816, 23242,
+        'facabdb5f97724d11ebf8156814f88dce62f69572e58df3e2ae4a95fe9257716'),
     'stm32f4xx_hal_dma_ex.c': (
-        484, 1132, 25555, 190, 512, 7468,
-        '2fdd37ca28e603a545b5cc8b1355573d4f6ef13b4bd4d9415025c44f0a4498df'),
+        484, 1132, 25555, 190, 512, 6636,
+        'e788c33c0eb8e5d9297492d82928e6eb33816bd4a4a185beb00bdbb73a01a877'),
     'stm32f4xx_hal_exti.c': (
-        241, 568, 8532, 222, 524, 7777,
-        'f1cf2aa5c9bf522a52944bd18fac7cad2e349d7790279fef169e5d73073f2b4f'),
+        241, 568, 8532, 222, 524, 7215,
+        'a877d0f9e38c4ce6b139c19e9984c3fb5aa383935e1bdbdabf80153dc659fd79'),
     'stm32f4xx_hal_flash.c': (
-        333, 828, 12872, 327, 804, 12649,
-        'b82a0a282ef3ef5042c48e872e83942435474f9765427db80abb36630c8ca3d4'),
+        333, 828, 12872, 327, 804, 11714,
+        '1d807e4d6e9cd944847bab44210628d601dbb1f075440d26595f88e4e4eb05de'),
     'stm32f4xx_hal_flash_ex.c': (
-        370, 912, 12913, 354, 868, 12480,
-        '2a7d6a0d0da650ed9a71b0c96274d0becac44096baabfbe75e166530bcdc53ab'),
+        370, 912, 12913, 354, 868, 11168,
+        '9fad6ef54913127e530f5e755ec8b95ab09f988cd111fac02f71479a71c15c45'),
     'stm32f4xx_hal_gpio.c': (
-        351, 872, 10241, 344, 852, 9913,
-        'd9c43f706b72a70a599cf98cc38109b45c125e6726fc84ed60b4768b6b946415'),
+        351, 872, 10241, 344, 852, 9478,
+        '5e65519b6cee81ebbd705e83aa5bd3dd11aa2d0d9104bbe05aaf0f70eea65f41'),
     'stm32f4xx_hal_pwr.c': (
-        151, 396, 7199, 149, 384, 7093,
-        '00500a3df382963617e5c049f9ebd45c44681be12000e510dc5974f235913236'),
+        151, 396, 7199, 149, 384, 6868,
+        'bcf4c93303bb3dc9918c484b4fc4daeed934ec3cef0686d9c59655863cb5680a'),
     'stm32f4xx_hal_pwr_ex.c': (
-        118, 312, 6690, 117, 312, 6584,
-        '59a5e763a8b4ec4121fbaa01eb58cdd4045875d63b6475657e99edac28d899f0'),
+        118, 312, 6690, 117, 312, 5685,
+        '0b86107198f010b11b59820c0efaa36d01e9143814ce151baf2429327992cf1b'),
     'stm32f4xx_hal_rcc.c': (
-        725, 1844, 26091, 695, 1760, 25172,
-        'cbcd19bd778b85d8d50975a5ccdc29c1103ddcb7e13f983e534dcaafc799c15d'),
+        725, 1844, 26091, 695, 1760, 21140,
+        'be7c3d6aaa4c120f06a4aa4ec2b5e18d532cbb52edd96e9f7f3e4e3f7c315075'),
     'stm32f4xx_hal_rcc_ex.c': (
-        346, 932, 12627, 335, 896, 12183,
-        'c50d8964b003f58dc3ed43cd5100d660a09a79d4aec926137837ebb8418a69f2'),
+        346, 932, 12627, 335, 896, 10482,
+        '32e8071972067b6e7d795b4234db2d4b451e0407c44a276d340c3302100cf33d'),
     'stm32f4xx_ll_utils.c': (
-        274, 696, 11126, 267, 672, 10775,
-        'aacf0a1235b007d1d96ea1f7f218cc40eaa0e7c7525ef596c422f99eb59a51c0'),
+        274, 696, 11126, 267, 672, 9421,
+        '1525b3ea42f8998f1205886ecd54a6643ca40fee9d6dcb8a8275351f28c8a11f'),
     'system_stm32f4xx.c': (
-        73, 208, 2656, 67, 192, 2471,
-        '4f1060b69b2114b51382a8d6ebcf03ba6f24641d4d1749cc6b71659e1fcc0c11'),
+        73, 208, 2656, 67, 192, 2469,
+        '6deb427727f793ae17cc34e9825b196a76e4ff75dd02a00dbb6c92320bbf4639'),
 }
 
 CHANGED_CODE = sorted(k for k, pin in CHANGED.items()
@@ -561,55 +581,376 @@ CHANGED_CODE = sorted(k for k, pin in CHANGED.items()
 # S219 label-set equality no longer holds for the changed units.  Pin each
 # unit's exact label delta instead: (removed, added) where removed is
 # labels_of(off) - labels_of(on) and added is labels_of(on) - labels_of(off),
-# both sorted tuples.  dma_ex removes 344 labels, pinned by count and sha256
-# over the newline-joined sorted names (removed tuple stored as None).
+# both sorted tuples.  S232 R41 also drops unreferenced .L labels, so every
+# changed unit's removed set grows (dma_ex removes 360 labels, pinned by
+# count and sha256 over the newline-joined sorted names; removed tuple
+# stored as None).
 LABEL_DELTA = {
-    'main.c': ((), ()),
-    'stm32f4xx_hal.c': (('.L_bss_done', '.L_bss_loop'), ()),
+    'main.c': (
+        ('.L_SystemClock_Config_0', '.L_SystemClock_Config_1',
+         '.L_SystemClock_Config_2', '.L_SystemClock_Config_3',
+         '.L_SystemClock_Config_4', '.L_SystemClock_Config_5',
+         '.L_SystemClock_Config_7', '.L_SystemClock_Config_9'),
+        ()),
+    'stm32f4xx_hal.c': (
+        ('.L_HAL_DeInit_0', '.L_HAL_Delay_1', '.L_HAL_Delay_3',
+         '.L_HAL_Delay_4', '.L_HAL_Delay_5', '.L_HAL_InitTick_1',
+         '.L_HAL_InitTick_2', '.L_HAL_InitTick_3', '.L_HAL_Init_0',
+         '.L_HAL_SetTickFreq_3', '.L_bss_done', '.L_bss_loop'),
+        ()),
     'stm32f4xx_hal_cortex.c': (
-        ('.L_HAL_SYSTICK_CLKSourceConfig_0', '.L_NVIC_DecodePriority_0',
-         '.L_NVIC_DecodePriority_2', '.L_NVIC_EncodePriority_0',
-         '.L_NVIC_EncodePriority_2', '.L___NVIC_GetActive_2',
-         '.L___NVIC_GetPendingIRQ_2', '.L___NVIC_SetPriority_0'), ()),
+        ('.L_HAL_NVIC_ClearPendingIRQ_1', '.L_HAL_NVIC_ClearPendingIRQ_2',
+         '.L_HAL_NVIC_DisableIRQ_1', '.L_HAL_NVIC_DisableIRQ_2',
+         '.L_HAL_NVIC_EnableIRQ_1', '.L_HAL_NVIC_EnableIRQ_2',
+         '.L_HAL_NVIC_GetPriorityGrouping_0', '.L_HAL_NVIC_SetPendingIRQ_1',
+         '.L_HAL_NVIC_SetPendingIRQ_2', '.L_HAL_NVIC_SetPriorityGrouping_0',
+         '.L_HAL_NVIC_SetPriority_0', '.L_HAL_NVIC_SystemReset_2',
+         '.L_HAL_SYSTICK_CLKSourceConfig_0',
+         '.L_HAL_SYSTICK_CLKSourceConfig_1', '.L_HAL_SYSTICK_Config_1',
+         '.L_HAL_SYSTICK_IRQHandler_0', '.L_NVIC_DecodePriority_0',
+         '.L_NVIC_DecodePriority_1', '.L_NVIC_DecodePriority_2',
+         '.L_NVIC_DecodePriority_3', '.L_NVIC_EncodePriority_0',
+         '.L_NVIC_EncodePriority_1', '.L_NVIC_EncodePriority_2',
+         '.L_NVIC_EncodePriority_3', '.L___NVIC_GetActive_0',
+         '.L___NVIC_GetActive_2', '.L___NVIC_GetActive_3',
+         '.L___NVIC_GetPendingIRQ_2', '.L___NVIC_GetPendingIRQ_3',
+         '.L___NVIC_SetPriority_0', '.L___NVIC_SetPriority_1'),
+        ()),
     'stm32f4xx_hal_dma.c': (
-        ('.L_DMA_CalcBaseAndBitshift_0', '.L_DMA_SetConfig_0',
-         '.L_HAL_DMA_PollForTransfer_32', '.L_HAL_DMA_PollForTransfer_34',
-         '.L_HAL_DMA_PollForTransfer_35', '.L_HAL_DMA_PollForTransfer_36',
-         '.L_HAL_DMA_PollForTransfer_7'), ()),
+        ('.L_DMA_CalcBaseAndBitshift_0', '.L_DMA_CalcBaseAndBitshift_1',
+         '.L_DMA_CheckFifoParam_10', '.L_DMA_CheckFifoParam_11',
+         '.L_DMA_CheckFifoParam_14', '.L_DMA_CheckFifoParam_19',
+         '.L_DMA_CheckFifoParam_2', '.L_DMA_CheckFifoParam_20',
+         '.L_DMA_CheckFifoParam_21', '.L_DMA_CheckFifoParam_22',
+         '.L_DMA_CheckFifoParam_23', '.L_DMA_CheckFifoParam_30',
+         '.L_DMA_CheckFifoParam_31', '.L_DMA_CheckFifoParam_6',
+         '.L_DMA_CheckFifoParam_7', '.L_DMA_CheckFifoParam_8',
+         '.L_DMA_CheckFifoParam_9', '.L_DMA_SetConfig_0',
+         '.L_DMA_SetConfig_1', '.L_HAL_DMA_Abort_1', '.L_HAL_DMA_Abort_10',
+         '.L_HAL_DMA_Abort_11', '.L_HAL_DMA_Abort_12', '.L_HAL_DMA_Abort_13',
+         '.L_HAL_DMA_Abort_14', '.L_HAL_DMA_Abort_15', '.L_HAL_DMA_Abort_16',
+         '.L_HAL_DMA_Abort_17', '.L_HAL_DMA_Abort_2', '.L_HAL_DMA_Abort_3',
+         '.L_HAL_DMA_Abort_4', '.L_HAL_DMA_Abort_6', '.L_HAL_DMA_Abort_IT_1',
+         '.L_HAL_DMA_DeInit_1', '.L_HAL_DMA_DeInit_3', '.L_HAL_DMA_DeInit_4',
+         '.L_HAL_DMA_DeInit_5', '.L_HAL_DMA_DeInit_6',
+         '.L_HAL_DMA_IRQHandler_1', '.L_HAL_DMA_IRQHandler_10',
+         '.L_HAL_DMA_IRQHandler_11', '.L_HAL_DMA_IRQHandler_13',
+         '.L_HAL_DMA_IRQHandler_15', '.L_HAL_DMA_IRQHandler_17',
+         '.L_HAL_DMA_IRQHandler_19', '.L_HAL_DMA_IRQHandler_21',
+         '.L_HAL_DMA_IRQHandler_23', '.L_HAL_DMA_IRQHandler_27',
+         '.L_HAL_DMA_IRQHandler_29', '.L_HAL_DMA_IRQHandler_3',
+         '.L_HAL_DMA_IRQHandler_31', '.L_HAL_DMA_IRQHandler_33',
+         '.L_HAL_DMA_IRQHandler_35', '.L_HAL_DMA_IRQHandler_37',
+         '.L_HAL_DMA_IRQHandler_39', '.L_HAL_DMA_IRQHandler_41',
+         '.L_HAL_DMA_IRQHandler_43', '.L_HAL_DMA_IRQHandler_45',
+         '.L_HAL_DMA_IRQHandler_47', '.L_HAL_DMA_IRQHandler_48',
+         '.L_HAL_DMA_IRQHandler_49', '.L_HAL_DMA_IRQHandler_5',
+         '.L_HAL_DMA_IRQHandler_51', '.L_HAL_DMA_IRQHandler_55',
+         '.L_HAL_DMA_IRQHandler_57', '.L_HAL_DMA_IRQHandler_59',
+         '.L_HAL_DMA_IRQHandler_61', '.L_HAL_DMA_IRQHandler_62',
+         '.L_HAL_DMA_IRQHandler_63', '.L_HAL_DMA_IRQHandler_64',
+         '.L_HAL_DMA_IRQHandler_66', '.L_HAL_DMA_IRQHandler_68',
+         '.L_HAL_DMA_IRQHandler_7', '.L_HAL_DMA_IRQHandler_70',
+         '.L_HAL_DMA_IRQHandler_73', '.L_HAL_DMA_IRQHandler_74',
+         '.L_HAL_DMA_IRQHandler_75', '.L_HAL_DMA_IRQHandler_76',
+         '.L_HAL_DMA_IRQHandler_77', '.L_HAL_DMA_IRQHandler_78',
+         '.L_HAL_DMA_IRQHandler_80', '.L_HAL_DMA_IRQHandler_9',
+         '.L_HAL_DMA_Init_1', '.L_HAL_DMA_Init_10', '.L_HAL_DMA_Init_12',
+         '.L_HAL_DMA_Init_14', '.L_HAL_DMA_Init_16', '.L_HAL_DMA_Init_18',
+         '.L_HAL_DMA_Init_2', '.L_HAL_DMA_Init_3', '.L_HAL_DMA_Init_4',
+         '.L_HAL_DMA_Init_5', '.L_HAL_DMA_Init_6', '.L_HAL_DMA_Init_9',
+         '.L_HAL_DMA_PollForTransfer_1', '.L_HAL_DMA_PollForTransfer_12',
+         '.L_HAL_DMA_PollForTransfer_14', '.L_HAL_DMA_PollForTransfer_16',
+         '.L_HAL_DMA_PollForTransfer_17', '.L_HAL_DMA_PollForTransfer_18',
+         '.L_HAL_DMA_PollForTransfer_2', '.L_HAL_DMA_PollForTransfer_20',
+         '.L_HAL_DMA_PollForTransfer_22', '.L_HAL_DMA_PollForTransfer_24',
+         '.L_HAL_DMA_PollForTransfer_26', '.L_HAL_DMA_PollForTransfer_28',
+         '.L_HAL_DMA_PollForTransfer_29', '.L_HAL_DMA_PollForTransfer_3',
+         '.L_HAL_DMA_PollForTransfer_30', '.L_HAL_DMA_PollForTransfer_31',
+         '.L_HAL_DMA_PollForTransfer_32', '.L_HAL_DMA_PollForTransfer_33',
+         '.L_HAL_DMA_PollForTransfer_34', '.L_HAL_DMA_PollForTransfer_35',
+         '.L_HAL_DMA_PollForTransfer_36', '.L_HAL_DMA_PollForTransfer_4',
+         '.L_HAL_DMA_PollForTransfer_6', '.L_HAL_DMA_PollForTransfer_7',
+         '.L_HAL_DMA_PollForTransfer_8', '.L_HAL_DMA_RegisterCallback_0',
+         '.L_HAL_DMA_RegisterCallback_1', '.L_HAL_DMA_RegisterCallback_15',
+         '.L_HAL_DMA_RegisterCallback_16', '.L_HAL_DMA_RegisterCallback_17',
+         '.L_HAL_DMA_RegisterCallback_2', '.L_HAL_DMA_RegisterCallback_4',
+         '.L_HAL_DMA_RegisterCallback_7', '.L_HAL_DMA_Start_0',
+         '.L_HAL_DMA_Start_1', '.L_HAL_DMA_Start_2', '.L_HAL_DMA_Start_4',
+         '.L_HAL_DMA_Start_7', '.L_HAL_DMA_Start_8', '.L_HAL_DMA_Start_9',
+         '.L_HAL_DMA_Start_IT_0', '.L_HAL_DMA_Start_IT_1',
+         '.L_HAL_DMA_Start_IT_10', '.L_HAL_DMA_Start_IT_11',
+         '.L_HAL_DMA_Start_IT_2', '.L_HAL_DMA_Start_IT_4',
+         '.L_HAL_DMA_Start_IT_8', '.L_HAL_DMA_Start_IT_9',
+         '.L_HAL_DMA_UnRegisterCallback_0', '.L_HAL_DMA_UnRegisterCallback_1',
+         '.L_HAL_DMA_UnRegisterCallback_16',
+         '.L_HAL_DMA_UnRegisterCallback_17',
+         '.L_HAL_DMA_UnRegisterCallback_18',
+         '.L_HAL_DMA_UnRegisterCallback_2', '.L_HAL_DMA_UnRegisterCallback_4',
+         '.L_HAL_DMA_UnRegisterCallback_7'),
+        ()),
     'stm32f4xx_hal_dma_ex.c': (
         None,
         ('.Lr30_c0', '.Lr30_c2', '.Lr30_hi', '.Lr30_sh0', '.Lr30_sh1',
          '.Lr30_sh2', '.Lr30_slot', '.Lr30_val')),
     'stm32f4xx_hal_exti.c': (
-        ('.L_HAL_EXTI_GetConfigLine_3', '.L_HAL_EXTI_SetConfigLine_11',
-         '.L_HAL_EXTI_SetConfigLine_13', '.L_HAL_EXTI_SetConfigLine_5',
-         '.L_HAL_EXTI_SetConfigLine_7'), ()),
-    'stm32f4xx_hal_flash.c': (('.L_HAL_FLASH_IRQHandler_4',), ()),
+        ('.L_HAL_EXTI_ClearConfigLine_1', '.L_HAL_EXTI_ClearConfigLine_3',
+         '.L_HAL_EXTI_ClearConfigLine_5', '.L_HAL_EXTI_GetConfigLine_1',
+         '.L_HAL_EXTI_GetConfigLine_10', '.L_HAL_EXTI_GetConfigLine_12',
+         '.L_HAL_EXTI_GetConfigLine_14', '.L_HAL_EXTI_GetConfigLine_3',
+         '.L_HAL_EXTI_GetConfigLine_4', '.L_HAL_EXTI_GetConfigLine_6',
+         '.L_HAL_EXTI_GetConfigLine_8', '.L_HAL_EXTI_IRQHandler_1',
+         '.L_HAL_EXTI_IRQHandler_3', '.L_HAL_EXTI_SetConfigLine_1',
+         '.L_HAL_EXTI_SetConfigLine_10', '.L_HAL_EXTI_SetConfigLine_11',
+         '.L_HAL_EXTI_SetConfigLine_12', '.L_HAL_EXTI_SetConfigLine_13',
+         '.L_HAL_EXTI_SetConfigLine_14', '.L_HAL_EXTI_SetConfigLine_4',
+         '.L_HAL_EXTI_SetConfigLine_5', '.L_HAL_EXTI_SetConfigLine_6',
+         '.L_HAL_EXTI_SetConfigLine_7', '.L_HAL_EXTI_SetConfigLine_8'),
+        ()),
+    'stm32f4xx_hal_flash.c': (
+        ('.L_FLASH_SetErrorCode_1', '.L_FLASH_SetErrorCode_11',
+         '.L_FLASH_SetErrorCode_3', '.L_FLASH_SetErrorCode_5',
+         '.L_FLASH_SetErrorCode_7', '.L_FLASH_SetErrorCode_9',
+         '.L_FLASH_WaitForLastOperation_10',
+         '.L_FLASH_WaitForLastOperation_2', '.L_FLASH_WaitForLastOperation_3',
+         '.L_FLASH_WaitForLastOperation_4', '.L_FLASH_WaitForLastOperation_5',
+         '.L_FLASH_WaitForLastOperation_8', '.L_HAL_FLASH_IRQHandler_1',
+         '.L_HAL_FLASH_IRQHandler_11', '.L_HAL_FLASH_IRQHandler_13',
+         '.L_HAL_FLASH_IRQHandler_15', '.L_HAL_FLASH_IRQHandler_16',
+         '.L_HAL_FLASH_IRQHandler_17', '.L_HAL_FLASH_IRQHandler_18',
+         '.L_HAL_FLASH_IRQHandler_19', '.L_HAL_FLASH_IRQHandler_20',
+         '.L_HAL_FLASH_IRQHandler_4', '.L_HAL_FLASH_IRQHandler_5',
+         '.L_HAL_FLASH_IRQHandler_7', '.L_HAL_FLASH_OB_Unlock_1',
+         '.L_HAL_FLASH_Program_0', '.L_HAL_FLASH_Program_1',
+         '.L_HAL_FLASH_Program_13', '.L_HAL_FLASH_Program_14',
+         '.L_HAL_FLASH_Program_15', '.L_HAL_FLASH_Program_2',
+         '.L_HAL_FLASH_Program_4', '.L_HAL_FLASH_Program_6',
+         '.L_HAL_FLASH_Unlock_1', '.L_HAL_FLASH_Unlock_3'),
+        ()),
     'stm32f4xx_hal_flash_ex.c': (
-        ('.L_FLASH_Erase_Sector_4', '.L_HAL_FLASHEx_OBGetConfig_3'), ()),
+        ('.L_FLASH_Erase_Sector_4', '.L_FLASH_Erase_Sector_5',
+         '.L_FLASH_FlushCaches_1', '.L_FLASH_FlushCaches_2',
+         '.L_FLASH_FlushCaches_3', '.L_FLASH_FlushCaches_4',
+         '.L_FLASH_FlushCaches_6', '.L_FLASH_FlushCaches_7',
+         '.L_FLASH_FlushCaches_8', '.L_FLASH_FlushCaches_9',
+         '.L_FLASH_OB_UserConfig_1', '.L_HAL_FLASHEx_AdvOBProgram_3',
+         '.L_HAL_FLASHEx_AdvOBProgram_5', '.L_HAL_FLASHEx_AdvOBProgram_6',
+         '.L_HAL_FLASHEx_AdvOBProgram_8', '.L_HAL_FLASHEx_AdvOBProgram_9',
+         '.L_HAL_FLASHEx_Erase_0', '.L_HAL_FLASHEx_Erase_1',
+         '.L_HAL_FLASHEx_Erase_11', '.L_HAL_FLASHEx_Erase_13',
+         '.L_HAL_FLASHEx_Erase_14', '.L_HAL_FLASHEx_Erase_15',
+         '.L_HAL_FLASHEx_Erase_16', '.L_HAL_FLASHEx_Erase_2',
+         '.L_HAL_FLASHEx_Erase_4', '.L_HAL_FLASHEx_Erase_6',
+         '.L_HAL_FLASHEx_OBGetConfig_0', '.L_HAL_FLASHEx_OBGetConfig_3',
+         '.L_HAL_FLASHEx_OBGetConfig_4', '.L_HAL_FLASHEx_OBGetConfig_5',
+         '.L_HAL_FLASHEx_OBGetConfig_6', '.L_HAL_FLASHEx_OBGetConfig_7',
+         '.L_HAL_FLASHEx_OBProgram_0', '.L_HAL_FLASHEx_OBProgram_1',
+         '.L_HAL_FLASHEx_OBProgram_10', '.L_HAL_FLASHEx_OBProgram_12',
+         '.L_HAL_FLASHEx_OBProgram_14', '.L_HAL_FLASHEx_OBProgram_15',
+         '.L_HAL_FLASHEx_OBProgram_16', '.L_HAL_FLASHEx_OBProgram_17',
+         '.L_HAL_FLASHEx_OBProgram_19', '.L_HAL_FLASHEx_OBProgram_2',
+         '.L_HAL_FLASHEx_OBProgram_20', '.L_HAL_FLASHEx_OBProgram_22',
+         '.L_HAL_FLASHEx_OBProgram_23', '.L_HAL_FLASHEx_OBProgram_25',
+         '.L_HAL_FLASHEx_OBProgram_26', '.L_HAL_FLASHEx_OBProgram_27',
+         '.L_HAL_FLASHEx_OBProgram_4'),
+        ()),
     'stm32f4xx_hal_gpio.c': (
-        ('.L_HAL_GPIO_DeInit_15', '.L_HAL_GPIO_Init_25',
-         '.L_HAL_GPIO_ReadPin_0'), ()),
-    'stm32f4xx_hal_pwr.c': ((), ()),
-    'stm32f4xx_hal_pwr_ex.c': ((), ()),
+        ('.L_HAL_GPIO_DeInit_15', '.L_HAL_GPIO_DeInit_16',
+         '.L_HAL_GPIO_DeInit_2', '.L_HAL_GPIO_DeInit_4',
+         '.L_HAL_GPIO_EXTI_IRQHandler_1', '.L_HAL_GPIO_EXTI_IRQHandler_2',
+         '.L_HAL_GPIO_Init_11', '.L_HAL_GPIO_Init_14', '.L_HAL_GPIO_Init_15',
+         '.L_HAL_GPIO_Init_16', '.L_HAL_GPIO_Init_2', '.L_HAL_GPIO_Init_25',
+         '.L_HAL_GPIO_Init_26', '.L_HAL_GPIO_Init_28', '.L_HAL_GPIO_Init_30',
+         '.L_HAL_GPIO_Init_32', '.L_HAL_GPIO_Init_34', '.L_HAL_GPIO_Init_4',
+         '.L_HAL_GPIO_Init_6', '.L_HAL_GPIO_Init_9', '.L_HAL_GPIO_ReadPin_0',
+         '.L_HAL_GPIO_ReadPin_1'),
+        ()),
+    'stm32f4xx_hal_pwr.c': (
+        ('.L_HAL_PWR_ConfigPVD_1', '.L_HAL_PWR_ConfigPVD_3',
+         '.L_HAL_PWR_ConfigPVD_5', '.L_HAL_PWR_ConfigPVD_7',
+         '.L_HAL_PWR_EnterSLEEPMode_3', '.L_HAL_PWR_EnterSTOPMode_3',
+         '.L_HAL_PWR_PVD_IRQHandler_1', '.L_HAL_PWR_PVD_IRQHandler_2'),
+        ()),
+    'stm32f4xx_hal_pwr_ex.c': (
+        ('.L_HAL_PWREx_ControlVoltageScaling_0',
+         '.L_HAL_PWREx_ControlVoltageScaling_1',
+         '.L_HAL_PWREx_ControlVoltageScaling_10',
+         '.L_HAL_PWREx_ControlVoltageScaling_15',
+         '.L_HAL_PWREx_ControlVoltageScaling_16',
+         '.L_HAL_PWREx_ControlVoltageScaling_17',
+         '.L_HAL_PWREx_ControlVoltageScaling_18',
+         '.L_HAL_PWREx_ControlVoltageScaling_19',
+         '.L_HAL_PWREx_ControlVoltageScaling_2',
+         '.L_HAL_PWREx_ControlVoltageScaling_22',
+         '.L_HAL_PWREx_ControlVoltageScaling_23',
+         '.L_HAL_PWREx_ControlVoltageScaling_25',
+         '.L_HAL_PWREx_ControlVoltageScaling_30',
+         '.L_HAL_PWREx_ControlVoltageScaling_31',
+         '.L_HAL_PWREx_ControlVoltageScaling_33',
+         '.L_HAL_PWREx_ControlVoltageScaling_34',
+         '.L_HAL_PWREx_ControlVoltageScaling_35',
+         '.L_HAL_PWREx_ControlVoltageScaling_7',
+         '.L_HAL_PWREx_ControlVoltageScaling_8',
+         '.L_HAL_PWREx_DisableBkUpReg_1', '.L_HAL_PWREx_DisableBkUpReg_2',
+         '.L_HAL_PWREx_DisableBkUpReg_3', '.L_HAL_PWREx_EnableBkUpReg_2',
+         '.L_HAL_PWREx_EnableBkUpReg_3'),
+        ()),
     'stm32f4xx_hal_rcc.c': (
-        ('.L_HAL_RCC_GetOscConfig_10', '.L_HAL_RCC_GetOscConfig_12',
-         '.L_HAL_RCC_GetOscConfig_2', '.L_HAL_RCC_GetOscConfig_4',
-         '.L_HAL_RCC_GetOscConfig_8', '.L_HAL_RCC_OscConfig_137',
-         '.L_HAL_RCC_OscConfig_22'), ()),
+        ('.L_HAL_RCC_ClockConfig_1', '.L_HAL_RCC_ClockConfig_11',
+         '.L_HAL_RCC_ClockConfig_13', '.L_HAL_RCC_ClockConfig_16',
+         '.L_HAL_RCC_ClockConfig_17', '.L_HAL_RCC_ClockConfig_18',
+         '.L_HAL_RCC_ClockConfig_19', '.L_HAL_RCC_ClockConfig_21',
+         '.L_HAL_RCC_ClockConfig_29', '.L_HAL_RCC_ClockConfig_3',
+         '.L_HAL_RCC_ClockConfig_30', '.L_HAL_RCC_ClockConfig_31',
+         '.L_HAL_RCC_ClockConfig_32', '.L_HAL_RCC_ClockConfig_34',
+         '.L_HAL_RCC_ClockConfig_39', '.L_HAL_RCC_ClockConfig_4',
+         '.L_HAL_RCC_ClockConfig_40', '.L_HAL_RCC_ClockConfig_41',
+         '.L_HAL_RCC_ClockConfig_42', '.L_HAL_RCC_ClockConfig_44',
+         '.L_HAL_RCC_ClockConfig_5', '.L_HAL_RCC_ClockConfig_51',
+         '.L_HAL_RCC_ClockConfig_52', '.L_HAL_RCC_ClockConfig_54',
+         '.L_HAL_RCC_ClockConfig_55', '.L_HAL_RCC_ClockConfig_56',
+         '.L_HAL_RCC_ClockConfig_58', '.L_HAL_RCC_ClockConfig_60',
+         '.L_HAL_RCC_ClockConfig_7', '.L_HAL_RCC_ClockConfig_9',
+         '.L_HAL_RCC_GetOscConfig_10', '.L_HAL_RCC_GetOscConfig_11',
+         '.L_HAL_RCC_GetOscConfig_12', '.L_HAL_RCC_GetOscConfig_13',
+         '.L_HAL_RCC_GetOscConfig_2', '.L_HAL_RCC_GetOscConfig_3',
+         '.L_HAL_RCC_GetOscConfig_4', '.L_HAL_RCC_GetOscConfig_5',
+         '.L_HAL_RCC_GetOscConfig_8', '.L_HAL_RCC_GetOscConfig_9',
+         '.L_HAL_RCC_GetPCLK1Freq_0', '.L_HAL_RCC_GetPCLK2Freq_0',
+         '.L_HAL_RCC_MCOConfig_2', '.L_HAL_RCC_MCOConfig_3',
+         '.L_HAL_RCC_MCOConfig_4', '.L_HAL_RCC_MCOConfig_5',
+         '.L_HAL_RCC_MCOConfig_6', '.L_HAL_RCC_MCOConfig_7',
+         '.L_HAL_RCC_NMI_IRQHandler_1', '.L_HAL_RCC_NMI_IRQHandler_2',
+         '.L_HAL_RCC_OscConfig_1', '.L_HAL_RCC_OscConfig_10',
+         '.L_HAL_RCC_OscConfig_100', '.L_HAL_RCC_OscConfig_101',
+         '.L_HAL_RCC_OscConfig_102', '.L_HAL_RCC_OscConfig_104',
+         '.L_HAL_RCC_OscConfig_105', '.L_HAL_RCC_OscConfig_106',
+         '.L_HAL_RCC_OscConfig_109', '.L_HAL_RCC_OscConfig_110',
+         '.L_HAL_RCC_OscConfig_111', '.L_HAL_RCC_OscConfig_112',
+         '.L_HAL_RCC_OscConfig_113', '.L_HAL_RCC_OscConfig_114',
+         '.L_HAL_RCC_OscConfig_116', '.L_HAL_RCC_OscConfig_117',
+         '.L_HAL_RCC_OscConfig_118', '.L_HAL_RCC_OscConfig_12',
+         '.L_HAL_RCC_OscConfig_120', '.L_HAL_RCC_OscConfig_123',
+         '.L_HAL_RCC_OscConfig_124', '.L_HAL_RCC_OscConfig_125',
+         '.L_HAL_RCC_OscConfig_127', '.L_HAL_RCC_OscConfig_130',
+         '.L_HAL_RCC_OscConfig_131', '.L_HAL_RCC_OscConfig_132',
+         '.L_HAL_RCC_OscConfig_133', '.L_HAL_RCC_OscConfig_134',
+         '.L_HAL_RCC_OscConfig_137', '.L_HAL_RCC_OscConfig_138',
+         '.L_HAL_RCC_OscConfig_142', '.L_HAL_RCC_OscConfig_143',
+         '.L_HAL_RCC_OscConfig_144', '.L_HAL_RCC_OscConfig_145',
+         '.L_HAL_RCC_OscConfig_146', '.L_HAL_RCC_OscConfig_148',
+         '.L_HAL_RCC_OscConfig_151', '.L_HAL_RCC_OscConfig_152',
+         '.L_HAL_RCC_OscConfig_155', '.L_HAL_RCC_OscConfig_156',
+         '.L_HAL_RCC_OscConfig_157', '.L_HAL_RCC_OscConfig_158',
+         '.L_HAL_RCC_OscConfig_160', '.L_HAL_RCC_OscConfig_163',
+         '.L_HAL_RCC_OscConfig_164', '.L_HAL_RCC_OscConfig_166',
+         '.L_HAL_RCC_OscConfig_168', '.L_HAL_RCC_OscConfig_17',
+         '.L_HAL_RCC_OscConfig_172', '.L_HAL_RCC_OscConfig_175',
+         '.L_HAL_RCC_OscConfig_176', '.L_HAL_RCC_OscConfig_178',
+         '.L_HAL_RCC_OscConfig_18', '.L_HAL_RCC_OscConfig_183',
+         '.L_HAL_RCC_OscConfig_184', '.L_HAL_RCC_OscConfig_186',
+         '.L_HAL_RCC_OscConfig_187', '.L_HAL_RCC_OscConfig_188',
+         '.L_HAL_RCC_OscConfig_19', '.L_HAL_RCC_OscConfig_190',
+         '.L_HAL_RCC_OscConfig_195', '.L_HAL_RCC_OscConfig_196',
+         '.L_HAL_RCC_OscConfig_198', '.L_HAL_RCC_OscConfig_199',
+         '.L_HAL_RCC_OscConfig_200', '.L_HAL_RCC_OscConfig_202',
+         '.L_HAL_RCC_OscConfig_207', '.L_HAL_RCC_OscConfig_208',
+         '.L_HAL_RCC_OscConfig_209', '.L_HAL_RCC_OscConfig_210',
+         '.L_HAL_RCC_OscConfig_211', '.L_HAL_RCC_OscConfig_212',
+         '.L_HAL_RCC_OscConfig_213', '.L_HAL_RCC_OscConfig_22',
+         '.L_HAL_RCC_OscConfig_23', '.L_HAL_RCC_OscConfig_27',
+         '.L_HAL_RCC_OscConfig_28', '.L_HAL_RCC_OscConfig_29',
+         '.L_HAL_RCC_OscConfig_3', '.L_HAL_RCC_OscConfig_31',
+         '.L_HAL_RCC_OscConfig_36', '.L_HAL_RCC_OscConfig_37',
+         '.L_HAL_RCC_OscConfig_40', '.L_HAL_RCC_OscConfig_41',
+         '.L_HAL_RCC_OscConfig_43', '.L_HAL_RCC_OscConfig_48',
+         '.L_HAL_RCC_OscConfig_49', '.L_HAL_RCC_OscConfig_51',
+         '.L_HAL_RCC_OscConfig_56', '.L_HAL_RCC_OscConfig_57',
+         '.L_HAL_RCC_OscConfig_58', '.L_HAL_RCC_OscConfig_60',
+         '.L_HAL_RCC_OscConfig_69', '.L_HAL_RCC_OscConfig_70',
+         '.L_HAL_RCC_OscConfig_72', '.L_HAL_RCC_OscConfig_77',
+         '.L_HAL_RCC_OscConfig_78', '.L_HAL_RCC_OscConfig_8',
+         '.L_HAL_RCC_OscConfig_81', '.L_HAL_RCC_OscConfig_82',
+         '.L_HAL_RCC_OscConfig_84', '.L_HAL_RCC_OscConfig_89',
+         '.L_HAL_RCC_OscConfig_9', '.L_HAL_RCC_OscConfig_90',
+         '.L_HAL_RCC_OscConfig_92', '.L_HAL_RCC_OscConfig_96',
+         '.L_HAL_RCC_OscConfig_97', '.L_HAL_RCC_OscConfig_98',
+         '.L_HAL_RCC_OscConfig_99'),
+        ()),
     'stm32f4xx_hal_rcc_ex.c': (
-        ('.L_HAL_RCCEx_GetPeriphCLKConfig_0',
-         '.L_HAL_RCCEx_GetPeriphCLKFreq_7'), ()),
+        ('.L_HAL_RCCEx_DisablePLLI2S_2', '.L_HAL_RCCEx_DisablePLLI2S_3',
+         '.L_HAL_RCCEx_EnablePLLI2S_10', '.L_HAL_RCCEx_EnablePLLI2S_11',
+         '.L_HAL_RCCEx_EnablePLLI2S_14', '.L_HAL_RCCEx_EnablePLLI2S_15',
+         '.L_HAL_RCCEx_EnablePLLI2S_17', '.L_HAL_RCCEx_EnablePLLI2S_2',
+         '.L_HAL_RCCEx_EnablePLLI2S_22', '.L_HAL_RCCEx_EnablePLLI2S_23',
+         '.L_HAL_RCCEx_EnablePLLI2S_3', '.L_HAL_RCCEx_EnablePLLI2S_5',
+         '.L_HAL_RCCEx_GetPeriphCLKConfig_0',
+         '.L_HAL_RCCEx_GetPeriphCLKConfig_1',
+         '.L_HAL_RCCEx_GetPeriphCLKFreq_1', '.L_HAL_RCCEx_GetPeriphCLKFreq_3',
+         '.L_HAL_RCCEx_GetPeriphCLKFreq_7', '.L_HAL_RCCEx_GetPeriphCLKFreq_8',
+         '.L_HAL_RCCEx_PeriphCLKConfig_1', '.L_HAL_RCCEx_PeriphCLKConfig_13',
+         '.L_HAL_RCCEx_PeriphCLKConfig_14', '.L_HAL_RCCEx_PeriphCLKConfig_17',
+         '.L_HAL_RCCEx_PeriphCLKConfig_18', '.L_HAL_RCCEx_PeriphCLKConfig_20',
+         '.L_HAL_RCCEx_PeriphCLKConfig_25', '.L_HAL_RCCEx_PeriphCLKConfig_26',
+         '.L_HAL_RCCEx_PeriphCLKConfig_28', '.L_HAL_RCCEx_PeriphCLKConfig_29',
+         '.L_HAL_RCCEx_PeriphCLKConfig_30', '.L_HAL_RCCEx_PeriphCLKConfig_31',
+         '.L_HAL_RCCEx_PeriphCLKConfig_34', '.L_HAL_RCCEx_PeriphCLKConfig_35',
+         '.L_HAL_RCCEx_PeriphCLKConfig_37', '.L_HAL_RCCEx_PeriphCLKConfig_39',
+         '.L_HAL_RCCEx_PeriphCLKConfig_42', '.L_HAL_RCCEx_PeriphCLKConfig_43',
+         '.L_HAL_RCCEx_PeriphCLKConfig_44', '.L_HAL_RCCEx_PeriphCLKConfig_45',
+         '.L_HAL_RCCEx_PeriphCLKConfig_47', '.L_HAL_RCCEx_PeriphCLKConfig_5',
+         '.L_HAL_RCCEx_PeriphCLKConfig_50', '.L_HAL_RCCEx_PeriphCLKConfig_51',
+         '.L_HAL_RCCEx_PeriphCLKConfig_52', '.L_HAL_RCCEx_PeriphCLKConfig_53',
+         '.L_HAL_RCCEx_PeriphCLKConfig_54', '.L_HAL_RCCEx_PeriphCLKConfig_58',
+         '.L_HAL_RCCEx_PeriphCLKConfig_6', '.L_HAL_RCCEx_PeriphCLKConfig_8',
+         '.L_HAL_RCC_DeInit_10', '.L_HAL_RCC_DeInit_11',
+         '.L_HAL_RCC_DeInit_14', '.L_HAL_RCC_DeInit_15',
+         '.L_HAL_RCC_DeInit_18', '.L_HAL_RCC_DeInit_19',
+         '.L_HAL_RCC_DeInit_2', '.L_HAL_RCC_DeInit_3', '.L_HAL_RCC_DeInit_6',
+         '.L_HAL_RCC_DeInit_7'),
+        ()),
     'stm32f4xx_ll_utils.c': (
-        ('.L_LL_PLL_ConfigSystemClock_HSE_10',
+        ('.L_LL_Init1msTick_0', '.L_LL_PLL_ConfigSystemClock_HSE_10',
+         '.L_LL_PLL_ConfigSystemClock_HSE_11',
+         '.L_LL_PLL_ConfigSystemClock_HSE_12',
+         '.L_LL_PLL_ConfigSystemClock_HSE_3',
          '.L_LL_PLL_ConfigSystemClock_HSE_4',
+         '.L_LL_PLL_ConfigSystemClock_HSE_5',
+         '.L_LL_PLL_ConfigSystemClock_HSE_7',
+         '.L_LL_PLL_ConfigSystemClock_HSE_8',
          '.L_LL_PLL_ConfigSystemClock_HSE_9',
-         '.L_UTILS_PLL_IsBusy_0'), ()),
+         '.L_LL_PLL_ConfigSystemClock_HSI_3',
+         '.L_LL_PLL_ConfigSystemClock_HSI_5',
+         '.L_LL_PLL_ConfigSystemClock_HSI_6',
+         '.L_LL_PLL_ConfigSystemClock_HSI_7',
+         '.L_LL_PLL_ConfigSystemClock_HSI_8', '.L_LL_SetFlashLatency_15',
+         '.L_LL_SetFlashLatency_17', '.L_LL_SetFlashLatency_18',
+         '.L_LL_SetFlashLatency_2', '.L_LL_SetFlashLatency_22',
+         '.L_LL_SetFlashLatency_23', '.L_LL_SetFlashLatency_24',
+         '.L_LL_SetFlashLatency_25', '.L_LL_SetFlashLatency_26',
+         '.L_LL_SetFlashLatency_3', '.L_LL_SetFlashLatency_5',
+         '.L_LL_SetFlashLatency_9', '.L_LL_mDelay_1', '.L_LL_mDelay_4',
+         '.L_LL_mDelay_5', '.L_UTILS_EnablePLLAndSwitchSystem_11',
+         '.L_UTILS_EnablePLLAndSwitchSystem_12',
+         '.L_UTILS_EnablePLLAndSwitchSystem_13',
+         '.L_UTILS_EnablePLLAndSwitchSystem_14',
+         '.L_UTILS_EnablePLLAndSwitchSystem_15',
+         '.L_UTILS_EnablePLLAndSwitchSystem_16',
+         '.L_UTILS_EnablePLLAndSwitchSystem_17',
+         '.L_UTILS_EnablePLLAndSwitchSystem_18',
+         '.L_UTILS_EnablePLLAndSwitchSystem_19',
+         '.L_UTILS_EnablePLLAndSwitchSystem_3',
+         '.L_UTILS_EnablePLLAndSwitchSystem_5',
+         '.L_UTILS_EnablePLLAndSwitchSystem_7',
+         '.L_UTILS_EnablePLLAndSwitchSystem_9', '.L_UTILS_PLL_IsBusy_0',
+         '.L_UTILS_PLL_IsBusy_1', '.L_UTILS_PLL_IsBusy_3',
+         '.L_UTILS_PLL_IsBusy_4', '.L_UTILS_PLL_IsBusy_5'),
+        ()),
     'system_stm32f4xx.c': ((), ()),
 }
 LABEL_DELTA_REM_HASH = {
     'stm32f4xx_hal_dma_ex.c':
-        (344, '9b3a576254cc8d2e023a39f74446cc41c23093a7eef9786eed070f9d6c345a17'),
+        (360, '96f64ad5c04367c69ed788b8cb14b5b451a8a7b541b5f9c8b18879144a524f33'),
 }
 
 # unit: list of (regex, off count, on count) -- text-shape pins.
@@ -742,7 +1083,6 @@ _S230_R35_BLOCK = (
 _S230_R35_POOL = (
     r'\.size DMA_MultiBufferSetConfig, \.-DMA_MultiBufferSetConfig\n'
     r'    \.align 4\n'
-    r'\.Llit_lp_20:\n'
     r'    \.word 0x00400000$'
 )
 # S230 R38 if/else diamond block, 13 lines (dma).
@@ -1076,7 +1416,7 @@ SHAPE = {
         (r'^\s*LDR r0, \[r7, #0\]$', 9, 10),
         (r'^\s*LDR r6, \.Llit_ps_1$', 0, 2),
         (r'^\s*MOV r6, r8$', 2, 0),
-        (r'^\.Llit_ps_7:\n    \.word 0x40007000\n\.Llit_lp_0:$', 0, 1),
+        (r'^\.Llit_ps_7:\n    \.word 0x40007000\n\.L_HAL_RCC_OscConfig_174:$', 0, 1),
         (r'^\s*ITE\b', 0, 7),
         (r'^\s*BICNE\b', 0, 2),
         (r'^\s*MOVMI\b', 0, 5),
@@ -4834,6 +5174,71 @@ def header_ok(text, on):
         return has_file_line(text) == has_loc_line(text)
     return text.startswith(BANNER_OLD) and has_file_line(text)
 
+# --- S232 label/blank helpers (docs/S232.md section 3.4) --------------------
+LABEL_RE = re.compile(r'^[A-Za-z_.$][A-Za-z0-9_.$]*:$')
+IDCH = set('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.$')
+
+def is_blank_line(ln):
+    # S232 R42: a blank line is 0 bytes between two LFs (spaces/tabs are
+    # not blank).  `ln` is one line without its LF.
+    return ln == ''
+
+def dotL_label_name(ln):
+    # S232 R41 candidate: whole line (no LF) is a label matching
+    # ^[A-Za-z_.$][A-Za-z0-9_.$]*:$ whose name starts with ".L".
+    if not LABEL_RE.match(ln):
+        return None
+    name = ln[:-1]
+    return name if name.startswith('.L') else None
+
+def token_occurrences(text, name):
+    # S232 R41: word-boundary occurrences of name in text (the byte
+    # before and after a match are not in [A-Za-z0-9_.$]).
+    cnt = 0
+    i = 0
+    n = len(text)
+    nl = len(name)
+    while True:
+        j = text.find(name, i)
+        if j < 0:
+            break
+        i = j + 1
+        if j > 0 and text[j - 1] in IDCH:
+            continue
+        if j + nl < n and text[j + nl] in IDCH:
+            continue
+        cnt += 1
+    return cnt
+
+def s232_strip(text):
+    # S232 reference replay of R41 (unreferenced .L label lines) and
+    # R42 (blank lines) on a text ending with LF.
+    if not text.endswith('\n'):
+        return text
+    out = []
+    for ln in text.split('\n')[:-1]:
+        if is_blank_line(ln):
+            continue
+        name = dotL_label_name(ln)
+        if name is not None and token_occurrences(text, name) == 1:
+            continue
+        out.append(ln)
+    return '\n'.join(out) + '\n'
+
+def core_text(text):
+    # S231 header normalization + S232 R41/R42 stripping.
+    return s232_strip(body_text(text))
+
+def s231_ref(text):
+    # Replay the two S231 rules on a tidy-OFF text: banner -> `@ arkcc`
+    # and drop `.file 1 "..."` when there is no `.loc` line.
+    if text.startswith(BANNER_OLD):
+        text = BANNER_NEW + text[len(BANNER_OLD):]
+    if not has_loc_line(text):
+        text = ''.join(ln for ln in text.splitlines(True)
+                       if not is_file_line(ln))
+    return text
+
 def build_text(arkcc, work, src, flags, tag):
     out = os.path.join(work, '%s.s' % tag)
     cmd = [arkcc, '-target', 'arm', '-mcpu', 'Cortex-M4'] + \
@@ -4972,6 +5377,11 @@ def main():
               'the -O2 text total beats GCC 13.2.1 174,119 B',
               '%d / %d = %.4fx' % (on_tot[2], GCC_TEXT_PIN,
                                    on_tot[2] / float(GCC_TEXT_PIN)))
+        check(on_tot[2] <= S232_TEXT_GOAL,
+              'the -O2 text total clears the recorded S232 goal '
+              '(<= 153,490 B)',
+              '%d B vs %d B (margin %d B)' %
+              (on_tot[2], S232_TEXT_GOAL, S232_TEXT_GOAL - on_tot[2]))
 
         changed = sorted(k for k in offb if offb[k] != onb[k])
         check(changed == CHANGED_CODE,
@@ -4979,19 +5389,40 @@ def main():
               '%d unit(s): %s' % (len(changed), ', '.join(changed)))
         raw_tchanged = sorted(k for k in offt if offt[k] != ont[k])
         check(raw_tchanged == sorted(offt),
-              'all 95 units change raw text (the S231 header rewrite)',
+              'all 95 units change raw text (the S231/S232 rewrites)',
               '%d unit(s)' % len(raw_tchanged))
         tchanged = sorted(k for k in offt
-                          if body_text(offt[k]) != body_text(ont[k]))
+                          if core_text(offt[k]) != core_text(ont[k]))
         check(tchanged == sorted(CHANGED),
               'exactly the pinned 15 units change body text after '
-              'header normalization',
+              'header normalization and R41/R42 stripping',
               '%d unit(s)' % len(tchanged))
         other = [k for k in offt if k not in CHANGED]
-        check(all(body_text(offt[k]) == body_text(ont[k]) and
+        check(all(core_text(offt[k]) == core_text(ont[k]) and
                   offb[k] == onb[k] for k in other),
-              'the other 80 units are body-identical in text and code',
+              'the other 80 units are core-identical in text and code',
               '80 units')
+        refbad = [k for k in other
+                  if ont[k] != s232_strip(s231_ref(offt[k]))]
+        check(not refbad,
+              'the other 80 units replay byte-for-byte from the OFF arm '
+              '(S231 rules + R41/R42 strip)',
+              ', '.join(refbad[:3]) if refbad else '80 units')
+        on_blank = [k for k in ont
+                    if any(is_blank_line(ln)
+                           for ln in ont[k].split('\n')[:-1])]
+        check(not on_blank, 'the ON arm has no blank lines in all 95 units',
+              ', '.join(on_blank[:3]) if on_blank else '95 units')
+        on_unref = []
+        for k in ont:
+            for ln in ont[k].split('\n')[:-1]:
+                name = dotL_label_name(ln)
+                if name is not None and token_occurrences(ont[k], name) < 2:
+                    on_unref.append('%s:%s' % (k, name))
+                    break
+        check(not on_unref,
+              'every .L label line in the ON arm has word count >= 2',
+              ', '.join(on_unref[:3]) if on_unref else '95 units')
         hbad = [k for k in offt
                 if not header_ok(offt[k], False) or
                 not header_ok(ont[k], True)]
@@ -5032,7 +5463,7 @@ def main():
         check(not lab_bad,
               'every changed unit matches its pinned label delta',
               ', '.join(lab_bad) if lab_bad else
-              '15 units: 385 removed / 8 added labels pinned')
+              '15 units: 988 removed / 8 added labels pinned')
         bad = []
         for k, pin in CHANGED.items():
             got = (H.insn_count(offt.get(k, '')),
@@ -5046,7 +5477,7 @@ def main():
         check(not bad, 'the 15 changed units move by their pinned amounts '
               'and ON text sha256',
               '; '.join(bad[:2]) if bad else
-              'insns -461, code -1064 B, text -23318 B')
+              'insns -461, code -1064 B, text -41205 B')
         tbad = []
         for k in sorted(ON_TEXT_PINS):
             want = ON_TEXT_PINS[k]
@@ -5057,7 +5488,7 @@ def main():
                 tbad.append('%s %s != %s' % (k, got, want))
         check(not tbad,
               'the 95 units match the pinned ON text bytes and sha256',
-              '; '.join(tbad[:2]) if tbad else '95 units, text 170,814 B')
+              '; '.join(tbad[:2]) if tbad else '95 units, text 153,490 B')
 
         # --- 3. text shape -------------------------------------------------
         sbad = []
@@ -5081,10 +5512,10 @@ def main():
         if isinstance(got, str):
             check(False, 'the declining fixture builds in both arms', got)
         else:
-            check(body_text(got['off']['text']) ==
-                  body_text(got['on']['text']) and
+            check(core_text(got['off']['text']) ==
+                  core_text(got['on']['text']) and
                   got['off']['cb'] == got['on']['cb'],
-                  'the declining fixture is body-identical in both arms',
+                  'the declining fixture is core-identical in both arms',
                   'text %d B / %d B, code %d B' %
                   (len(got['off']['text']), len(got['on']['text']),
                    got['on']['cb']))
@@ -5094,8 +5525,8 @@ def main():
                   'arms',
                   'ON %r' % (got['on']['text'].split('\n')[0],))
             for fn in NEG_FUNCS:
-                b0 = function_block(got['off']['text'], fn)
-                b1 = function_block(got['on']['text'], fn)
+                b0 = function_block(core_text(got['off']['text']), fn)
+                b1 = function_block(core_text(got['on']['text']), fn)
                 if b0 != b1:
                     check(False, 'negative fixture function %s is untouched'
                           % fn)
@@ -5117,10 +5548,10 @@ def main():
                 check(False, 'the extra decline fixture %s builds in '
                       'both arms' % name, got)
                 continue
-            check(body_text(got['off']['text']) ==
-                  body_text(got['on']['text']) and
+            check(core_text(got['off']['text']) ==
+                  core_text(got['on']['text']) and
                   got['off']['cb'] == got['on']['cb'],
-                  'the extra decline fixture %s is body-identical in '
+                  'the extra decline fixture %s is core-identical in '
                   'both arms' % name,
                   'text %d B / %d B, code %d B' %
                   (len(got['off']['text']), len(got['on']['text']),
@@ -5131,8 +5562,8 @@ def main():
                   'in both arms' % name,
                   'ON %r' % (got['on']['text'].split('\n')[0],))
             badf = [fn for fn in funcs
-                    if function_block(got['off']['text'], fn) !=
-                    function_block(got['on']['text'], fn)]
+                    if function_block(core_text(got['off']['text']), fn) !=
+                    function_block(core_text(got['on']['text']), fn)]
             check(not badf, 'the extra decline fixture %s keeps its '
                   'boundary functions' % name,
                   ', '.join(badf) if badf else '/'.join(funcs))
@@ -5168,7 +5599,7 @@ def main():
                       % name, bad)
                 continue
             b0 = '\n'.join(function_block(res['off']['text'], fn))
-            b1 = '\n'.join(function_block(res['on']['text'], fn))
+            b1 = '\n'.join(function_block(core_text(res['on']['text']), fn))
             hit = all(s in b1 for s in want_on) and \
                 all(s not in b0 for s in want_on) and \
                 all(s in b0 for s in want_off) and \

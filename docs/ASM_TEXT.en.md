@@ -86,7 +86,10 @@ long banner `@ Ark C Compiler - generated Thumb-2 assembly` to this line and, wh
 carries no `.loc` line, drops the `.file 1 "<unit>"` directive; a build without tidy keeps
 the long banner and always keeps `.file`. `@` is accepted as a comment starter by both GNU as
 and armasm -- the only character the two toolchains agree on -- so the header needs no
-per-target fork.
+per-target fork. Since S232 the tidy text pass also drops unreferenced `.L*` local label
+lines (whose name occurs only once in the whole text at word boundaries) and blank lines
+(0-byte lines); non-`.L` labels, referenced labels and lines containing spaces/tabs are
+untouched, and instructions and object bytes do not change.
 
 ## 4. Boundaries (stated honestly, not fixed here)
 

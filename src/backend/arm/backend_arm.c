@@ -66170,68 +66170,160 @@ done:
 }
 /* ==== S230 insnopt end ==== */
 /* ==== S231 txtopt begin ==== */
-/* S231: shrink the text header without touching any instruction line.
+/* S231/S232: shrink the text without touching any instruction line.
  *   R39  replace the exact 46-byte banner line with "@ arkcc\n" (8 B);
  *   R40  when the text has no `.loc` line at all (a `.loc` line is
  *        leading blanks/tabs + ".loc" + blank/tab or end of line), drop
- *        every `.file 1 "<name>"` line.
- * Both rules only shorten lines and never allocate: one forward pass with
- * a separate write index (o <= i).  Nothing is written back when neither
- * rule fired.  R39 runs before R40; they cannot overlap (the banner is
- * neither a `.file` nor a `.loc` line). */
+ *        every `.file 1 "<name>"` line;
+ *   R41  drop every unreferenced `.L` label line: the whole line before
+ *        its LF matches `^[A-Za-z_.$][A-Za-z0-9_.$]*:$`, the name starts
+ *        with ".L", and the name's word-boundary occurrence count in the
+ *        text after R39/R40 (before any R41/R42 deletion) is 1;
+ *   R42  drop every blank line (0 bytes between two LFs; a whitespace-only
+ *        line is not blank).
+ * Order: R39 -> R40 -> R41 -> R42.  Non-`.L` labels, `.loc`/`.word` and
+ * an unterminated last line are never touched.  The pass works on a
+ * malloc'd copy of the text; when nothing changed the buffer is left
+ * untouched, and on allocation failure the pass gives up without
+ * changing anything. */
+static int ark_txt_is_idch(int c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '$';
+}
+
+/* S232 R41: a candidate label line is the whole line s[ls..le) (LF not
+ * included) matching ^[A-Za-z_.$][A-Za-z0-9_.$]*:$ whose name starts
+ * with ".L".  Sets *nl to the name length (bytes before ':'). */
+static int ark_txt_label_name(const char *s, int ls, int le, int *nl) {
+    int i;
+    if (le - ls < 3 || s[le - 1] != ':') return 0;
+    if (s[ls] != '.' || s[ls + 1] != 'L') return 0;
+    for (i = ls + 1; i < le - 1; i++)
+        if (!ark_txt_is_idch((unsigned char)s[i])) return 0;
+    *nl = le - 1 - ls;
+    return 1;
+}
+
+/* S232 R41: word-boundary occurrences of name[0..nl) in s[0..n): the
+ * byte before and the byte after the match are not in [A-Za-z0-9_.$]
+ * (or the match touches the text start/end). */
+static int ark_txt_tokcount(const char *s, int n, const char *name, int nl) {
+    int i, j, cnt = 0;
+    for (i = 0; i + nl <= n; i++) {
+        if (s[i] != name[0]) continue;
+        for (j = 1; j < nl && s[i + j] == name[j]; j++) ;
+        if (j != nl) continue;
+        if (i > 0 && ark_txt_is_idch((unsigned char)s[i - 1])) continue;
+        if (i + nl < n && ark_txt_is_idch((unsigned char)s[i + nl]))
+            continue;
+        cnt++;
+    }
+    return cnt;
+}
+
 static void ark_txtopt_text(AsmBuffer *b) {
     static const char old_banner[] =
         "@ Ark C Compiler - generated Thumb-2 assembly\n";
     static const char new_banner[] = "@ arkcc\n";
     static const char file_head[] = ".file 1 \"";
-    int n, i, o, has_loc = 0, changed = 0, first;
+    int n, i, o, m, has_loc = 0, changed = 0, first;
     int ob = (int)sizeof(old_banner) - 1;  /* 46, including the LF */
     int nb = (int)sizeof(new_banner) - 1;  /* 8, including the LF */
     int fh = (int)sizeof(file_head) - 1;   /* 9 */
+    char *t;
+    unsigned char *del;
     if (!b || !b->buf || b->len <= 0) return;
     n = b->len;
+    t = (char *)malloc((size_t)n);
+    del = (unsigned char *)malloc((size_t)n);
+    if (!t || !del) {
+        free(t);
+        free(del);
+        return;
+    }
+    memcpy(t, b->buf, (size_t)n);
+    memset(del, 0, (size_t)n);
     /* R40 precondition: any `.loc` line anywhere in the text. */
     for (i = 0; i < n; ) {
         int ls = i, le, p;
-        while (i < n && b->buf[i] != '\n') i++;
+        while (i < n && t[i] != '\n') i++;
         le = i;
         if (i < n) i++;
         p = ls;
-        while (p < le && (b->buf[p] == ' ' || b->buf[p] == '\t')) p++;
-        if (p + 4 <= le && memcmp(b->buf + p, ".loc", 4) == 0 &&
-            (p + 4 == le || b->buf[p + 4] == ' ' || b->buf[p + 4] == '\t'))
+        while (p < le && (t[p] == ' ' || t[p] == '\t')) p++;
+        if (p + 4 <= le && memcmp(t + p, ".loc", 4) == 0 &&
+            (p + 4 == le || t[p + 4] == ' ' || t[p + 4] == '\t'))
             has_loc = 1;
     }
+    /* R39 + R40: one forward pass with a separate write index (o <= i). */
     first = 1;
     i = 0; o = 0;
     while (i < n) {
         int ls = i, le, next;
-        while (i < n && b->buf[i] != '\n') i++;
+        while (i < n && t[i] != '\n') i++;
         le = i;
         next = (i < n) ? i + 1 : i;
         if (first && le < n && le - ls == ob - 1 &&
-            memcmp(b->buf + ls, old_banner, (size_t)(ob - 1)) == 0) {
+            memcmp(t + ls, old_banner, (size_t)(ob - 1)) == 0) {
             /* R39: banner line -> "@ arkcc\n" */
-            memmove(b->buf + o, new_banner, (size_t)nb);
+            memmove(t + o, new_banner, (size_t)nb);
             o += nb;
             changed = 1;
         } else if (!has_loc && le < n && le - ls >= fh + 1 &&
-                   memcmp(b->buf + ls, file_head, (size_t)fh) == 0 &&
-                   b->buf[le - 1] == '"') {
+                   memcmp(t + ls, file_head, (size_t)fh) == 0 &&
+                   t[le - 1] == '"') {
             /* R40: orphan `.file 1 "<name>"` line, dropped with its LF */
             changed = 1;
         } else {
             if (o != ls)
-                memmove(b->buf + o, b->buf + ls, (size_t)(next - ls));
+                memmove(t + o, t + ls, (size_t)(next - ls));
             o += next - ls;
         }
         first = 0;
         i = next;
     }
+    m = o;
+    /* R41: count each candidate `.L` label name over the whole text
+     * after R39/R40, before any deletion; mark count == 1 for deletion.
+     * R42: note any 0-byte blank line. */
+    for (i = 0; i < m; ) {
+        int ls = i, le, next, nl;
+        while (i < m && t[i] != '\n') i++;
+        le = i;
+        next = (i < m) ? i + 1 : i;
+        if (le < m && ark_txt_label_name(t, ls, le, &nl) &&
+            ark_txt_tokcount(t, m, t + ls, nl) == 1) {
+            del[ls] = 1;
+            changed = 1;
+        }
+        if (ls == le && le < m) changed = 1;
+        i = next;
+    }
+    /* R41 + R42: forward pass with a separate write index (o <= i). */
     if (changed) {
+        i = 0; o = 0;
+        while (i < m) {
+            int ls = i, le, next;
+            while (i < m && t[i] != '\n') i++;
+            le = i;
+            next = (i < m) ? i + 1 : i;
+            if (ls == le && le < m) {
+                /* R42: 0-byte blank line, dropped with its LF */
+            } else if (del[ls]) {
+                /* R41: unreferenced `.L` label line, dropped with its LF */
+            } else {
+                if (o != ls)
+                    memmove(t + o, t + ls, (size_t)(next - ls));
+                o += next - ls;
+            }
+            i = next;
+        }
+        memcpy(b->buf, t, (size_t)o);
         b->buf[o] = 0;
         b->len = o;
     }
+    free(t);
+    free(del);
 }
 /* ==== S231 txtopt end ==== */
 #endif /* ARKCC_FEATURE_OPT_TIDY */

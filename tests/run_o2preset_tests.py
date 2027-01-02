@@ -139,47 +139,47 @@ NOINLINE1_VEC = vec82(PASSES79 + ['deadload', 'reload'])
 # recognition for all 15 forms, conditional MOV width narrowing) also move
 # the non-tidy arms O2noall (106,620 -> 103,600 code) and the single-off
 # arms.  S230 ON pin is 11,128 B.
-# S231 refresh: tidy R39/R40 (header text shrink; docs/S231.md) moves
-# every tidy-carrying arm by -6,387 text bytes; insns and code bytes do
-# not move and O2noall stays.
-OFF_PIN = (4850, 11940, 193529)
-ON_PIN = (4462, 11128, 170814)
+# S232 refresh: tidy R41/R42 (unreferenced .L label lines, blank lines;
+# docs/S232.md) moves every tidy-carrying arm further down; insns and
+# code bytes do not move and O2noall stays.
+OFF_PIN = (4850, 11940, 167950)
+ON_PIN = (4462, 11128, 153490)
 O2NOALL_PIN = (47386, 103600, 894165)
-O2NOFOLD_PIN = (5516, 14016, 214860)
-NOINLINE1_PIN = (4506, 11220, 174594)
-NODEADLOAD_PIN = (4769, 11768, 189027)
-NORELOAD_PIN = (4779, 11784, 188678)
+O2NOFOLD_PIN = (5516, 14016, 185363)
+NOINLINE1_PIN = (4506, 11220, 157808)
+NODEADLOAD_PIN = (4769, 11768, 162846)
+NORELOAD_PIN = (4779, 11784, 162761)
 
 # unit: (off insns, on insns, off code, on code, off text, on text,
 #        on text sha256) -- section 2.6 table.
 CHANGED = {
     'stm32f4xx_hal_cortex.c': (
-        305, 299, 776, 764, 13148, 11990,
-        '7627cc628874d2ad23a31b49e9bd57db59ee750641ae6fa916e32aed73bf5358'),
+        305, 299, 776, 764, 12658, 11341,
+        '04fa7c738f7e62f26de9ded33302f38d88b664a1e874142212fb456a6fc30fa5'),
     'stm32f4xx_hal_dma.c': (
-        827, 813, 1844, 1816, 27227, 26924,
-        '70d8ee55156939398c494d78b43fbf3a4dd3d08771d4695bea5b01c0595353ab'),
+        827, 813, 1844, 1816, 23546, 23242,
+        'facabdb5f97724d11ebf8156814f88dce62f69572e58df3e2ae4a95fe9257716'),
     'stm32f4xx_hal_dma_ex.c': (
-        503, 190, 1168, 512, 25766, 7468,
-        '2fdd37ca28e603a545b5cc8b1355573d4f6ef13b4bd4d9415025c44f0a4498df'),
+        503, 190, 1168, 512, 16096, 6636,
+        'e788c33c0eb8e5d9297492d82928e6eb33816bd4a4a185beb00bdbb73a01a877'),
     'stm32f4xx_hal_exti.c': (
-        224, 222, 528, 524, 7817, 7777,
-        'f1cf2aa5c9bf522a52944bd18fac7cad2e349d7790279fef169e5d73073f2b4f'),
+        224, 222, 528, 524, 7257, 7215,
+        'a877d0f9e38c4ce6b139c19e9984c3fb5aa383935e1bdbdabf80153dc659fd79'),
     'stm32f4xx_hal_flash.c': (
-        331, 327, 812, 804, 12737, 12649,
-        'b82a0a282ef3ef5042c48e872e83942435474f9765427db80abb36630c8ca3d4'),
+        331, 327, 812, 804, 11833, 11714,
+        '1d807e4d6e9cd944847bab44210628d601dbb1f075440d26595f88e4e4eb05de'),
     'stm32f4xx_hal_flash_ex.c': (
-        382, 354, 924, 868, 13979, 12480,
-        '2a7d6a0d0da650ed9a71b0c96274d0becac44096baabfbe75e166530bcdc53ab'),
+        382, 354, 924, 868, 12861, 11168,
+        '9fad6ef54913127e530f5e755ec8b95ab09f988cd111fac02f71479a71c15c45'),
     'stm32f4xx_hal_gpio.c': (
-        348, 344, 860, 852, 9995, 9913,
-        'd9c43f706b72a70a599cf98cc38109b45c125e6726fc84ed60b4768b6b946415'),
+        348, 344, 860, 852, 9564, 9478,
+        '5e65519b6cee81ebbd705e83aa5bd3dd11aa2d0d9104bbe05aaf0f70eea65f41'),
     'stm32f4xx_hal_rcc.c': (
-        696, 695, 1764, 1760, 25192, 25172,
-        'cbcd19bd778b85d8d50975a5ccdc29c1103ddcb7e13f983e534dcaafc799c15d'),
+        696, 695, 1764, 1760, 21161, 21140,
+        'be7c3d6aaa4c120f06a4aa4ec2b5e18d532cbb52edd96e9f7f3e4e3f7c315075'),
     'stm32f4xx_ll_utils.c': (
-        283, 267, 708, 672, 12002, 10775,
-        'aacf0a1235b007d1d96ea1f7f218cc40eaa0e7c7525ef596c422f99eb59a51c0'),
+        283, 267, 708, 672, 10839, 9421,
+        '1525b3ea42f8998f1205886ecd54a6643ca40fee9d6dcb8a8275351f28c8a11f'),
 }
 
 CHANGED_CODE = sorted(k for k, pin in CHANGED.items() if pin[2] != pin[3])
@@ -204,8 +204,11 @@ FUNC_REMOVED = {
 }
 
 # S218: chainpred leaves dma_ex with a different label set (dead labels
-# removed, `.Lcp_*` added) in addition to the 3 inlining units.
-LABELS_CHANGED = sorted(list(FUNC_REMOVED) + ['stm32f4xx_hal_dma_ex.c'])
+# removed, `.Lcp_*` added) in addition to the 3 inlining units.  S232:
+# R41 drops unreferenced .L labels, and after that the two arms' label
+# sets also differ in flash (.L_HAL_FLASH_IRQHandler_13 only in OFF).
+LABELS_CHANGED = sorted(list(FUNC_REMOVED) +
+                        ['stm32f4xx_hal_dma_ex.c', 'stm32f4xx_hal_flash.c'])
 
 # A two-word first parameter followed by a word: GETARG's low byte is the
 # word slot, so the second parameter sits in slot 2 (the S213 opt.c fix).
@@ -508,7 +511,7 @@ def main():
                 bad.append('%s %s want %s' % (k, got, pin[:6]))
         check(not bad, 'the 9 changed units move by their pinned amounts',
               '; '.join(bad[:2]) if bad else
-              'insns -388, code -812 B, text -22,715')
+              'insns -388, code -812 B, text -14,460')
         grew = [k for k in on_c if on_c[k] > off_c[k]]
         check(not grew, 'no unit grows in code bytes',
               ', '.join(grew) if grew else '95 units')
@@ -550,8 +553,9 @@ def main():
         labch = sorted(k for k in off_t if labels_of(off_t[k]) !=
                        labels_of(on_t[k]))
         check(labch == LABELS_CHANGED,
-              'labels only change in the 3 inlining units plus dma_ex',
-              ', '.join(labch) if labch else '4 units')
+              'labels only change in the 3 inlining units plus dma_ex '
+              'and flash',
+              ', '.join(labch) if labch else '5 units')
 
         # --- 5. cropped builds ---------------------------------------------
         crop3, err = H.build_arkcc(
