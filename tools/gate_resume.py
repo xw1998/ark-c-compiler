@@ -247,6 +247,11 @@ def make_env(cc=None):
     # `arkcc.exe`, which the Windows Python gate scripts cannot find.
     if os.name == "nt" and "OS" not in env:
         env["OS"] = "Windows_NT"
+    # The gate scripts print compiler messages decoded with errors='replace'.
+    # A scratch path outside ASCII yields U+FFFD there, and a redirected
+    # stdout in the Windows code page (cp936 on a Chinese UI) cannot encode
+    # it: the check dies on its own print.  Fix the child's stdio encoding.
+    env.setdefault("PYTHONIOENCODING", "utf-8")
     if cc:
         env["CC"] = cc
     return env
