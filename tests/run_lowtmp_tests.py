@@ -75,9 +75,9 @@ COMBO = BEST + ['-fopt-vregir', '-fopt-3addr', '-fopt-keep', '-fopt-coal2',
 BASE_ARGS = COMBO + ['-fopt-poolshare', '-fopt-litnarrow']
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (6161, 16684, 240143)
+OFF_PIN = (6161, 16584, 240143)
 # With -fopt-lowtmp.
-ON_PIN = (6161, 16556, 240075)
+ON_PIN = (6161, 16456, 240075)
 # Frozen admission bar: a switch needs >= 200 B saved to enter a recommended
 # configuration; -128 B does not, so it stays opt-in and off by default.
 BAR = 200
@@ -87,14 +87,14 @@ CHANGED = {
     'gpio.c':                    (92, 84),
     'main.c':                    (200, 184),
     'stm32f4xx_hal.c':           (636, 588),
-    'stm32f4xx_hal_flash_ex.c':  (1152, 1148),
-    'stm32f4xx_hal_gpio.c':      (1212, 1204),
+    'stm32f4xx_hal_flash_ex.c':  (1148, 1144),
+    'stm32f4xx_hal_gpio.c':      (1188, 1180),
     'stm32f4xx_hal_msp.c':       (40, 36),
     'stm32f4xx_hal_pwr.c':       (440, 436),
-    'stm32f4xx_hal_pwr_ex.c':    (396, 392),
+    'stm32f4xx_hal_pwr_ex.c':    (388, 384),
     'stm32f4xx_hal_rcc.c':       (2360, 2340),
     'stm32f4xx_hal_rcc_ex.c':    (1088, 1084),
-    'stm32f4xx_ll_utils.c':      (960, 952),
+    'stm32f4xx_ll_utils.c':      (932, 924),
 }
 # Units whose -S text changes (stm32f4xx_hal_dma.c renames one literal load
 # but the 4 -> 2 byte shrink is absorbed by alignment padding).
@@ -394,8 +394,8 @@ def main():
               'the switch is below the frozen 200 B admission bar '
               '(opt-in, off by default)',
               '-%d B < %d B' % (saved, BAR))
-        check(round(on_tot[1] * 10000.0 / 13920) == 11894,
-              'the on arm is 1.1894x armcc 13,920 B (not beaten)',
+        check(round(on_tot[1] * 10000.0 / 13920) == 11822,
+              'the on arm is 1.1822x armcc 13,920 B (not beaten)',
               '%d / 13920 = %.4fx' % (on_tot[1], on_tot[1] / 13920.0))
         changed = sorted(k for k in offb if offb[k] != onb[k])
         check(changed == sorted(CHANGED),

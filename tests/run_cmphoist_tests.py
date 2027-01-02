@@ -96,13 +96,13 @@ BASE_ARGS = LT.BASE_ARGS + ['-fopt-lowtmp', '-fopt-boolbr',
                             '-fopt-reg16', '-fopt-reg16b']
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (6100, 15920, 238299)
+OFF_PIN = (6100, 15892, 238299)
 # With -fopt-cmphoist.
-ON_PIN = (6102, 15692, 238231)
+ON_PIN = (6102, 15664, 238231)
 # Frozen admission bar; S187 clears it and still ships opt-in, off by default.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 11273          # round(on * 10000 / 13920) = 1.1273x armcc
+RATIO_PIN = 11253          # round(on * 10000 / 13920) = 1.1253x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
@@ -619,7 +619,7 @@ def main():
               'off by default)',
               '-%d B >= %d B' % (saved, BAR))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 1.1273x armcc 13,920 B (not beaten)',
+              'the on arm is 1.1253x armcc 13,920 B (not beaten)',
               '%d / 13920 = %.4fx' % (on_tot[1], on_tot[1] / 13920.0))
         changed = sorted(k for k in offb if offb[k] != onb[k])
         check(changed == sorted(CHANGED),

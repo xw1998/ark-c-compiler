@@ -48,20 +48,24 @@ STACK = ['-fopt-chainfold', '-fopt-pushpop', '-fopt-remat']
 # code sections move again: flash -120, flash_ex -36, system -20, hal -12,
 # ll_utils -8, and rcc / dma +4 (one `MOVW` that base-fold used to shorten now
 # needs the pair again).  Net -188 on the 18 code-bearing units.
+# S230: conditional MOV immediates <= 255 in low registers encode in 16 bits
+# (docs/S230.md 2.4.4), taking 160 bytes out of the 18 units: rcc -48,
+# ll_utils -48, dma -16, dma_ex -12, exti -8, flash -8, pwr_ex -8,
+# rcc_ex -8, gpio -4.
 WANT_BYTES = {
-    'stm32f4xx_hal_rcc.c': 4200,
-    'stm32f4xx_hal_dma_ex.c': 3830,
-    'stm32f4xx_hal_dma.c': 3664,
-    'stm32f4xx_hal_rcc_ex.c': 1836,
-    'stm32f4xx_hal_flash.c': 1716,
+    'stm32f4xx_hal_rcc.c': 4152,
+    'stm32f4xx_hal_dma_ex.c': 3818,
+    'stm32f4xx_hal_dma.c': 3648,
+    'stm32f4xx_hal_rcc_ex.c': 1828,
+    'stm32f4xx_hal_flash.c': 1708,
     'stm32f4xx_hal_flash_ex.c': 1736,
-    'stm32f4xx_ll_utils.c': 1580,
-    'stm32f4xx_hal_gpio.c': 1528,
+    'stm32f4xx_ll_utils.c': 1532,
+    'stm32f4xx_hal_gpio.c': 1524,
     'stm32f4xx_hal_cortex.c': 1522,
-    'stm32f4xx_hal_exti.c': 1164,
+    'stm32f4xx_hal_exti.c': 1156,
     'stm32f4xx_hal.c': 878,
     'stm32f4xx_hal_pwr.c': 720,
-    'stm32f4xx_hal_pwr_ex.c': 676,
+    'stm32f4xx_hal_pwr_ex.c': 668,
     'system_stm32f4xx.c': 360,
     'main.c': 316,
     'gpio.c': 124,

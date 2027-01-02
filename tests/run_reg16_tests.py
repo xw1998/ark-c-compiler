@@ -70,9 +70,9 @@ NOFLAG = '-fno-opt-reg16'
 BASE_ARGS = LT.BASE_ARGS + ['-fopt-lowtmp', '-fopt-boolbr']
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (6096, 16352, 239068)
+OFF_PIN = (6096, 16324, 239068)
 # With -fopt-reg16.
-ON_PIN = (6100, 16192, 238911)
+ON_PIN = (6100, 16164, 238911)
 # Frozen admission bar; S185 clears it and still ships opt-in, off by default.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
@@ -504,8 +504,8 @@ def main():
               'the switch stays below the frozen 200 B bar (reported, '
               'not relaxed)',
               '-%d B < %d B (still opt-in, off by default)' % (saved, BAR))
-        check(round(on_tot[1] * 10000.0 / 13920) == 11632,
-              'the on arm is 1.1632x armcc 13,920 B (not beaten)',
+        check(round(on_tot[1] * 10000.0 / 13920) == 11612,
+              'the on arm is 1.1612x armcc 13,920 B (not beaten)',
               '%d / 13920 = %.4fx' % (on_tot[1], on_tot[1] / 13920.0))
         changed = sorted(k for k in offb if offb[k] != onb[k])
         check(changed == sorted(CHANGED),

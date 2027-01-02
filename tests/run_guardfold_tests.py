@@ -70,13 +70,13 @@ NOFLAG = '-fno-opt-guardfold'
 BASE_ARGS = MF.BASE_ARGS + ['-fopt-microfold']
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5554, 13808, 227522)
+OFF_PIN = (5554, 13804, 227522)
 # With -fopt-guardfold.
-ON_PIN = (5356, 13416, 223538)
+ON_PIN = (5356, 13412, 223538)
 # Frozen admission bar; S197 clears it by 392 B.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 9638           # round(on * 10000 / 13920) = 0.9638x armcc
+RATIO_PIN = 9635           # round(on * 10000 / 13920) = 0.9635x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
@@ -424,7 +424,7 @@ def main():
               '-%d B >= %d B (%d B margin; opt-in, off by default)' %
               (saved, BAR, saved - BAR))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 0.9638x armcc 13,920 B (504 B below)',
+              'the on arm is 0.9635x armcc 13,920 B (508 B below)',
               '%d / 13920 = %.5fx, %d B below armcc' %
               (on_tot[1], on_tot[1] / 13920.0, 13920 - on_tot[1]))
         check(on_tot[0] <= off_tot[0],

@@ -73,9 +73,9 @@ NOFLAG = '-fno-opt-reg16b'
 BASE_ARGS = LT.BASE_ARGS + ['-fopt-lowtmp', '-fopt-boolbr', '-fopt-reg16']
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (6100, 16192, 238911)
+OFF_PIN = (6100, 16164, 238911)
 # With -fopt-reg16b.
-ON_PIN = (6100, 15920, 238299)
+ON_PIN = (6100, 15892, 238299)
 # Frozen admission bar; S186 clears it and still ships opt-in, off by default.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
@@ -91,7 +91,7 @@ CHANGED = {
     'stm32f4xx_hal_pwr.c':      (428, 420),
     'stm32f4xx_hal_rcc.c':      (2288, 2256),
     'stm32f4xx_hal_rcc_ex.c':   (1076, 1068),
-    'stm32f4xx_ll_utils.c':     (952, 932),
+    'stm32f4xx_ll_utils.c':     (924, 904),
     'system_stm32f4xx.c':       (292, 284)
 }
 # Units whose -S text changes (one more than change code bytes).
@@ -481,12 +481,12 @@ def main():
         check(on_tot == ON_PIN, 'the on arm is the pinned total',
               '%d instructions / %d code bytes / %d text bytes' % on_tot)
         saved = OFF_PIN[1] - on_tot[1]
-        check(saved == SAVED_PIN, 'the switch saves the pinned 224 bytes',
+        check(saved == SAVED_PIN, 'the switch saves the pinned 272 bytes',
               '-%d bytes (%.2f%%)' % (saved, 100.0 * saved / OFF_PIN[1]))
         check(saved >= BAR, 'the switch clears the frozen 200 B admission bar',
               '-%d B >= %d B (still opt-in, off by default)' % (saved, BAR))
-        check(round(on_tot[1] * 10000.0 / 13920) == 11437,
-              'the on arm is 1.1437x armcc 13,920 B (not beaten)',
+        check(round(on_tot[1] * 10000.0 / 13920) == 11417,
+              'the on arm is 1.1417x armcc 13,920 B (not beaten)',
               '%d / 13920 = %.4fx' % (on_tot[1], on_tot[1] / 13920.0))
         changed = sorted(k for k in offb if offb[k] != onb[k])
         check(changed == sorted(CHANGED),
@@ -495,7 +495,7 @@ def main():
         bad = ['%s %s' % (k, (offb[k], onb[k])) for k in CHANGED
                if (offb.get(k), onb.get(k)) != CHANGED[k]]
         check(not bad, 'each unit moves by its pinned amount',
-              ', '.join(bad[:3]) if bad else '11 units, total -224 B')
+              ', '.join(bad[:3]) if bad else '11 units, total -272 B')
         grew = [k for k in onb if onb[k] > offb[k]]
         check(not grew, 'no unit grows', ', '.join(grew) if grew else 'none')
         tch = sorted(k for k in off if off[k] != on[k])

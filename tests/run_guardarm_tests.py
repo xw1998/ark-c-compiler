@@ -72,14 +72,14 @@ NOFLAG = '-fno-opt-guardarm'
 BASE_ARGS = G.BASE_ARGS + [G.FLAG]
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5356, 13416, 223538)
+OFF_PIN = (5356, 13412, 223538)
 # With -fopt-guardarm.
-ON_PIN = (5260, 13220, 221500)
+ON_PIN = (5260, 13216, 221500)
 # Frozen admission bar; S217 leaves the pass 4 B short of it (reported,
 # not relaxed).
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 9497           # round(on * 10000 / 13920) = 0.9497x armcc
+RATIO_PIN = 9494           # round(on * 10000 / 13920) = 0.9494x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
@@ -408,7 +408,7 @@ def main():
               'bar not relaxed; opt-in, off by default)',
               '-%d B < %d B (%d B short)' % (saved, BAR, BAR - saved))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 0.9497x armcc 13,920 B (700 B below)',
+              'the on arm is 0.9494x armcc 13,920 B (704 B below)',
               '%d / 13920 = %.5fx, %d B below armcc' %
               (on_tot[1], on_tot[1] / 13920.0, 13920 - on_tot[1]))
         check(on_tot[0] <= off_tot[0],

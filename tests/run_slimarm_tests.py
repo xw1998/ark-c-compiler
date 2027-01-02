@@ -87,13 +87,13 @@ NOFLAG = '-fno-opt-slimarm'
 BASE_ARGS = GA.BASE_ARGS + [GA.FLAG]
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5260, 13220, 221500)
+OFF_PIN = (5260, 13216, 221500)
 # With -fopt-slimarm.
-ON_PIN = (5254, 13000, 221445)
+ON_PIN = (5254, 12996, 221445)
 # Frozen admission bar; S199 meets it by 20 B.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 9339           # round(on * 10000 / 13920) = 0.9339x armcc
+RATIO_PIN = 9336           # round(on * 10000 / 13920) = 0.9336x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
@@ -103,7 +103,7 @@ CHANGED = {
     'stm32f4xx_hal_dma_ex.c': (1620, 1496),
     'stm32f4xx_hal_flash.c':  (848, 844),
     'stm32f4xx_hal_rcc.c':    (1900, 1880),
-    'stm32f4xx_ll_utils.c':   (784, 752),
+    'stm32f4xx_ll_utils.c':   (780, 748),
     'system_stm32f4xx.c':     (216, 208)
 }
 # Units whose -S text changes: (off chars, on chars, off sha256, on sha256).
@@ -738,7 +738,7 @@ def main():
               'the switch meets the frozen 200 B admission bar',
               '-%d B >= %d B (%d B to spare)' % (saved, BAR, saved - BAR))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 0.9339x armcc 13,920 B (920 B below)',
+              'the on arm is 0.9336x armcc 13,920 B (924 B below)',
               '%d / 13920 = %.5fx, %d B below armcc' %
               (on_tot[1], on_tot[1] / 13920.0, 13920 - on_tot[1]))
         check(on_tot[0] <= off_tot[0],

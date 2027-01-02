@@ -94,14 +94,14 @@ BASE_ARGS = LF.BASE_ARGS + ['-fopt-latefold', '-fopt-widthfold',
                             '-fopt-bytefold']
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5881, 14984, 233581)
+OFF_PIN = (5881, 14976, 233581)
 # With -fopt-slimfold.
-ON_PIN = (5863, 14824, 233299)
+ON_PIN = (5863, 14816, 233299)
 # Frozen admission bar; S192 is BELOW it (-276 B) and still ships opt-in,
 # off by default with the shortfall reported.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 10649          # round(on * 10000 / 13920) = 1.0649x armcc
+RATIO_PIN = 10644          # round(on * 10000 / 13920) = 1.0644x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
@@ -113,7 +113,7 @@ CHANGED = {
     'stm32f4xx_hal_gpio.c':     (1072, 1020),
     'stm32f4xx_hal_pwr_ex.c':   (364, 356),
     'stm32f4xx_hal_rcc.c':      (2116, 2100),
-    'stm32f4xx_ll_utils.c':     (836, 808),
+    'stm32f4xx_ll_utils.c':     (828, 800),
     'system_stm32f4xx.c':       (248, 240)
 }
 # Units whose -S text changes, with their (off, on) text byte lengths.
@@ -873,7 +873,7 @@ def main():
               'relaxed)',
               '-%d B < %d B (still opt-in, off by default)' % (saved, BAR))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 1.0649x armcc 13,920 B (not beaten)',
+              'the on arm is 1.0644x armcc 13,920 B (not beaten)',
               '%d / 13920 = %.4fx' % (on_tot[1], on_tot[1] / 13920.0))
         changed = sorted(k for k in offb if offb[k] != onb[k])
         check(changed == sorted(CHANGED),

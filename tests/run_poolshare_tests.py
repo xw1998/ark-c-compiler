@@ -65,25 +65,27 @@ COMBO = BEST + ['-fopt-vregir', '-fopt-3addr', '-fopt-keep', '-fopt-coal2',
                 '-fopt-poolreload', '-fopt-cmpbase']
 
 # COMBO arm pins: (instructions, code bytes, text bytes)
-OFF_PIN = (6161, 18230, 249584)
-ON_PIN = (6161, 17272, 240143)
+# S230: conditional MOV immediates <= 255 in low registers encode in 16 bits
+# (docs/S230.md 2.4.4); both arms lose the same 100 bytes.
+OFF_PIN = (6161, 18130, 249584)
+ON_PIN = (6161, 17172, 240143)
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
     'main.c':                    (206, 204),
     'stm32f4xx_hal.c':           (794, 688),
     'stm32f4xx_hal_cortex.c':    (1132, 1060),
-    'stm32f4xx_hal_dma.c':       (2230, 2228),
+    'stm32f4xx_hal_dma.c':       (2194, 2192),
     'stm32f4xx_hal_dma_ex.c':    (3156, 2964),
     'stm32f4xx_hal_exti.c':      (748, 700),
     'stm32f4xx_hal_flash.c':     (1104, 1020),
-    'stm32f4xx_hal_flash_ex.c':  (1268, 1192),
-    'stm32f4xx_hal_gpio.c':      (1290, 1248),
+    'stm32f4xx_hal_flash_ex.c':  (1264, 1188),
+    'stm32f4xx_hal_gpio.c':      (1266, 1224),
     'stm32f4xx_hal_pwr.c':       (564, 488),
-    'stm32f4xx_hal_pwr_ex.c':    (472, 428),
+    'stm32f4xx_hal_pwr_ex.c':    (464, 420),
     'stm32f4xx_hal_rcc.c':       (2490, 2404),
     'stm32f4xx_hal_rcc_ex.c':    (1220, 1156),
-    'stm32f4xx_ll_utils.c':      (1064, 1004),
+    'stm32f4xx_ll_utils.c':      (1036, 976),
     'system_stm32f4xx.c':        (328, 324),
 }
 

@@ -95,13 +95,13 @@ NOFLAG = '-fno-opt-tailfold'
 BASE_ARGS = S.BASE_ARGS + [S.FLAG]
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5254, 13000, 221445)
+OFF_PIN = (5254, 12996, 221445)
 # With -fopt-tailfold.
-ON_PIN = (5189, 12784, 220672)
+ON_PIN = (5189, 12780, 220672)
 # Frozen admission bar; S200 meets it by 16 B.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 9184           # round(on * 10000 / 13920) = 0.9184x armcc
+RATIO_PIN = 9181           # round(on * 10000 / 13920) = 0.9181x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
@@ -117,7 +117,7 @@ CHANGED = {
     'stm32f4xx_hal_pwr_ex.c':   (340, 312),
     'stm32f4xx_hal_rcc.c':      (1880, 1844),
     'stm32f4xx_hal_rcc_ex.c':   (964, 940),
-    'stm32f4xx_ll_utils.c':     (752, 736)
+    'stm32f4xx_ll_utils.c':     (748, 732)
 }
 # Units whose -S text changes: (off chars, on chars, off sha256, on sha256).
 TEXT_CHANGED = {
@@ -963,7 +963,7 @@ def main():
               'the switch meets the frozen 200 B admission bar',
               '-%d B >= %d B (%d B to spare)' % (saved, BAR, saved - BAR))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 0.9184x armcc 13,920 B (1,136 B below)',
+              'the on arm is 0.9181x armcc 13,920 B (1,140 B below)',
               '%d / 13920 = %.5fx, %d B below armcc' %
               (on_tot[1], on_tot[1] / 13920.0, 13920 - on_tot[1]))
         check(on_tot[0] <= off_tot[0],

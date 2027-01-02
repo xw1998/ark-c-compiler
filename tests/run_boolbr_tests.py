@@ -77,18 +77,19 @@ NOFLAG = '-fno-opt-boolbr'
 BASE_ARGS = LT.BASE_ARGS + ['-fopt-lowtmp']
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (6161, 16556, 240075)
+OFF_PIN = (6161, 16456, 240075)
 # With -fopt-boolbr.
-ON_PIN = (6096, 16352, 239068)
-# Frozen admission bar; S184 clears it and still ships opt-in, off by default.
+ON_PIN = (6096, 16324, 239068)
+# Frozen admission bar; the S230 16-bit MOV narrow leaves the saving
+# 68 B short (reported, not relaxed); the switch stays opt-in, off by default.
 BAR = 200
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
-    'stm32f4xx_hal_dma.c':       (2224, 2124),
-    'stm32f4xx_hal_flash_ex.c':  (1148, 1136),
-    'stm32f4xx_hal_gpio.c':      (1204, 1132),
-    'stm32f4xx_hal_pwr_ex.c':    (392, 372),
+    'stm32f4xx_hal_dma.c':       (2188, 2124),
+    'stm32f4xx_hal_flash_ex.c':  (1144, 1136),
+    'stm32f4xx_hal_gpio.c':      (1180, 1132),
+    'stm32f4xx_hal_pwr_ex.c':    (384, 372),
 }
 # unit: (sites, cmp+BEQ/BNE consumers, CBZ/CBNZ consumers).
 SITE_PINS = {
@@ -572,12 +573,14 @@ def main():
         check(on_tot == ON_PIN, 'the on arm is the pinned total',
               '%d instructions / %d code bytes / %d text bytes' % on_tot)
         saved = OFF_PIN[1] - on_tot[1]
-        check(saved == 204, 'the switch saves the pinned 204 bytes',
+        check(saved == 132, 'the switch saves the pinned 132 bytes',
               '-%d bytes (%.2f%%)' % (saved, 100.0 * saved / OFF_PIN[1]))
-        check(saved >= BAR, 'the switch clears the frozen 200 B admission bar',
-              '-%d B >= %d B (still opt-in, off by default)' % (saved, BAR))
-        check(round(on_tot[1] * 10000.0 / 13920) == 11747,
-              'the on arm is 1.1747x armcc 13,920 B (not beaten)',
+        check(saved < BAR,
+              'the switch is 68 B short of the frozen 200 B bar (reported, '
+              'bar not relaxed; opt-in, off by default)',
+              '-%d B < %d B (%d B short)' % (saved, BAR, BAR - saved))
+        check(round(on_tot[1] * 10000.0 / 13920) == 11727,
+              'the on arm is 1.1727x armcc 13,920 B (not beaten)',
               '%d / 13920 = %.4fx' % (on_tot[1], on_tot[1] / 13920.0))
         check(OFF_PIN[0] - on_tot[0] == 65,
               'the switch removes the pinned 65 instructions',

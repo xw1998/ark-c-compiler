@@ -92,14 +92,14 @@ BASE_ARGS = LT.BASE_ARGS + ['-fopt-lowtmp', '-fopt-boolbr',
                             '-fopt-epimerge']
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (6043, 15396, 236440)
+OFF_PIN = (6043, 15368, 236440)
 # With -fopt-latefold.
-ON_PIN = (5980, 15264, 235502)
+ON_PIN = (5980, 15236, 235502)
 # Frozen admission bar; S189 is BELOW it (-132 B) and still ships opt-in,
 # off by default with the shortfall reported.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 10966          # round(on * 10000 / 13920) = 1.0966x armcc
+RATIO_PIN = 10945          # round(on * 10000 / 13920) = 1.0945x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
@@ -110,7 +110,7 @@ CHANGED = {
     'stm32f4xx_hal_flash_ex.c': (1100, 1076),
     'stm32f4xx_hal_rcc.c':      (2168, 2160),
     'stm32f4xx_hal_rcc_ex.c':   (1056, 1052),
-    'stm32f4xx_ll_utils.c':     (928, 924)
+    'stm32f4xx_ll_utils.c':     (900, 896)
 }
 # Units whose -S text changes, with their (off, on) text byte lengths.
 # flash.c / system_stm32f4xx.c change instructions but not aligned code
@@ -672,7 +672,7 @@ def main():
               'relaxed)',
               '-%d B < %d B (still opt-in, off by default)' % (saved, BAR))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 1.0966x armcc 13,920 B (not beaten)',
+              'the on arm is 1.0945x armcc 13,920 B (not beaten)',
               '%d / 13920 = %.4fx' % (on_tot[1], on_tot[1] / 13920.0))
         changed = sorted(k for k in offb if offb[k] != onb[k])
         check(changed == sorted(CHANGED),

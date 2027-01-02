@@ -63,13 +63,13 @@ BASE_ARGS = SF.BASE_ARGS + ['-fopt-slimfold', '-fopt-deepfold',
                             '-fopt-dupfold', '-fopt-thinfold']
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5633, 14028, 229186)
+OFF_PIN = (5633, 14024, 229186)
 # With -fopt-microfold.
-ON_PIN = (5554, 13808, 227522)
+ON_PIN = (5554, 13804, 227522)
 # Frozen admission bar; S196 clears it by 20 B.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 9920            # round(on * 10000 / 13920) = 0.9920x armcc
+RATIO_PIN = 9917            # round(on * 10000 / 13920) = 0.9917x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
@@ -82,7 +82,7 @@ CHANGED = {
     'stm32f4xx_hal_pwr.c':      (420, 416),
     'stm32f4xx_hal_rcc.c':      (1948, 1900),
     'stm32f4xx_hal_rcc_ex.c':   (980, 964),
-    'stm32f4xx_ll_utils.c':     (788, 784),
+    'stm32f4xx_ll_utils.c':     (784, 780),
     'system_stm32f4xx.c':       (236, 216)
 }
 # Units whose -S text changes: (off chars, on chars, off sha256, on sha256).
@@ -619,7 +619,7 @@ def main():
               '-%d B >= %d B (%d B margin; opt-in, off by default)' %
               (saved, BAR, saved - BAR))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 0.9920x armcc 13,920 B (112 B below)',
+              'the on arm is 0.9917x armcc 13,920 B (116 B below)',
               '%d / 13920 = %.5fx, %d B below armcc' %
               (on_tot[1], on_tot[1] / 13920.0, 13920 - on_tot[1]))
         check(on_tot[0] <= off_tot[0],

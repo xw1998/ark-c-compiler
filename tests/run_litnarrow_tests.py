@@ -66,9 +66,9 @@ COMBO = BEST + ['-fopt-vregir', '-fopt-3addr', '-fopt-keep', '-fopt-coal2',
 BASE_ARGS = COMBO + ['-fopt-poolshare']
 
 # Baseline (COMBO + -fopt-poolshare) arm pins: (insns, code, text).
-OFF_PIN = (6161, 17272, 240143)
+OFF_PIN = (6161, 17172, 240143)
 # With -fopt-litnarrow.
-ON_PIN = (6161, 16684, 240143)
+ON_PIN = (6161, 16584, 240143)
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
@@ -76,18 +76,18 @@ CHANGED = {
     'main.c':                    (204, 200),
     'stm32f4xx_hal.c':           (688, 636),
     'stm32f4xx_hal_cortex.c':    (1060, 996),
-    'stm32f4xx_hal_dma.c':       (2228, 2224),
+    'stm32f4xx_hal_dma.c':       (2192, 2188),
     'stm32f4xx_hal_dma_ex.c':    (2964, 2924),
     'stm32f4xx_hal_exti.c':      (700, 660),
     'stm32f4xx_hal_flash.c':     (1020, 968),
-    'stm32f4xx_hal_flash_ex.c':  (1192, 1152),
-    'stm32f4xx_hal_gpio.c':      (1248, 1212),
+    'stm32f4xx_hal_flash_ex.c':  (1188, 1148),
+    'stm32f4xx_hal_gpio.c':      (1224, 1188),
     'stm32f4xx_hal_msp.c':       (44, 40),
     'stm32f4xx_hal_pwr.c':       (488, 440),
-    'stm32f4xx_hal_pwr_ex.c':    (428, 396),
+    'stm32f4xx_hal_pwr_ex.c':    (420, 388),
     'stm32f4xx_hal_rcc.c':       (2404, 2360),
     'stm32f4xx_hal_rcc_ex.c':    (1156, 1088),
-    'stm32f4xx_ll_utils.c':      (1004, 960),
+    'stm32f4xx_ll_utils.c':      (976, 932),
     'system_stm32f4xx.c':        (324, 312),
 }
 

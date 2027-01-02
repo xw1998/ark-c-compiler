@@ -83,13 +83,13 @@ BASE_ARGS = LT.BASE_ARGS + ['-fopt-lowtmp', '-fopt-boolbr',
                             '-fopt-reg16', '-fopt-reg16b', '-fopt-cmphoist']
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (6102, 15692, 238231)
+OFF_PIN = (6102, 15664, 238231)
 # With -fopt-epimerge.
-ON_PIN = (6043, 15396, 236440)
+ON_PIN = (6043, 15368, 236440)
 # Frozen admission bar; S188 clears it and still ships opt-in, off by default.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 11060          # round(on * 10000 / 13920) = 1.1060x armcc
+RATIO_PIN = 11040          # round(on * 10000 / 13920) = 1.1040x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
@@ -102,7 +102,7 @@ CHANGED = {
     'stm32f4xx_hal_rcc.c':      (2256, 2168),
     'stm32f4xx_hal_rcc_ex.c':   (1068, 1056),
     'stm32f4xx_it.c':           (24, 20),
-    'stm32f4xx_ll_utils.c':     (932, 928)
+    'stm32f4xx_ll_utils.c':     (904, 900)
 }
 # Units whose -S text changes, with their (off, on) text byte lengths.
 TEXT_CHANGED = {
@@ -631,7 +631,7 @@ def main():
         check(saved >= BAR, 'the switch clears the frozen 200 B admission bar',
               '-%d B >= %d B (still opt-in, off by default)' % (saved, BAR))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 1.1060x armcc 13,920 B (not beaten)',
+              'the on arm is 1.1040x armcc 13,920 B (not beaten)',
               '%d / 13920 = %.4fx' % (on_tot[1], on_tot[1] / 13920.0))
         changed = sorted(k for k in offb if offb[k] != onb[k])
         check(changed == sorted(CHANGED),

@@ -66,7 +66,7 @@ NOFLAG = '-fno-opt-inline1'
 BASE_ARGS = T.BASE_ARGS + [T.FLAG]
 
 # (instructions, code bytes, text chars).
-OFF_PIN = (5171, 12724, 220230)
+OFF_PIN = (5171, 12720, 220230)
 ON_PIN = (5120, 12616, 216376)
 GCC_PIN = 12524
 ARMCC_PIN = 13920
@@ -75,7 +75,7 @@ ARMCC_PIN = 13920
 CHANGED = {
     'stm32f4xx_hal_cortex.c':   (812, 800),
     'stm32f4xx_hal_flash_ex.c': (996, 936),
-    'stm32f4xx_ll_utils.c':     (732, 696)
+    'stm32f4xx_ll_utils.c':     (728, 696)
 }
 # Units whose -S text changes: (off chars, on chars, off sha256, on sha256).
 TEXT_CHANGED = {
@@ -359,7 +359,7 @@ def main():
         check(on_tot == ON_PIN, 'the on arm is the pinned total',
               '%d instructions / %d code bytes / %d text bytes' % on_tot)
         saved = off_tot[1] - on_tot[1]
-        check(saved == 108, 'inline1 alone saves the pinned 108 bytes',
+        check(saved == 104, 'inline1 alone saves the pinned 104 bytes',
               '-%d bytes (%.2f%%)' % (saved, 100.0 * saved / off_tot[1]))
         check(on_tot[1] > GCC_PIN and on_tot[1] < ARMCC_PIN,
               'inline1 alone is still above GCC 12,524 B but below armcc '

@@ -68,13 +68,13 @@ BASE_ARGS = SF.BASE_ARGS + ['-fopt-slimfold', '-fopt-deepfold',
                             '-fopt-dupfold']
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5764, 14344, 231994)
+OFF_PIN = (5764, 14336, 231994)
 # With -fopt-thinfold.
-ON_PIN = (5633, 14028, 229186)
-# Frozen admission bar; S195 clears it by 116 B.
+ON_PIN = (5633, 14024, 229186)
+# Frozen admission bar; S195 clears it by 112 B.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 10078           # round(on * 10000 / 13920) = 1.0078x armcc
+RATIO_PIN = 10075           # round(on * 10000 / 13920) = 1.0075x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
@@ -88,7 +88,7 @@ CHANGED = {
     'stm32f4xx_hal_pwr_ex.c':   (352, 340),
     'stm32f4xx_hal_rcc.c':      (2000, 1948),
     'stm32f4xx_hal_rcc_ex.c':   (1008, 980),
-    'stm32f4xx_ll_utils.c':     (796, 788),
+    'stm32f4xx_ll_utils.c':     (788, 784),
     'system_stm32f4xx.c':       (240, 236)
 }
 # Units whose -S text changes: (off chars, on chars, off sha256, on sha256).
@@ -539,14 +539,14 @@ def main():
               '%d instructions / %d code bytes / %d text bytes' % on_tot)
         saved = OFF_PIN[1] - on_tot[1]
         check(saved == SAVED_PIN,
-              'the switch saves the pinned 316 bytes',
+              'the switch saves the pinned 312 bytes',
               '-%d bytes (%.3f%%)' % (saved, 100.0 * saved / OFF_PIN[1]))
         check(saved >= BAR,
               'the switch clears the frozen 200 B admission bar',
               '-%d B >= %d B (%d B margin; opt-in, off by default)' %
               (saved, BAR, saved - BAR))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 1.0078x armcc 13,920 B (not beaten)',
+              'the on arm is 1.0075x armcc 13,920 B (not beaten)',
               '%d / 13920 = %.5fx, %d B below armcc' %
               (on_tot[1], on_tot[1] / 13920.0, 13920 - on_tot[1]))
         check(on_tot[0] <= off_tot[0],
@@ -560,7 +560,7 @@ def main():
         bad = ['%s %s' % (k, (offb[k], onb[k])) for k in CHANGED
                if (offb.get(k), onb.get(k)) != CHANGED[k]]
         check(not bad, 'each unit moves by its pinned amount',
-              ', '.join(bad[:3]) if bad else '13 units, total -316 B')
+              ', '.join(bad[:3]) if bad else '13 units, total -312 B')
         grew = [k for k in onb if onb[k] > offb[k]]
         check(not grew, 'no unit grows', ', '.join(grew) if grew else 'none')
         tch = sorted(k for k in off if off[k] != on[k])

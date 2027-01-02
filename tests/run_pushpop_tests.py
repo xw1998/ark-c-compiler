@@ -56,7 +56,7 @@ What this gate pins:
      unencodable backward reference (Thumb-2 `LDR (literal)` is forward
      only), and `stm32f4xx_hal_dma_ex.c` failed to assemble under the full
      stack.  This gate therefore also compiles the switch-on arm all the way
-     to objects and pins the code sections: 27,962 bytes in 18 units.
+     to objects and pins the code sections: 27,112 bytes in 18 units.
   7. CROPPED OUT, REFUSED.  A build with -DARKCC_FEATURE_OPT_PUSHPOP=0
      refuses the flag by name (C3900U) and still compiles the same text
      without it.
@@ -115,7 +115,12 @@ WANT_PUSHES_ON = WANT_PUSHES - WANT_SITES
 
 # Code-section bytes of the switch-on arm, summed over the objects.
 # S108: the mask fold shaves 56 bytes of code out of the object arm too.
-WANT_OBJ_BYTES = 27272      # S134: the pooled pairs are one LDR
+# S134: the pooled pairs are one LDR.
+# S230: conditional MOV immediates <= 255 in low registers encode in 16
+# bits (docs/S230.md 2.4.4), which takes 160 bytes out of the 18 units
+# (rcc -48, ll_utils -48, dma -16, dma_ex -12, exti -8, flash -8, pwr_ex
+# -8, rcc_ex -8, gpio -4).
+WANT_OBJ_BYTES = 27112
 WANT_OBJ_UNITS = 18
 
 TU_DMA = 'stm32f4xx_hal_dma.c'

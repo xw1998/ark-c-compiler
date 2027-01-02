@@ -103,13 +103,13 @@ NOFLAG = '-fno-opt-deepfold'
 BASE_ARGS = SF.BASE_ARGS + ['-fopt-slimfold']
 
 # Baseline arm pins: (insns, code, text).
-OFF_PIN = (5863, 14824, 233299)
+OFF_PIN = (5863, 14816, 233299)
 # With -fopt-deepfold.
-ON_PIN = (5858, 14580, 233954)
+ON_PIN = (5858, 14572, 233954)
 # Frozen admission bar; S193 clears it by 44 B.
 BAR = 200
 SAVED_PIN = OFF_PIN[1] - ON_PIN[1]
-RATIO_PIN = 10474          # round(on * 10000 / 13920) = 1.0474x armcc
+RATIO_PIN = 10468          # round(on * 10000 / 13920) = 1.0468x armcc
 
 # unit: (off code bytes, on code bytes); no unit grows.
 CHANGED = {
@@ -120,7 +120,7 @@ CHANGED = {
     'stm32f4xx_hal_gpio.c':     (1020, 948),
     'stm32f4xx_hal_rcc.c':      (2100, 2060),
     'stm32f4xx_hal_rcc_ex.c':   (1040, 1028),
-    'stm32f4xx_ll_utils.c':     (808, 800)
+    'stm32f4xx_ll_utils.c':     (800, 792)
 }
 # Units whose -S text changes, with their (off, on) text byte lengths.
 TEXT_CHANGED = {
@@ -676,7 +676,7 @@ def main():
               '-%d B >= %d B (%d B margin; still opt-in, off by default)' %
               (saved, BAR, saved - BAR))
         check(round(on_tot[1] * 10000.0 / 13920) == RATIO_PIN,
-              'the on arm is 1.0474x armcc 13,920 B (not beaten)',
+              'the on arm is 1.0468x armcc 13,920 B (not beaten)',
               '%d / 13920 = %.4fx, %d B short' %
               (on_tot[1], on_tot[1] / 13920.0, on_tot[1] - 13920))
         check(on_tot[0] <= off_tot[0],
